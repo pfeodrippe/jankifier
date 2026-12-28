@@ -1,0 +1,287 @@
+(ns zig-codegen-test
+  "Phase L.1 + L.2 verification for `jank2lean.zig`:
+  - Typed Analyzer-IR -> idiomatic Zig 0.17 lowering
+  - Static effect analysis (zero-alloc scalar/struct functions vs explicit `Allocator`)
+  - FBIP optimizations (struct value `assoc`, filter fusion, pre-sized `mapv`,
+    linear `loop`/`recur` `ArrayList` vector accumulators)
+  - Recursive `l/defdata` ADTs (`union(enum)` + exhaustive `switch`)
+  - Live differential verification (`zig/verify-diff!`) + `-O ReleaseFast` benchmark
+    (`zig/bench-diff!`) + Lean 4 proofs over the exact same jank functions."
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is]]
+            [jank2lean :as l]
+            [jank2lean.zig :as zig]))
+
+;; ---------------------------------------------------------------------------
+;; 1. Arithmetic, Wrapping i32 vs 64-bit, Bitwise, Control Flow
+;; ---------------------------------------------------------------------------
+
+(defn z-wrap-add [a b] (+ a b))
+(l/defschema z-wrap-add [[a :i32] [b :i32]] :i32)
+
+(defn z-retry-ms [now timeout id]
+  (+' now (+' timeout (mod (+' now (*' 29 id)) 71))))
+(l/defschema z-retry-ms [[now :i64] [timeout :i64] [id :i64]] :i64)
+
+(defn z-div-pack [a b]
+  (+' (*' (quot a b) 1000) (+' (*' (rem a b) 10) (mod a b))))
+(l/defschema z-div-pack [[a :i64] [b :i64]] :i64)
+
+(defn z-crc-step [crc]
+  (let [lsb (bit-and crc 1)
+        shifted (bit-shift-right crc 1)]
+    (if (= lsb 1)
+      (bit-xor shifted 3988292384)
+      shifted)))
+(l/defschema z-crc-step [[crc :u32]] :u32)
+
+(defn z-int-case [k]
+  (case k
+    0 10
+    1 20
+    2 30
+    -1))
+(l/defschema z-int-case [[k :i32]] :i32)
+
+(defn z-kw-role-code [role]
+  (case role
+    :follower 0
+    :candidate 1
+    :leader 2
+    -1))
+(l/defschema z-kw-role-code [[role :keyword]] :i32)
+
+;; ---------------------------------------------------------------------------
+;; 2. Zero-Alloc Filter Fusion, Vectors, Slices, Maps, Strings, Options
+;; ---------------------------------------------------------------------------
+
+(defn z-quorum [peers]
+  (inc (quot (count peers) 2)))
+(l/defschema z-quorum [[peers [:vec :i32]]] :nat)
+
+(defn z-member? [xs x]
+  (pos? (count (filter (fn [v] (= v x)) xs))))
+(l/defschema z-member? [[xs [:vec :i32]] [x :i32]] :bool)
+
+(defn z-add-vote [votes id]
+  (if (z-member? votes id) votes (conj votes id)))
+(l/defschema z-add-vote [[votes [:vec :i32]] [id :i32]] [:vec :i32])
+
+(defn z-distinct-votes [votes]
+  (reduce z-add-vote [] votes))
+(l/defschema z-distinct-votes [[votes [:vec :i32]]] [:vec :i32])
+
+(defn z-majority? [peers votes]
+  (>= (count (z-distinct-votes votes)) (z-quorum peers)))
+(l/defschema z-majority? [[peers [:vec :i32]] [votes [:vec :i32]]] :bool)
+
+(defn z-filter-map-sum [xs thresh]
+  (let [big (filterv (fn [v] (> v thresh)) xs)
+        doubled (mapv (fn [v] (* v 2)) big)]
+    (reduce (fn [acc v] (+ acc v)) 0 doubled)))
+(l/defschema z-filter-map-sum [[xs [:vec :i32]] [thresh :i32]] :i32)
+
+(defn z-range-doubled [n]
+  (loop [i 0 acc []]
+    (if (>= i n)
+      acc
+      (recur (+ i 1) (conj acc (* i 2))))))
+(l/defschema z-range-doubled [[n :i32]] [:vec :i32])
+
+(defn z-maybe-add [mx fallback]
+  (let [v (or mx fallback)]
+    (if (some? mx) (+ v 10) v)))
+(l/defschema z-maybe-add [[mx [:maybe :i32]] [fallback :i32]] :i32)
+
+(defn z-map-bump [m k delta]
+  (let [cur (get m k 0)]
+    (assoc m k (+' cur delta))))
+(l/defschema z-map-bump [[m [:map :i32 :i64]] [k :i32] [delta :i64]] [:map :i32 :i64])
+
+(defn z-slice-str [s prefix]
+  (if (str/starts-with? s prefix)
+    (subs s (count prefix))
+    (str prefix s)))
+(l/defschema z-slice-str [[s :string] [prefix :string]] :string)
+
+;; ---------------------------------------------------------------------------
+;; 3. Structs (FBIP value `assoc`) + Recursive ADTs (`l/defdata` + `l/match`)
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model ZEntry
+  [[:term :nat]
+   [:index :i64]
+   [:cmd :i64]])
+
+(l/defstruct-model ZNode
+  [[:id :i32]
+   [:term :nat]
+   [:role :keyword]
+   [:log [:vec ZEntry]]
+   [:votes [:vec :i32]]])
+
+(defn z-missing-entry []
+  {:term 0 :index -1 :cmd 0})
+(l/defschema z-missing-entry [] ZEntry)
+
+(defn z-last-entry [log]
+  (or (peek log) (z-missing-entry)))
+(l/defschema z-last-entry [[log [:vec ZEntry]]] ZEntry)
+
+(defn z-step-down [st new-term]
+  (assoc st :term new-term :role :follower :votes []))
+(l/defschema z-step-down [[st ZNode] [new-term :nat]] ZNode)
+
+(defn z-up-to-date? [st term index]
+  (let [last-e (z-last-entry (:log st))
+        lt (:term last-e)
+        li (:index last-e)]
+    (or (> term lt)
+        (and (= term lt) (>= index li)))))
+(l/defschema z-up-to-date? [[st ZNode] [term :nat] [index :i64]] :bool)
+
+(l/defdata ZExpr
+  [:zlit [v :i64]]
+  [:zadd [a ZExpr] [b ZExpr]]
+  [:zneg [x ZExpr]])
+
+(defn z-eval [e]
+  (l/match e
+    [:zlit [v] v]
+    [:zadd [a b] (+' (z-eval a) (z-eval b))]
+    [:zneg [x] (-' 0 (z-eval x))]))
+(l/defschema z-eval [[e ZExpr]] :i64)
+
+(defn z-opt [e]
+  (l/match e
+    [:zlit [v] (zlit v)]
+    [:zneg [x]
+      (let [ox (z-opt x)]
+        (l/match ox
+          [:zlit [v] (zlit (-' 0 v))]
+          [:_ (zneg ox)]))]
+    [:zadd [a b]
+      (let [oa (z-opt a)
+            ob (z-opt b)]
+        (l/match oa
+          [:zlit [v] (if (= v 0) ob (zadd (zlit v) ob))]
+          [:_ (zadd oa ob)]))]))
+(l/defschema z-opt [[e ZExpr]] ZExpr)
+
+;; ---------------------------------------------------------------------------
+;; 4. Lean 4 Theorems on the EXACT Same Functions Lowered to Zig
+;; ---------------------------------------------------------------------------
+
+(l/defthm z-step-down-always-follower
+  "The exact `z-step-down` function lowered to Zig always yields a follower with empty votes."
+  [[st ZNode] [new-term :nat]]
+  (let [st' (z-step-down st new-term)]
+    (and (= (:term st') new-term)
+         (= (:role st') :follower)
+         (= (count (:votes st')) 0)))
+  {:proof [(l/simp [z-step-down])]})
+
+(l/defthm z-opt-preserves-eval
+  "The exact recursive `z-opt` ADT pass lowered to Zig preserves `z-eval` for all trees."
+  [[e ZExpr]]
+  (= (z-eval (z-opt e)) (z-eval e))
+  {:proof [(l/induction e :ih [iha ihb]
+             (:zlit v) (l/simp [z-opt z-eval])
+             (:zadd a b) [(l/simp [z-opt z-eval])
+                          (l/split)
+                          [(l/split)
+                           [(l/simp-all z-eval) l/omega]
+                           [(l/simp-all z-eval)]]
+                          [(l/simp-all z-eval)]]
+             (:zneg x) [(l/simp [z-opt z-eval])
+                        (l/split)
+                        [(l/simp-all z-eval)]
+                        [(l/simp-all z-eval)]])]} )
+
+;; ---------------------------------------------------------------------------
+;; 5. Static Emitter, FBIP Analysis & Live Zig Differential Conformance Tests
+;; ---------------------------------------------------------------------------
+
+(deftest zig-static-emission-and-fbip-analysis
+  (let [e-member   (zig/emit-zig ['zig-codegen-test/z-member?])
+        e-distinct (zig/emit-zig ['zig-codegen-test/z-distinct-votes])
+        e-step     (zig/emit-zig ['zig-codegen-test/z-step-down])
+        e-loop     (zig/emit-zig ['zig-codegen-test/z-range-doubled])
+        e-crc      (zig/emit-zig ['zig-codegen-test/z-crc-step] {:export-c? true})]
+    ;; Zero-alloc filter fusion eliminates Allocator completely from z-member?!
+    (is (not (contains? (:alloc-fns e-member) "zig-codegen-test/z-member?")))
+    (is (some (fn [s] (= (:kind s) :filter-fusion)) (:fbip-sites e-member)))
+    ;; FBIP reduce linear ArrayList fuses `distinct-votes` into a single ArrayList pass!
+    (is (some (fn [s] (= (:kind s) :reduce-vec-acc)) (:fbip-sites e-distinct)))
+    (is (str/includes? (:zig e-distinct) "std.ArrayList(i32) = .empty"))
+    ;; FBIP value struct assoc needs zero heap allocations!
+    (is (not (contains? (:alloc-fns e-step) "zig-codegen-test/z-step-down")))
+    (is (some (fn [s] (= (:kind s) :struct-assoc)) (:fbip-sites e-step)))
+    ;; FBIP loop/recur linear vector accumulator emits ArrayList.append!
+    (is (some (fn [s] (= (:kind s) :loop-vec-acc)) (:fbip-sites e-loop)))
+    (is (str/includes? (:zig e-loop) "std.ArrayList(i32) = .empty"))
+    (is (str/includes? (:zig e-loop) ".append(alloc,"))
+    ;; C-ABI export wrapper emitted for pure scalar functions!
+    (is (str/includes? (:zig e-crc) "export fn c_zig_codegen_test__z_crc_step("))))
+
+(deftest zig-live-differential-conformance
+  (when (zig/zig-available?)
+    (let [suite
+          [['zig-codegen-test/z-wrap-add
+            [[1 2] [2147483647 1] [-2147483648 -1] [-5 10] [0 0]]]
+           ['zig-codegen-test/z-retry-ms
+            [[0 450 1] [1000 600 2] [99999 450 3] [1234567 800 5]]]
+           ['zig-codegen-test/z-div-pack
+            [[17 5] [-17 5] [17 -5] [-17 -5] [0 7] [100 13]]]
+           ['zig-codegen-test/z-crc-step
+            [[0] [1] [255] [3988292384] [4294967295]]]
+           ['zig-codegen-test/z-int-case
+            [[0] [1] [2] [99] [-5]]]
+           ['zig-codegen-test/z-kw-role-code
+            [[:follower] [:candidate] [:leader] [:other]]]
+           ['zig-codegen-test/z-quorum
+            [[[1]] [[1 2 3]] [[1 2 3 4 5]]]]
+           ['zig-codegen-test/z-member?
+            [[[] 1] [[1 2 3] 2] [[1 2 3] 9]]]
+           ['zig-codegen-test/z-majority?
+            [[[1 2 3] []] [[1 2 3] [1]] [[1 2 3] [1 1]] [[1 2 3] [1 2]] [[1 2 3 4 5] [1 2 3]]]]
+           ['zig-codegen-test/z-filter-map-sum
+            [[[] 0] [[1 2 3 4 5] 2] [[-5 0 10 20] 5]]]
+           ['zig-codegen-test/z-range-doubled
+            [[0] [1] [5] [16]]]
+           ['zig-codegen-test/z-maybe-add
+            [[nil 7] [5 7] [0 99]]]
+           ['zig-codegen-test/z-map-bump
+            [[{} 1 5] [{1 10 2 20} 1 7] [{1 10 2 20} 3 -4]]]
+           ['zig-codegen-test/z-slice-str
+            [["raft:node1" "raft:"] ["hello" "raft:"] ["" "x"]]]
+           ['zig-codegen-test/z-step-down
+            [[{:id 1 :term 2 :role :leader :log [{:term 0 :index 0 :cmd 0}] :votes [1 2]} 5]]]
+           ['zig-codegen-test/z-up-to-date?
+            [[{:id 1 :term 2 :role :follower :log [{:term 0 :index 0 :cmd 0} {:term 2 :index 3 :cmd 7}] :votes []} 2 3]
+             [{:id 1 :term 2 :role :follower :log [{:term 0 :index 0 :cmd 0} {:term 2 :index 3 :cmd 7}] :votes []} 2 2]
+             [{:id 1 :term 2 :role :follower :log [{:term 0 :index 0 :cmd 0} {:term 2 :index 3 :cmd 7}] :votes []} 3 0]
+             [{:id 1 :term 2 :role :follower :log [] :votes []} 0 0]]]
+           ['zig-codegen-test/z-eval
+            [[(zlit 42)]
+             [(zadd (zlit 10) (zneg (zlit 3)))]
+             [(zadd (zadd (zlit 1) (zlit 2)) (zneg (zlit 9)))]]]
+           ['zig-codegen-test/z-opt
+            [[(zlit 7)]
+             [(zadd (zlit 0) (zlit 9))]
+             [(zneg (zlit 5))]
+             [(zadd (zlit 0) (zneg (zlit 12)))]]]]]
+      (doseq [[sym cases] suite]
+        (let [r (zig/verify-diff! sym cases)]
+          (is (:ok? r) (str sym " failed zig diff test:\n" (:out r))))))))
+
+(deftest zig-releasefast-bench-smoke
+  (when (zig/zig-available?)
+    (let [r (zig/bench-diff! 'zig-codegen-test/z-majority?
+                             [[1 2 3 4 5] [1 2 3 2 1]]
+                             50000
+                             {:jank-iters 2000})]
+      (is (:ok? r) (str "bench failed: " (:out r)))
+      (is (> (:zig-ns r) 0))
+      (is (> (:jank-ns r) 0))
+      (is (> (:speedup r) 1.0)))))

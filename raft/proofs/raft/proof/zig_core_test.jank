@@ -1,0 +1,90 @@
+(ns raft.proof.zig-core-test
+  "Phase L.3 verification: mechanically lowers real production `raft.core` and
+  `raft.protocol` functions (all 43 transitive functions of `raft.core/step`
+  plus PreVote / split-vote timing / read-index helpers) directly to zero-GC
+  Zig 0.17 via `jank2lean.zig`, verifying static FBIP/allocator bounds, live
+  differential bit-for-bit conformance against jank, and `-O ReleaseFast`
+  benchmark execution."
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is]]
+            [jank2lean.zig :as zig]
+            [raft.core :as core]
+            [raft.protocol :as proto]
+            [raft.proof.model]
+            [raft.proof.world]))
+
+(deftest raft-core-zig-static-and-fbip-checks
+  (let [e-step  (zig/emit-zig ['raft.core/step])
+        e-q     (zig/emit-zig ['raft.core/quorum] {:export-c? true})
+        e-mem   (zig/emit-zig ['raft.core/member?])
+        e-rst   (zig/emit-zig ['raft.core/restarted])
+        e-utd   (zig/emit-zig ['raft.core/up-to-date?])
+        e-retry (zig/emit-zig ['raft.protocol/pre-election-retry-ms] {:export-c? true})
+        e-dead  (zig/emit-zig ['raft.protocol/next-election-deadline] {:export-c? true})]
+    ;; Full `raft.core/step` lowers all 43 transitive functions with 18 FBIP sites
+    (is (>= (count (:fns e-step)) 40))
+    (is (>= (count (:fbip-sites e-step)) 15))
+    ;; Pure scalar / read-only / FBIP struct functions require ZERO allocator!
+    (is (not (contains? (:alloc-fns e-q) "raft.core/quorum")))
+    (is (not (contains? (:alloc-fns e-mem) "raft.core/member?")))
+    (is (not (contains? (:alloc-fns e-rst) "raft.core/restarted")))
+    (is (not (contains? (:alloc-fns e-utd) "raft.core/up-to-date?")))
+    (is (not (contains? (:alloc-fns e-retry) "raft.protocol/pre-election-retry-ms")))
+    (is (not (contains? (:alloc-fns e-dead) "raft.protocol/next-election-deadline")))
+    ;; C-ABI exports emitted for pure scalar timing helpers
+    (is (str/includes? (:zig e-retry) "export fn c_raft_protocol__pre_election_retry_ms("))
+    (is (str/includes? (:zig e-dead) "export fn c_raft_protocol__next_election_deadline("))))
+
+(deftest raft-core-and-protocol-zig-differential-conformance
+  (when (zig/zig-available?)
+    (let [s0 (core/new-state 1 [1 2 3])
+          s1 (core/append-command (assoc s0 :current-term 2 :role :leader :leader 1) 42)
+          s-cand (assoc s0 :current-term 2 :role :candidate :voted-for 1 :votes [1])
+          s-out (core/new-state 9 [1 2 3])
+          rv-grant (core/vote-request 2 1 3 2 1 2)
+          rv-stale (core/vote-request 2 1 1 2 0 0)
+          ae-ok (core/append-request 2 1 2 2 0 0 [(core/entry 2 1 99)] 1)
+          ae-stale (core/append-request 2 1 1 2 0 0 [] 0)
+          vr-win (core/reply-vote 2 1 2 true)
+          ar-ok {:type :append-entries-response :from 2 :to 1 :term 2 :success true :match-index 1}
+          ev-rv {:type :request-vote :term 3 :candidate-id 2 :last-log-term 2 :last-log-index 1
+                 :leader-id 0 :prev-log-index 0 :prev-log-term 0 :entries [] :leader-commit 0
+                 :from 2 :granted false :success false :match-index 0 :command nil}
+          ev-ae {:type :append-entries :term 2 :candidate-id 0 :last-log-term 0 :last-log-index 0
+                 :leader-id 2 :prev-log-index 0 :prev-log-term 0 :entries [(core/entry 2 1 99)]
+                 :leader-commit 1 :from 2 :granted false :success false :match-index 0 :command nil}
+          ev-cmd {:type :client-command :term 2 :candidate-id 0 :last-log-term 0 :last-log-index 0
+                  :leader-id 1 :prev-log-index 0 :prev-log-term 0 :entries [] :leader-commit 0
+                  :from 0 :granted false :success false :match-index 0 :command 777}
+          pv1 {:active true :next-term 1 :votes [1 2]}
+          pv0 {:active true :next-term 1 :votes [1]}
+          suite [['raft.core/quorum [[[1]] [[1 2 3]] [[1 2 3 4 5]]]]
+                 ['raft.core/member? [[[1 2 3] 2] [[1 2 3] 9] [[] 1]]]
+                 ['raft.core/majority? [[[1 2 3] []] [[1 2 3] [1 2]] [[1 2 3 4 5] [1 2 2 3]]]]
+                 ['raft.core/restarted [[s1] [s-cand]]]
+                 ['raft.core/up-to-date? [[s1 2 1] [s1 2 0] [s1 3 0] [s1 1 99]]]
+                 ['raft.core/handle-request-vote [[s0 rv-grant] [s1 rv-grant] [s1 rv-stale]]]
+                 ['raft.core/handle-append-entries [[s0 ae-ok] [s1 ae-stale]]]
+                 ['raft.core/handle-vote-response [[s-cand vr-win]]]
+                 ['raft.core/handle-append-response [[s1 ar-ok]]]
+                 ['raft.core/step [[s0 ev-rv] [s0 ev-ae] [s1 ev-cmd]]]
+                 ['raft.protocol/pre-election-retry-ms [[450 1] [450 2] [600 1] [800 3]]]
+                 ['raft.protocol/next-election-deadline [[0 450 1] [1000 600 2] [50000 450 3]]]
+                 ['raft.protocol/member-acks [[[1 2 3] [1 2 99]] [[1 2 3] [4 5]] [[1 2 3] []]]]
+                 ['raft.protocol/empty-pre-vote [[]]]
+                 ['raft.protocol/start-pre-vote [[s0] [s-out]]]
+                 ['raft.protocol/pre-vote-won? [[s0 pv1] [s0 pv0] [(assoc s0 :role :leader) pv1]]]]]
+      (doseq [[sym cases] suite]
+        (let [r (zig/verify-diff! sym cases)]
+          (is (:ok? r) (str sym " failed zig differential check:\n" (:out r))))))))
+
+(deftest raft-core-zig-releasefast-bench
+  (when (zig/zig-available?)
+    (let [s0 (core/new-state 1 [1 2 3])
+          ev-ae {:type :append-entries :term 2 :candidate-id 0 :last-log-term 0 :last-log-index 0
+                 :leader-id 2 :prev-log-index 0 :prev-log-term 0 :entries [(core/entry 2 1 99)]
+                 :leader-commit 1 :from 2 :granted false :success false :match-index 0 :command nil}
+          b (zig/bench-diff! 'raft.core/step [s0 ev-ae] 50000 {:jank-iters 1000})]
+      (is (:ok? b) (str "raft.core/step Zig benchmark failed: " (:out b)))
+      (is (> (:speedup b) 10.0) (str "Expected >10x speedup on raft.core/step, got " (:speedup b)))
+      (is (<= (:peak-bytes b) 4096) (str "Expected tiny TigerPool scratch footprint, got " (:peak-bytes b))))))

@@ -1,0 +1,3161 @@
+(ns jank2lean.zig
+  "Phase L — Mechanical Typed Analyzer-IR -> Idiomatic Zig 0.17 Lowering.
+
+  Compiles the exact same statically-typed, effect-tracked Analyzer IR and
+  `jank2lean.schema` definitions (`defschema`, `defstruct-model`, `defdata`)
+  that `jank2lean` proves in Lean 4 directly into standalone, zero-GC Zig:
+
+  - Pure scalar / read-only functions emit zero-allocation, non-error Zig
+    (`needs-alloc? = false`), exportable directly over C ABI.
+  - Allocating functions thread an explicit `alloc: std.mem.Allocator`
+    designed for per-step `ArenaAllocator` resets (flat predictable p99).
+  - FBIP (\"Functional But In-Place\") lowering turns `(assoc s :k v ...)`
+    into value-struct in-place field updates, fuses `(pos? (count (filter ...)))`
+    and `(count (filter ...))` into zero-allocation loops, lowers `mapv`/`filterv`
+    into pre-sized `std.ArrayList` passes, and turns linear `(loop [acc [] ...]
+    (recur (conj acc x) ...))` accumulators into O(N) in-place `ArrayList.append`.
+  - Differential conformance (`verify-diff!`) and benchmarking (`bench-diff!`)
+    compile & execute generated Zig natively via `zig` (backend-agnostic, no
+    LLVM requirement) and assert bit-for-bit identical outputs against live jank."
+  (:require [clojure.string :as str]
+            [jank2lean.host :as host]
+            [jank2lean.runtime :as rt]
+            [jank2lean.schema :as schema]))
+
+;; ---------------------------------------------------------------------------
+;; 1. Zig Identifiers & Type Mapping
+;; ---------------------------------------------------------------------------
+
+(def zig-keywords
+  #{"addrspace" "align" "allowzero" "and" "anyframe" "anytype" "asm" "async"
+    "await" "break" "callconv" "catch" "comptime" "const" "continue" "defer"
+    "else" "enum" "errdefer" "error" "export" "extern" "false" "fn" "for" "if"
+    "inline" "linksection" "noalias" "noinline" "nosuspend" "null" "opaque"
+    "or" "orelse" "packed" "pub" "resume" "return" "struct" "suspend" "switch"
+    "test" "threadlocal" "true" "try" "type" "undefined" "union" "unreachable"
+    "usingnamespace" "var" "volatile" "while" "void"})
+
+(defn zig-raw-ident
+  "Sanitize a Clojure symbol/keyword name into a valid Zig identifier stem."
+  [s]
+  (let [s (str s)
+        s (-> s
+              (str/replace "->" "_to_")
+              (str/replace "?" "_p")
+              (str/replace "!" "_bang")
+              (str/replace "*" "_star")
+              (str/replace "+" "_plus")
+              (str/replace "/" "__")
+              (str/replace "." "_")
+              (str/replace "-" "_")
+              (str/replace "'" "_prime")
+              (str/replace "=" "_eq")
+              (str/replace "<" "_lt")
+              (str/replace ">" "_gt"))
+        s (str/replace s #"[^A-Za-z0-9_]" "_")]
+    (cond
+      (empty? s) "_v"
+      (re-find #"^[0-9]" s) (str "v_" s)
+      :else s)))
+
+(defn zig-ident
+  "Format a valid Zig identifier, quoting Zig reserved keywords with `@\"...\"`."
+  [s]
+  (let [raw (zig-raw-ident s)]
+    (if (contains? zig-keywords raw)
+      (str "@\"" raw "\"")
+      raw)))
+
+(defn zig-fn-name
+  "Deterministic top-level Zig function name for a qualified var key `ns/name`."
+  [var-key]
+  (let [s (str var-key)
+        idx (str/last-index-of s "/")]
+    (if idx
+      (let [ns-part (subs s 0 idx)
+            nm-part (subs s (inc idx))]
+        (zig-ident (str ns-part "__" nm-part)))
+      (zig-ident s))))
+
+(defn zig-field-name [kw]
+  (zig-ident (name kw)))
+
+(defn zig-escape-string [s]
+  (let [sb (reduce (fn [acc ch]
+                     (let [code (int ch)]
+                       (cond
+                         (= ch \\) (str acc "\\\\")
+                         (= ch \") (str acc "\\\"")
+                         (= ch \newline) (str acc "\\n")
+                         (= ch \return) (str acc "\\r")
+                         (= ch \tab) (str acc "\\t")
+                         (or (< code 32) (> code 126))
+                           (let [hex (str "0123456789abcdef")
+                                 hi (nth hex (quot (bit-and code 255) 16))
+                                 lo (nth hex (rem (bit-and code 255) 16))]
+                             (str acc "\\x" hi lo))
+                         :else (str acc ch))))
+                   ""
+                   (seq s))]
+    (str "\"" sb "\"")))
+
+(defn zig-keyword-lit [kw]
+  (let [ns-p (namespace kw)
+        nm-p (name kw)
+        s (if ns-p (str ":" ns-p "/" nm-p) (str ":" nm-p))]
+    (zig-escape-string s)))
+
+;; ---------------------------------------------------------------------------
+;; 2. Schema Types <-> Zig Types
+;; ---------------------------------------------------------------------------
+
+(defn normalize-schema-type
+  "Normalize any Lean-string type annotation (e.g. `\"List Int32\"`, `\"Nat\"`)
+  into canonical `jank2lean.schema` form."
+  [t]
+  (cond
+    (string? t)
+      (let [s (str/trim t)
+            s (if (and (str/starts-with? s "(") (str/ends-with? s ")"))
+                (subs s 1 (dec (count s)))
+                s)]
+        (cond
+          (= s "Nat") :nat
+          (= s "Int32") :i32
+          (= s "Int") :i64
+          (= s "Bool") :bool
+          (= s "String") :string
+          (= s "JankKw") :keyword
+          (= s "JankVal") :any
+          (= s "Char") :char
+          (= s "Unit") :nil
+          (= s "Float") :f64
+          (= s "Float32") :f32
+          (str/starts-with? s "Option ")
+            [:maybe (normalize-schema-type (subs s 7))]
+          (str/starts-with? s "List ")
+            (let [inner (str/trim (subs s 5))]
+              (if (and (str/starts-with? inner "(") (str/ends-with? inner ")")
+                       (str/includes? inner " × "))
+                (let [body (subs inner 1 (dec (count inner)))
+                      idx (str/index-of body " × ")]
+                  [:map (normalize-schema-type (subs body 0 idx))
+                        (normalize-schema-type (subs body (+ idx 3)))])
+                [:vec (normalize-schema-type inner)]))
+          :else s))
+    (vector? t) (into [(first t)] (map normalize-schema-type (rest t)))
+    :else t))
+
+(defn schema-type->zig
+  "Map a `jank2lean.schema` type descriptor to its Zig 0.17 type string.
+  Optional `self-adt` boxes self-recursive fields of `defdata` as `*const T`."
+  ([t] (schema-type->zig t nil))
+  ([t self-adt]
+   (let [t (normalize-schema-type t)]
+     (cond
+     (keyword? t)
+       (case t
+         :nat "u64"
+         :i8 "i8"
+         :i16 "i16"
+         :i32 "i32"
+         :i64 "i64"
+         :u8 "u8"
+         :u16 "u16"
+         :u32 "u32"
+         :u64 "u64"
+         :isize "isize"
+         :usize "usize"
+         :f32 "f32"
+         :f64 "f64"
+         :bool "bool"
+         :char "u8"
+         :nil "void"
+         :string "[]const u8"
+         :keyword "[]const u8"
+         :any "JankVal"
+         :vec "[]const i32"
+         :vec-string "[]const []const u8"
+         :set "[]const i32"
+         :set-string "[]const []const u8"
+         :map "[]const JankEntry([]const u8, i32)"
+         :map-string "[]const JankEntry([]const u8, []const u8)"
+         :vec-vec "[]const []const i32"
+         (throw (ex-info (str "jank2lean.zig: unsupported scalar schema type " t) {:type t})))
+     (symbol? t)
+       (let [nm (zig-ident (name t))]
+         (if (and self-adt (= (str t) (str self-adt)))
+           (str "*const " nm)
+           nm))
+     (string? t)
+       (let [nm (zig-ident t)]
+         (if (and self-adt (= t (str self-adt)))
+           (str "*const " nm)
+           nm))
+     (vector? t)
+       (let [head (first t)]
+         (case head
+           (:vec :vector :set) (str "[]const " (schema-type->zig (second t) self-adt))
+           :maybe (str "?" (schema-type->zig (second t) self-adt))
+           :map (str "[]const JankEntry("
+                     (schema-type->zig (second t) self-adt) ", "
+                     (schema-type->zig (nth t 2) self-adt) ")")
+           :pair (str "JankPair("
+                      (schema-type->zig (second t) self-adt) ", "
+                      (schema-type->zig (nth t 2) self-adt) ")")
+           (:fn :-> :function)
+             (let [arg-ts (map (fn [a] (schema-type->zig a nil)) (butlast (rest t)))
+                   ret-t (schema-type->zig (last t) nil)]
+               (str "*const fn (" (str/join ", " arg-ts) ") " ret-t))
+           (throw (ex-info (str "jank2lean.zig: unsupported compound schema type " (pr-str t))
+                           {:type t}))))
+     :else (throw (ex-info (str "jank2lean.zig: unknown schema type " (pr-str t)) {:type t}))))))
+
+(defn int-schema? [t]
+  (contains? #{:nat :i8 :i16 :i32 :i64 :u8 :u16 :u32 :u64 :isize :usize} t))
+
+(defn signed-int-schema? [t]
+  (contains? #{:i8 :i16 :i32 :i64 :isize} t))
+
+(defn unsigned-int-schema? [t]
+  (contains? #{:nat :u8 :u16 :u32 :u64 :usize} t))
+
+(defn vec-schema? [t]
+  (or (contains? #{:vec :vec-string :set :set-string :vec-vec} t)
+      (and (vector? t) (contains? #{:vec :vector :set} (first t)))))
+
+(defn vec-elem-schema [t]
+  (cond
+    (= t :vec) :i32
+    (= t :set) :i32
+    (= t :vec-string) :string
+    (= t :set-string) :string
+    (= t :vec-vec) [:vec :i32]
+    (and (vector? t) (contains? #{:vec :vector :set} (first t))) (second t)
+    :else nil))
+
+(defn map-schema? [t]
+  (or (contains? #{:map :map-string} t)
+      (and (vector? t) (= :map (first t)))))
+
+(defn map-kv-schema [t]
+  (cond
+    (= t :map) [:keyword :i32]
+    (= t :map-string) [:keyword :string]
+    (and (vector? t) (= :map (first t))) [(second t) (nth t 2)]
+    :else nil))
+
+(defn maybe-schema? [t]
+  (and (vector? t) (= :maybe (first t))))
+
+(defn maybe-inner-schema [t]
+  (when (maybe-schema? t) (second t)))
+
+(defn pair-schema? [t]
+  (and (vector? t) (= :pair (first t))))
+
+(defn struct-schema-name [t]
+  (cond
+    (and (symbol? t) (get (deref schema/structs) (name t))) (name t)
+    (and (string? t) (get (deref schema/structs) t)) t
+    :else nil))
+
+(defn adt-schema-name [t]
+  (cond
+    (and (symbol? t) (get (deref schema/adts) (name t))) (name t)
+    (and (string? t) (get (deref schema/adts) t)) t
+    :else nil))
+
+(defn struct-field-schema [sname kw]
+  (when-let [sd (get (deref schema/structs) sname)]
+    (some (fn [[f ft]] (when (= (name f) (name kw)) ft)) (:fields sd))))
+
+(defn zero-value-zig
+  "Default zero value for schema type `t` in Zig."
+  [t]
+  (cond
+    (int-schema? t) "0"
+    (contains? #{:f32 :f64} t) "0.0"
+    (= t :bool) "false"
+    (= t :char) "0"
+    (= t :nil) "{}"
+    (= t :string) "\"\""
+    (= t :keyword) "\":\""
+    (= t :any) "JankVal.nil_v"
+    (vec-schema? t) "&.{}"
+    (map-schema? t) "&.{}"
+    (maybe-schema? t) "null"
+    (pair-schema? t) (str ".{ ._0 = " (zero-value-zig (second t))
+                          ", ._1 = " (zero-value-zig (nth t 2)) " }")
+    (struct-schema-name t)
+      (let [sname (struct-schema-name t)
+            fields (:fields (get (deref schema/structs) sname))]
+        (str (zig-ident sname) "{ "
+             (str/join ", " (map (fn [[f ft]] (str "." (zig-field-name f) " = " (zero-value-zig ft))) fields))
+             " }"))
+    :else "undefined"))
+
+;; ---------------------------------------------------------------------------
+;; 3. Coercions & Numeric Helpers
+;; ---------------------------------------------------------------------------
+
+(defn wider-int-schema
+  "Choose a common integer schema for binary arithmetic / comparisons."
+  [t1 t2]
+  (cond
+    (= t1 t2) t1
+    (or (= t1 :i64) (= t2 :i64)) :i64
+    (or (= t1 :nat) (= t2 :nat) (= t1 :u64) (= t2 :u64))
+      (if (or (signed-int-schema? t1) (signed-int-schema? t2)) :i64 :nat)
+    (or (and (= t1 :u32) (= t2 :i32)) (and (= t1 :i32) (= t2 :u32))) :i64
+    (or (= t1 :u32) (= t2 :u32)) :u32
+    (or (= t1 :i32) (= t2 :i32)) :i32
+    :else :i64))
+
+(defn coerce-zig
+  "Convert Zig expression `code` of schema type `from-t` to schema type `to-t`."
+  [code from-t to-t]
+  (cond
+    (or (nil? to-t) (nil? from-t) (= from-t to-t)) code
+    (= to-t :bool)
+      (cond
+        (maybe-schema? from-t) (str "(" code " != null)")
+        (= from-t :any) (str "(" code ").isTruthy()")
+        (= from-t :nil) "false"
+        :else "true")
+    (= to-t :any)
+      (cond
+        (= from-t :nil) "JankVal.nil_v"
+        (= from-t :bool) (str "JankVal{ .bool_v = " code " }")
+        (= from-t :string) (str "JankVal{ .str_v = " code " }")
+        (= from-t :keyword) (str "JankVal{ .kw_v = " code " }")
+        (int-schema? from-t) (str "JankVal{ .int_v = " (coerce-zig code from-t :i64) " }")
+        :else code)
+    (= from-t :any)
+      (cond
+        (= to-t :bool) (str "(" code ").asBool()")
+        (= to-t :string) (str "(" code ").asStr()")
+        (= to-t :keyword) (str "(" code ").asKw()")
+        (int-schema? to-t) (coerce-zig (str "(" code ").asInt()") :i64 to-t)
+        :else code)
+    (and (maybe-schema? to-t) (not (maybe-schema? from-t)))
+      (if (= from-t :nil)
+        "null"
+        (let [inner (maybe-inner-schema to-t)]
+          (str "@as(" (schema-type->zig to-t) ", " (coerce-zig code from-t inner) ")")))
+    (and (maybe-schema? from-t) (not (maybe-schema? to-t)))
+      (let [inner (maybe-inner-schema from-t)]
+        (coerce-zig (str "(" code " orelse " (zero-value-zig inner) ")") inner to-t))
+    (and (int-schema? from-t) (int-schema? to-t))
+      (let [zt (schema-type->zig to-t)]
+        (cond
+          ;; Preserve wrapping truncation if narrowing to i32
+          (and (= to-t :i32) (contains? #{:i64 :nat :u64 :isize :usize} from-t))
+            (str "@as(i32, @truncate(@as(i64, @bitCast(" code "))))")
+          (and (= to-t :u32) (contains? #{:i64 :nat :u64 :i32} from-t))
+            (str "@as(u32, @truncate(@as(u64, @bitCast("
+                 (if (signed-int-schema? from-t)
+                   (str "@as(i64, " code ")")
+                   (str "@as(u64, " code ")"))
+                 "))))")
+          (and (= to-t :u8) (contains? #{:i64 :nat :u64 :i32 :u32} from-t))
+            (str "@as(u8, @truncate(@as(u64, @bitCast("
+                 (if (signed-int-schema? from-t)
+                   (str "@as(i64, " code ")")
+                   (str "@as(u64, " code ")"))
+                 "))))")
+          :else
+            (str "@as(" zt ", @intCast(" code "))")))
+    :else code))
+
+;; ---------------------------------------------------------------------------
+;; 4. IR Inspection, Transitive Closure & Effect / Allocator Analysis
+;; ---------------------------------------------------------------------------
+
+(defn unwrap-ir [e]
+  (if (and (map? e) (contains? #{"cpp_conversion" "cpp_box" "cpp_unbox"} (get e "kind")))
+    (unwrap-ir (get e "value"))
+    e))
+
+(defn ir-call-name [e env]
+  (let [e (unwrap-ir e)
+        kind (when (map? e) (get e "kind"))]
+    (when (contains? #{"call" "cpp_call"} kind)
+      (let [src (unwrap-ir (get e "source"))]
+        (cond
+          (and (map? src) (= (get src "kind") "var_deref"))
+            (let [q (get src "qualified_name")]
+              (when q (str q)))
+          (and (map? src) (= (get src "kind") "primitive_literal") (keyword? (get src "data")))
+            nil
+          :else
+            (when-let [op (rt/ir-core-op e env)]
+              (str "clojure.core/" op)))))))
+
+(def canonical-core-ops
+  "Normalize jank analyzer inlined `cpp/jank.runtime.*` names back to canonical Clojure ops."
+  {"add" "+" "sub" "-" "mul" "*" "div" "/"
+   "eq" "=" "not-eq" "not=" "lt" "<" "lte" "<=" "gt" ">" "gte" ">="
+   "is-zero" "zero?" "is-pos" "pos?" "is-neg" "neg?"
+   "is-even" "even?" "is-odd" "odd?"
+   "is-nil" "nil?" "is-some" "some?"
+   "is-true" "true?" "is-false" "false?"
+   "is-empty" "empty?" "sequence-length" "count"
+   "not-" "not" "to-int" "int" "contains" "contains?"
+   "shl" "bit-shift-left" "shr" "bit-shift-right"
+   "bit-unsigned-shift-right" "unsigned-bit-shift-right"
+   "assoc-in-place" "assoc" "conj-in-place" "conj" "dissoc-in-place" "dissoc"})
+
+(def cpp-builtin-op-map
+  {5 "+" 6 "-" 7 "*" 8 "quot" 9 "rem"
+   10 "bit-xor" 11 "bit-and" 12 "bit-or" 13 "bit-not" 14 "not"
+   16 "<" 17 ">" 26 "bit-shift-left" 27 "bit-shift-right"
+   30 "=" 31 "not=" 32 "<=" 33 ">=" 35 "and" 36 "or"})
+
+(defn ir-short-op [e env]
+  (let [e (unwrap-ir e)
+        kind (when (map? e) (get e "kind"))]
+    (cond
+      (= kind "cpp_builtin_operator_call")
+        (get cpp-builtin-op-map (get e "op"))
+      (contains? #{"call" "cpp_call"} kind)
+        (let [raw (or (rt/ir-core-op e env)
+                      (let [src (unwrap-ir (get e "source"))
+                            q (when (map? src) (get src "qualified_name"))]
+                        (when q (name (symbol (str q))))))]
+          (get canonical-core-ops raw raw))
+      :else nil)))
+
+(defn ir-kw-field-call
+  "If `e` is `(:kw target)` or `(get target :kw [default])`, return `[kw target default-ir]`."
+  [e env]
+  (let [e (unwrap-ir e)
+        kind (when (map? e) (get e "kind"))]
+    (when (contains? #{"call" "cpp_call"} kind)
+      (let [src (unwrap-ir (get e "source"))
+            args (vec (rt/ir-expand-args (get e "args")))
+            op (ir-short-op e env)]
+        (cond
+          (and (map? src) (= (get src "kind") "primitive_literal") (keyword? (get src "data"))
+               (>= (count args) 1))
+            [(get src "data") (first args) (when (>= (count args) 2) (second args))]
+          (and (= op "get") (>= (count args) 2)
+               (= (get (unwrap-ir (second args)) "kind") "primitive_literal")
+               (keyword? (get (unwrap-ir (second args)) "data")))
+            [(get (unwrap-ir (second args)) "data") (first args) (when (>= (count args) 3) (nth args 2))]
+          :else nil)))))
+
+(defn ir-filter-fusion?
+  "Recognize zero-allocation fused patterns:
+  - `(pos? (count (filter pred xs)))` -> `:exists`
+  - `(empty? (filter pred xs))` -> `:none`
+  - `(count (filter pred xs))` -> `:count`"
+  [e env]
+  (let [e (unwrap-ir e)
+        op (ir-short-op e env)
+        args (when (map? e) (vec (rt/ir-expand-args (get e "args"))))]
+    (cond
+      (and (= op "count") (= 1 (count args)))
+        (let [a0 (unwrap-ir (first args))
+              op0 (ir-short-op a0 env)
+              args0 (when (map? a0) (vec (rt/ir-expand-args (get a0 "args"))))]
+          (when (and (contains? #{"filter" "filterv"} op0) (= 2 (count args0)))
+            {:mode :count :pred (first args0) :xs (second args0)}))
+      (and (= op "pos?") (= 1 (count args)))
+        (when-let [f (ir-filter-fusion? (first args) env)]
+          (when (= (:mode f) :count)
+            (assoc f :mode :exists)))
+      (and (= op "empty?") (= 1 (count args)))
+        (let [a0 (unwrap-ir (first args))
+              op0 (ir-short-op a0 env)
+              args0 (when (map? a0) (vec (rt/ir-expand-args (get a0 "args"))))]
+          (when (and (contains? #{"filter" "filterv"} op0) (= 2 (count args0)))
+            {:mode :none :pred (first args0) :xs (second args0)}))
+      (and (= op ">") (= 2 (count args))
+           (= 0 (get (unwrap-ir (second args)) "data")))
+        (when-let [f (ir-filter-fusion? (first args) env)]
+          (when (= (:mode f) :count)
+            (assoc f :mode :exists)))
+      :else nil)))
+
+(def core-builtin-ops
+  #{"+" "-" "*" "+'" "-'" "*'" "quot" "rem" "mod" "inc" "dec" "max" "min" "abs"
+    "bit-and" "bit-or" "bit-xor" "bit-not" "bit-shift-left" "bit-shift-right"
+    "unsigned-bit-shift-right"
+    "=" "not=" "<" "<=" ">" ">=" "not" "and" "or" "boolean" "true?" "false?"
+    "nil?" "some?" "zero?" "pos?" "neg?" "even?" "odd?"
+    "count" "empty?" "seq" "first" "second" "last" "peek" "rest" "next" "butlast"
+    "nth" "get" "contains?" "assoc" "dissoc" "conj" "vec" "into" "concat"
+    "reverse" "subvec" "take" "drop" "pop" "keys" "vals"
+    "filter" "filterv" "map" "mapv" "reduce" "every?" "some" "not-any?"
+    "str" "subs" "compare" "int" "long" "char" "name"
+    "starts-with?" "ends-with?" "includes?" "blank?" "join"
+    "ex-info" "ex-message"})
+
+(defn fn-schema-info
+  "Return `{:params [[sym T] ...] :ret R}` for qualified var key `k` at arity `n`."
+  [k n]
+  (when-let [s (schema/schema-for k)]
+    (let [arities (:arities s)
+          a (or (get arities n) (first (vals arities)))]
+      (when a
+        {:params (mapv (fn [[p t]] [p (normalize-schema-type t)]) (:params a))
+         :ret (normalize-schema-type (:ret a))}))))
+
+(defn resolve-callee-key [sym ctx]
+  (let [s (str sym)]
+    (if (str/includes? s "/")
+      (let [v (try (resolve sym) (catch cpp/jank.runtime.object_ref _ nil))]
+        (if (var? v) (subs (str v) 2) s))
+      (let [n (when ctx (find-ns (symbol ctx)))
+            v (when n (binding [*ns* n] (resolve sym)))]
+        (when (var? v) (subs (str v) 2))))))
+
+(defn collect-fn-order
+  "Topologically collect `[var-key ir arity-info]` for `root-syms` and all their
+  non-builtin transitive jank callees."
+  [root-syms]
+  (let [seen (atom #{})
+        order (atom [])]
+    (letfn [(visit! [k]
+              (when-not (or (contains? (deref seen) k)
+                            (str/starts-with? k "clojure.core/")
+                            (str/starts-with? k "clojure.string/")
+                            (contains? (deref schema/adt-ctors) k)
+                            (contains? (deref schema/record-ctors) k))
+                (swap! seen conj k)
+                (let [ns-str (namespace (symbol k))
+                      src (rt/lookup-def k)]
+                  (when (empty? src)
+                    (throw (ex-info (str "jank2lean.zig: no recorded source for " k
+                                         " (make sure its namespace was loaded after jank2lean)")
+                                    {:var k})))
+                  (let [ir (rt/analyzed-source src ns-str)
+                        fn-val (rt/ir-function-value ir)]
+                    (when-not fn-val
+                      (throw (ex-info (str "jank2lean.zig: " k " is not a defn function")
+                                      {:var k})))
+                    (let [info (rt/ir-info ir)
+                          deps (distinct (map (fn [d] (resolve-callee-key d ns-str)) (:deps info)))]
+                      (doseq [dk deps]
+                        (when (and dk
+                                   (not= dk k)
+                                   (not (str/starts-with? dk "clojure.core/"))
+                                   (not (str/starts-with? dk "clojure.string/"))
+                                   (not (contains? (deref schema/adt-ctors) dk))
+                                   (not (contains? (deref schema/record-ctors) dk)))
+                          (visit! dk)))
+                      (let [arity (first (get fn-val "arities"))
+                            params (vec (get arity "params"))
+                            sch (fn-schema-info k (count params))]
+                        (when-not sch
+                          (throw (ex-info (str "jank2lean.zig: missing l/defschema for " k
+                                               " (arity " (count params) ")")
+                                          {:var k :arity (count params)})))
+                        (swap! order conj {:key k :ns ns-str :ir ir :fn-val fn-val
+                                           :arity arity :params params :schema sch})))))))]
+      (doseq [sym root-syms]
+        (let [k (if (string? sym) sym (resolve-callee-key sym (str *ns*)))]
+          (when-not k
+            (throw (ex-info (str "jank2lean.zig: cannot resolve root function " sym) {:sym sym})))
+          (visit! k)))
+      (deref order))))
+
+(defn collect-referenced-types
+  "Collect all referenced `defstruct-model` names and `defdata` ADT names in
+  dependency order from a list of schema types."
+  [root-types]
+  (let [seen-s (atom #{})
+        order-s (atom [])
+        seen-a (atom #{})
+        order-a (atom [])]
+    (letfn [(walk [t self-adt]
+              (cond
+                (vector? t) (doseq [x (rest t)] (walk x self-adt))
+                (or (symbol? t) (string? t))
+                  (let [nm (if (symbol? t) (name t) t)]
+                    (when-not (= nm self-adt)
+                      (cond
+                        (and (get (deref schema/structs) nm) (not (contains? (deref seen-s) nm)))
+                          (do
+                            (swap! seen-s conj nm)
+                            (doseq [[_ ft] (:fields (get (deref schema/structs) nm))]
+                              (walk ft nil))
+                            (swap! order-s conj nm))
+                        (and (get (deref schema/adts) nm) (not (contains? (deref seen-a) nm)))
+                          (do
+                            (swap! seen-a conj nm)
+                            (doseq [c (:ctors (get (deref schema/adts) nm))]
+                              (doseq [[_ ft] (:fields c)]
+                                (walk ft nm)))
+                            (swap! order-a conj nm)))))
+                :else nil))]
+      (doseq [t root-types] (walk t nil))
+      {:structs (deref order-s) :adts (deref order-a)})))
+
+(defn adt-is-recursive? [adt-name]
+  (let [adt (get (deref schema/adts) adt-name)]
+    (boolean
+      (some (fn [c]
+              (some (fn [[_ ft]] (= (if (symbol? ft) (name ft) (str ft)) adt-name))
+                    (:fields c)))
+            (:ctors adt)))))
+
+(defn ir-is-comptime-const? [e]
+  (let [e (unwrap-ir e)]
+    (and (map? e)
+         (contains? #{"primitive_literal" "cpp_literal"} (get e "kind")))))
+
+(defn ir-node-needs-alloc?
+  "Conservative static effect analysis: does IR node `e` require `std.mem.Allocator`?"
+  [e env alloc-fns]
+  (let [e (unwrap-ir e)]
+    (cond
+      (not (map? e)) false
+      :else
+      (let [kind (get e "kind")]
+        (cond
+          (= kind "var_deref")
+            (let [q (get e "qualified_name")]
+              (boolean (and q (contains? alloc-fns (str q)))))
+          (= kind "vector")
+            (let [items (get e "items")]
+              (and (seq items)
+                   (or (some (fn [x] (not (ir-is-comptime-const? x))) items)
+                       (some (fn [x] (ir-node-needs-alloc? x env alloc-fns)) items))))
+          (= kind "map")
+            (let [pairs (get e "pairs")
+                  ks (rt/ir-map-key-set e)
+                  sname (when (seq ks) (rt/unique-struct-for-keys ks))]
+              (if sname
+                ;; Struct literals are value types on the stack! Only check field values.
+                (boolean (some (fn [p] (ir-node-needs-alloc? (second p) env alloc-fns)) pairs))
+                ;; Non-empty dynamic map literal allocates an entry slice.
+                (boolean (or (seq pairs)
+                             (some (fn [p] (or (ir-node-needs-alloc? (first p) env alloc-fns)
+                                               (ir-node-needs-alloc? (second p) env alloc-fns)))
+                                   pairs)))))
+          (contains? #{"call" "cpp_call" "cpp_builtin_operator_call"} kind)
+            (if-let [fused (ir-filter-fusion? e env)]
+              (or (ir-node-needs-alloc? (:xs fused) env alloc-fns)
+                  (ir-node-needs-alloc? (:pred fused) env alloc-fns))
+              (let [op (ir-short-op e env)
+                    ck (ir-call-name e env)
+                    args (vec (rt/ir-expand-args (get e "args")))
+                    adt-ctor (when ck (get (deref schema/adt-ctors) ck))]
+                (cond
+                  ;; Self-recursive ADT constructor allocates boxed child pointers
+                  (and adt-ctor (adt-is-recursive? (:adt adt-ctor)))
+                    (let [aname (:adt adt-ctor)
+                          has-self? (some (fn [[_ ft]] (= (if (symbol? ft) (name ft) (str ft)) aname))
+                                          (:fields adt-ctor))]
+                      (or (boolean has-self?)
+                          (boolean (some (fn [a] (ir-node-needs-alloc? a env alloc-fns)) args))))
+                  ;; Struct assoc is FBIP stack value copy (zero alloc!); map/vec assoc allocates!
+                  (= op "assoc")
+                    (let [target-t (when (seq args) (get (:local-types env) (str (get (unwrap-ir (first args)) "name"))))]
+                      ;; If target is a known struct (or we check via struct-assoc?), no alloc for assoc itself;
+                      ;; check conservatively if not obviously a struct local.
+                      (or (not (and target-t (struct-schema-name target-t)))
+                          (boolean (some (fn [a] (ir-node-needs-alloc? a env alloc-fns)) args))))
+                  (contains? #{"conj" "concat" "reverse" "into" "filter" "filterv"
+                               "map" "mapv" "str" "dissoc" "keys" "vals"} op)
+                    true
+                  (and ck (contains? alloc-fns ck))
+                    true
+                  :else
+                    (boolean (some (fn [a] (ir-node-needs-alloc? a env alloc-fns)) args)))))
+          (= kind "let")
+            (let [pairs (get e "pairs")
+                  body (get e "body")]
+              (boolean (or (some (fn [p] (ir-node-needs-alloc? (second p) env alloc-fns)) pairs)
+                           (ir-node-needs-alloc? body env alloc-fns))))
+          (= kind "do_")
+            (boolean (some (fn [x] (ir-node-needs-alloc? x env alloc-fns)) (get e "body")))
+          (= kind "if_")
+            (boolean (or (ir-node-needs-alloc? (get e "condition") env alloc-fns)
+                         (ir-node-needs-alloc? (get e "then") env alloc-fns)
+                         (ir-node-needs-alloc? (get e "else") env alloc-fns)))
+          (= kind "case_")
+            (boolean (or (ir-node-needs-alloc? (get e "value") env alloc-fns)
+                         (ir-node-needs-alloc? (get e "default") env alloc-fns)
+                         (some (fn [p] (ir-node-needs-alloc? (rt/ir-case-branch (second p)) env alloc-fns))
+                               (get e "pairs"))))
+          (= kind "function")
+            (boolean (some (fn [ar] (ir-node-needs-alloc? (get ar "body") env alloc-fns))
+                           (get e "arities")))
+          (= kind "recur")
+            (boolean (some (fn [a] (ir-node-needs-alloc? a env alloc-fns)) (get e "args")))
+          (= kind "named_recursion")
+            (boolean (some (fn [a] (ir-node-needs-alloc? a env alloc-fns)) (get e "args")))
+          :else false)))))
+
+(defn ir-node-can-throw? [e throw-fns env]
+  (let [e (unwrap-ir e)]
+    (cond
+      (not (map? e)) false
+      (= (get e "kind") "throw_") true
+      (= (get e "kind") "try_")
+        (boolean (or (ir-node-can-throw? (get e "catch_body") throw-fns env)
+                     (ir-node-can-throw? (get e "finally_body") throw-fns env)))
+      (contains? #{"call" "cpp_call"} (get e "kind"))
+        (let [ck (ir-call-name e env)]
+          (or (boolean (and ck (contains? throw-fns ck)))
+              (boolean (some (fn [a] (ir-node-can-throw? a throw-fns env))
+                             (rt/ir-expand-args (get e "args"))))))
+      :else
+        (boolean (some (fn [k]
+                         (when-not (contains? #{"form" "value_form"} k)
+                           (let [v (get e k)]
+                             (cond
+                               (map? v) (ir-node-can-throw? v throw-fns env)
+                               (sequential? v) (some (fn [x] (ir-node-can-throw? x throw-fns env)) v)
+                               :else false))))
+                       (keys e))))))
+
+(defn compute-fn-effects
+  "Fixed-point computation of `{:alloc-fns #{...} :throw-fns #{...}}` across `fn-order`."
+  [fn-order]
+  (loop [alloc-fns #{}
+         throw-fns #{}]
+    (let [[a2 t2]
+          (reduce (fn [[af tf] f]
+                    (let [ltypes (into {} (map (fn [[p t]] [(name p) t]) (:params (:schema f))))
+                          env {:ns (:ns f) :local-types ltypes}
+                          body (get (:arity f) "body")
+                          na? (ir-node-needs-alloc? body env af)
+                          nt? (ir-node-can-throw? body tf env)]
+                      [(if na? (conj af (:key f)) af)
+                       (if nt? (conj tf (:key f)) tf)]))
+                  [alloc-fns throw-fns]
+                  fn-order)]
+      (if (and (= a2 alloc-fns) (= t2 throw-fns))
+        {:alloc-fns a2 :throw-fns t2}
+        (recur a2 t2)))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Schema Type Inference Over Analyzer IR
+;; ---------------------------------------------------------------------------
+
+(defn infer-ir-schema
+  "Infer the `jank2lean.schema` type of Analyzer IR node `e` in `env`."
+  [e env]
+  (let [e (unwrap-ir e)]
+    (cond
+      (not (map? e)) nil
+      :else
+      (let [kind (get e "kind")]
+        (cond
+          (contains? #{"primitive_literal" "cpp_literal"} kind)
+            (let [d (get e "data")]
+              (cond
+                (nil? d) (or (when (maybe-schema? (:expect env)) (:expect env)) :nil)
+                (boolean? d) :bool
+                (integer? d) (if (and (int-schema? (:expect env))
+                                      (not (and (unsigned-int-schema? (:expect env)) (neg? d))))
+                               (:expect env)
+                               (if (or (> d 2147483647) (< d -2147483648)) :i64 :i32))
+                (float? d) :f64
+                (string? d) :string
+                (keyword? d) :keyword
+                (char? d) :char
+                (vector? d) (cond
+                              (vec-schema? (:expect env)) (:expect env)
+                              (seq d) [:vec (infer-ir-schema {"kind" "primitive_literal" "data" (first d)} (dissoc env :expect))]
+                              :else [:vec :i32])
+                (map? d) (cond
+                           (map-schema? (:expect env)) (:expect env)
+                           (struct-schema-name (:expect env)) (:expect env)
+                           :else [:map :keyword :i32])
+                :else :any))
+
+          (= kind "local_reference")
+            (get (:local-types env) (name (get e "name")))
+
+          (= kind "do_")
+            (infer-ir-schema (last (get e "body")) env)
+
+          (= kind "let")
+            (let [env2 (reduce (fn [acc [b v]]
+                                 (let [vt (infer-ir-schema v (dissoc acc :expect))]
+                                   (if vt (assoc-in acc [:local-types (name b)] vt) acc)))
+                               env
+                               (get e "pairs"))]
+              (infer-ir-schema (get e "body") env2))
+
+          (= kind "if_")
+            (let [tt (infer-ir-schema (get e "then") env)
+                  et (infer-ir-schema (get e "else") env)]
+              (cond
+                (= tt et) tt
+                (and (= tt :nil) et) (if (maybe-schema? et) et [:maybe et])
+                (and (= et :nil) tt) (if (maybe-schema? tt) tt [:maybe tt])
+                (and (int-schema? tt) (int-schema? et)) (wider-int-schema tt et)
+                :else (or tt et)))
+
+          (= kind "case_")
+            (or (infer-ir-schema (get e "default") env)
+                (when-let [p (first (get e "pairs"))]
+                  (infer-ir-schema (rt/ir-case-branch (second p)) env)))
+
+          (= kind "vector")
+            (let [items (get e "items")]
+              (cond
+                (vec-schema? (:expect env)) (:expect env)
+                (seq items) [:vec (or (infer-ir-schema (first items) (dissoc env :expect)) :i32)]
+                :else [:vec :i32]))
+
+          (= kind "map")
+            (let [pairs (get e "pairs")
+                  ks (rt/ir-map-key-set e)
+                  sname (or (when (seq ks) (rt/unique-struct-for-keys ks))
+                            (struct-schema-name (:expect env)))]
+              (cond
+                sname (symbol sname)
+                (map-schema? (:expect env)) (:expect env)
+                (seq pairs)
+                  [:map (or (infer-ir-schema (first (first pairs)) (dissoc env :expect)) :keyword)
+                        (or (infer-ir-schema (second (first pairs)) (dissoc env :expect)) :i32)]
+                :else [:map :keyword :i32]))
+
+          (contains? #{"call" "cpp_call" "cpp_builtin_operator_call"} kind)
+            (if-let [[kw target def-ir] (ir-kw-field-call e env)]
+              (let [tt (infer-ir-schema target (dissoc env :expect))
+                    sn (struct-schema-name tt)]
+                (cond
+                  sn (or (struct-field-schema sn kw) :any)
+                  (map-schema? tt)
+                    (let [[_ vt] (map-kv-schema tt)]
+                      (if def-ir vt [:maybe vt]))
+                  :else (when def-ir (infer-ir-schema def-ir env))))
+              (let [op (ir-short-op e env)
+                    ck (ir-call-name e env)
+                    args (vec (rt/ir-expand-args (get e "args")))]
+                (cond
+                  (and ck (get (deref schema/adt-ctors) ck))
+                    (symbol (:adt (get (deref schema/adt-ctors) ck)))
+                  (and ck (get (deref schema/record-ctors) ck))
+                    (symbol (:struct (get (deref schema/record-ctors) ck)))
+                  (and ck (fn-schema-info ck (count args)))
+                    (:ret (fn-schema-info ck (count args)))
+                  (contains? #{"=" "not=" "<" "<=" ">" ">=" "not" "boolean" "true?" "false?"
+                               "nil?" "some?" "zero?" "pos?" "neg?" "even?" "odd?"
+                               "empty?" "contains?" "every?" "some" "not-any?"
+                               "starts-with?" "ends-with?" "includes?" "blank?"} op)
+                    :bool
+                  (contains? #{"and" "or"} op)
+                    (let [ts (mapv (fn [a] (infer-ir-schema a (dissoc env :expect))) args)]
+                      (cond
+                        (and (= op "or") (= 2 (count ts)) (maybe-schema? (first ts))
+                             (not (maybe-schema? (second ts))))
+                          (second ts)
+                        (every? (fn [x] (= x :bool)) ts) :bool
+                        :else (last ts)))
+                  (contains? #{"+" "-" "*" "quot" "rem" "mod" "max" "min"
+                               "bit-and" "bit-or" "bit-xor"} op)
+                    (reduce wider-int-schema (map (fn [a] (or (infer-ir-schema a (dissoc env :expect)) :i32)) args))
+                  (contains? #{"+'" "-'" "*'"} op) :i64
+                  (contains? #{"inc" "dec" "abs" "bit-not" "bit-shift-left" "bit-shift-right"
+                               "unsigned-bit-shift-right"} op)
+                    (or (infer-ir-schema (first args) (dissoc env :expect)) :i64)
+                  (= op "count") (if (= (:expect env) :nat) :nat :i64)
+                  (= op "compare") :i32
+                  (contains? #{"int"} op) :i32
+                  (contains? #{"long"} op) :i64
+                  (contains? #{"str" "subs" "name" "join"} op) :string
+                  (contains? #{"vec" "rest" "next" "butlast" "take" "drop" "subvec"
+                               "reverse" "concat" "conj" "into" "filter" "filterv" "pop"
+                               "assoc" "dissoc"} op)
+                    (cond
+                      (and (contains? #{"filter" "filterv"} op) (>= (count args) 2))
+                        (infer-ir-schema (second args) env)
+                      :else (infer-ir-schema (first args) env))
+                  (contains? #{"map" "mapv"} op)
+                    (let [xs-t (infer-ir-schema (second args) (dissoc env :expect))
+                          el-t (or (vec-elem-schema xs-t) :i32)
+                          f-ir (unwrap-ir (first args))]
+                      (cond
+                        (and (= (get f-ir "kind") "function") (seq (get f-ir "arities")))
+                          (let [ar (first (get f-ir "arities"))
+                                p (first (get ar "params"))
+                                fenv (assoc-in (dissoc env :expect) [:local-types (name p)] el-t)
+                                rt-t (or (infer-ir-schema (get ar "body") fenv) :i32)]
+                            [:vec rt-t])
+                        :else (or (when (vec-schema? (:expect env)) (:expect env)) [:vec el-t])))
+                  (= op "reduce")
+                    (if (>= (count args) 3)
+                      (infer-ir-schema (second args) env)
+                      (or (vec-elem-schema (infer-ir-schema (second args) (dissoc env :expect))) :i32))
+                  (contains? #{"first" "second" "last" "peek"} op)
+                    (let [xs-t (infer-ir-schema (first args) (dissoc env :expect))
+                          el-t (or (vec-elem-schema xs-t) :i32)]
+                      (if (or (maybe-schema? (:expect env)) (= op "peek"))
+                        [:maybe el-t]
+                        el-t))
+                  (= op "nth")
+                    (let [xs-t (infer-ir-schema (first args) (dissoc env :expect))]
+                      (if (= xs-t :string) :char (or (vec-elem-schema xs-t) :i32)))
+                  (= op "get")
+                    (let [m-t (infer-ir-schema (first args) (dissoc env :expect))]
+                      (cond
+                        (map-schema? m-t)
+                          (let [[_ vt] (map-kv-schema m-t)]
+                            (if (>= (count args) 3) vt [:maybe vt]))
+                        (vec-schema? m-t)
+                          (let [et (vec-elem-schema m-t)]
+                            (if (>= (count args) 3) et [:maybe et]))
+                        :else (when (>= (count args) 3) (infer-ir-schema (nth args 2) env))))
+                  (= op "keys")
+                    (let [[kt _] (map-kv-schema (infer-ir-schema (first args) (dissoc env :expect)))]
+                      [:vec (or kt :keyword)])
+                  (= op "vals")
+                    (let [[_ vt] (map-kv-schema (infer-ir-schema (first args) (dissoc env :expect)))]
+                      [:vec (or vt :i32)])
+                  :else (:expect env))))
+
+          (= kind "named_recursion")
+            (:ret-schema env)
+
+          :else (:expect env))))))
+
+;; ---------------------------------------------------------------------------
+;; 6. FBIP Analysis (Linear Vector Accumulators in `loop`/`recur`)
+;; ---------------------------------------------------------------------------
+
+(defn collect-recurs
+  "Return all `recur` IR nodes inside `e` (without crossing nested loops/fns)."
+  [e]
+  (let [e (unwrap-ir e)]
+    (cond
+      (not (map? e)) []
+      (= (get e "kind") "recur") [e]
+      (and (= (get e "kind") "let") (= (get e "loop_kind") "loop_with_recur")) []
+      (= (get e "kind") "function") []
+      :else
+        (vec (mapcat (fn [k]
+                       (when-not (contains? #{"form" "value_form"} k)
+                         (let [v (get e k)]
+                           (cond
+                             (map? v) (collect-recurs v)
+                             (sequential? v) (mapcat collect-recurs v)
+                             :else []))))
+                     (keys e))))))
+
+(defn count-local-uses
+  "Count occurrences of `local_reference` named `nm` in `e`."
+  [e nm]
+  (let [e (unwrap-ir e)]
+    (cond
+      (not (map? e)) 0
+      (= (get e "kind") "local_reference")
+        (if (= (name (get e "name")) nm) 1 0)
+      :else
+        (reduce + 0
+                (map (fn [k]
+                       (if (contains? #{"form" "value_form"} k)
+                         0
+                         (let [v (get e k)]
+                           (cond
+                             (map? v) (count-local-uses v nm)
+                             (sequential? v) (reduce + 0 (map (fn [x] (count-local-uses x nm)) v))
+                             :else 0))))
+                     (keys e))))))
+
+(defn ir-empty-vec-lit? [e]
+  (let [e (unwrap-ir e)]
+    (and (map? e)
+         (or (and (= (get e "kind") "vector") (empty? (get e "items")))
+             (and (= (get e "kind") "primitive_literal") (vector? (get e "data")) (empty? (get e "data")))))))
+
+(defn fbip-recur-update
+  "Check if `recur-arg` for accumulator `nm` is either `nm` unchanged (`:keep`)
+  or `(conj nm elem)` (`{:append elem}`), with `nm` not referenced inside `elem`."
+  [arg nm env]
+  (let [a (unwrap-ir arg)]
+    (cond
+      (and (= (get a "kind") "local_reference") (= (name (get a "name")) nm))
+        {:op :keep}
+      (and (contains? #{"call" "cpp_call"} (get a "kind"))
+           (= "conj" (ir-short-op a env)))
+        (let [cargs (vec (rt/ir-expand-args (get a "args")))]
+          (when (and (= 2 (count cargs))
+                     (= (get (unwrap-ir (first cargs)) "kind") "local_reference")
+                     (= (name (get (unwrap-ir (first cargs)) "name")) nm)
+                     (= 0 (count-local-uses (second cargs) nm)))
+            {:op :append :elem (second cargs)}))
+      :else nil)))
+
+(defn detect-fbip-loop-accs
+  "Identify loop parameters initialized to `[]` that are ONLY updated via
+  `conj`/identity in `recur` and returned/used cleanly (FBIP ArrayList!)."
+  [pairs body env]
+  (let [recurs (collect-recurs body)]
+    (if (empty? recurs)
+      {}
+      (reduce (fn [acc [idx [b init]]]
+                (let [nm (name b)
+                      ty (get (:local-types env) nm)]
+                  (if (and (ir-empty-vec-lit? init)
+                           (vec-schema? ty)
+                           (every? (fn [r]
+                                     (let [rargs (vec (get r "args"))]
+                                       (and (< idx (count rargs))
+                                            (some? (fbip-recur-update (nth rargs idx) nm env)))))
+                                   recurs)
+                           ;; Ensure at least one recur actually appends!
+                           (some (fn [r]
+                                   (= :append (:op (fbip-recur-update (nth (vec (get r "args")) idx) nm env))))
+                                 recurs)
+                           ;; Ensure `nm` is NOT aliased/mutated outside recur & simple returns
+                           (<= (count-local-uses body nm) (+ 2 (count recurs))))
+                    (assoc acc nm {:idx idx :elem-schema (vec-elem-schema ty) :vec-schema ty})
+                    acc)))
+              {}
+              (map-indexed vector pairs)))))
+
+;; ---------------------------------------------------------------------------
+;; 7. Expression & Statement Codegen (IR -> Idiomatic Zig 0.17)
+;; ---------------------------------------------------------------------------
+
+(defn fresh-blk! [env prefix]
+  (let [n (swap! (:counter env) inc)]
+    (str prefix "_" n)))
+
+(defn note-fbip! [env kind detail]
+  (when-let [a (:fbip-sites env)]
+    (swap! a conj {:fn (:current-fn env) :kind kind :detail detail})))
+
+(defn alloc-zid!
+  "Allocate a Zig local identifier for Clojure local `nm` that never shadows
+  any enclosing parameter or outer `let` binding in `(:used-zids env)`."
+  [env nm]
+  (let [base (zig-ident nm)
+        used (or (:used-zids env) #{})]
+    (if (contains? used base)
+      (fresh-blk! env (str (zig-raw-ident nm) "_s"))
+      base)))
+
+(defn zig-ident-used?
+  "Check whether Zig identifier `id` appears as a whole token in `code`."
+  [code id]
+  (if (str/starts-with? id "@\"")
+    (str/includes? code id)
+    (boolean (re-find (re-pattern (str "(^|[^A-Za-z0-9_])" id "([^A-Za-z0-9_]|$)")) code))))
+
+(declare emit-expr)
+
+(defn emit-typed
+  "Emit `e` coerced to `expected-schema`."
+  [e env expected-schema]
+  (let [sub-env (if expected-schema (assoc env :expect expected-schema) (dissoc env :expect))
+        [code actual-t] (emit-expr e sub-env)]
+    (coerce-zig code actual-t expected-schema)))
+
+(defn emit-inline-lambda-call
+  "Lower a direct call to an anonymous IR `fn` (or a named function var) inside
+  `filter`/`map`/`reduce`/`every?`/`some` without closure heap allocation!"
+  [f-ir arg-pairs env expected-ret]
+  (let [f-ir (unwrap-ir f-ir)
+        kind (get f-ir "kind")]
+    (cond
+      (= kind "function")
+        (let [ar (some (fn [a] (when (= (count (get a "params")) (count arg-pairs)) a))
+                       (get f-ir "arities"))
+              ar (or ar (first (get f-ir "arities")))
+              params (vec (get ar "params"))
+              fenv (reduce (fn [acc [p [code ty]]]
+                             (-> acc
+                                 (assoc-in [:local-types (name p)] ty)
+                                 (assoc-in [:local-aliases (name p)] code)))
+                           (dissoc env :expect)
+                           (map vector params arg-pairs))
+              [bcode bty] (emit-expr (get ar "body") (if expected-ret (assoc fenv :expect expected-ret) fenv))]
+          [(coerce-zig bcode bty expected-ret) (or expected-ret bty)])
+      (= kind "var_deref")
+        (let [ck (str (get f-ir "qualified_name"))
+              short (name (symbol ck))
+              [a0 t0] (first arg-pairs)
+              [a1 t1] (when (>= (count arg-pairs) 2) (second arg-pairs))]
+          (cond
+            (and (= short "+") (= 2 (count arg-pairs)))
+              (let [wt (wider-int-schema t0 t1)]
+                [(str "(" (coerce-zig a0 t0 wt) " +% " (coerce-zig a1 t1 wt) ")") wt])
+            (and (= short "+'") (= 2 (count arg-pairs)))
+              [(str "(" (coerce-zig a0 t0 :i64) " +% " (coerce-zig a1 t1 :i64) ")") :i64]
+            (and (= short "inc") (= 1 (count arg-pairs)))
+              [(str "(" a0 " +% 1)") t0]
+            (fn-schema-info ck (count arg-pairs))
+              (let [sch (fn-schema-info ck (count arg-pairs))
+                    zfn (zig-fn-name ck)
+                    needs-a? (contains? (:alloc-fns env) ck)
+                    throws? (contains? (:throw-fns env) ck)
+                    cargs (mapv (fn [[c t] [_ pt]] (coerce-zig c t pt))
+                                arg-pairs (:params sch))
+                    all-args (if needs-a? (into ["alloc"] cargs) cargs)
+                    call-s (str (if (or needs-a? throws?) "try " "")
+                                zfn "(" (str/join ", " all-args) ")")]
+                [(coerce-zig call-s (:ret sch) expected-ret) (or expected-ret (:ret sch))])
+            :else
+              (throw (ex-info (str "jank2lean.zig: unsupported higher-order var callee " ck) {:callee ck}))))
+      ;; Keyword function e.g. `(mapv :term entries)`
+      (and (= kind "primitive_literal") (keyword? (get f-ir "data")) (= 1 (count arg-pairs)))
+        (let [kw (get f-ir "data")
+              [a0 t0] (first arg-pairs)
+              sn (struct-schema-name t0)]
+          (if sn
+            (let [ft (or (struct-field-schema sn kw) :any)]
+              [(coerce-zig (str "(" a0 ")." (zig-field-name kw)) ft expected-ret) (or expected-ret ft)])
+            (throw (ex-info (str "jank2lean.zig: keyword function " kw " on non-struct " t0) {:kw kw :type t0}))))
+      :else
+        (throw (ex-info (str "jank2lean.zig: unsupported higher-order function IR " kind) {:fn f-ir})))))
+
+(defn emit-struct-assoc
+  "FBIP value-struct update: `(assoc s :k1 v1 :k2 v2 ...)` -> in-place stack copy."
+  [target-ir kv-args sname env]
+  (let [blk (fresh-blk! env "blk")
+        svar (fresh-blk! env "__s")
+        tcode (emit-typed target-ir env (symbol sname))
+        pairs (partition 2 kv-args)
+        _ (note-fbip! env :struct-assoc {:struct sname :fields (count pairs)})
+        stmts (mapv (fn [[k-ir v-ir]]
+                      (let [ku (unwrap-ir k-ir)
+                            kw (when (= (get ku "kind") "primitive_literal") (get ku "data"))]
+                        (when-not (keyword? kw)
+                          (throw (ex-info (str "jank2lean.zig: struct assoc requires keyword key on " sname)
+                                          {:struct sname :key k-ir})))
+                        (let [ft (struct-field-schema sname kw)]
+                          (when-not ft
+                            (throw (ex-info (str "jank2lean.zig: unknown field " kw " on struct " sname)
+                                            {:struct sname :field kw})))
+                          (str "    " svar "." (zig-field-name kw) " = " (emit-typed v-ir env ft) ";"))))
+                    pairs)]
+    [(str blk ": {\n"
+          "    var " svar ": " (zig-ident sname) " = " tcode ";\n"
+          (str/join "\n" stmts) "\n"
+          "    break :" blk " " svar ";\n}")
+     (symbol sname)]))
+
+(defn emit-binary-arith
+  [op args env]
+  (let [force-i64? (contains? #{"+'" "-'" "*'"} op)
+        non-const-ts (keep (fn [a]
+                             (when-not (ir-is-comptime-const? a)
+                               (infer-ir-schema a (dissoc env :expect))))
+                           args)
+        ts (mapv (fn [a] (or (infer-ir-schema a (dissoc env :expect)) :i32)) args)
+        has-neg-lit? (some (fn [a]
+                             (let [u (unwrap-ir a)]
+                               (and (ir-is-comptime-const? u)
+                                    (integer? (get u "data"))
+                                    (neg? (get u "data")))))
+                           args)
+        wt (cond
+             force-i64? :i64
+             (and (int-schema? (:expect env))
+                  (every? ir-is-comptime-const? args))
+               (:expect env)
+             (and (seq non-const-ts) (not has-neg-lit?))
+               (reduce wider-int-schema non-const-ts)
+             :else (reduce wider-int-schema ts))
+        zop (case op
+              ("+" "+'") "+%"
+              ("-" "-'") "-%"
+              ("*" "*'") "*%"
+              "bit-and" "&"
+              "bit-or" "|"
+              "bit-xor" "^"
+              op)]
+    (cond
+      (and (= op "-") (= 1 (count args)))
+        [(str "(0 -% " (emit-typed (first args) env wt) ")") wt]
+      (= 1 (count args))
+        [(emit-typed (first args) env wt) wt]
+      :else
+        (let [es (mapv (fn [a] (emit-typed a env wt)) args)]
+          [(reduce (fn [acc x] (str "(" acc " " zop " " x ")")) (first es) (rest es)) wt]))))
+
+(defn emit-cmp
+  [op args env]
+  (let [a (first args)
+        b (second args)
+        ta (infer-ir-schema a (dissoc env :expect))
+        tb (infer-ir-schema b (dissoc env :expect))
+        a-const? (ir-is-comptime-const? a)
+        b-const? (ir-is-comptime-const? b)
+        a-neg? (and a-const? (integer? (get (unwrap-ir a) "data")) (neg? (get (unwrap-ir a) "data")))
+        b-neg? (and b-const? (integer? (get (unwrap-ir b) "data")) (neg? (get (unwrap-ir b) "data")))
+        wt (cond
+             (and (int-schema? ta) (int-schema? tb))
+               (cond
+                 (and a-const? (not b-const?) (not a-neg?)) tb
+                 (and b-const? (not a-const?) (not b-neg?)) ta
+                 :else (wider-int-schema ta tb))
+             :else (or ta tb :i64))
+        ca (emit-typed a env wt)
+        cb (emit-typed b env wt)]
+    (case op
+      "=" [(str "jankEql(" ca ", " cb ")") :bool]
+      "not=" [(str "(!jankEql(" ca ", " cb "))") :bool]
+      ("<" "<=" ">" ">=") [(str "(" ca " " op " " cb ")") :bool])))
+
+(defn emit-filter-fusion
+  [{:keys [mode pred xs]} env]
+  (let [blk (fresh-blk! env "blk")
+        item (fresh-blk! env "__v")
+        [xsc xst] (emit-expr xs (dissoc env :expect))
+        elt (or (vec-elem-schema xst) :i32)
+        [pcode _] (emit-inline-lambda-call pred [[item elt]] env :bool)]
+    (note-fbip! env :filter-fusion {:mode mode})
+    (case mode
+      :exists
+        [(str blk ": {\n"
+              "    for (" xsc ") |" item "| {\n"
+              "        if (" pcode ") break :" blk " true;\n"
+              "    }\n"
+              "    break :" blk " false;\n}")
+         :bool]
+      :none
+        [(str blk ": {\n"
+              "    for (" xsc ") |" item "| {\n"
+              "        if (" pcode ") break :" blk " false;\n"
+              "    }\n"
+              "    break :" blk " true;\n}")
+         :bool]
+      :count
+        (let [rt (if (= (:expect env) :nat) :nat :i64)
+              zt (schema-type->zig rt)
+              cnt (fresh-blk! env "__cnt")]
+          [(str blk ": {\n"
+                "    var " cnt ": " zt " = 0;\n"
+                "    for (" xsc ") |" item "| {\n"
+                "        if (" pcode ") " cnt " += 1;\n"
+                "    }\n"
+                "    break :" blk " " cnt ";\n}")
+           rt]))))
+
+(defn ir-single-body [e]
+  (let [e (unwrap-ir e)]
+    (if (and (map? e) (= (get e "kind") "do_") (= 1 (count (get e "body"))))
+      (ir-single-body (first (get e "body")))
+      e)))
+
+(defn resolve-fbip-reduce-step
+  "If `f-ir` is a 2-arg lambda or named helper whose body (peeling 1 forwarding
+  wrapper like `add-vote-acc`) is `(conj acc elem)`, `(if c acc (conj acc elem))`,
+  or `(if c (conj acc elem) acc)`, return `{:acc-nm ... :item-nm ... :cond ... :negate? ... :elem ... :fn-env ...}`."
+  [f-ir env depth]
+  (let [f-ir (unwrap-ir f-ir)
+        kind (when (map? f-ir) (get f-ir "kind"))]
+    (cond
+      (> depth 2) nil
+      (= kind "function")
+        (let [ar (some (fn [a] (when (= 2 (count (get a "params"))) a)) (get f-ir "arities"))]
+          (when ar
+            (let [[pa pe] (get ar "params")
+                  acc-nm (name pa)
+                  item-nm (name pe)
+                  body (ir-single-body (get ar "body"))
+                  bk (when (map? body) (get body "kind"))]
+              (cond
+                ;; Direct `(conj acc elem)`
+                (when-let [upd (fbip-recur-update body acc-nm env)]
+                  (= :append (:op upd)))
+                  {:acc-nm acc-nm :item-nm item-nm :cond nil :negate? false
+                   :elem (:elem (fbip-recur-update body acc-nm env)) :ns (:ns env)}
+                ;; `(if cond acc (conj acc elem))` or `(if cond (conj acc elem) acc)`
+                (= bk "if_")
+                  (let [tu (fbip-recur-update (get body "then") acc-nm env)
+                        eu (fbip-recur-update (get body "else") acc-nm env)]
+                    (cond
+                      (and (= :keep (:op tu)) (= :append (:op eu)))
+                        {:acc-nm acc-nm :item-nm item-nm :cond (get body "condition")
+                         :negate? true :elem (:elem eu) :ns (:ns env)}
+                      (and (= :append (:op tu)) (= :keep (:op eu)))
+                        {:acc-nm acc-nm :item-nm item-nm :cond (get body "condition")
+                         :negate? false :elem (:elem tu) :ns (:ns env)}
+                      :else nil))
+                ;; 1-level forwarding wrapper `(other-fn acc item)` (e.g. `add-vote-acc`)
+                (and (contains? #{"call" "cpp_call"} bk) (= 2 (count (rt/ir-expand-args (get body "args")))))
+                  (let [cargs (vec (rt/ir-expand-args (get body "args")))
+                        a0 (unwrap-ir (first cargs))
+                        a1 (unwrap-ir (second cargs))]
+                    (when (and (= "local_reference" (get a0 "kind")) (= acc-nm (name (get a0 "name")))
+                               (= "local_reference" (get a1 "kind")) (= item-nm (name (get a1 "name"))))
+                      (resolve-fbip-reduce-step (get body "source") env (inc depth))))
+                :else nil))))
+      (= kind "var_deref")
+        (when-let [q (get f-ir "qualified_name")]
+          (let [k (str q)
+                ns-str (namespace (symbol k))
+                src (rt/lookup-def k)]
+            (when-not (empty? src)
+              (when-let [fv (rt/ir-function-value (rt/analyzed-source src ns-str))]
+                (resolve-fbip-reduce-step fv (assoc env :ns ns-str) (inc depth))))))
+      :else nil)))
+
+(defn emit-reduce-expr [args env]
+  (let [blk (fresh-blk! env "blk")
+        has-init? (= 3 (count args))
+        [xsc xst] (emit-expr (if has-init? (nth args 2) (second args)) (dissoc env :expect))
+        elt (or (vec-elem-schema xst) :i32)
+        init-ir (when has-init? (second args))
+        acc-t (if has-init?
+                (let [it (infer-ir-schema init-ir (if (or (vec-schema? (:expect env))
+                                                          (map-schema? (:expect env))
+                                                          (struct-schema-name (:expect env)))
+                                                    env
+                                                    (dissoc env :expect)))]
+                  (if (and (ir-empty-vec-lit? init-ir) (vec-schema? (:expect env)))
+                    (:expect env)
+                    (or it :i64)))
+                elt)
+        fbip-step (when (and (:fbip? env) has-init? (ir-empty-vec-lit? init-ir) (vec-schema? acc-t))
+                    (resolve-fbip-reduce-step (first args) env 0))]
+    (if fbip-step
+      (let [{:keys [acc-nm item-nm cond negate? elem ns]} fbip-step
+            acc-buf (fresh-blk! env "__acc_buf")
+            item (fresh-blk! env "__e")
+            acc-elt (vec-elem-schema acc-t)
+            step-env (-> env
+                         (assoc :ns (or ns (:ns env)))
+                         (dissoc :expect)
+                         (assoc-in [:local-types acc-nm] acc-t)
+                         (assoc-in [:local-aliases acc-nm] (str acc-buf ".items"))
+                         (assoc-in [:local-types item-nm] elt)
+                         (assoc-in [:local-aliases item-nm] item))
+            ec (emit-typed elem step-env acc-elt)
+            append-stmt (str "try " acc-buf ".append(alloc, " ec ");")
+            body-stmt (if cond
+                        (let [cc (emit-typed cond step-env :bool)]
+                          (str "if (" (if negate? (str "!(" cc ")") cc) ") " append-stmt))
+                        append-stmt)]
+        (note-fbip! env :reduce-vec-acc {:elem acc-elt})
+        [(str blk ": {\n"
+              "    var " acc-buf ": std.ArrayList(" (schema-type->zig acc-elt) ") = .empty;\n"
+              "    for (" xsc ") |" item "| {\n"
+              "        " body-stmt "\n"
+              "    }\n"
+              "    break :" blk " " acc-buf ".items;\n}")
+         acc-t])
+      (let [accv (fresh-blk! env "__acc")
+            item (fresh-blk! env "__e")
+            init-c (if has-init?
+                     (emit-typed init-ir env acc-t)
+                     (zero-value-zig acc-t))
+            [step-c _] (emit-inline-lambda-call (first args) [[accv acc-t] [item elt]] env acc-t)]
+        [(str blk ": {\n"
+              "    var " accv ": " (schema-type->zig acc-t) " = " init-c ";\n"
+              "    for (" xsc ") |" item "| {\n"
+              "        " accv " = " step-c ";\n"
+              "    }\n"
+              "    break :" blk " " accv ";\n}")
+         acc-t]))))
+
+(defn emit-call-expr [e env]
+  ;; Check zero-allocation filter fusions first!
+  (if-let [fused (ir-filter-fusion? e env)]
+    (emit-filter-fusion fused env)
+    ;; Check keyword field access / struct get
+    (if-let [[kw target def-ir] (ir-kw-field-call e env)]
+      (let [[tcode tt] (emit-expr target (dissoc env :expect))
+            sn (struct-schema-name tt)]
+        (cond
+          sn
+            (let [ft (or (struct-field-schema sn kw) :any)]
+              [(str "(" tcode ")." (zig-field-name kw)) ft])
+          (map-schema? tt)
+            (let [[kt vt] (map-kv-schema tt)
+                  kcode (zig-keyword-lit kw)]
+              (if def-ir
+                [(str "jankMapGetDefault(" (schema-type->zig kt) ", " (schema-type->zig vt)
+                      ", " tcode ", " kcode ", " (emit-typed def-ir env vt) ")")
+                 vt]
+                [(str "jankMapGet(" (schema-type->zig kt) ", " (schema-type->zig vt)
+                      ", " tcode ", " kcode ")")
+                 [:maybe vt]]))
+          :else
+            (throw (ex-info (str "jank2lean.zig: keyword access " kw " on unsupported type " tt)
+                            {:kw kw :type tt}))))
+      (let [op (ir-short-op e env)
+            ck (ir-call-name e env)
+            args (vec (rt/ir-expand-args (get e "args")))]
+        (cond
+          ;; ADT constructor call (`l/defdata`)
+          (and ck (get (deref schema/adt-ctors) ck))
+            (let [{:keys [adt ctor fields]} (get (deref schema/adt-ctors) ck)
+                  aname (zig-ident adt)
+                  cname (zig-ident ctor)
+                  rec? (adt-is-recursive? adt)]
+              (cond
+                (empty? fields)
+                  [(str aname "." cname) (symbol adt)]
+                (= 1 (count fields))
+                  (let [[_ ft] (first fields)
+                        self? (and rec? (= (if (symbol? ft) (name ft) (str ft)) adt))
+                        vc (emit-typed (first args) env ft)]
+                    [(str aname "{ ." cname " = "
+                          (if self? (str "try jankBox(" aname ", alloc, " vc ")") vc)
+                          " }")
+                     (symbol adt)])
+                :else
+                  (let [inits (mapv (fn [[fnm ft] a]
+                                      (let [self? (and rec? (= (if (symbol? ft) (name ft) (str ft)) adt))
+                                            vc (emit-typed a env ft)]
+                                        (str "." (zig-field-name fnm) " = "
+                                             (if self? (str "try jankBox(" aname ", alloc, " vc ")") vc))))
+                                    fields args)]
+                    [(str aname "{ ." cname " = .{ " (str/join ", " inits) " } }")
+                     (symbol adt)])))
+
+          ;; Record constructor (`->Name`)
+          (and ck (get (deref schema/record-ctors) ck))
+            (let [{:keys [struct fields]} (get (deref schema/record-ctors) ck)
+                  inits (mapv (fn [[fnm ft] a]
+                                (str "." (zig-field-name fnm) " = " (emit-typed a env ft)))
+                              fields args)]
+              [(str (zig-ident struct) "{ " (str/join ", " inits) " }") (symbol struct)])
+
+          ;; Built-in Clojure / jank operations
+          (contains? #{"+" "-" "*" "+'" "-'" "*'" "bit-and" "bit-or" "bit-xor"} op)
+            (emit-binary-arith op args env)
+
+          (contains? #{"=" "not=" "<" "<=" ">" ">="} op)
+            (emit-cmp op args env)
+
+          (= op "not")
+            [(str "(!" (emit-typed (first args) env :bool) ")") :bool]
+
+          (= op "boolean")
+            [(emit-typed (first args) env :bool) :bool]
+
+          (= op "true?")
+            (let [[c t] (emit-expr (first args) (dissoc env :expect))]
+              (if (= t :bool) [(str "(" c " == true)") :bool]
+                [(str "jankEql(" c ", true)") :bool]))
+
+          (= op "false?")
+            (let [[c t] (emit-expr (first args) (dissoc env :expect))]
+              (if (= t :bool) [(str "(" c " == false)") :bool]
+                [(str "jankEql(" c ", false)") :bool]))
+
+          (= op "nil?")
+            (let [[c t] (emit-expr (first args) (dissoc env :expect))]
+              (cond
+                (maybe-schema? t) [(str "(" c " == null)") :bool]
+                (= t :any) [(str "(" c " == .nil_v)") :bool]
+                (= t :nil) ["true" :bool]
+                :else ["false" :bool]))
+
+          (= op "some?")
+            (let [[c t] (emit-expr (first args) (dissoc env :expect))]
+              (cond
+                (maybe-schema? t) [(str "(" c " != null)") :bool]
+                (= t :any) [(str "(" c " != .nil_v)") :bool]
+                (= t :nil) ["false" :bool]
+                :else ["true" :bool]))
+
+          (= op "and")
+            (if (empty? args)
+              ["true" :bool]
+              (let [cs (mapv (fn [a] (emit-typed a env :bool)) args)]
+                [(str "(" (str/join " and " cs) ")") :bool]))
+
+          (= op "or")
+            (cond
+              (empty? args) ["false" :bool]
+              ;; Idiomatic Zig optional coalescing: `(or maybe-x fallback)` -> `(maybe_x orelse fallback)`!
+              (and (= 2 (count args))
+                   (maybe-schema? (infer-ir-schema (first args) (dissoc env :expect))))
+                (let [[c0 t0] (emit-expr (first args) (dissoc env :expect))
+                      inner (maybe-inner-schema t0)
+                      t1 (infer-ir-schema (second args) env)]
+                  (if (maybe-schema? t1)
+                    [(str "(" c0 " orelse " (emit-typed (second args) env t0) ")") t0]
+                    [(str "(" c0 " orelse " (emit-typed (second args) env inner) ")") inner]))
+              :else
+                (let [cs (mapv (fn [a] (emit-typed a env :bool)) args)]
+                  [(str "(" (str/join " or " cs) ")") :bool]))
+
+          (= op "inc")
+            (let [[c t] (emit-expr (first args) (dissoc env :expect))
+                  t (if (int-schema? t) t :i64)]
+              [(str "(" (coerce-zig c t t) " +% 1)") t])
+
+          (= op "dec")
+            (let [[c t] (emit-expr (first args) (dissoc env :expect))
+                  t (if (int-schema? t) t :i64)]
+              (if (unsigned-int-schema? t)
+                [(str "(if (" c " > 0) " c " - 1 else 0)") t]
+                [(str "(" c " -% 1)") t]))
+
+          (= op "quot")
+            (let [ta (or (infer-ir-schema (first args) (dissoc env :expect)) :i64)
+                  tb (or (infer-ir-schema (second args) (dissoc env :expect)) :i64)
+                  wt (wider-int-schema ta tb)]
+              [(str "jankQuot(" (schema-type->zig wt) ", "
+                    (emit-typed (first args) env wt) ", "
+                    (emit-typed (second args) env wt) ")")
+               wt])
+
+          (= op "rem")
+            (let [ta (or (infer-ir-schema (first args) (dissoc env :expect)) :i64)
+                  tb (or (infer-ir-schema (second args) (dissoc env :expect)) :i64)
+                  wt (wider-int-schema ta tb)]
+              [(str "jankRem(" (schema-type->zig wt) ", "
+                    (emit-typed (first args) env wt) ", "
+                    (emit-typed (second args) env wt) ")")
+               wt])
+
+          (= op "mod")
+            (let [ta (or (infer-ir-schema (first args) (dissoc env :expect)) :i64)
+                  tb (or (infer-ir-schema (second args) (dissoc env :expect)) :i64)
+                  wt (wider-int-schema ta tb)]
+              [(str "jankMod(" (schema-type->zig wt) ", "
+                    (emit-typed (first args) env wt) ", "
+                    (emit-typed (second args) env wt) ")")
+               wt])
+
+          (= op "max")
+            (let [ts (mapv (fn [a] (or (infer-ir-schema a (dissoc env :expect)) :i64)) args)
+                  wt (reduce wider-int-schema ts)
+                  cs (mapv (fn [a] (emit-typed a env wt)) args)]
+              [(reduce (fn [acc x] (str "@max(" acc ", " x ")")) (first cs) (rest cs)) wt])
+
+          (= op "min")
+            (let [ts (mapv (fn [a] (or (infer-ir-schema a (dissoc env :expect)) :i64)) args)
+                  wt (reduce wider-int-schema ts)
+                  cs (mapv (fn [a] (emit-typed a env wt)) args)]
+              [(reduce (fn [acc x] (str "@min(" acc ", " x ")")) (first cs) (rest cs)) wt])
+
+          (= op "abs")
+            (let [[c t] (emit-expr (first args) (dissoc env :expect))
+                  t (if (int-schema? t) t :i64)]
+              (if (unsigned-int-schema? t)
+                [c t]
+                [(str "(if (" c " < 0) (0 -% " c ") else " c ")") t]))
+
+          (= op "zero?")
+            (let [[c t] (emit-expr (first args) (dissoc env :expect))]
+              [(str "(" c " == 0)") :bool])
+
+          (= op "pos?")
+            (let [[c t] (emit-expr (first args) (dissoc env :expect))]
+              [(str "(" c " > 0)") :bool])
+
+          (= op "neg?")
+            (let [[c t] (emit-expr (first args) (dissoc env :expect))]
+              (if (unsigned-int-schema? t)
+                ["false" :bool]
+                [(str "(" c " < 0)") :bool]))
+
+          (= op "even?")
+            (let [[c t] (emit-expr (first args) (dissoc env :expect))]
+              [(str "(((" c ") & 1) == 0)") :bool])
+
+          (= op "odd?")
+            (let [[c t] (emit-expr (first args) (dissoc env :expect))]
+              [(str "(((" c ") & 1) != 0)") :bool])
+
+          (= op "bit-not")
+            (let [[c t] (emit-expr (first args) (dissoc env :expect))
+                  t (if (int-schema? t) t :i64)]
+              [(str "(~" c ")") t])
+
+          (contains? #{"bit-shift-left" "bit-shift-right" "unsigned-bit-shift-right"} op)
+            (let [[c0 t0] (emit-expr (first args) (dissoc env :expect))
+                  t0 (if (int-schema? t0) t0 :i64)
+                  c1 (emit-typed (second args) env :i64)
+                  zt (schema-type->zig t0)
+                  helper (case op
+                           "bit-shift-left" "jankShl"
+                           "bit-shift-right" "jankShr"
+                           "unsigned-bit-shift-right" "jankUshr")]
+              [(str helper "(" zt ", " c0 ", " c1 ")") t0])
+
+          (= op "int")
+            [(emit-typed (first args) env :i32) :i32]
+
+          (= op "long")
+            [(emit-typed (first args) env :i64) :i64]
+
+          (= op "compare")
+            (let [[c0 t0] (emit-expr (first args) (dissoc env :expect))
+                  [c1 t1] (emit-expr (second args) (dissoc env :expect))]
+              (if (= t0 :string)
+                [(str "jankStrCompare(" c0 ", " (coerce-zig c1 t1 :string) ")") :i32]
+                (let [wt (wider-int-schema (or t0 :i64) (or t1 :i64))]
+                  [(str "jankIntCompare(" (schema-type->zig wt) ", "
+                        (coerce-zig c0 t0 wt) ", " (coerce-zig c1 t1 wt) ")")
+                   :i32])))
+
+          ;; Collection & String operations
+          (= op "count")
+            (let [[c _] (emit-expr (first args) (dissoc env :expect))
+                  rt (if (= (:expect env) :nat) :nat :i64)]
+              [(str "@as(" (schema-type->zig rt) ", @intCast((" c ").len))") rt])
+
+          (= op "empty?")
+            (let [[c _] (emit-expr (first args) (dissoc env :expect))]
+              [(str "((" c ").len == 0)") :bool])
+
+          (= op "vec")
+            (emit-expr (first args) env)
+
+          (= op "peek")
+            (let [[c t] (emit-expr (first args) (dissoc env :expect))
+                  et (or (vec-elem-schema t) :i32)]
+              [(str "jankPeek(" (schema-type->zig et) ", " c ")") [:maybe et]])
+
+          (= op "first")
+            (let [[c t] (emit-expr (first args) (dissoc env :expect))
+                  et (or (vec-elem-schema t) :i32)]
+              (if (maybe-schema? (:expect env))
+                [(str "jankFirstOpt(" (schema-type->zig et) ", " c ")") [:maybe et]]
+                [(str "jankFirst(" (schema-type->zig et) ", " c ", " (zero-value-zig et) ")") et]))
+
+          (= op "second")
+            (let [[c t] (emit-expr (first args) (dissoc env :expect))
+                  et (or (vec-elem-schema t) :i32)]
+              (if (maybe-schema? (:expect env))
+                [(str "jankNthOpt(" (schema-type->zig et) ", " c ", 1)") [:maybe et]]
+                [(str "jankNth(" (schema-type->zig et) ", " c ", 1, " (zero-value-zig et) ")") et]))
+
+          (= op "last")
+            (let [[c t] (emit-expr (first args) (dissoc env :expect))
+                  et (or (vec-elem-schema t) :i32)]
+              (if (maybe-schema? (:expect env))
+                [(str "jankPeek(" (schema-type->zig et) ", " c ")") [:maybe et]]
+                [(str "(jankPeek(" (schema-type->zig et) ", " c ") orelse " (zero-value-zig et) ")") et]))
+
+          (= op "nth")
+            (let [[c t] (emit-expr (first args) (dissoc env :expect))
+                  idx (emit-typed (second args) env :i64)
+                  et (if (= t :string) :char (or (vec-elem-schema t) :i32))
+                  def-c (if (>= (count args) 3) (emit-typed (nth args 2) env et) (zero-value-zig et))]
+              [(str "jankNth(" (schema-type->zig et) ", " c ", " idx ", " def-c ")") et])
+
+          (contains? #{"rest" "next"} op)
+            (let [[c t] (emit-expr (first args) (dissoc env :expect))
+                  et (or (vec-elem-schema t) :i32)]
+              [(str "jankRest(" (schema-type->zig et) ", " c ")") t])
+
+          (= op "butlast")
+            (let [[c t] (emit-expr (first args) (dissoc env :expect))
+                  et (or (vec-elem-schema t) :i32)]
+              [(str "jankButlast(" (schema-type->zig et) ", " c ")") t])
+
+          (= op "pop")
+            (let [[c t] (emit-expr (first args) (dissoc env :expect))
+                  et (or (vec-elem-schema t) :i32)]
+              [(str "jankButlast(" (schema-type->zig et) ", " c ")") t])
+
+          (= op "take")
+            (let [n (emit-typed (first args) env :i64)
+                  [c t] (emit-expr (second args) (dissoc env :expect))
+                  et (or (vec-elem-schema t) :i32)]
+              [(str "jankTake(" (schema-type->zig et) ", " n ", " c ")") t])
+
+          (= op "drop")
+            (let [n (emit-typed (first args) env :i64)
+                  [c t] (emit-expr (second args) (dissoc env :expect))
+                  et (or (vec-elem-schema t) :i32)]
+              [(str "jankDrop(" (schema-type->zig et) ", " n ", " c ")") t])
+
+          (= op "subvec")
+            (let [[c t] (emit-expr (first args) (dissoc env :expect))
+                  et (or (vec-elem-schema t) :i32)
+                  start (emit-typed (second args) env :i64)
+                  end (if (>= (count args) 3)
+                        (emit-typed (nth args 2) env :i64)
+                        (str "@as(i64, @intCast((" c ").len))"))]
+              [(str "jankSubvec(" (schema-type->zig et) ", " c ", " start ", " end ")") t])
+
+          (= op "conj")
+            (let [[c t] (emit-expr (first args) (dissoc env :expect))
+                  et (or (vec-elem-schema t) :i32)
+                  vs (mapv (fn [a] (emit-typed a env et)) (rest args))]
+              (if (= 1 (count vs))
+                [(str "try jankConj(" (schema-type->zig et) ", alloc, " c ", " (first vs) ")") t]
+                [(str "try jankConcat(" (schema-type->zig et) ", alloc, " c ", &[_]"
+                      (schema-type->zig et) "{ " (str/join ", " vs) " })")
+                 t]))
+
+          (= op "concat")
+            (let [[c0 t0] (emit-expr (first args) (dissoc env :expect))
+                  et (or (vec-elem-schema t0) :i32)
+                  cs (mapv (fn [a] (emit-typed a env t0)) (rest args))]
+              [(reduce (fn [acc x]
+                         (str "try jankConcat(" (schema-type->zig et) ", alloc, " acc ", " x ")"))
+                       c0 cs)
+               t0])
+
+          (= op "into")
+            (let [[c0 t0] (emit-expr (first args) (dissoc env :expect))
+                  [c1 t1] (emit-expr (second args) (dissoc env :expect))]
+              (cond
+                (vec-schema? t0)
+                  (let [et (or (vec-elem-schema t0) :i32)]
+                    [(str "try jankConcat(" (schema-type->zig et) ", alloc, " c0 ", " (coerce-zig c1 t1 t0) ")") t0])
+                (map-schema? t0)
+                  (let [[kt vt] (map-kv-schema t0)]
+                    [(str "try jankMapMerge(" (schema-type->zig kt) ", " (schema-type->zig vt)
+                          ", alloc, " c0 ", " (coerce-zig c1 t1 t0) ")")
+                     t0])
+                :else
+                  (throw (ex-info (str "jank2lean.zig: unsupported into target type " t0) {:type t0}))))
+
+          (= op "reverse")
+            (let [[c t] (emit-expr (first args) (dissoc env :expect))
+                  et (or (vec-elem-schema t) :i32)]
+              [(str "try jankReverse(" (schema-type->zig et) ", alloc, " c ")") t])
+
+          (= op "get")
+            (let [[c t] (emit-expr (first args) (dissoc env :expect))]
+              (cond
+                (map-schema? t)
+                  (let [[kt vt] (map-kv-schema t)
+                        kc (emit-typed (second args) env kt)]
+                    (if (>= (count args) 3)
+                      [(str "jankMapGetDefault(" (schema-type->zig kt) ", " (schema-type->zig vt)
+                            ", " c ", " kc ", " (emit-typed (nth args 2) env vt) ")")
+                       vt]
+                      [(str "jankMapGet(" (schema-type->zig kt) ", " (schema-type->zig vt)
+                            ", " c ", " kc ")")
+                       [:maybe vt]]))
+                (vec-schema? t)
+                  (let [et (vec-elem-schema t)
+                        idx (emit-typed (second args) env :i64)]
+                    (if (>= (count args) 3)
+                      [(str "jankNth(" (schema-type->zig et) ", " c ", " idx ", " (emit-typed (nth args 2) env et) ")") et]
+                      [(str "jankNthOpt(" (schema-type->zig et) ", " c ", " idx ")") [:maybe et]]))
+                :else
+                  (throw (ex-info (str "jank2lean.zig: unsupported get target type " t) {:type t}))))
+
+          (= op "contains?")
+            (let [[c t] (emit-expr (first args) (dissoc env :expect))]
+              (cond
+                (map-schema? t)
+                  (let [[kt vt] (map-kv-schema t)
+                        kc (emit-typed (second args) env kt)]
+                    [(str "jankMapContains(" (schema-type->zig kt) ", " (schema-type->zig vt)
+                          ", " c ", " kc ")")
+                     :bool])
+                (vec-schema? t)
+                  (let [et (vec-elem-schema t)
+                        kc (emit-typed (second args) env et)]
+                    [(str "jankSliceContains(" (schema-type->zig et) ", " c ", " kc ")") :bool])
+                :else
+                  (throw (ex-info (str "jank2lean.zig: unsupported contains? target type " t) {:type t}))))
+
+          (= op "assoc")
+            (let [t0 (infer-ir-schema (first args) (dissoc env :expect))
+                  sn (struct-schema-name t0)]
+              (cond
+                sn (emit-struct-assoc (first args) (rest args) sn env)
+                (map-schema? t0)
+                  (let [[kt vt] (map-kv-schema t0)
+                        c0 (emit-typed (first args) env t0)
+                        pairs (partition 2 (rest args))]
+                    [(reduce (fn [acc [k v]]
+                               (str "try jankMapAssoc(" (schema-type->zig kt) ", " (schema-type->zig vt)
+                                    ", alloc, " acc ", " (emit-typed k env kt) ", " (emit-typed v env vt) ")"))
+                             c0 pairs)
+                     t0])
+                (vec-schema? t0)
+                  (let [et (vec-elem-schema t0)
+                        c0 (emit-typed (first args) env t0)
+                        idx (emit-typed (second args) env :i64)
+                        val (emit-typed (nth args 2) env et)]
+                    [(str "try jankVecSet(" (schema-type->zig et) ", alloc, " c0 ", " idx ", " val ")") t0])
+                :else
+                  (throw (ex-info (str "jank2lean.zig: unsupported assoc target type " t0) {:type t0}))))
+
+          (= op "dissoc")
+            (let [[c t] (emit-expr (first args) (dissoc env :expect))
+                  [kt vt] (map-kv-schema t)]
+              [(reduce (fn [acc k]
+                         (str "try jankMapDissoc(" (schema-type->zig kt) ", " (schema-type->zig vt)
+                              ", alloc, " acc ", " (emit-typed k env kt) ")"))
+                       c (rest args))
+               t])
+
+          (= op "keys")
+            (let [[c t] (emit-expr (first args) (dissoc env :expect))
+                  [kt vt] (map-kv-schema t)]
+              [(str "try jankMapKeys(" (schema-type->zig kt) ", " (schema-type->zig vt) ", alloc, " c ")") [:vec kt]])
+
+          (= op "vals")
+            (let [[c t] (emit-expr (first args) (dissoc env :expect))
+                  [kt vt] (map-kv-schema t)]
+              [(str "try jankMapVals(" (schema-type->zig kt) ", " (schema-type->zig vt) ", alloc, " c ")") [:vec vt]])
+
+          ;; Higher-order collection combinators lowered to tight Zig `for` loops!
+          (contains? #{"filter" "filterv"} op)
+            (let [blk (fresh-blk! env "blk")
+                  out (fresh-blk! env "__out")
+                  item (fresh-blk! env "__v")
+                  [xsc xst] (emit-expr (second args) (dissoc env :expect))
+                  elt (or (vec-elem-schema xst) :i32)
+                  [pcode _] (emit-inline-lambda-call (first args) [[item elt]] env :bool)]
+              [(str blk ": {\n"
+                    "    var " out ": std.ArrayList(" (schema-type->zig elt) ") = .empty;\n"
+                    "    for (" xsc ") |" item "| {\n"
+                    "        if (" pcode ") try " out ".append(alloc, " item ");\n"
+                    "    }\n"
+                    "    break :" blk " " out ".items;\n}")
+               [:vec elt]])
+
+          (contains? #{"map" "mapv"} op)
+            (let [blk (fresh-blk! env "blk")
+                  out (fresh-blk! env "__out")
+                  item (fresh-blk! env "__v")
+                  [xsc xst] (emit-expr (second args) (dissoc env :expect))
+                  elt (or (vec-elem-schema xst) :i32)
+                  exp-el (when (vec-schema? (:expect env)) (vec-elem-schema (:expect env)))
+                  [bcode bt] (emit-inline-lambda-call (first args) [[item elt]] env exp-el)]
+              (note-fbip! env :presized-mapv {:elem bt})
+              [(str blk ": {\n"
+                    "    var " out ": std.ArrayList(" (schema-type->zig bt) ") = .empty;\n"
+                    "    try " out ".ensureTotalCapacity(alloc, (" xsc ").len);\n"
+                    "    for (" xsc ") |" item "| {\n"
+                    "        " out ".appendAssumeCapacity(" bcode ");\n"
+                    "    }\n"
+                    "    break :" blk " " out ".items;\n}")
+               [:vec bt]])
+
+          (= op "reduce")
+            (emit-reduce-expr args env)
+
+          (contains? #{"every?" "some" "not-any?"} op)
+            (let [blk (fresh-blk! env "blk")
+                  item (fresh-blk! env "__v")
+                  [xsc xst] (emit-expr (second args) (dissoc env :expect))
+                  elt (or (vec-elem-schema xst) :i32)
+                  [pcode _] (emit-inline-lambda-call (first args) [[item elt]] env :bool)]
+              (case op
+                "every?"
+                  [(str blk ": {\n"
+                        "    for (" xsc ") |" item "| {\n"
+                        "        if (!(" pcode ")) break :" blk " false;\n"
+                        "    }\n"
+                        "    break :" blk " true;\n}")
+                   :bool]
+                "some"
+                  [(str blk ": {\n"
+                        "    for (" xsc ") |" item "| {\n"
+                        "        if (" pcode ") break :" blk " true;\n"
+                        "    }\n"
+                        "    break :" blk " false;\n}")
+                   :bool]
+                "not-any?"
+                  [(str blk ": {\n"
+                        "    for (" xsc ") |" item "| {\n"
+                        "        if (" pcode ") break :" blk " false;\n"
+                        "    }\n"
+                        "    break :" blk " true;\n}")
+                   :bool]))
+
+          ;; String operations
+          (= op "str")
+            (if (empty? args)
+              ["\"\"" :string]
+              (let [parts (mapv (fn [a]
+                                  (let [[c t] (emit-expr a (dissoc env :expect))]
+                                    (cond
+                                      (= t :string) c
+                                      (= t :keyword) c
+                                      (= t :char) (str "try jankCharToStr(alloc, " c ")")
+                                      (= t :bool) (str "(if (" c ") \"true\" else \"false\")")
+                                      (int-schema? t) (str "try jankIntToStr(alloc, " (coerce-zig c t :i64) ")")
+                                      :else "\"\"")))
+                                args)]
+                (if (= 1 (count parts))
+                  [(first parts) :string]
+                  [(str "try std.mem.concat(alloc, u8, &[_][]const u8{ " (str/join ", " parts) " })") :string])))
+
+          (= op "subs")
+            (let [sc (emit-typed (first args) env :string)
+                  start (emit-typed (second args) env :i64)
+                  end (if (>= (count args) 3)
+                        (emit-typed (nth args 2) env :i64)
+                        (str "@as(i64, @intCast((" sc ").len))"))]
+              [(str "jankSubs(" sc ", " start ", " end ")") :string])
+
+          (= op "starts-with?")
+            [(str "std.mem.startsWith(u8, " (emit-typed (first args) env :string)
+                  ", " (emit-typed (second args) env :string) ")")
+             :bool]
+
+          (= op "ends-with?")
+            [(str "std.mem.endsWith(u8, " (emit-typed (first args) env :string)
+                  ", " (emit-typed (second args) env :string) ")")
+             :bool]
+
+          (= op "includes?")
+            [(str "(std.mem.indexOf(u8, " (emit-typed (first args) env :string)
+                  ", " (emit-typed (second args) env :string) ") != null)")
+             :bool]
+
+          (= op "name")
+            (let [[c _] (emit-expr (first args) (dissoc env :expect))]
+              [(str "jankKwName(" c ")") :string])
+
+          ;; User function call (qualified var in our compilation unit!)
+          (and ck (fn-schema-info ck (count args)))
+            (let [sch (fn-schema-info ck (count args))
+                  zfn (zig-fn-name ck)
+                  needs-a? (contains? (:alloc-fns env) ck)
+                  throws? (contains? (:throw-fns env) ck)
+                  cargs (mapv (fn [a [_ pt]] (emit-typed a env pt)) args (:params sch))
+                  all-args (if needs-a? (into ["alloc"] cargs) cargs)]
+              [(str (if (or needs-a? throws?) "try " "")
+                    zfn "(" (str/join ", " all-args) ")")
+               (:ret sch)])
+
+          :else
+            (throw (ex-info (str "jank2lean.zig: unsupported call " (or ck op))
+                            {:op op :callee ck :form (get e "form")})))))))
+
+(defn emit-loop-expr
+  "Lower `(loop [p1 e1 ...] body)` -> idiomatic Zig `while (true)` loop, with
+  FBIP linear `ArrayList` optimization for vector accumulators."
+  [pairs body env]
+  (let [blk (fresh-blk! env "loop_blk")
+        ;; Infer loop parameter types
+        init-env
+        (reduce (fn [acc [b v]]
+                  (let [nm (name b)
+                        vt (cond
+                             (and (ir-empty-vec-lit? v) (vec-schema? (:expect env))) (:expect env)
+                             :else (or (infer-ir-schema v (dissoc acc :expect)) :i64))]
+                    (assoc-in acc [:local-types nm] vt)))
+                env
+                pairs)
+        fbip-accs (if (:fbip? env) (detect-fbip-loop-accs pairs body init-env) {})
+        _ (doseq [[nm info] fbip-accs]
+            (note-fbip! env :loop-vec-acc {:var nm :elem (:elem-schema info)}))
+        param-info (reduce (fn [[acc used] [b v]]
+                             (let [nm (name b)
+                                   ty (get-in init-env [:local-types nm])
+                                   fb (get fbip-accs nm)
+                                   zvar (if fb
+                                          (fresh-blk! env (str (zig-raw-ident nm) "_buf"))
+                                          (alloc-zid! (assoc env :used-zids used) nm))]
+                               [(conj acc {:name nm :zvar zvar :ty ty :fbip fb :init v})
+                                (conj used zvar)]))
+                           [[] (or (:used-zids env) #{})]
+                           pairs)
+        used2 (second param-info)
+        param-info (first param-info)
+        init-stmts (mapv (fn [{:keys [zvar ty fbip init]}]
+                           (if fbip
+                             (str "    var " zvar ": std.ArrayList("
+                                  (schema-type->zig (:elem-schema fbip)) ") = .empty;")
+                             (str "    var " zvar ": " (schema-type->zig ty) " = "
+                                  (emit-typed init init-env ty) ";")))
+                         param-info)
+        body-env (reduce (fn [acc {:keys [name zvar fbip]}]
+                           (if fbip
+                             (assoc-in acc [:local-aliases name] (str zvar ".items"))
+                             (assoc-in acc [:local-aliases name] zvar)))
+                         (assoc init-env :used-zids used2
+                                :loop {:blk blk :params param-info :fbip-accs fbip-accs})
+                         param-info)
+        ret-t (or (:expect env) (infer-ir-schema body body-env) :i64)
+        [bcode bty] (emit-expr body (assoc body-env :expect ret-t :tail-loop? true))]
+    [(str blk ": {\n"
+          (str/join "\n" init-stmts) "\n"
+          "    while (true) {\n"
+          "        " bcode "\n"
+          "    }\n}")
+     (or ret-t bty)]))
+
+(defn emit-tail-loop-body
+  "Emit a loop body expression in tail position (breaking with result or continuing on recur)."
+  [e env]
+  (let [e (unwrap-ir e)
+        kind (get e "kind")
+        {:keys [blk params]} (:loop env)
+        ret-t (:expect env)]
+    (cond
+      (= kind "do_")
+        (let [xs (vec (get e "body"))]
+          (if (= 1 (count xs))
+            (emit-tail-loop-body (first xs) env)
+            (let [pre (mapv (fn [x] (str "_ = " (first (emit-expr x (dissoc env :expect :tail-loop?))) ";"))
+                            (butlast xs))
+                  [last-c last-t] (emit-tail-loop-body (last xs) env)]
+              [(str (str/join "\n        " pre) "\n        " last-c) last-t])))
+
+      (= kind "if_")
+        (let [cond-c (emit-typed (get e "condition") (dissoc env :tail-loop?) :bool)
+              [tc tt] (emit-tail-loop-body (get e "then") env)
+              [ec _] (emit-tail-loop-body (get e "else") env)]
+          [(str "if (" cond-c ") {\n"
+                "            " tc "\n"
+                "        } else {\n"
+                "            " ec "\n"
+                "        }")
+           (or ret-t tt)])
+
+      (= kind "let")
+        (if (= (get e "loop_kind") "loop_with_recur")
+          (let [[c t] (emit-loop-expr (get e "pairs") (get e "body") (dissoc env :tail-loop?))]
+            [(str "break :" blk " " (coerce-zig c t ret-t) ";") (or ret-t t)])
+          (let [pairs (get e "pairs")
+                [stmts env2]
+                (reduce (fn [[ss cur] [b v]]
+                          (let [nm (name b)
+                                [vc vt] (emit-expr v (dissoc cur :expect :tail-loop?))
+                                zid (alloc-zid! cur nm)]
+                            [(conj ss (str "const " zid ": " (schema-type->zig vt) " = " vc ";"))
+                             (-> cur
+                                 (assoc-in [:local-types nm] vt)
+                                 (assoc-in [:local-aliases nm] zid)
+                                 (update :used-zids (fnil conj #{}) zid))]))
+                        [[] env]
+                        pairs)
+                [bc bt] (emit-tail-loop-body (get e "body") env2)]
+            [(str (str/join "\n        " stmts) "\n        " bc) (or ret-t bt)]))
+
+      (= kind "recur")
+        (let [rargs (vec (get e "args"))
+              eval-env (dissoc env :expect :tail-loop?)
+              ;; Separate FBIP appends from normal parameter updates
+              stmts
+              (loop [i 0
+                     tmps []
+                     assigns []]
+                (if (>= i (count params))
+                  (concat tmps assigns ["continue;"])
+                  (let [{:keys [name zvar ty fbip]} (nth params i)
+                        arg (nth rargs i)]
+                    (if fbip
+                      (let [upd (fbip-recur-update arg name eval-env)]
+                        (if (= :append (:op upd))
+                          (let [ec (emit-typed (:elem upd) eval-env (:elem-schema fbip))]
+                            (recur (inc i)
+                                   (conj tmps (str "try " zvar ".append(alloc, " ec ");"))
+                                   assigns))
+                          (recur (inc i) tmps assigns)))
+                      (let [tmp (fresh-blk! env "__nxt")
+                            ac (emit-typed arg eval-env ty)]
+                        (recur (inc i)
+                               (conj tmps (str "const " tmp ": " (schema-type->zig ty) " = " ac ";"))
+                               (conj assigns (str zvar " = " tmp ";"))))))))]
+          [(str/join "\n        " stmts) (or ret-t :void)])
+
+      :else
+        (let [[c t] (emit-expr e (dissoc env :tail-loop?))]
+          [(str "break :" blk " " (coerce-zig c t ret-t) ";") (or ret-t t)]))))
+
+(defn emit-adt-switch
+  "Lower `l/match` (`case_` over `(:__tag x)`) to exhaustive Zig `switch` on `union(enum)`."
+  [case-e target adt-name adt env]
+  (let [rec? (adt-is-recursive? adt-name)
+        [tcode _] (emit-expr target (dissoc env :expect))
+        by-kw (into {} (map (fn [c] [(:kw c) c]) (:ctors adt)))
+        pairs (vec (get case-e "pairs"))
+        ret-t (:expect env)
+        arms
+        (mapv (fn [pair]
+                (let [lit (rt/ir-case-literal (second pair))
+                      kw (if (nil? lit) (first pair) lit)
+                      c (get by-kw kw)
+                      branch (rt/ir-case-branch (second pair))
+                      [bnames bbody] (rt/ir-peel-adt-field-lets branch target)
+                      fields (or (:fields c) [])
+                      cname (zig-ident (:name c))]
+                  (cond
+                    (empty? fields)
+                      (let [[bc bt] (emit-expr bbody env)]
+                        {:arm (str "    ." cname " => " (coerce-zig bc bt ret-t) ",") :ty bt})
+                    (= 1 (count fields))
+                      (let [[_ ft] (first fields)
+                            pnm (if (seq bnames) (first bnames) "__unused_0")
+                            self? (and rec? (= (if (symbol? ft) (name ft) (str ft)) adt-name))
+                            pvar (fresh-blk! env "__p")
+                            alias (if self? (str pvar ".*") pvar)
+                            benv (-> env
+                                     (assoc-in [:local-types pnm] ft)
+                                     (assoc-in [:local-aliases pnm] alias))
+                            [bc bt] (emit-expr bbody benv)
+                            used? (zig-ident-used? bc pvar)]
+                        {:arm (str "    ." cname " => " (if used? (str "|" pvar "| ") "")
+                                   (coerce-zig bc bt ret-t) ",")
+                         :ty bt})
+                    :else
+                      (let [pvar (fresh-blk! env "__p")
+                            benv (reduce (fn [acc [i [fnm ft]]]
+                                           (let [bnm (if (< i (count bnames)) (nth bnames i) (str "__unused_" i))
+                                                 self? (and rec? (= (if (symbol? ft) (name ft) (str ft)) adt-name))
+                                                 access (str pvar "." (zig-field-name fnm) (if self? ".*" ""))]
+                                             (-> acc
+                                                 (assoc-in [:local-types bnm] ft)
+                                                 (assoc-in [:local-aliases bnm] access))))
+                                         env
+                                         (map-indexed vector fields))
+                            [bc bt] (emit-expr bbody benv)
+                            used? (zig-ident-used? bc pvar)]
+                        {:arm (str "    ." cname " => " (if used? (str "|" pvar "| ") "")
+                                   (coerce-zig bc bt ret-t) ",")
+                         :ty bt}))))
+              pairs)
+        covered (set (map (fn [pair]
+                            (let [lit (rt/ir-case-literal (second pair))]
+                              (if (nil? lit) (first pair) lit)))
+                          pairs))
+        need-else? (< (count covered) (count (:ctors adt)))
+        else-arm (when need-else?
+                   (let [[dc dt] (emit-expr (get case-e "default") env)]
+                     (str "    else => " (coerce-zig dc dt ret-t) ",")))
+        final-t (or ret-t (:ty (first arms)))]
+    [(str "switch (" tcode ") {\n"
+          (str/join "\n" (concat (map :arm arms) (when else-arm [else-arm])))
+          "\n}")
+     final-t]))
+
+(defn zig-tag-scrutinee
+  "If `v` is `(:__tag x)` or `(get x :__tag)` where `x` has an ADT schema in
+  `schema/adts`, return `[x adt-name adt-def]`."
+  [v env]
+  (when-let [[kw target _] (ir-kw-field-call v env)]
+    (when (= (name kw) "__tag")
+      (let [tt (infer-ir-schema target (dissoc env :expect))
+            an (adt-schema-name tt)]
+        (when an
+          [target an (get (deref schema/adts) an)])))))
+
+(defn emit-case-expr [e env]
+  (let [val (get e "value")
+        tag-info (or (zig-tag-scrutinee val env)
+                     (when (and (map? val) (= (get val "kind") "local_reference"))
+                       (get (:adt-tags env) (name (get val "name")))))]
+    (if-let [[target adt-name adt] tag-info]
+      (emit-adt-switch e target adt-name adt env)
+      (let [[vcode vt] (emit-expr val (dissoc env :expect))
+            pairs (vec (get e "pairs"))
+            [dcode dt] (emit-expr (get e "default") env)
+            ret-t (or (:expect env) dt)
+            ;; Integer `case` lowers directly to native Zig `switch`!
+            all-int? (and (int-schema? vt)
+                          (every? (fn [p]
+                                    (let [lit (rt/ir-case-literal (second p))]
+                                      (integer? (if (nil? lit) (first p) lit))))
+                                  pairs))]
+        (if all-int?
+          (let [arms (mapv (fn [p]
+                             (let [lit (rt/ir-case-literal (second p))
+                                   k (if (nil? lit) (first p) lit)
+                                   [bc bt] (emit-expr (rt/ir-case-branch (second p)) env)]
+                               (str "    " k " => " (coerce-zig bc bt ret-t) ",")))
+                           pairs)]
+            [(str "switch (" vcode ") {\n"
+                  (str/join "\n" arms) "\n"
+                  "    else => " (coerce-zig dcode dt ret-t) ",\n}")
+             ret-t])
+          ;; Keyword / string `case` lowers to clean `if (jankEql(...))` chain!
+          (let [blk (fresh-blk! env "case_blk")
+                scr (fresh-blk! env "__scr")
+                chain (reduce (fn [acc p]
+                                (let [lit (rt/ir-case-literal (second p))
+                                      k (if (nil? lit) (first p) lit)
+                                      klit (cond
+                                             (keyword? k) (zig-keyword-lit k)
+                                             (string? k) (zig-escape-string k)
+                                             (integer? k) (str k)
+                                             :else (throw (ex-info (str "jank2lean.zig: unsupported case literal " k) {:lit k})))
+                                      [bc bt] (emit-expr (rt/ir-case-branch (second p)) env)]
+                                  (str "if (jankEql(" scr ", " klit ")) " (coerce-zig bc bt ret-t)
+                                       " else " acc)))
+                              (coerce-zig dcode dt ret-t)
+                              (reverse pairs))]
+            [(str blk ": {\n"
+                  "    const " scr ": " (schema-type->zig vt) " = " vcode ";\n"
+                  "    break :" blk " " chain ";\n}")
+             ret-t]))))))
+
+(defn emit-expr
+  "Translate Analyzer IR node `e` to `[zig-code schema-type]`."
+  [e env]
+  (if (:tail-loop? env)
+    (emit-tail-loop-body e env)
+    (let [e (unwrap-ir e)
+          kind (when (map? e) (get e "kind"))]
+      (cond
+        (nil? e) ["null" (or (:expect env) :nil)]
+
+        (contains? #{"primitive_literal" "cpp_literal"} kind)
+          (let [d (get e "data")
+                exp (:expect env)]
+            (cond
+              (nil? d)
+                (cond
+                  (= exp :any) ["JankVal.nil_v" :any]
+                  (maybe-schema? exp) ["null" exp]
+                  :else ["{}" :nil])
+              (boolean? d) [(if d "true" "false") :bool]
+              (integer? d)
+                (let [ty (cond
+                           (and (int-schema? exp) (not (and (unsigned-int-schema? exp) (neg? d)))) exp
+                           (or (> d 2147483647) (< d -2147483648)) :i64
+                           :else :i32)]
+                  [(str "@as(" (schema-type->zig ty) ", " d ")") ty])
+              (float? d)
+                (let [ty (if (= exp :f32) :f32 :f64)]
+                  [(str "@as(" (schema-type->zig ty) ", " d ")") ty])
+              (string? d) [(zig-escape-string d) :string]
+              (keyword? d) [(zig-keyword-lit d) :keyword]
+              (char? d) [(str "@as(u8, " (int d) ")") :char]
+              (and (vector? d) (empty? d))
+                (let [ty (if (vec-schema? exp) exp [:vec :i32])]
+                  [(str "@as(" (schema-type->zig ty) ", &.{})") ty])
+              (vector? d)
+                (let [ty (if (vec-schema? exp) exp (infer-ir-schema e env))
+                      et (vec-elem-schema ty)
+                      es (mapv (fn [x]
+                                 (first (emit-expr {"kind" "primitive_literal" "data" x}
+                                                   (assoc env :expect et))))
+                               d)]
+                  [(str "@as(" (schema-type->zig ty) ", &[_]" (schema-type->zig et) "{ "
+                        (str/join ", " es) " })")
+                   ty])
+              (and (map? d) (empty? d))
+                (let [ty (if (map-schema? exp) exp [:map :keyword :i32])]
+                  [(str "@as(" (schema-type->zig ty) ", &.{})") ty])
+              :else
+                (throw (ex-info (str "jank2lean.zig: unsupported literal " (pr-str d)) {:data d}))))
+
+        (= kind "local_reference")
+          (let [nm (name (get e "name"))
+                ty (or (get (:local-types env) nm) :i64)
+                code (or (get (:local-aliases env) nm) (zig-ident nm))]
+            [code ty])
+
+        (= kind "do_")
+          (let [xs (vec (get e "body"))]
+            (if (= 1 (count xs))
+              (emit-expr (first xs) env)
+              (let [blk (fresh-blk! env "do_blk")
+                    pre (mapv (fn [x]
+                                (let [[c _] (emit-expr x (dissoc env :expect))]
+                                  (str "    _ = " c ";")))
+                              (butlast xs))
+                    [lc lt] (emit-expr (last xs) env)]
+                [(str blk ": {\n" (str/join "\n" pre) "\n    break :" blk " " lc ";\n}") lt])))
+
+        (= kind "let")
+          (if (= (get e "loop_kind") "loop_with_recur")
+            (emit-loop-expr (get e "pairs") (get e "body") env)
+            ;; Check if this is `l/match`'s `(let [__tag (:__tag x)] (case __tag ...))`
+            (let [pairs (vec (get e "pairs"))
+                  body (get e "body")
+                  single-body (if (and (map? body) (= (get body "kind") "do_") (= 1 (count (get body "body"))))
+                                (first (get body "body"))
+                                body)
+                  tag-info (when (= 1 (count pairs))
+                             (zig-tag-scrutinee (second (first pairs)) env))]
+              (if (and tag-info
+                       (map? single-body) (= (get single-body "kind") "case_")
+                       (let [cv (unwrap-ir (get single-body "value"))]
+                         (and (= (get cv "kind") "local_reference")
+                              (= (name (get cv "name")) (name (first (first pairs)))))))
+                (emit-adt-switch single-body (first tag-info) (second tag-info) (nth tag-info 2) env)
+                (let [blk (fresh-blk! env "let_blk")
+                      [stmts env2]
+                      (reduce (fn [[ss cur] [b v]]
+                                (let [nm (name b)
+                                      [vc vt] (emit-expr v (dissoc cur :expect))
+                                      zid (alloc-zid! cur nm)]
+                                  [(conj ss {:id zid :ty vt :code vc})
+                                   (-> cur
+                                       (assoc-in [:local-types nm] vt)
+                                       (assoc-in [:local-aliases nm] zid)
+                                       (update :used-zids (fnil conj #{}) zid))]))
+                              [[] env]
+                              pairs)
+                      [bc bt] (emit-expr body env2)
+                      ;; Emit `_ = x;` if any let local is unused in subsequent lets/body
+                      stmt-lines
+                      (loop [i 0 acc []]
+                        (if (>= i (count stmts))
+                          acc
+                          (let [{:keys [id ty code]} (nth stmts i)
+                                rest-text (str (str/join " " (map :code (subvec stmts (inc i)))) " " bc)
+                                used? (zig-ident-used? rest-text id)]
+                            (recur (inc i)
+                                   (conj acc
+                                         (if used?
+                                           (str "    const " id ": " (schema-type->zig ty) " = " code ";")
+                                           (str "    _ = " code ";")))))))]
+                  [(str blk ": {\n" (str/join "\n" stmt-lines) "\n    break :" blk " " bc ";\n}") bt]))))
+
+        (= kind "if_")
+          (let [cond-ir (unwrap-ir (get e "condition"))
+                ;; Narrow `[:maybe T]` local inside `then` branch when condition is `local_reference`!
+                narrow-nm (when (and (= (get cond-ir "kind") "local_reference")
+                                     (maybe-schema? (get (:local-types env) (name (get cond-ir "name")))))
+                            (name (get cond-ir "name")))
+                cond-c (emit-typed cond-ir (dissoc env :expect) :bool)
+                then-env (if narrow-nm
+                           (let [inner (maybe-inner-schema (get (:local-types env) narrow-nm))]
+                             (-> env
+                                 (assoc-in [:local-types narrow-nm] inner)
+                                 (assoc-in [:local-aliases narrow-nm] (str (zig-ident narrow-nm) ".?"))))
+                           env)
+                [tc tt] (emit-expr (get e "then") then-env)
+                [ec et] (emit-expr (get e "else") env)
+                res-t (cond
+                        (:expect env) (:expect env)
+                        (= tt et) tt
+                        (and (= tt :nil) et) (if (maybe-schema? et) et [:maybe et])
+                        (and (= et :nil) tt) (if (maybe-schema? tt) tt [:maybe tt])
+                        (and (int-schema? tt) (int-schema? et)) (wider-int-schema tt et)
+                        :else tt)]
+            [(str "(if (" cond-c ") " (coerce-zig tc tt res-t) " else " (coerce-zig ec et res-t) ")")
+             res-t])
+
+        (= kind "case_")
+          (emit-case-expr e env)
+
+        (= kind "vector")
+          (let [items (vec (get e "items"))
+                ty (cond
+                     (vec-schema? (:expect env)) (:expect env)
+                     (seq items) [:vec (or (infer-ir-schema (first items) (dissoc env :expect)) :i32)]
+                     :else [:vec :i32])
+                et (vec-elem-schema ty)
+                zt (schema-type->zig et)]
+            (if (empty? items)
+              [(str "@as([]const " zt ", &.{})") ty]
+              (let [es (mapv (fn [x] (emit-typed x env et)) items)
+                    all-const? (every? ir-is-comptime-const? items)]
+                (if all-const?
+                  [(str "@as([]const " zt ", &[_]" zt "{ " (str/join ", " es) " })") ty]
+                  [(str "try jankVecLit(" zt ", alloc, &[_]" zt "{ " (str/join ", " es) " })") ty]))))
+
+        (= kind "map")
+          (let [pairs (vec (get e "pairs"))
+                ks (rt/ir-map-key-set e)
+                sname (or (when (seq ks) (rt/unique-struct-for-keys ks))
+                          (struct-schema-name (:expect env)))]
+            (if sname
+              (let [sdef (get (deref schema/structs) sname)
+                    by-k (into {} (map (fn [p] [(get (unwrap-ir (first p)) "data") (second p)]) pairs))
+                    inits (mapv (fn [[f ft]]
+                                  (let [v-ir (get by-k f)]
+                                    (str "." (zig-field-name f) " = "
+                                         (if v-ir (emit-typed v-ir env ft) (zero-value-zig ft)))))
+                                (:fields sdef))]
+                [(str (zig-ident sname) "{ " (str/join ", " inits) " }") (symbol sname)])
+              (let [mty (if (map-schema? (:expect env))
+                          (:expect env)
+                          (if (seq pairs)
+                            [:map (or (infer-ir-schema (first (first pairs)) (dissoc env :expect)) :keyword)
+                                  (or (infer-ir-schema (second (first pairs)) (dissoc env :expect)) :i32)]
+                            [:map :keyword :i32]))
+                    [kt vt] (map-kv-schema mty)
+                    zkt (schema-type->zig kt)
+                    zvt (schema-type->zig vt)]
+                (if (empty? pairs)
+                  [(str "@as([]const JankEntry(" zkt ", " zvt "), &.{})") mty]
+                  (let [es (mapv (fn [p]
+                                   (str ".{ .key = " (emit-typed (first p) env kt)
+                                        ", .val = " (emit-typed (second p) env vt) " }"))
+                                 pairs)]
+                    [(str "try jankMapLit(" zkt ", " zvt ", alloc, &[_]JankEntry(" zkt ", " zvt "){ "
+                          (str/join ", " es) " })")
+                     mty])))))
+
+        (= kind "throw_")
+          ["return error.JankThrow" (or (:expect env) :void)]
+
+        (= kind "try_")
+          (let [blk (fresh-blk! env "try_blk")
+                [bc bt] (emit-expr (get e "body") env)
+                [cc ct] (emit-expr (get e "catch_body") env)
+                rt (or (:expect env) bt ct)]
+            [(str blk ": {\n"
+                  "    break :" blk " (" (coerce-zig bc bt rt) ") catch " (coerce-zig cc ct rt) ";\n}")
+             rt])
+
+        (= kind "named_recursion")
+          (let [ck (:current-fn env)
+                sch (:current-schema env)
+                raw-args (or (seq (get e "args"))
+                             (mapv (fn [a]
+                                     (cond
+                                       (symbol? a) {"kind" "local_reference" "form" a "name" a}
+                                       (not (coll? a)) {"kind" "primitive_literal" "form" a "data" a}
+                                       :else (rt/analyzed-source (pr-str a) (:ns env))))
+                                   (rest (get e "form"))))
+                args (vec raw-args)
+                zfn (zig-fn-name ck)
+                needs-a? (contains? (:alloc-fns env) ck)
+                throws? (contains? (:throw-fns env) ck)
+                cargs (mapv (fn [a [_ pt]] (emit-typed a env pt)) args (:params sch))
+                all-args (if needs-a? (into ["alloc"] cargs) cargs)]
+            [(str (if (or needs-a? throws?) "try " "")
+                  zfn "(" (str/join ", " all-args) ")")
+             (:ret sch)])
+
+        (contains? #{"call" "cpp_call" "cpp_builtin_operator_call"} kind)
+          (emit-call-expr e env)
+
+        (and (= kind "cpp_constructor_call") (= 1 (count (get e "args"))))
+          (emit-expr (first (get e "args")) env)
+
+        :else
+          (throw (ex-info (str "jank2lean.zig: unsupported IR node kind " kind) {:kind kind :node e}))))))
+
+;; ---------------------------------------------------------------------------
+;; 8. Zig 0.17 Runtime Prelude & Module Emitter
+;; ---------------------------------------------------------------------------
+
+(def zig-prelude
+  "const std = @import(\"std\");
+
+pub const TigerPool = struct {
+    fba: std.heap.FixedBufferAllocator,
+    peak_bytes: usize = 0,
+
+    pub fn init(buf: []u8) TigerPool {
+        return .{ .fba = std.heap.FixedBufferAllocator.init(buf), .peak_bytes = 0 };
+    }
+
+    pub fn allocator(self: *TigerPool) std.mem.Allocator {
+        return self.fba.allocator();
+    }
+
+    pub fn reset(self: *TigerPool) void {
+        if (self.fba.end_index > self.peak_bytes) {
+            self.peak_bytes = self.fba.end_index;
+        }
+        self.fba.reset();
+    }
+};
+
+pub const JankError = std.mem.Allocator.Error || error{JankThrow};
+
+pub const JankVal = union(enum) {
+    nil_v,
+    bool_v: bool,
+    int_v: i64,
+    kw_v: []const u8,
+    str_v: []const u8,
+
+    pub fn isTruthy(self: JankVal) bool {
+        return switch (self) {
+            .nil_v => false,
+            .bool_v => |b| b,
+            else => true,
+        };
+    }
+
+    pub fn asBool(self: JankVal) bool {
+        return self.isTruthy();
+    }
+
+    pub fn asInt(self: JankVal) i64 {
+        return switch (self) {
+            .int_v => |n| n,
+            else => 0,
+        };
+    }
+
+    pub fn asStr(self: JankVal) []const u8 {
+        return switch (self) {
+            .str_v => |s| s,
+            .kw_v => |s| s,
+            else => \"\",
+        };
+    }
+
+    pub fn asKw(self: JankVal) []const u8 {
+        return switch (self) {
+            .kw_v => |s| s,
+            else => \":\",
+        };
+    }
+};
+
+pub fn JankEntry(comptime K: type, comptime V: type) type {
+    return struct { key: K, val: V };
+}
+
+pub fn JankPair(comptime A: type, comptime B: type) type {
+    return struct { _0: A, _1: B };
+}
+
+pub fn jankEql(a: anytype, b: @TypeOf(a)) bool {
+    const T = @TypeOf(a);
+    return switch (@typeInfo(T)) {
+        .pointer => |p| blk: {
+            if (p.size == .slice) {
+                if (a.len != b.len) break :blk false;
+                if (p.child == u8) break :blk std.mem.eql(u8, a, b);
+                for (a, b) |x, y| {
+                    if (!jankEql(x, y)) break :blk false;
+                }
+                break :blk true;
+            }
+            break :blk jankEql(a.*, b.*);
+        },
+        .optional => if (a == null and b == null) true else if (a == null or b == null) false else jankEql(a.?, b.?),
+        .@\"struct\" => |st| blk: {
+            inline for (st.field_names) |fname| {
+                if (!jankEql(@field(a, fname), @field(b, fname))) break :blk false;
+            }
+            break :blk true;
+        },
+        .@\"union\" => |un| blk: {
+            if (un.tag_type == null) break :blk false;
+            const ta = std.meta.activeTag(a);
+            const tb = std.meta.activeTag(b);
+            if (ta != tb) break :blk false;
+            switch (a) {
+                inline else => |va, tag| {
+                    const vb = @field(b, @tagName(tag));
+                    if (@TypeOf(va) == void) break :blk true;
+                    break :blk jankEql(va, vb);
+                },
+            }
+        },
+        else => a == b,
+    };
+}
+
+pub fn jankBox(comptime T: type, alloc: std.mem.Allocator, val: T) std.mem.Allocator.Error!*const T {
+    const p = try alloc.create(T);
+    p.* = val;
+    return p;
+}
+
+pub fn jankQuot(comptime T: type, a: T, b: T) T {
+    if (b == 0) return 0;
+    return @divTrunc(a, b);
+}
+
+pub fn jankRem(comptime T: type, a: T, b: T) T {
+    if (b == 0) return 0;
+    return @rem(a, b);
+}
+
+pub fn jankMod(comptime T: type, a: T, b: T) T {
+    if (b == 0) return 0;
+    const r = @rem(a, b);
+    if (@typeInfo(T).int.signedness == .unsigned) return r;
+    if (r == 0) return 0;
+    return if ((r < 0) != (b < 0)) r +% b else r;
+}
+
+pub fn jankShl(comptime T: type, a: T, n: i64) T {
+    const S = std.math.Log2Int(T);
+    const mask: u64 = @as(u64, @bitSizeOf(T)) - 1;
+    const sh: S = @intCast(@as(u64, @bitCast(n)) & mask);
+    return a << sh;
+}
+
+pub fn jankShr(comptime T: type, a: T, n: i64) T {
+    const S = std.math.Log2Int(T);
+    const mask: u64 = @as(u64, @bitSizeOf(T)) - 1;
+    const sh: S = @intCast(@as(u64, @bitCast(n)) & mask);
+    return a >> sh;
+}
+
+pub fn jankUshr(comptime T: type, a: T, n: i64) T {
+    const U = std.meta.Int(.unsigned, @bitSizeOf(T));
+    const S = std.math.Log2Int(U);
+    const mask: u64 = @as(u64, @bitSizeOf(T)) - 1;
+    const sh: S = @intCast(@as(u64, @bitCast(n)) & mask);
+    return @bitCast(@as(U, @bitCast(a)) >> sh);
+}
+
+pub fn jankIntCompare(comptime T: type, a: T, b: T) i32 {
+    if (a < b) return -1;
+    if (a > b) return 1;
+    return 0;
+}
+
+pub fn jankStrCompare(a: []const u8, b: []const u8) i32 {
+    return switch (std.mem.order(u8, a, b)) {
+        .lt => -1,
+        .eq => 0,
+        .gt => 1,
+    };
+}
+
+pub fn jankPeek(comptime T: type, xs: []const T) ?T {
+    if (xs.len == 0) return null;
+    return xs[xs.len - 1];
+}
+
+pub fn jankFirstOpt(comptime T: type, xs: []const T) ?T {
+    if (xs.len == 0) return null;
+    return xs[0];
+}
+
+pub fn jankFirst(comptime T: type, xs: []const T, def: T) T {
+    if (xs.len == 0) return def;
+    return xs[0];
+}
+
+pub fn jankNthOpt(comptime T: type, xs: []const T, idx: i64) ?T {
+    if (idx < 0) return null;
+    const u: usize = @intCast(idx);
+    if (u >= xs.len) return null;
+    return xs[u];
+}
+
+pub fn jankNth(comptime T: type, xs: []const T, idx: i64, def: T) T {
+    return jankNthOpt(T, xs, idx) orelse def;
+}
+
+pub fn jankRest(comptime T: type, xs: []const T) []const T {
+    if (xs.len <= 1) return &.{};
+    return xs[1..];
+}
+
+pub fn jankButlast(comptime T: type, xs: []const T) []const T {
+    if (xs.len <= 1) return &.{};
+    return xs[0 .. xs.len - 1];
+}
+
+pub fn jankTake(comptime T: type, n: i64, xs: []const T) []const T {
+    if (n <= 0) return &.{};
+    const u: usize = @min(@as(usize, @intCast(n)), xs.len);
+    return xs[0..u];
+}
+
+pub fn jankDrop(comptime T: type, n: i64, xs: []const T) []const T {
+    if (n <= 0) return xs;
+    const u: usize = @min(@as(usize, @intCast(n)), xs.len);
+    return xs[u..];
+}
+
+pub fn jankSubvec(comptime T: type, xs: []const T, start: i64, end: i64) []const T {
+    const s: usize = if (start <= 0) 0 else @min(@as(usize, @intCast(start)), xs.len);
+    const e: usize = if (end <= 0) 0 else @min(@as(usize, @intCast(end)), xs.len);
+    if (e <= s) return &.{};
+    return xs[s..e];
+}
+
+pub fn jankSubs(s: []const u8, start: i64, end: i64) []const u8 {
+    return jankSubvec(u8, s, start, end);
+}
+
+pub fn jankKwName(kw: []const u8) []const u8 {
+    const s = if (kw.len > 0 and kw[0] == ':') kw[1..] else kw;
+    if (std.mem.lastIndexOfScalar(u8, s, '/')) |idx| return s[idx + 1 ..];
+    return s;
+}
+
+pub fn jankVecLit(comptime T: type, alloc: std.mem.Allocator, items: []const T) std.mem.Allocator.Error![]const T {
+    return try alloc.dupe(T, items);
+}
+
+pub fn jankConj(comptime T: type, alloc: std.mem.Allocator, xs: []const T, v: T) std.mem.Allocator.Error![]const T {
+    var out = try alloc.alloc(T, xs.len + 1);
+    @memcpy(out[0..xs.len], xs);
+    out[xs.len] = v;
+    return out;
+}
+
+pub fn jankConcat(comptime T: type, alloc: std.mem.Allocator, a: []const T, b: []const T) std.mem.Allocator.Error![]const T {
+    var out = try alloc.alloc(T, a.len + b.len);
+    @memcpy(out[0..a.len], a);
+    @memcpy(out[a.len..], b);
+    return out;
+}
+
+pub fn jankReverse(comptime T: type, alloc: std.mem.Allocator, xs: []const T) std.mem.Allocator.Error![]const T {
+    var out = try alloc.alloc(T, xs.len);
+    for (xs, 0..) |v, i| {
+        out[xs.len - 1 - i] = v;
+    }
+    return out;
+}
+
+pub fn jankVecSet(comptime T: type, alloc: std.mem.Allocator, xs: []const T, idx: i64, v: T) std.mem.Allocator.Error![]const T {
+    if (idx < 0) return xs;
+    const u: usize = @intCast(idx);
+    if (u == xs.len) return try jankConj(T, alloc, xs, v);
+    if (u > xs.len) return xs;
+    var out = try alloc.dupe(T, xs);
+    out[u] = v;
+    return out;
+}
+
+pub fn jankSliceContains(comptime T: type, xs: []const T, target: T) bool {
+    for (xs) |v| {
+        if (jankEql(v, target)) return true;
+    }
+    return false;
+}
+
+pub fn jankMapLit(comptime K: type, comptime V: type, alloc: std.mem.Allocator, items: []const JankEntry(K, V)) std.mem.Allocator.Error![]const JankEntry(K, V) {
+    return try alloc.dupe(JankEntry(K, V), items);
+}
+
+pub fn jankMapGet(comptime K: type, comptime V: type, m: []const JankEntry(K, V), k: K) ?V {
+    var i: usize = m.len;
+    while (i > 0) {
+        i -= 1;
+        if (jankEql(m[i].key, k)) return m[i].val;
+    }
+    return null;
+}
+
+pub fn jankMapGetDefault(comptime K: type, comptime V: type, m: []const JankEntry(K, V), k: K, def: V) V {
+    return jankMapGet(K, V, m, k) orelse def;
+}
+
+pub fn jankMapContains(comptime K: type, comptime V: type, m: []const JankEntry(K, V), k: K) bool {
+    return jankMapGet(K, V, m, k) != null;
+}
+
+pub fn jankMapAssoc(comptime K: type, comptime V: type, alloc: std.mem.Allocator, m: []const JankEntry(K, V), k: K, v: V) std.mem.Allocator.Error![]const JankEntry(K, V) {
+    var out: std.ArrayList(JankEntry(K, V)) = .empty;
+    try out.ensureTotalCapacity(alloc, m.len + 1);
+    var replaced = false;
+    for (m) |e| {
+        if (jankEql(e.key, k)) {
+            out.appendAssumeCapacity(.{ .key = k, .val = v });
+            replaced = true;
+        } else {
+            out.appendAssumeCapacity(e);
+        }
+    }
+    if (!replaced) out.appendAssumeCapacity(.{ .key = k, .val = v });
+    return out.items;
+}
+
+pub fn jankMapDissoc(comptime K: type, comptime V: type, alloc: std.mem.Allocator, m: []const JankEntry(K, V), k: K) std.mem.Allocator.Error![]const JankEntry(K, V) {
+    var out: std.ArrayList(JankEntry(K, V)) = .empty;
+    for (m) |e| {
+        if (!jankEql(e.key, k)) try out.append(alloc, e);
+    }
+    return out.items;
+}
+
+pub fn jankMapMerge(comptime K: type, comptime V: type, alloc: std.mem.Allocator, a: []const JankEntry(K, V), b: []const JankEntry(K, V)) std.mem.Allocator.Error![]const JankEntry(K, V) {
+    var cur = a;
+    for (b) |e| {
+        cur = try jankMapAssoc(K, V, alloc, cur, e.key, e.val);
+    }
+    return cur;
+}
+
+pub fn jankMapKeys(comptime K: type, comptime V: type, alloc: std.mem.Allocator, m: []const JankEntry(K, V)) std.mem.Allocator.Error![]const K {
+    var out = try alloc.alloc(K, m.len);
+    for (m, 0..) |e, i| out[i] = e.key;
+    return out;
+}
+
+pub fn jankMapVals(comptime K: type, comptime V: type, alloc: std.mem.Allocator, m: []const JankEntry(K, V)) std.mem.Allocator.Error![]const V {
+    var out = try alloc.alloc(V, m.len);
+    for (m, 0..) |e, i| out[i] = e.val;
+    return out;
+}
+
+pub fn jankIntToStr(alloc: std.mem.Allocator, n: i64) std.mem.Allocator.Error![]const u8 {
+    return try std.fmt.allocPrint(alloc, \"{d}\", .{n});
+}
+
+pub fn jankCharToStr(alloc: std.mem.Allocator, c: u8) std.mem.Allocator.Error![]const u8 {
+    var out = try alloc.alloc(u8, 1);
+    out[0] = c;
+    return out;
+}
+")
+
+(defn emit-struct-decl [sname]
+  (let [sdef (get (deref schema/structs) sname)
+        fields (:fields sdef)
+        lines (mapv (fn [[f ft]]
+                      (str "    " (zig-field-name f) ": " (schema-type->zig ft) ","))
+                    fields)]
+    (str "pub const " (zig-ident sname) " = struct {\n"
+         (str/join "\n" lines)
+         "\n};")))
+
+(defn emit-adt-decl [aname]
+  (let [adt (get (deref schema/adts) aname)
+        rec? (adt-is-recursive? aname)
+        lines (mapv (fn [c]
+                      (let [cname (zig-ident (:name c))
+                            fields (or (:fields c) [])]
+                        (cond
+                          (empty? fields)
+                            (str "    " cname ",")
+                          (= 1 (count fields))
+                            (let [[_ ft] (first fields)]
+                              (str "    " cname ": " (schema-type->zig ft (when rec? aname)) ","))
+                          :else
+                            (str "    " cname ": struct { "
+                                 (str/join ", " (map (fn [[fnm ft]]
+                                                       (str (zig-field-name fnm) ": "
+                                                            (schema-type->zig ft (when rec? aname))))
+                                                     fields))
+                                 " },"))))
+                    (:ctors adt))]
+    (str "pub const " (zig-ident aname) " = union(enum) {\n"
+         (str/join "\n" lines)
+         "\n};")))
+
+(defn c-abi-scalar-type? [t]
+  (contains? #{:nat :i8 :i16 :i32 :i64 :u8 :u16 :u32 :u64 :isize :usize :f32 :f64 :bool :char} t))
+
+(defn emit-fn-decl [f effects fbip-atom opts]
+  (let [{:keys [key ns arity schema]} f
+        {:keys [alloc-fns throw-fns]} effects
+        needs-a? (contains? alloc-fns key)
+        throws? (contains? throw-fns key)
+        zfn (zig-fn-name key)
+        params (:params schema)
+        ret-t (:ret schema)
+        ltypes (into {} (map (fn [[p t]] [(name p) t]) params))
+        init-used (set (concat (when needs-a? ["alloc"])
+                               (map (fn [[p _]] (zig-ident (name p))) params)))
+        env {:ns ns
+             :current-fn key
+             :current-schema schema
+             :ret-schema ret-t
+             :expect ret-t
+             :local-types ltypes
+             :local-aliases {}
+             :used-zids init-used
+             :alloc-fns alloc-fns
+             :throw-fns throw-fns
+             :fbip? (get opts :fbip? true)
+             :fbip-sites fbip-atom
+             :counter (atom 0)}
+        body-code (emit-typed (get arity "body") env ret-t)
+        sig-params (concat (when needs-a? ["alloc: std.mem.Allocator"])
+                           (map (fn [[p t]] (str (zig-ident (name p)) ": " (schema-type->zig t)))
+                                params))
+        ret-prefix (cond
+                     throws? "JankError!"
+                     needs-a? "std.mem.Allocator.Error!"
+                     :else "")
+        ret-zig (str ret-prefix (schema-type->zig ret-t))
+        ;; Discard only parameters that are genuinely unreferenced in body-code
+        discards (keep (fn [p-id]
+                         (when-not (zig-ident-used? body-code p-id)
+                           (str "    _ = " p-id ";")))
+                       (concat (when needs-a? ["alloc"])
+                               (map (fn [[p _]] (zig-ident (name p))) params)))
+        ;; Optional C-ABI export wrapper for scalar pure functions!
+        export-c? (and (:export-c? opts)
+                       (not needs-a?)
+                       (not throws?)
+                       (c-abi-scalar-type? ret-t)
+                       (every? (fn [[_ t]] (c-abi-scalar-type? t)) params))
+        export-wrap (when export-c?
+                      (str "\nexport fn c_" zfn "("
+                           (str/join ", " (map (fn [[p t]] (str (zig-ident (name p)) ": " (schema-type->zig t))) params))
+                           ") " (schema-type->zig ret-t) " {\n"
+                           "    return " zfn "(" (str/join ", " (map (fn [[p _]] (zig-ident (name p))) params)) ");\n"
+                           "}"))]
+    (str "pub fn " zfn "(" (str/join ", " sig-params) ") " ret-zig " {\n"
+         (when (seq discards) (str (str/join "\n" discards) "\n"))
+         "    return " body-code ";\n"
+         "}"
+         (or export-wrap ""))))
+
+(defn emit-zig
+  "Emit a complete, standalone, zero-GC Zig 0.17 module for `root-syms` and all
+  their transitive callees, structs, and ADTs.
+  Returns `{:zig \"...\" :fns [...] :structs [...] :adts [...] :alloc-fns #{...}
+            :throw-fns #{...} :fbip-sites [...]}`."
+  ([root-syms] (emit-zig root-syms {}))
+  ([root-syms opts]
+   (let [fn-order (collect-fn-order root-syms)
+         effects (compute-fn-effects fn-order)
+         all-types (mapcat (fn [f]
+                             (let [s (:schema f)]
+                               (conj (mapv second (:params s)) (:ret s))))
+                           fn-order)
+         {:keys [structs adts]} (collect-referenced-types all-types)
+         fbip-atom (atom [])
+         struct-decls (mapv emit-struct-decl structs)
+         adt-decls (mapv emit-adt-decl adts)
+         fn-decls (mapv (fn [f] (emit-fn-decl f effects fbip-atom opts)) fn-order)
+         extra (or (:extra-zig opts) "")
+         parts (remove empty?
+                       (concat [zig-prelude]
+                               struct-decls
+                               adt-decls
+                               fn-decls
+                               (when (seq extra) [extra])))
+         zig-src (str (str/join "\n\n" parts) "\n")]
+     {:zig zig-src
+      :fns (mapv :key fn-order)
+      :fn-order fn-order
+      :structs structs
+      :adts adts
+      :alloc-fns (:alloc-fns effects)
+      :throw-fns (:throw-fns effects)
+      :fbip-sites (deref fbip-atom)})))
+
+(defn write-zig!
+  "Emit Zig for `root-syms` and write it to `path`."
+  ([path root-syms] (write-zig! path root-syms {}))
+  ([path root-syms opts]
+   (let [res (emit-zig root-syms opts)]
+     (host/write-text-file path (:zig res))
+     (assoc res :path path))))
+
+;; ---------------------------------------------------------------------------
+;; 9. Value Serialization (Live Jank Value -> Zig Literal) & Live Zig Runner
+;; ---------------------------------------------------------------------------
+
+(defn zig-available?
+  "Return the `zig version` string if `zig` is on PATH, or nil."
+  []
+  (let [r (host/exec-command "zig version 2>/dev/null")]
+    (when (= 0 (:exit r))
+      (str/trim (:out r)))))
+
+(defn jank-val->zig-lit
+  "Encode a concrete runtime jank value `v` as a Zig 0.17 literal of schema type `t`."
+  ([v t] (jank-val->zig-lit v t nil))
+  ([v t self-adt]
+   (cond
+     (= t :nil) "{}"
+     (= t :bool) (if v "true" "false")
+     (int-schema? t) (str "@as(" (schema-type->zig t) ", " v ")")
+     (contains? #{:f32 :f64} t) (str "@as(" (schema-type->zig t) ", " v ")")
+     (= t :char) (str "@as(u8, " (int v) ")")
+     (= t :string) (zig-escape-string (str v))
+     (= t :keyword) (zig-keyword-lit v)
+     (= t :any)
+       (cond
+         (nil? v) "JankVal.nil_v"
+         (boolean? v) (str "JankVal{ .bool_v = " (if v "true" "false") " }")
+         (integer? v) (str "JankVal{ .int_v = " v " }")
+         (keyword? v) (str "JankVal{ .kw_v = " (zig-keyword-lit v) " }")
+         (string? v) (str "JankVal{ .str_v = " (zig-escape-string v) " }")
+         :else "JankVal.nil_v")
+     (maybe-schema? t)
+       (if (nil? v)
+         (str "@as(" (schema-type->zig t) ", null)")
+         (str "@as(" (schema-type->zig t) ", " (jank-val->zig-lit v (maybe-inner-schema t)) ")"))
+     (vec-schema? t)
+       (let [et (vec-elem-schema t)
+             zt (schema-type->zig et)]
+         (if (empty? v)
+           (str "@as([]const " zt ", &.{})")
+           (str "@as([]const " zt ", &[_]" zt "{ "
+                (str/join ", " (map (fn [x] (jank-val->zig-lit x et)) v))
+                " })")))
+     (map-schema? t)
+       (let [[kt vt] (map-kv-schema t)
+             zkt (schema-type->zig kt)
+             zvt (schema-type->zig vt)]
+         (if (empty? v)
+           (str "@as([]const JankEntry(" zkt ", " zvt "), &.{})")
+           (str "@as([]const JankEntry(" zkt ", " zvt "), &[_]JankEntry(" zkt ", " zvt "){ "
+                (str/join ", " (map (fn [[k val]]
+                                      (str ".{ .key = " (jank-val->zig-lit k kt)
+                                           ", .val = " (jank-val->zig-lit val vt) " }"))
+                                    v))
+                " })")))
+     (struct-schema-name t)
+       (let [sn (struct-schema-name t)
+             fields (:fields (get (deref schema/structs) sn))]
+         (str (zig-ident sn) "{ "
+              (str/join ", " (map (fn [[f ft]]
+                                    (str "." (zig-field-name f) " = "
+                                         (if (contains? v f)
+                                           (jank-val->zig-lit (get v f) ft)
+                                           (zero-value-zig ft))))
+                                  fields))
+              " }"))
+     (adt-schema-name t)
+       (let [an (adt-schema-name t)
+             adt (get (deref schema/adts) an)
+             rec? (adt-is-recursive? an)
+             tag (:__tag v)
+             c (some (fn [x] (when (= (:kw x) tag) x)) (:ctors adt))
+             cname (zig-ident (:name c))
+             fields (or (:fields c) [])
+             wrap (fn [ft expr]
+                    (if (and rec? (= (if (symbol? ft) (name ft) (str ft)) an))
+                      (str "&(" expr ")")
+                      expr))]
+         (cond
+           (empty? fields) (str (zig-ident an) "." cname)
+           (= 1 (count fields))
+             (let [[fnm ft] (first fields)]
+               (str (zig-ident an) "{ ." cname " = "
+                    (wrap ft (jank-val->zig-lit (get v (keyword (name fnm))) ft an))
+                    " }"))
+           :else
+             (str (zig-ident an) "{ ." cname " = .{ "
+                  (str/join ", " (map (fn [[fnm ft]]
+                                        (str "." (zig-field-name fnm) " = "
+                                             (wrap ft (jank-val->zig-lit (get v (keyword (name fnm))) ft an))))
+                                      fields))
+                  " } }")))
+     :else (throw (ex-info (str "jank2lean.zig: cannot encode value " (pr-str v) " as " t)
+                           {:val v :type t})))))
+
+(defn test-zig!
+  "Write `zig-src` into a fresh `/tmp` directory, run `zig test`, clean up, and
+  return `{:ok? bool :exit N :out \"...\"}`."
+  [zig-src]
+  (let [dir (host/make-temp-dir "jank2lean-zig-")]
+    (try
+      (let [p (str dir "/mod.zig")]
+        (host/write-text-file p zig-src)
+        (let [r (host/exec-command (str "zig test " p " 2>&1"))]
+          {:ok? (= 0 (:exit r)) :exit (:exit r) :out (:out r)}))
+      (finally
+        (host/remove-path-all dir)))))
+
+(defn verify-diff!
+  "Differential conformance check: emit Zig for `fn-sym`, evaluate EVERY argument
+  tuple in `cases` in live jank, generate a Zig `test` suite asserting exact
+  `jankEql(zig_result, jank_result)` on every case inside a per-step
+  `ArenaAllocator`, run `zig test`, and return a structured report."
+  ([fn-sym cases] (verify-diff! fn-sym cases {}))
+  ([fn-sym cases opts]
+   (let [k (if (string? fn-sym) fn-sym (resolve-callee-key fn-sym (str *ns*)))
+         v (resolve (symbol k))
+         _ (when-not v (throw (ex-info (str "jank2lean.zig/verify-diff!: unresolved var " fn-sym) {:fn fn-sym})))
+         emitted (emit-zig [k] opts)
+         f (some (fn [x] (when (= (:key x) k) x)) (:fn-order emitted))
+         sch (:schema f)
+         params (:params sch)
+         ret-t (:ret sch)
+         needs-a? (contains? (:alloc-fns emitted) k)
+         throws? (contains? (:throw-fns emitted) k)
+         zfn (zig-fn-name k)
+         buf-bytes (or (:pool-bytes opts) (* 4 1024 1024))
+         checks
+         (mapv (fn [[idx args]]
+                 (let [expected (apply (deref v) args)
+                       arg-lits (mapv (fn [a [_ pt]] (jank-val->zig-lit a pt)) args params)
+                       all-args (if needs-a? (into ["alloc"] arg-lits) arg-lits)
+                       call-s (str (if (or needs-a? throws?) "try " "")
+                                   zfn "(" (str/join ", " all-args) ")")
+                       exp-lit (jank-val->zig-lit expected ret-t)]
+                   (str "    {\n"
+                        "        const got = " call-s ";\n"
+                        "        const exp: " (schema-type->zig ret-t) " = " exp-lit ";\n"
+                        "        try std.testing.expect(jankEql(got, exp));\n"
+                        "        pool.reset();\n"
+                        "    } // case " idx)))
+               (map-indexed vector cases))
+         test-block (str "test \"diff_" zfn "\" {\n"
+                         "    const backing = try std.heap.page_allocator.alloc(u8, " buf-bytes ");\n"
+                         "    defer std.heap.page_allocator.free(backing);\n"
+                         "    var pool = TigerPool.init(backing);\n"
+                         (when needs-a? "    const alloc = pool.allocator();\n")
+                         (str/join "\n" checks) "\n"
+                         "}\n")
+         full-src (str (:zig emitted) "\n" test-block)
+         res (test-zig! full-src)]
+     (merge res
+            {:fn k
+             :checked (count cases)
+             :alloc? needs-a?
+             :fbip-sites (:fbip-sites emitted)
+             :zig full-src}))))
+
+(defn bench-diff!
+  "Benchmark `iters` iterations of `fn-sym` on `args` in live jank vs `-O ReleaseFast`
+  compiled Zig (using per-step `ArenaAllocator.reset(.retain_capacity)`).
+  Returns `{:ok? bool :iters N :jank-ns N :zig-ns N :speedup F :zig-out \"...\"}`."
+  ([fn-sym args iters] (bench-diff! fn-sym args iters {}))
+  ([fn-sym args iters opts]
+   (let [k (if (string? fn-sym) fn-sym (resolve-callee-key fn-sym (str *ns*)))
+         v (resolve (symbol k))
+         emitted (emit-zig [k] opts)
+         f (some (fn [x] (when (= (:key x) k) x)) (:fn-order emitted))
+         sch (:schema f)
+         params (:params sch)
+         ret-t (:ret sch)
+         needs-a? (contains? (:alloc-fns emitted) k)
+         throws? (contains? (:throw-fns emitted) k)
+         zfn (zig-fn-name k)
+         arg-lits (mapv (fn [a [_ pt]] (jank-val->zig-lit a pt)) args params)
+         all-args (if needs-a? (into ["alloc"] arg-lits) arg-lits)
+         call-s (str (if (or needs-a? throws?) "try " "")
+                     zfn "(" (str/join ", " all-args) ")")
+         expected (apply (deref v) args)
+         exp-lit (jank-val->zig-lit expected ret-t)
+         buf-bytes (or (:pool-bytes opts) (* 4 1024 1024))
+         main-src
+         (str "pub fn main(init: std.process.Init) !void {\n"
+              "    // TigerStyle: allocate ONE fixed scratch buffer up front; zero OS allocations in hot loop!\n"
+              "    const backing = try std.heap.page_allocator.alloc(u8, " buf-bytes ");\n"
+              "    defer std.heap.page_allocator.free(backing);\n"
+              "    var pool = TigerPool.init(backing);\n"
+              (when needs-a? "    const alloc = pool.allocator();\n")
+              "    const iters: usize = " iters ";\n"
+              "    var checksum: u64 = 0;\n"
+              "    const t0 = std.Io.Clock.awake.now(init.io);\n"
+              "    var i: usize = 0;\n"
+              "    while (i < iters) : (i += 1) {\n"
+              "        const got = " call-s ";\n"
+              "        std.mem.doNotOptimizeAway(&got);\n"
+              "        if (i == 0) {\n"
+              "            const exp: " (schema-type->zig ret-t) " = " exp-lit ";\n"
+              "            if (!jankEql(got, exp)) return error.DiffMismatch;\n"
+              "        }\n"
+              "        checksum +%= 1;\n"
+              "        pool.reset();\n"
+              "    }\n"
+              "    const t1 = std.Io.Clock.awake.now(init.io);\n"
+              "    const elapsed_ns = t0.durationTo(t1).nanoseconds;\n"
+              "    var buf: [256]u8 = undefined;\n"
+              "    var w = std.Io.File.stdout().writer(init.io, &buf);\n"
+              "    try w.interface.print(\"{d} {d} {d}\\n\", .{ elapsed_ns, pool.peak_bytes, checksum });\n"
+              "    try w.interface.flush();\n"
+              "}\n")
+         full-src (str (:zig emitted) "\n" main-src)
+         dir (host/make-temp-dir "jank2lean-zig-bench-")]
+     (try
+       (let [src-p (str dir "/bench.zig")
+             bin-p (str dir "/bench")]
+         (host/write-text-file src-p full-src)
+         (let [b (host/exec-command (str "zig build-exe " src-p " -O ReleaseFast -femit-bin=" bin-p " 2>&1"))]
+           (if (not= 0 (:exit b))
+             {:ok? false :stage :compile :exit (:exit b) :out (:out b) :zig full-src}
+             (let [r (host/exec-command (str bin-p " 2>&1"))]
+               (if (not= 0 (:exit r))
+                 {:ok? false :stage :run :exit (:exit r) :out (:out r)}
+                 (let [parts (str/split (str/trim (:out r)) #"\s+")
+                       zig-ns (read-string (first parts))
+                       peak-bytes (read-string (second parts))
+                       ;; Measure live jank over `jank-iters` (capped so interactive tests stay fast)
+                       jank-iters (or (:jank-iters opts) (min iters 5000))
+                       f-live (deref v)
+                       jt0 (rt/now-ns)
+                       _ (loop [i 0]
+                           (when (< i jank-iters)
+                             (apply f-live args)
+                             (recur (+ i 1))))
+                       jt1 (rt/now-ns)
+                       jank-ns (- jt1 jt0)
+                       jank-per-op (quot jank-ns (max 1 jank-iters))
+                       zig-per-op (quot zig-ns (max 1 iters))
+                       speedup (if (> zig-ns 0)
+                                 (/ (* 1.0 jank-ns iters) (* 1.0 zig-ns jank-iters))
+                                 0.0)]
+                   {:ok? true
+                    :fn k
+                    :iters iters
+                    :jank-iters jank-iters
+                    :jank-ns jank-ns
+                    :jank-ns-per-op jank-per-op
+                    :zig-ns zig-ns
+                    :zig-ns-per-op zig-per-op
+                    :peak-bytes peak-bytes
+                    :speedup speedup
+                    :alloc? needs-a?
+                    :fbip-sites (:fbip-sites emitted)}))))))
+       (finally
+         (host/remove-path-all dir))))))

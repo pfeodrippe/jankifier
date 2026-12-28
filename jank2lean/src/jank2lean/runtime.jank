@@ -6544,7 +6544,7 @@
 (declare nil-allowed? ir-found ir-lookup->lean ir-note-lookup ir-nil-test-info ir-option-alias-name ir-let-value ir-tested-if ir-tested-for-nil ir-with-truth ir-check-loop-tests!
          ir-lookup->lean)
 
-(declare ir-has-except-call?)
+(declare ir-has-except-call? ir-untyped-int-lit? ir-int-lit-use-type ir-ends-in-local?)
 
 (defn ir-let-binding
   "How `b` is bound to `v` in a let with `pairs` left (this one first) and
@@ -6565,13 +6565,16 @@
         use-ty (when (and h (= (:op h) "atom"))
                  (ir-ref-use-type later (str b) env))
         sty (when-not (or h fn-use-ty) (ir-let-struct-type v b pairs body env))
+        num-use-ty (when (and (not h) (not fn-use-ty) (not sty) (ir-untyped-int-lit? v))
+                     (ir-int-lit-use-type v later body (str b) env))
         expect (cond
                  fn-use-ty fn-use-ty
                  use-ty (str "JankRef " (schema/paren-type use-ty))
+                 num-use-ty num-use-ty
                  :else sty)
         venv (dissoc env :expect :ret :tail-loop? :discard?)
         venv (if expect (assoc venv :expect expect) venv)
-        raw-ty (or fn-use-ty sty (ir-state-value-type v venv))
+        raw-ty (or fn-use-ty num-use-ty sty (ir-state-value-type v venv))
         v-runs? (and (not fn?) (runs? v))
         ;; Each branch of a value that may be nil says that it is there.
         venv (if (and v-runs? (nil? expect) raw-ty (option-type? raw-ty))
@@ -6595,8 +6598,6 @@
             ty (assoc-in [:local-types nm] ty)
             nil-info (assoc-in [:nil-test-locals nm] nil-info)
             opt-alias (assoc-in [:option-aliases nm] opt-alias))}))
-
-(declare ir-untyped-int-lit?)
 
 (defn ir-let-pure
   "`(let x := v; rest)` for a `v` that neither touches the world nor throws."
@@ -8692,6 +8693,76 @@
     (= (get e "kind") "if_")
       (and (ir-untyped-int-lit? (get e "then")) (ir-untyped-int-lit? (get e "else")))
     :else false))
+
+(defn ir-nonneg-int-lit?
+  "Whether `e` is a non-negative Int32-range integer literal (or `if` of them),
+  which is valid as `Nat`, `Int32`, or `Int`."
+  [e]
+  (cond
+    (not (map? e)) false
+    (and (or (= (get e "kind") "primitive_literal") (= (get e "kind") "cpp_literal"))
+         (integer? (get e "data")))
+      (let [d (get e "data")]
+        (and (<= 0 d) (<= d 2147483647)))
+    (contains? #{"cpp_conversion" "cpp_box" "cpp_unbox"} (get e "kind"))
+      (ir-nonneg-int-lit? (get e "value"))
+    (and (= (get e "kind") "cpp_constructor_call") (= 1 (count (get e "args"))))
+      (and (contains? #{nil :i32} (cpp-cast e))
+           (ir-nonneg-int-lit? (first (get e "args"))))
+    (= (get e "kind") "if_")
+      (and (ir-nonneg-int-lit? (get e "then")) (ir-nonneg-int-lit? (get e "else")))
+    :else false))
+
+(defn ir-int-lit-use-type
+  "When a `let` binds a bare integer literal `v` to `nm`, infer `Nat`/`Int`/`Int32`
+  from how `nm` is passed to schema'd callees, stored in struct fields, or returned
+  in `later`/`body` (allowing `Nat` only when `v` is non-negative)."
+  [v later body nm env]
+  (let [allow-nat? (ir-nonneg-int-lit? v)
+        allowed? (fn [t] (or (= t "Int") (= t "Int32") (and allow-nat? (= t "Nat"))))]
+    (or
+      (letfn [(walk [x]
+                (cond
+                  (map? x)
+                    (or (when (= (get x "kind") "call")
+                          (let [q (get (get x "source") "qualified_name")
+                                args (vec (get x "args"))]
+                            (when q
+                              (let [key (resolved-key (if (symbol? q) q (symbol (str q))) (:ns env))]
+                                (some (fn [i]
+                                        (let [a (ir-unwrap-box (nth args i))]
+                                          (when (and (map? a)
+                                                     (= (get a "kind") "local_reference")
+                                                     (= (str (get a "name")) nm))
+                                            (let [pt (schema/lean-param-hint-at key i nil (count args))
+                                                  pt (if (option-type? pt) (option-inner pt) pt)]
+                                              (when (allowed? pt) pt)))))
+                                      (range (count args)))))))
+                        (when (= (get x "kind") "map")
+                          (when-let [sn (unique-struct-for-keys (ir-map-key-set x))]
+                            (let [sdef (get (deref schema/structs) sn)]
+                              (some (fn [p]
+                                      (let [kn (get p 0)
+                                            vn (ir-unwrap-box (get p 1))]
+                                        (when (and (map? vn)
+                                                   (= (get vn "kind") "local_reference")
+                                                   (= (str (get vn "name")) nm)
+                                                   (map? kn) (keyword? (get kn "data")))
+                                          (let [fnm (kw-field-name (get kn "data"))
+                                                ft (some (fn [[f t]] (when (= (kw-field-name f) fnm) (schema/lean-type-name t)))
+                                                         (:fields sdef))
+                                                ft (if (option-type? ft) (option-inner ft) ft)]
+                                            (when (allowed? ft) ft)))))
+                                    (get x "pairs")))))
+                        (some (fn [k] (when-not (ir-skip-key? k) (walk (get x k))))
+                              (keys x)))
+                  (sequential? x) (some walk x)
+                  :else nil))]
+        (walk later))
+      (when (ir-ends-in-local? body nm)
+        (let [rt (or (:expect env) (:ret env))
+              rt (if (option-type? rt) (option-inner rt) rt)]
+          (when (allowed? rt) rt))))))
 
 (defn ir-nonlit-type [e env]
   (when-not (ir-num-lit? e)
@@ -10895,7 +10966,13 @@
                (ir-except-let (rest pairs) body env2 t) ")"
                " | .error " err " => Except.error " err ")"))
         :else
-        (let [ty (get-in env2 [:local-types (name b)] "Int32")
+        (let [later [(mapv (fn [p] (get p 1)) (rest pairs)) body]
+              num-use-ty (when (ir-untyped-int-lit? v)
+                           (ir-int-lit-use-type v later body (name b) env))
+              env2 (if num-use-ty
+                     (assoc-in env2 [:local-types (name b)] num-use-ty)
+                     env2)
+              ty (get-in env2 [:local-types (name b)] "Int32")
               venv (if (or (option-type? (:expect env)) (= "JankVal" (:expect env)))
                      (dissoc env :expect)
                      env)]
@@ -12980,7 +13057,13 @@
                          (let [rt (or (:expect env) (:ret env))]
                            (when (and (string? rt) (str/starts-with? rt "List ") (not (lean-map-type? rt)))
                              rt)))
-          raw-ty (or sty empty-vec-ty (ir-type value env))
+          raw-ty (or sty
+                     empty-vec-ty
+                     (when (ir-untyped-int-lit? value)
+                       (ir-int-lit-use-type value
+                                            [(mapv (fn [p] (get p 1)) (rest pairs)) body]
+                                            body (name b) env))
+                     (ir-type value env))
           bool-wrap? (and (not sty) (= raw-ty "Prop") (:fn-pred? env))
           ty (if bool-wrap? "Bool" raw-ty)
           nil-info (ir-nil-test-info value env)
