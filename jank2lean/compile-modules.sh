@@ -13,14 +13,57 @@
 #   JANK2LEAN_FROM_SOURCE   set it to use the sources, e.g. while you change jank2lean
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-jank="${1:?usage: compile-modules.sh JANK [JANK_RESOURCE_DIR]}"
+jank="${1:?usage: compile-modules.sh JANK [JANK_RESOURCE_DIR] [MODULE_PATH]}"
+mod_path="${3:-}"
 source "$here/compiler.sh"
 
 [ -z "${JANK2LEAN_FROM_SOURCE:-}" ] || exit 0
 
-key="$({ find "$here/src" "$here/../src" -name '*.jank' | LC_ALL=C sort | tr '\n' '\0' | xargs -0 cat
-         cat "$here"/*.hpp "$here/compile-modules.sh" "$here/compiler.sh"
-         echo "$here $jank"; "$jank" print-binary-version; } | hash_all)"
+# Resolve module path and cache-key inputs for BOTH layouts:
+# 1. Monorepo development (`$here/src` + `$here/../src` exist on disk).
+# 2. Installed / Clojars JAR dependency (`jank2lean-*.jar` + `jankifier-*.jar` on MODULE_PATH).
+if [ -d "$here/src" ] && [ -d "$here/../src" ]; then
+  compile_mod_path="$here/src:$here/../src"
+  key="$({ find "$here/src" "$here/../src" -name '*.jank' | LC_ALL=C sort | tr '\n' '\0' | xargs -0 cat
+           cat "$here"/*.hpp "$here/compile-modules.sh" "$here/compiler.sh"
+           echo "$here $jank"; "$jank" print-binary-version; } | hash_all)"
+else
+  # Collect only jank2lean / jankifier jars (or fallback to all jars on mod_path) so
+  # edits to a consumer project never invalidate jank2lean's shared AOT module cache.
+  dep_entries=()
+  jar_entries=()
+  IFS=':' read -r -a _mp_parts <<< "$mod_path"
+  for p in "${_mp_parts[@]}"; do
+    [ -n "$p" ] || continue
+    case "$p" in
+      *.jar)
+        jar_entries+=("$p")
+        case "$(basename "$p")" in
+          jank2lean-*.jar|jankifier-*.jar) dep_entries+=("$p") ;;
+        esac
+        ;;
+    esac
+  done
+  if [ ${#dep_entries[@]} -eq 0 ]; then
+    if [ ${#jar_entries[@]} -gt 0 ]; then
+      dep_entries=("${jar_entries[@]}")
+    elif [ -d "$here/src" ]; then
+      dep_entries=("$here/src")
+    else
+      dep_entries=("$here")
+    fi
+  fi
+  compile_mod_path="$(IFS=':'; echo "${dep_entries[*]}")"
+  key="$({ for p in "${dep_entries[@]}"; do
+             if [ -f "$p" ]; then
+               cat "$p"
+             elif [ -d "$p" ]; then
+               find "$p" -name '*.jank' | LC_ALL=C sort | tr '\n' '\0' | xargs -0 cat
+             fi
+           done
+           cat "$here"/*.hpp "$here/compile-modules.sh" "$here/compiler.sh"
+           echo "$jank"; "$jank" print-binary-version; } | hash_all)"
+fi
 out="$cache/modules-$key"
 
 # One at a time: processes that prove in parallel all come here.
@@ -40,7 +83,7 @@ compile() {
     for m in main nrepl repl ir isa llvm-ir bin-ingest bin-verify d2-cert stdlib; do echo "  [jank2lean.$m]"; done
     echo "))"; } > "$tmp/all/all_of_jank2lean.jank"
   JANK2LEAN_FROM_SOURCE=1 "$jank" compile-module --output-target object -O0 \
-    --module-path "$tmp/all:$here/src:$here/../src" --build-dir "$tmp/built" -I"$here" \
+    --module-path "$tmp/all:$compile_mod_path" --build-dir "$tmp/built" -I"$here" \
     all-of-jank2lean || return 1
   folder="$(echo "$tmp"/built/*)"
   rm "$folder/all_of_jank2lean.o"

@@ -3,21 +3,29 @@
   :license {:name "MIT"
             :url  "https://opensource.org/license/mit"}
   :url "https://github.com/pfeodrippe/jankifier"
+  :dependencies [[io.github.pfeodrippe/jankifier "0.1.0-SNAPSHOT"]
+                 [io.github.pfeodrippe/raft "0.1.0-SNAPSHOT"]]
+  ;; Published to Clojars by .github/workflows/clojars.yml, with the deploy token in its secrets.
+  :deploy-repositories [["clojars" {:url "https://repo.clojars.org"
+                                    :username :env/clojars_username
+                                    :password :env/clojars_password
+                                    :sign-releases false}]]
   :plugins [[org.jank-lang/lein-jank "2026.11-1"]]
   :middleware [leiningen.jank/middleware]
-  :build-dependencies [[org.jank-lang.commons/jank-build "2026.10-1"]]
-  ;; raft, the project next to this one, keeps the nodes the same.
-  :source-paths ["src" "../raft/src" "../src"]
-  :main db-main
+  :source-paths ["src"]
+  ;; Pure jank library: jar/install packages sources without running javac or jank compile.
+  :prep-tasks []
   :jank {:optimization-level 0
          :static? false}
   ;; The proofs and tests need jank2lean too (and ../src, jankifier's, which it needs), and
   ;; what is proved of raft.
-  :profiles {:dev {:source-paths ["proofs" "sim" "../raft/proofs" "../raft/sim" "../jank2lean/src" "../src"]
+  :profiles {:dev {:main db-main
+                   :source-paths ["proofs" "sim" "../raft/src" "../raft/proofs" "../raft/sim" "../jank2lean/src" "../src"]
                    :jank {:include-dirs ["../jank2lean"]}}
              ;; `lein run` and the REPL load compiled modules that they find in target/_cache,
              ;; and crash on the ones that `lein compile` makes. So it puts them elsewhere.
-             :compile {:jank {:build-dir "target/_compiled" :optimization-level 2}}
+             :compile {:main db-main
+                       :jank {:build-dir "target/_compiled" :optimization-level 2}}
              ;; The simulated world as a program of its own: target/db-simulator. It is much faster.
              :simulator {:main db-simulator
                          :source-paths ["sim" "../raft/sim"]

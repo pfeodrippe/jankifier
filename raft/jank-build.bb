@@ -1,9 +1,9 @@
-(require '[babashka.fs :as fs]
-         '[jank.build.util :as util])
+(require '[babashka.fs :as fs])
 
 ;; Rerun only when this file changes. By default anything in the project counts, target/ too,
 ;; and then processes that start while others prove all redo this, in one folder.
-(util/rerun-if-changed "jank-build.bb")
+;; Directives are printed directly so this works even when depended on in :dev/:test profiles.
+(println "jank-build::rerun-if-changed=jank-build.bb")
 
 ;; OpenSSL, for Raft's TLS transport: headers and library from one install, the first of
 ;; these with both. Homebrew's own prefix comes first because jank looks for headers there
@@ -15,7 +15,7 @@
                              prefix))
                          ["/opt/homebrew" "/usr/local"
                           "/opt/homebrew/opt/openssl@3" "/usr/local/opt/openssl@3"])]
-  (util/include-dir (str openssl "/include"))
-  (util/link-dir (str openssl "/lib")))
-(util/link-library "ssl")
-(util/link-library "crypto")
+  (println (str "jank-build::include-dir=" openssl "/include"))
+  (println (str "jank-build::link-dir=" openssl "/lib")))
+(println "jank-build::link-library=ssl")
+(println "jank-build::link-library=crypto")

@@ -49,8 +49,9 @@
         - use viz
         - [ ] show simple ones
           - [ ] add3, whatever with nested for numbers
-          - [ ] functional programming example
-          - [ ] map, reduce, whatever example
+          - [ ] cpp one (also show overflowing catching)
+          - [ ] functional programming example (map, reduce, whatever example)
+          - [ ] using atom
         - [ ] db
       - [ ] article
         - [ ] open issue(s)

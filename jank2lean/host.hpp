@@ -6,6 +6,7 @@
 #include <jank/runtime/context.hpp>
 #include <jank/runtime/core/make_box.hpp>
 #include <jank/runtime/obj/persistent_vector.hpp>
+#include <jank/util/cli.hpp>
 #include <jank/util/environment.hpp>
 
 #include <cstdio>
@@ -52,10 +53,28 @@ namespace jank2lean::host
     return out;
   }
 
+  inline std::string shell_single_quote(std::string const &s)
+  {
+    std::string out{ "'" };
+    for(char const c : s)
+    {
+      if(c == '\'') { out += "'\\''"; }
+      else { out += c; }
+    }
+    out += "'";
+    return out;
+  }
+
   inline std::string jank_and_resources()
   {
-    return std::string{ "'" } + jank::util::process_path().c_str() + "' '"
-      + jank::util::resource_dir().c_str() + "'";
+    return shell_single_quote(jank::util::process_path().c_str()) + " "
+      + shell_single_quote(jank::util::resource_dir().c_str());
+  }
+
+  inline std::string jank_resources_and_modules()
+  {
+    return jank_and_resources() + " "
+      + shell_single_quote(jank::util::cli::opts.module_path.c_str());
   }
 
   /* Whether the project that this process runs in uses Lean libraries. */
@@ -95,7 +114,7 @@ namespace jank2lean::host
     /* The rest of jank2lean is loaded from its compiled modules, unless the source is asked
      * for (:reload). jank finds a module by its object file and then uses what is in the
      * process, which is what the library is for. */
-    auto const modules{ run_script("compile-modules.sh", jank_and_resources(), true) };
+    auto const modules{ run_script("compile-modules.sh", jank_resources_and_modules(), true) };
     if(!modules.empty() && dlopen(modules.c_str(), RTLD_NOW | RTLD_GLOBAL))
     {
       jank::runtime::__rt_ctx->module_loader.add_path(
