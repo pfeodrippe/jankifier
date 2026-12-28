@@ -35,15 +35,3 @@ Inside the REPL:
 (jank2lean/explain misc.proof.core/cpp-unsafe-add-overflow-caught)
 (jank2lean/check-ns! (find-ns 'misc.proof.core))
 ```
-
-## Layout
-
-- [`project.clj`](project.clj) — Clojars dependencies, `:dev` profile for `jank2lean`, `lein repl` and `lein prove` aliases.
-- [`src/misc/core.jank`](src/misc/core.jank) — runnable examples:
-  - DB tuple key encoding (`db.tuple`, `db.client`)
-  - Nested functions (`add1` → `add2` → `add3`)
-  - Real C++ (`cpp/raw` `uint32_t` wraparound vs. saturating add)
-  - Functional pipelines (`map`, `filter`, `reduce`)
-  - Stateful `atom` (`reset!`, `swap!`, `deref`)
-  - Fault scenarios: network duplicate retries, real POSIX atomic file save (`open`/`write`/`fsync`/`rename`/dir-`fsync`) vs. in-place `O_TRUNC`, `clock_gettime` (`CLOCK_MONOTONIC` vs. `CLOCK_REALTIME` NTP jumps), fencing tokens, and combined crash + retry + stale-token faults
-- [`proofs/misc/proof/core.jank`](proofs/misc/proof/core.jank) — 22 Lean 4 proofs (both `:ok` safety invariants, including 1-line `(os/posix-auto ...)` POSIX proofs, and `:expect :error` / constructive bug-witness checks).
