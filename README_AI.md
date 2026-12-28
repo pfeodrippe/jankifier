@@ -57,7 +57,7 @@ published to Clojars under `io.github.pfeodrippe/*`:
 ## Libraries in this repository
 
 Every push to `main` touching library code publishes an immutable release
-version `YYYY.MM.DD-<sha7>` (for example `2026.12.28-edaa9c9`) to Clojars and
+version `YYYY.MM.DD-<sha7>` (for example `2026.12.28-3f7eb1f`) to Clojars and
 verifies installation, production execution, Lean 4 proofs, and CIDER nREPL
 jack-in from live Clojars on both Linux x86-64 and macOS ARM64.
 
@@ -206,7 +206,7 @@ but running inside the same process with zero serialization):
 
 All libraries are published to Clojars under `io.github.pfeodrippe/*` as
 immutable `YYYY.MM.DD-<sha7>` releases (check the Clojars links above for the
-latest version; e.g. `2026.12.28-edaa9c9`).
+latest version; e.g. `2026.12.28-3f7eb1f`).
 
 ### From Clojars (recommended)
 
@@ -216,15 +216,15 @@ dependency:
 
 ```clojure
 (defproject my-app "0.1.0-SNAPSHOT"
-  :dependencies [[io.github.pfeodrippe/jankifier "2026.12.28-edaa9c9"]
-                 [io.github.pfeodrippe/db "2026.12.28-edaa9c9"]]
+  :dependencies [[io.github.pfeodrippe/jankifier "2026.12.28-3f7eb1f"]
+                 [io.github.pfeodrippe/db "2026.12.28-3f7eb1f"]]
   :plugins [[org.jank-lang/lein-jank "2026.11-1"]]
   :middleware [leiningen.jank/middleware]
   :source-paths ["src"]
   :main my-app.core
   :jank {:optimization-level 0
          :static? false}
-  :profiles {:dev {:dependencies [[io.github.pfeodrippe/jank2lean "2026.12.28-edaa9c9"]]
+  :profiles {:dev {:dependencies [[io.github.pfeodrippe/jank2lean "2026.12.28-3f7eb1f"]]
                    :source-paths ["proofs"]}}
   :aliases {"repl"  ["run" "-m" "jank2lean.repl" "--"]
             "prove" ["run" "-m" "jank2lean.main" "--"]})
