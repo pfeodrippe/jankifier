@@ -1,0 +1,53 @@
+(ns raw-raii-test
+  (:require [clojure.test :refer [deftest is]]
+            [clojure.string]
+            [jank2lean :as jl]
+            [lean.core :refer [Int32]]))
+
+(cpp/raw "namespace raw_raii_test {
+  struct Guard {
+    int value;
+    ~Guard() {}
+    int checked(int x) const {
+      if (x < 0) throw \"negative\";
+      return value + x;
+    }
+  };
+}")
+
+(defn guard-value [^(:* cpp/raw_raii_test.Guard) g]
+  (.-value g))
+(jl/defschema guard-value
+  [[g [:* cpp/raw_raii_test.Guard]]]
+  :i32)
+
+(defn raii-normal [x]
+  (jl/ptr-delete (jl/ptr-new x)))
+(jl/defschema raii-normal [[x :i32]] [:ptr :i32])
+
+(defn raii-throw [x]
+  (try
+    (throw "boom")
+    (catch cpp/jank.runtime.object_ref e
+      (do (jl/ptr-delete (jl/ptr-new x)) 0))))
+(jl/defschema raii-throw [[x :i32]] :i32)
+
+(deftest checks
+  (is (= "{:name Guard, :cpp-name raw_raii_test::Guard, :bases [], :fields [[value :i32]], :has-destructor true, :methods [{:name checked, :ret :i32, :args [[x :i32]], :body nil, :why a statement that isn't read (CXXThrowExpr), :virtual false, :throws true}]}" (first (clojure.string/split-lines (str (some (fn [d] (when (= "Guard" (str (:name d))) d))
+          (jank2lean.schema/raw-structs)))))) "runtime-raw-raii-meta")
+  (is (= :ok (let [r__ (select-keys
+      (jl/prove! (jl/forall [g [:* cpp/raw_raii_test.Guard]]
+                   (jl/eq (guard-value g) (.-value g)))
+                 (jl/tactics (jl/intro g) (jl/rfl)))
+      [:status :diagnostics])] (if (map? r__) (:status r__) r__))) "runtime-raw-raii-field")
+  (is (= :ok (let [r__ (select-keys
+      (jl/prove! (jl/forall [x Int32]
+                   (jl/ptr-dead (raii-normal x)))
+                 (jl/tactics (jl/intro x) (jl/rfl)))
+      [:status :diagnostics])] (if (map? r__) (:status r__) r__))) "runtime-raw-raii-normal")
+  (is (= :ok (let [r__ (select-keys
+      (jl/prove-with-effects! [:try :throw]
+        (jl/forall [x Int32]
+          (jl/eq (raii-throw x) 0))
+        (jl/tactics (jl/intro x) (jl/simp raii-throw)))
+      [:status :diagnostics])] (if (map? r__) (:status r__) r__))) "runtime-raw-raii-throw"))

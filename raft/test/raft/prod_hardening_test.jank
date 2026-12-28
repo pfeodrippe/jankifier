@@ -1,0 +1,79 @@
+(ns raft.prod-hardening-test
+  "The parts of a production node together: real TCP sockets, HTTP/1.1 probes, and client RPC with a redirect to the leader."
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is]]
+            [raft.sm :as sm]
+            [raft.tcp :as tcp]
+            [raft.links :as links]
+            [raft.transport :as transport]
+            [raft.server :as server]
+            [raft.rpc :as rpc]
+            [raft.http-obs :as http-obs]))
+
+(deftest rpc-redirect-dedup-and-http-observability-probes
+  (let [net (transport/memory-network {})
+        s1 (server/new-server 1 [1 2 3] net {:election-timeout 50})
+        s2 (server/new-server 2 [1 2 3] net {:election-timeout 150})
+        s3 (server/new-server 3 [1 2 3] net {:election-timeout 250})
+        srvs [s1 s2 s3]
+        _ (server/start-election! s1 1000)
+        _ (dotimes [_ 8]
+            (doseq [s srvs] (server/receive! s)))
+        rs1 (rpc/new-rpc-state {:max-pending 64})
+        rs2 (rpc/new-rpc-state {:max-pending 64})
+        _ (reset! (:leader-hint rs2) 1)
+        p1 (+ 19700 (mod (cpp/raft_tcp_now_ms) 500))
+        p2 (+ p1 1)
+        hp (+ p1 2)
+        rpc1 (rpc/start-rpc-server! p1)
+        rpc2 (rpc/start-rpc-server! p2)
+        http1 (http-obs/start-http-server! hp)]
+    (try
+      (is (true? (server/leader? s1)))
+      (let [nl-resp (rpc/handle-rpc-request! s2 rs2 -1 {:op :kv-put :cmd (sm/encode-put 7 77) :client-id 1 :request-id 1})
+            w1 (rpc/handle-rpc-request! s1 rs1 -1 {:op :kv-put :cmd (sm/encode-put 7 77) :client-id 1 :request-id 1})
+            w1-dup (rpc/handle-rpc-request! s1 rs1 -1 {:op :kv-put :cmd (sm/encode-put 7 77) :client-id 1 :request-id 1})
+            _ (rpc/handle-rpc-request! s1 rs1 -1 {:op :kv-put :cmd (sm/encode-put 8 88) :client-id 2 :request-id 1})
+            _ (rpc/handle-rpc-request! s1 rs1 -1 {:op :kv-put :cmd (sm/encode-put 9 99) :client-id 3 :request-id 1})
+            waiting (rpc/finish-waits! links/plain-links s1 rs1)
+            _ (dotimes [_ 8]
+                (server/broadcast-append! s1)
+                (doseq [s srvs] (server/receive! s)))
+            answered (rpc/finish-waits! links/plain-links s1 rs1)
+            w3-dup (rpc/handle-rpc-request! s1 rs1 -1 {:op :kv-put :cmd (sm/encode-put 9 99) :client-id 3 :request-id 1})
+            _ (rpc/handle-rpc-request! s1 rs1 -1 {:op :kv-put :cmd (sm/encode-put 9 98) :client-id 3 :request-id 2})
+            w3-old (rpc/handle-rpc-request! s1 rs1 -1 {:op :kv-put :cmd (sm/encode-put 9 99) :client-id 3 :request-id 1})
+            hfd (tcp/connect! "127.0.0.1" hp)
+            _ (tcp/send-all-bounded! hfd "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            _ (dotimes [_ 4] (http-obs/poll-http-server! http1 s1) (tcp/sleep! 2))
+            m-chunk (cpp/raft_tcp_raw_recv hfd)
+            _ (cpp/raft_tcp_raw_close hfd)
+            hfd2 (tcp/connect! "127.0.0.1" hp)
+            _ (tcp/send-all-bounded! hfd2 "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            _ (dotimes [_ 4] (http-obs/poll-http-server! http1 s1) (tcp/sleep! 2))
+            h-chunk (cpp/raft_tcp_raw_recv hfd2)
+            _ (cpp/raft_tcp_raw_close hfd2)
+            hfd3 (tcp/connect! "127.0.0.1" hp)
+            _ (tcp/send-all-bounded! hfd3 "GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            _ (dotimes [_ 4] (http-obs/poll-http-server! http1 s1) (tcp/sleep! 2))
+            r-chunk (cpp/raft_tcp_raw_recv hfd3)
+            _ (cpp/raft_tcp_raw_close hfd3)]
+        (is (= :not-leader (:error nl-resp)))
+        (is (= 1 (:leader-hint nl-resp)))
+        (is (= :waiting (:error w1)))
+        (is (= :waiting (:error w1-dup)))
+        (is (= 4 waiting))
+        (is (= 0 answered))
+        (is (= :waiting (:error w3-dup)))
+        (is (= :old-request (:error w3-old)))
+        (is (= 77 (get (server/contents s2) 7 0)))
+        (is (str/includes? m-chunk "200 OK"))
+        (is (str/includes? m-chunk "raft_term"))
+        (is (str/includes? h-chunk "200 OK"))
+        (is (str/includes? h-chunk "\"ok\""))
+        (is (str/includes? r-chunk "200 OK"))
+        (is (str/includes? r-chunk "\"ready\":true")))
+      (finally
+        (rpc/close-rpc-server! rpc1)
+        (rpc/close-rpc-server! rpc2)
+        (http-obs/close-http-server! http1)))))

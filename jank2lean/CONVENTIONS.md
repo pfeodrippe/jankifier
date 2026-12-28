@@ -10,13 +10,13 @@ Follow these strictly on every change.
 - Existing `.lean` files exist **only** at the FFI boundary:
   - `JankHost.lean` — in-process Lean 4 elaborator, axiom auditor, and content-addressed disk cache.
   - `LeanLibDemo.lean` — minimal fixture testing external `.olean` imports (`test/leanlib_run.jank`).
-- **Never edit `.lean` files to add a new `.jank` suite.** Add new suites to the `tools/manifest.txt` of their project, and their answers to its `tools/expected-status.txt`.
-- **Avoid `l/raw-tactic`** unless explicitly testing the escape hatch itself (`test/track_f_run.jank`). If a proof needs a Lean tactic or library lemma that `jank2lean` doesn't expose yet, add it properly to `src/lean/*.jank` or `src/jank2lean/runtime.jank`.
+- **Never edit `.lean` files to add a new `.jank` suite.** Add new proof suites to `tools/manifest.txt` (`@check ns` / `@test ns`), and put runtime tests in `test/` using standard `clojure.test` (`lein test`).
+- **Avoid `l/raw-tactic`** unless explicitly testing the escape hatch itself (`test/track_f_test.jank`). If a proof needs a Lean tactic or library lemma that `jank2lean` doesn't expose yet, add it properly to `src/lean/*.jank` or `src/jank2lean/runtime.jank`.
 
 ## 2. Write idiomatic Clojure/jank — never overfit code to Lean
 
 - **Use `cond` and `case`**, never deeply nested `(if ... (if ... (if ...)))` pyramids.
-  `jank2lean` translates `cond` and keyword/integer `case` directly from analyzer IR (see `test/kw_case_run.jank`, `src/jank2lean/ir.jank`).
+  `jank2lean` translates `cond` and keyword/integer `case` directly from analyzer IR (see `test/kw_case_test.jank`, `src/jank2lean/ir.jank`).
 - **Improve the translator instead of contorting user code.** When idiomatic jank fails to translate cleanly, fix `src/jank2lean/runtime.jank` / `schema.jank` rather than rewriting application code in unnatural ways.
 - **Minimize `cpp/raw` to thin OS/C-library syscall wrappers only.** Never bury framing, codec, buffer-management, lifecycle, guard, or retry/atomic-write state machines in non-hot-reloadable `cpp/raw` blocks. Write that logic in pure, hot-reloadable jank so it can be iterated in `lein repl` and proved directly by `jank2lean` without mirror C++ structs.
 - **Use Mathlib / Lean core lemmas via `deflean` (`src/lean/*.jank`)** instead of re-proving standard library facts.
@@ -35,7 +35,7 @@ Follow these strictly on every change.
 - **No duplicate aliases or silent fallbacks.** Do not add compatibility fallbacks that accept rejected syntax.
 - **Every proof has a name, and its result is data.** A theorem is an `l/defthm`, a lemma an `l/deflemma`, a search an `l/defsearch`: loading them runs nothing in Lean, `(l/check! name)` and `(l/check-ns!)` return maps.
   - **No `println`, no `run-checks!`, no anonymous `l/prove!`** in proof files. `@check ns` in `tools/manifest.txt` finds every theorem and search of the namespace by itself, so none can be forgotten.
-  - **What must fail says so where it is defined:** `{:expect :error}` for a mutant, `{:expect :counterexample}` for a search. Nothing about a theorem goes in `tools/expected-status.txt`: that is for tests of running code, which print.
+  - **What must fail says so where it is defined:** `{:expect :error}` for a mutant, `{:expect :counterexample}` for a search. Runtime checks use standard `clojure.test` (`deftest`/`is`, run via `lein test` or `@test ns`).
   - `:expect :error` means that the proof was tried and the goal doesn't follow. A statement Lean can't read, a wrong type or a timeout isn't that, and fails the suite.
 - **Follow a REPL-driven development workflow (`lein repl`, port in `.nrepl-port`):** when iterating on jank code, schemas, specs, or proofs, stay inside a running session, re-evaluate individual forms, and use `(l/explain t)` / `(l/goals t)` to see what is left to prove, instead of restarting a cold process on every edit. Only restart when changing layers that cannot be hot-reloaded (C++ `cpp/raw` structs/functions, `kernel.cpp`, `JankHost.lean`) — and prefer making layers hot-reloadable whenever feasible. Use `./tools/prove-all.sh --jobs 6` for final full-suite verification.
 
@@ -47,7 +47,7 @@ Follow these strictly on every change.
 - **A theorem's steps call what the program calls.** Not a function written for the proof that does the same, and not another one in `src/` that the program never calls: `(l/reached-from 'raft.cli/run-node!)` says which it can. A restart written by hand hid that a crashed leader still led, and the "whole system" theorems checked tokens with a function that no node calls. Only what has no jank code (network, clock, disk, C calls) may be a model, and the docstring says which.
 - **Put a known mistake into the real function with `l/defmutant`**, next to the theorem that must notice it, not into a copy of the function: a copy says nothing of what the real one's theorems notice. After fixing a bug, add the bug as a mutant. One that nothing notices yet is `:expect :missed`, and its docstring says why.
 - **Prove cross-module seams and expand the model whenever a bug sits outside it.** Whenever a bug is discovered outside existing proofs (e.g. an RPC constructor rejected by a wire filter, a constant mismatch across files, a C++/jank resource ownership bug, a server-wiring gap, or an OS/socket option flag like `SO_NOSIGPIPE`), expand the model to cover that boundary and add a **cross-module or C++ theorem + negative mutant** so that bug class can never recur.
-- **Watch jank's integer semantics (`UPSTREAM.md` #1):** `(+ i32 i32)` wraps at 32 bits (`small_integer`); use `(inc x)` or explicit width schemas (`:u32`/`:u64`/`:nat`) and verify with `l/check-return-range!` and differential conformance tests (`diff_conformance_run.jank`, `diff_corpus_run.jank`).
+- **Watch jank's integer semantics (`UPSTREAM.md` #1):** `(+ i32 i32)` wraps at 32 bits (`small_integer`); use `(inc x)` or explicit width schemas (`:u32`/`:u64`/`:nat`) and verify with `l/check-return-range!` and differential conformance tests (`diff_conformance_test.jank`, `diff_corpus_test.jank`).
 - **Say which collection it is.** Vectors, seqs and sets are one type in Lean. jank2lean reads which one it is from the code and the schemas, and refuses what depends on a guess: put `vec` around a `filter` or `rest` that is stored or added to, and declare a set as `[:set T]`.
 - **Use `[:maybe T]` (`Option T`) for genuinely nilable values** — a lookup that finds nothing in another type gives a value nothing is known of, so what depends on it can't be proved; `nil?`/`some?` on non-`Option` types is rejected with `:reason :soundness`.
 

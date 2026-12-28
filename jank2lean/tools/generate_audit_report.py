@@ -763,7 +763,7 @@ def write_audit_report(audit_by_name, prod_defs, proved_defs, cov_pct, min_gate,
         "### 3.1 Trusted Computing Base (TCB)",
         "",
         "1. **Lean 4 Kernel & Standard Axioms** (`propext`, `Classical.choice`, `Quot.sound`) — every Raft theorem is checked by the Lean 4 kernel with zero `sorry` and zero `native_decide`.",
-        "2. **jank Analyzer IR → Lean 4 Translator** (`src/jank2lean/runtime.jank`) — cross-checked by deep Analyzer IR certificates (`deep-semantics-run` in §6) and live differential execution.",
+        "2. **jank Analyzer IR → Lean 4 Translator** (`src/jank2lean/runtime.jank`) — cross-checked by deep Analyzer IR certificates (`deep-semantics-test` in §6) and live differential execution.",
         f"3. **{len(raft_var_models)} Abstract-Layer `l/defmodel`s** — used ONLY at abstract I/O / protocol-dispatch boundaries (`raft.proof.world` 6 `raft.server` I/O models + `l/model-cprotocols!` handle dispatch models for `Disk`/`Links`/`PeerWire`/`Observer`). Cluster theorems are conditional on those boundary models; every real implementation behind `raft.proof.world` is verified directly without `defmodel` in `raft.proof.{{cut-off,limited-sends,disk,peer-links,full-coverage-cli-safety}}` (see `PROOFS.md` §3.1):",
     ])
     for v in raft_var_models:
@@ -932,7 +932,7 @@ def write_audit_report(audit_by_name, prod_defs, proved_defs, cov_pct, min_gate,
         "",
         "## 6. Jank Language, Compiler & Prover Self-Tests",
         "",
-        f"Separate from Raft production verification: **{len(fw_ok)}** proved theorems covering jank language runtime safety (`jank-lang-safety`), Analyzer IR deep semantics (`deep-semantics-run`), ADTs/protocols/floats, concurrency/time models, and `jank2lean` prover self-tests.",
+        f"Separate from Raft production verification: **{len(fw_ok)}** proved theorems covering jank language runtime safety (`jank-lang-safety`), Analyzer IR deep semantics (`deep-semantics-test`), ADTs/protocols/floats, concurrency/time models, and `jank2lean` prover self-tests.",
         f"- Axioms across framework tests: `{', '.join(fw_axioms) if fw_axioms else 'none'}`"
         + (f" (note: `{', '.join(native_thms)}` explicitly tests `:trust #{{:native}}` opt-in)." if native_thms else "."),
         "",
@@ -943,8 +943,8 @@ def write_audit_report(audit_by_name, prod_defs, proved_defs, cov_pct, min_gate,
 
     # Order framework suites by interest: jank-lang-safety & deep-semantics first, core self-tests last
     fw_priority = [
-        "jank-lang-safety", "deep-semantics-run", "adt-run", "dispatch-run",
-        "float-safety-run", "d3-models-run", "llvm-validation-run", "mem-safety-run", "isa-kernel-run",
+        "jank-lang-safety", "deep-semantics-test", "adt-test", "dispatch-test",
+        "float-safety-test", "d3-models-test", "llvm-validation-test", "mem-safety-test", "isa-kernel-test",
     ]
     fw_ordered = [ns for ns in fw_priority if ns in fw_by_ns] + [
         ns for ns in sorted(fw_by_ns.keys()) if ns not in fw_priority

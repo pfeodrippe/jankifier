@@ -1,0 +1,78 @@
+(ns names-test
+  "Every name in a statement or a proof is a binder or a var. These checks
+  are the refusals: a name nothing declares, a type nothing defines, Lean's
+  field notation, and a deflean of a name Lean lacks or deprecates."
+  (:require [clojure.test :refer [deftest is]]
+            [jank2lean :as l]
+            [jank2lean.runtime :as rt]
+            [lean.core :refer [Nat]]
+            [lean.list :as List]
+            [clojure.string :as str]))
+
+(defn names-add1 [n] (+ n 1))
+(l/defschema names-add1 [[n :nat]] :nat)
+
+(defn refused-for
+  "The first diagnostic of a check, when it contains `text`; else the
+  diagnostic itself, so a wrong reason shows in the log."
+  [r text]
+  (let [m (str (:message (first (:diagnostics r))))]
+    (if (str/includes? m text) text m)))
+
+;; The proof names List.mem_append without its var (no deflean behind it).
+
+;; The same proof with the declared var is fine.
+
+;; A binder type nothing defines.
+
+;; Lean's field notation: name the fact instead, (And/left h).
+
+;; A function evaluated outside load! has no recorded source, so no model:
+;; refused, not written into Lean as a raw name.
+(eval '(defn names-unrecorded [n] (+ n 1)))
+
+(defn deflean-refusal
+  "What deflean says of lean-name when it is loaded (deflean asks Lean with
+  l/lean-statement), or :loaded."
+  [lean-name]
+  (try
+    (l/lean-statement lean-name [] nil)
+    :loaded
+    (catch cpp/jank.runtime.object_ref e
+      (let [m (str (or (ex-message e) (pr-str e)))]
+        (cond
+          (str/includes? m "Lean has no") :no-such-name
+          (str/includes? m "deprecated") :deprecated
+          :else m)))))
+
+;; A misspelt Lean name fails when it is declared, not in some later proof.
+;; A deprecated one too: lean.* follows Lean's current names.
+
+;; jank throws its own errors as strings, which ex-message doesn't take.
+
+(deftest checks
+  (is (= "unresolved name List.mem_append" (first (clojure.string/split-lines (str (refused-for
+      (l/prove! (l/forall [n Nat] (= (names-add1 n) (+ n 1)))
+                (l/tactics (l/intro n) (l/simp names-add1 List.mem_append)))
+      "unresolved name List.mem_append"))))) "names-unresolved-refused")
+  (is (= :ok (:status (l/prove! (l/forall [n Nat] (= (names-add1 n) (+ n 1)))
+                       (l/tactics (l/intro n) (l/simp names-add1 List/mem-append))))) "names-declared")
+  (is (= "Unknown type Natt" (first (clojure.string/split-lines (str (refused-for
+      (l/prove! (l/forall [n Natt] (= (names-add1 n) (+ n 1)))
+                (l/tactics (l/intro n) (l/simp names-add1)))
+      "Unknown type Natt"))))) "names-unknown-type-refused")
+  (is (= "(.left …) in a proof" (first (clojure.string/split-lines (str (refused-for
+      (l/prove! (l/forall [n Nat] (l/implies (and (= n 1) (= n 1)) (= n 1)))
+                (l/tactics (l/intro n h) (l/exact (.left h))))
+      "(.left …) in a proof"))))) "names-field-notation-refused")
+  (is (= "no model for names-unrecorded" (first (clojure.string/split-lines (str (refused-for
+      (l/prove! (l/forall [n Nat] (= (names-unrecorded n) (+ n 1)))
+                (l/tactics (l/intro n) l/rfl))
+      "no model for names-unrecorded"))))) "names-unrecorded-refused")
+  (is (= :no-such-name (deflean-refusal "List.mem_apend")) "names-deflean-missing")
+  (is (= :deprecated (deflean-refusal "if_pos")) "names-deflean-deprecated")
+  (is (= :loaded (deflean-refusal "List.mem_append")) "names-deflean-present")
+  (is (= "Overflow on increment." (first (clojure.string/split-lines (str (try
+             (inc 9223372036854775807)
+             (catch cpp/jank.runtime.object_ref e
+               (rt/thrown-message e))))))) "what-jank-itself-threw"))

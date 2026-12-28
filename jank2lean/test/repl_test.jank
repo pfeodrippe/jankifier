@@ -1,0 +1,132 @@
+;; What someone writing code and proofs at the REPL relies on: a redefinition changes
+;; what is proved, and what isn't proved yet, or is written wrong, is said clearly.
+(ns repl-test
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is]]
+            [jank2lean :as l]
+            [jank2lean.host :as host]
+            [jank2lean.runtime :as rt]))
+
+(defn enter!
+  "Record and evaluate `code`, as jank2lean.nrepl does for an editor."
+  [code]
+  (rt/notify-changed! (host/capture-code code "repl-test"))
+  (binding [*ns* (the-ns 'repl-test)]
+    (eval (read-string code))))
+
+(defn why-not
+  "The message of what `f` throws."
+  [f]
+  (try
+    (f)
+    "nothing"
+    (catch jank.runtime.object_ref e
+      (ex-message e))))
+
+;; ---- redefinition ----
+(defn f [n] (+ n 1))
+(l/defschema f [[n :nat]] :nat)
+(l/defthm f-adds-one [[n :nat]] (= (f n) (+ n 1)))
+(l/defthm f-adds-two [[n :nat]] (= (f n) (+ n 2)))
+
+;; ---- what is left to prove ----
+(defn sum-to [n] (if (zero? n) 0 (+ n (sum-to (dec n)))))
+(l/defschema sum-to [[n :nat]] :nat)
+(defn dbl [x] (* 2 x))
+(l/defschema dbl [[x :nat]] :nat)
+
+(l/defthm empty-case [[n :nat]]
+  (= (* 2 (sum-to n)) (* n (+ n 1)))
+  {:proof [(l/induction n :ih ih
+             0 (l/simp [sum-to])
+             (inc n) [])]})
+
+(l/defthm no-case [[n :nat]]
+  (= (* 2 (sum-to n)) (* n (+ n 1)))
+  {:proof [(l/induction n 0 (l/simp [sum-to]))]})
+
+(l/defthm no-cases [[n :nat]]
+  (= (* 2 (sum-to n)) (* n (+ n 1)))
+  {:proof [(l/induction n)]})
+
+(l/defthm open-fact [[x :nat]]
+  (> (+ (dbl x) 1) x)
+  {:proof [(l/have h (= (dbl x) (* 2 x)))
+           (l/omega)]})
+
+;; omega's own error doesn't say what the goal was
+(l/defthm failing-step [[x :nat]]
+  (= (dbl x) (+ x x x))
+  {:proof [(l/unfold dbl)
+           (l/omega)]})
+
+;; ---- what is written wrong ----
+(l/defthm unknown-name [[x :nat]]
+  (= (dbl x) (* 2 x))
+  {:proof [(l/rw [nope])]})
+
+(defn no-schema [x] (+ x 1))
+(l/defthm wants-schema [[x :nat]] (> (no-schema x) x))
+
+(defn refused? [start f]
+  (str/starts-with? (why-not f) start))
+
+(deftest repl-workflow-checks
+  (is (= :ok (:status (l/check! f-adds-one))) "repl-before")
+  (is (= [] (l/goals f-adds-one)) "repl-goals-before")
+  (enter! "(defn f [n] (+ n 2))")
+  (is (= :ok (:status (l/check! f-adds-two))) "repl-after")
+  (is (= :error (:status (l/check! f-adds-one))) "repl-old-theorem")
+  (is (= ["f n = n + 1"] (vec (map :goal (l/goals f-adds-one)))) "repl-goals-after")
+
+  (is (= [{:case "succ"
+           :hyps ["n : Nat" "ih : 2 * sum-to n = n * (n + 1)"]
+           :goal "2 * sum-to (n + 1) = (n + 1) * (n + 1 + 1)"}]
+         (l/goals empty-case))
+      "repl-empty-case")
+  (is (= [["succ" "2 * sum-to (n + 1) = (n + 1) * (n + 1 + 1)"]]
+         (vec (map (juxt :case :goal) (l/goals no-case))))
+      "repl-no-case")
+  (is (= ["zero" "succ"] (vec (map :case (l/goals no-cases)))) "repl-no-cases")
+  (is (= ["dbl x = 2 * x"] (vec (map :goal (l/goals open-fact)))) "repl-open-fact")
+  (is (= [{:case nil :hyps ["x : Nat"] :goal "2 * x = x + x + x"}]
+         (l/goals failing-step))
+      "repl-failing-step")
+  (is (= :error (:status (l/check! failing-step))) "repl-failing-step-status")
+
+  (let [d (first (:diagnostics (l/check! unknown-name)))]
+    (is (= "repl-test/unknown-name" (:jank-name d)))
+    (is (= "(l/rw [nope])" (:jank-step d)))
+    (is (true? (str/includes? (:message d) "unresolved name nope"))))
+
+  (is (true? (str/includes? (l/format-diagnostics wants-schema) "repl-test/no-schema has no schema"))
+      "repl-schema-hint")
+  (is (true? (not (str/includes? (l/format-diagnostics wants-schema) "sorry")))
+      "repl-no-sorry")
+
+  (is (true? (refused? "Unknown type :natt" (fn [] (l/validate-sig "defthm" '[[x :natt]])))) "repl-unknown-type")
+  (is (true? (refused? "Unknown type :natt" (fn [] (l/validate-sig "defthm" '[[xs [:vec :natt]]])))) "repl-unknown-type-inside")
+  (is (true? (refused? "defthm: unknown option :prooof" (fn [] (l/parse-trailing-opts "defthm" [{:prooof []}])))) "repl-unknown-option")
+  (is (true? (refused? "a case is [] or [x & more]" (fn [] (l/clause-pattern '[x more])))) "repl-wrong-case")
+  (is (true? (refused? "a proof step is a form" (fn [] (l/step-code 3)))) "repl-wrong-step")
+  (is (true? (binding [*ns* (the-ns 'repl-test)]
+               (refused? "there is no proof step l/repeat" (fn [] (l/step-code '(l/repeat (l/split)))))))
+      "repl-no-such-step")
+  (is (true? (refused? "not a theorem" (fn [] (l/check! dbl)))) "repl-not-a-theorem")
+  (is (true? (empty? (host/capture-code "(defn g [x] (inc x)" "repl-test"))) "repl-unreadable")
+
+  ;; ---- what is recorded ----
+  (enter! "(do (defn in-do [n] (+ n 3)) (do (defn in-do-in-do [n] (+ n 4))))")
+  (is (= [24 30]
+         (mapv (fn [v] (count (host/lookup-def (str "repl-test/" v)))) ["in-do" "in-do-in-do"]))
+      "repl-do")
+  (alter-var-root #'clojure.core/load (constantly host/jank-load))
+  ((deref rt/record-loads-fn))
+  (is (= clojure.core/load host/load-recording) "repl-records-loads")
+
+  ;; ---- two clients at once ----
+  (let [good? (fn [] (= :ok (:status (l/check! f-adds-two))))
+        bad? (fn [] (str/includes? (:message (first (:diagnostics (l/check! unknown-name)))) "unresolved name nope"))
+        client (fn [] (future (every? true? (map (fn [_] (and (good?) (bad?))) (range 10)))))
+        clients [(client) (client) (client)]]
+    (is (= [true true true] (mapv deref clients)) "repl-clients")))

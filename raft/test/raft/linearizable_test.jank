@@ -1,0 +1,50 @@
+(ns raft.linearizable-test
+  (:require [clojure.test :refer [deftest is]]
+            [raft.server :as server]
+            [raft.transport :as transport]
+            [raft.linearizable :as linearizable]))
+
+(deftest linearizable-checker-unit-cases
+  (let [serial [{:process :p1 :op :write :value 1 :start 0 :end 1}
+                {:process :p2 :op :read :value 1 :start 2 :end 3}]
+        bad [{:process :p1 :op :write :value 1 :start 0 :end 1}
+             {:process :p2 :op :read :value 2 :start 2 :end 3}]]
+    (is (true? (linearizable/linearizable? 0 serial)))
+    (is (false? (linearizable/linearizable? 0 bad)))))
+
+(deftest concurrent-raft-writes-and-read-are-linearizable
+  (let [now (atom 0)
+        clock (fn [] (deref now))
+        net (transport/memory-network)
+        mk (fn [id] (server/new-server id [1 2 3] net {:clock clock}))
+        servers (into {} (map (fn [id] [id (mk id)]) [1 2 3]))]
+    (loop [i 0]
+      (when (< i 40)
+        (swap! now + 20)
+        (doseq [s (vals servers)] (server/tick! s))
+        (doseq [s (vals servers)] (server/receive! s))
+        (recur (inc i))))
+    (let [leader (first (filter server/leader? (vals servers)))]
+      (is (some? leader))
+      (let [start (deref now)]
+        (doseq [id [1 2 3]]
+          (server/submit-client! leader id id {:op :write :value (* 10 id)}))
+        (loop [i 0]
+          (when (< i 80)
+            (swap! now + 20)
+            (doseq [s (vals servers)] (server/tick! s))
+            (doseq [s (vals servers)] (server/receive! s))
+            (recur (inc i))))
+        (let [end (deref now)
+              writes (map (fn [id]
+                            {:process id :op :write :value (* 10 id) :start start :end end})
+                          [1 2 3])
+              read-value (:value (last (server/committed-commands leader)))
+              read {:process 4 :op :read :value read-value :start (+ end 1) :end (+ end 2)}
+              history (conj (vec writes) read)]
+          (is (= [{:process 1 :op :write :value 10 :start 800 :end 2400}
+                  {:process 2 :op :write :value 20 :start 800 :end 2400}
+                  {:process 3 :op :write :value 30 :start 800 :end 2400}
+                  {:process 4 :op :read :value 30 :start 2401 :end 2402}]
+                 history))
+          (is (true? (linearizable/linearizable? 0 history))))))))

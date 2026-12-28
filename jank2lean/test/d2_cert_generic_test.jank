@@ -1,0 +1,406 @@
+(ns d2-cert-generic-test
+  "Standalone project-agnostic test suite for the generalized 3-tier flat SSA
+  D2 certificate generator (`jank2lean.d2-cert`).
+
+  Exercises EVERY general language feature on standalone non-domain functions:
+  - General `filter`/`filterv` (1-level and 2-level nested closure-capturing)
+  - General `map`/`mapv` (integer and string transforms with captured outer vars)
+  - General `reduce` (anonymous closures AND named multi-level helpers, scalars & vectors)
+  - General `loop`/`recur` (universal `∀ n` certification over `d2-eval-loop`)
+  - `[:maybe T]` options (`nil?`, `some?`, built-in maybe encoders)
+  - Sequence ops (`take`, `drop`, `subvec`, `concat`, `nth`, `first`, `rest`, `reverse`)
+  - String ops (`subs` 2- & 3-arity, `str`, `count`, `compare`)
+  - Multi-atom `D2State` with general `swap!` (`update` + lambda) and `reset!`
+  - `try`/`catch`/`throw`/`ex-info`/`ex-message` (`Except` short-circuiting)
+  - Negative non-vacuity mutants (`:expect :error`) + live runtime conformance."
+  (:require [clojure.test :refer [deftest is]]
+            [jank2lean :as l :refer [by]]
+            [jank2lean.d2-cert :as d2]
+            [lean.int32 :as Int32]))
+
+;; ---------------------------------------------------------------------------
+;; 1. Standalone Pure Target Functions
+;; ---------------------------------------------------------------------------
+
+(defn gen-above [xs thresh]
+  (filterv (fn [x] (> x thresh)) xs))
+(l/defschema gen-above [[xs [:vec :i32]] [thresh :i32]] [:vec :i32])
+
+(defn gen-in-both [xs ys]
+  (filterv (fn [x] (pos? (count (filter (fn [y] (= y x)) ys)))) xs))
+(l/defschema gen-in-both [[xs [:vec :i32]] [ys [:vec :i32]]] [:vec :i32])
+
+(defn gen-add-offset [xs k]
+  (mapv (fn [x] (+ x k)) xs))
+(l/defschema gen-add-offset [[xs [:vec :i32]] [k :i32]] [:vec :i32])
+
+(defn gen-tag-strings [xs pref]
+  (mapv (fn [s] (str pref s)) xs))
+(l/defschema gen-tag-strings [[xs [:vec :string]] [pref :string]] [:vec :string])
+
+(defn gen-sum-above [xs thresh]
+  (reduce (fn [acc x] (if (> x thresh) (+ acc x) acc)) 0 xs))
+(l/defschema gen-sum-above [[xs [:vec :i32]] [thresh :i32]] :i32)
+
+(defn gen-dedup-step [acc x]
+  (if (pos? (count (filter (fn [v] (= v x)) acc))) acc (conj acc x)))
+(l/defschema gen-dedup-step [[acc [:vec :i32]] [x :i32]] [:vec :i32])
+
+(defn gen-dedup [xs]
+  (reduce gen-dedup-step [] xs))
+(l/defschema gen-dedup [[xs [:vec :i32]]] [:vec :i32])
+
+(defn gen-join-strings [xs sep]
+  (reduce (fn [acc s] (str acc sep s)) "" xs))
+(l/defschema gen-join-strings [[xs [:vec :string]] [sep :string]] :string)
+
+(defn gen-default-str [x fallback]
+  (if (nil? x) fallback x))
+(l/defschema gen-default-str [[x [:maybe :string]] [fallback :string]] :string)
+
+(defn gen-maybe-prefix [x]
+  (if (some? x) (str "p:" x) "none"))
+(l/defschema gen-maybe-prefix [[x [:maybe :string]]] :string)
+
+(defn gen-slice-concat [xs a b ys]
+  (concat (subvec xs a b) (reverse (take a ys))))
+(l/defschema gen-slice-concat
+  [[xs [:vec :i32]] [a :nat] [b :nat] [ys [:vec :i32]]]
+  [:vec :i32])
+
+(defn gen-drop-rest [xs n]
+  (rest (drop n xs)))
+(l/defschema gen-drop-rest [[xs [:vec :i32]] [n :nat]] [:vec :i32])
+
+(defn gen-nth-or-default [xs i d]
+  (nth xs i d))
+(l/defschema gen-nth-or-default [[xs [:vec :i32]] [i :nat] [d :i32]] :i32)
+
+(defn gen-head-or-default [xs d]
+  (if (empty? xs) d (first xs)))
+(l/defschema gen-head-or-default [[xs [:vec :i32]] [d :i32]] :i32)
+
+(defn gen-has-prefix? [s pref]
+  (let [n (count pref)]
+    (and (<= n (count s))
+         (= (subs s 0 n) pref))))
+(l/defschema gen-has-prefix? [[s :string] [pref :string]] :bool)
+
+(defn gen-drop-first-char [s]
+  (subs s 1))
+(l/defschema gen-drop-first-char [[s :string]] :string)
+
+(defn gen-lex-before? [a b]
+  (neg? (compare a b)))
+(l/defschema gen-lex-before? [[a :string] [b :string]] :bool)
+
+(defn gen-sum-down [n]
+  (loop [i n acc 0]
+    (if (> i 0)
+      (recur (- i 1) (+ acc i))
+      acc)))
+(l/defschema gen-sum-down [[n :nat]] :nat)
+
+(defn gen-sum-down-spec [i acc]
+  (if (= i 0)
+    acc
+    (gen-sum-down-spec (- i 1) (+ acc i))))
+(l/defschema gen-sum-down-spec [[i :nat] [acc :nat]] :nat)
+(l/defrecursion-measure gen-sum-down-spec i)
+
+(defn gen-checked-inc [x]
+  (try
+    (if (< x 0)
+      (throw (ex-info "negative" {:x x}))
+      (+ x 1))
+    (catch cpp/jank.runtime.object_ref e
+      -1)))
+(l/defschema gen-checked-inc [[x :i32]] :i32)
+
+(defn gen-error-msg [x]
+  (try
+    (if (< x 0)
+      (throw (ex-info "negative" {:x x}))
+      "ok")
+    (catch cpp/jank.runtime.object_ref e
+      (ex-message e))))
+(l/defschema gen-error-msg [[x :i32]] :string)
+
+(defn gen-bump-state! [env k delta]
+  (swap! (:counts env) update k (fn [v] (+ (or v 0) delta)))
+  (reset! (:last-key env) k))
+
+;; ---------------------------------------------------------------------------
+;; 2. Auto-Generated D2 Certificates Over Live Analyzer IR
+;; ---------------------------------------------------------------------------
+
+(d2/def-auto-d2-cert cert-gen-above ir-gen-above
+  d2-cert-generic-test/gen-above :i32 [[xs [:vec :i32]] [thresh :i32]] [:vec :i32])
+
+(d2/def-auto-d2-cert cert-gen-in-both ir-gen-in-both
+  d2-cert-generic-test/gen-in-both :nat [[xs [:vec :i32]] [ys [:vec :i32]]] [:vec :i32])
+
+(d2/def-auto-d2-cert cert-gen-add-offset ir-gen-add-offset
+  d2-cert-generic-test/gen-add-offset :i32 [[xs [:vec :i32]] [k :i32]] [:vec :i32])
+
+(d2/def-auto-d2-cert cert-gen-tag-strings ir-gen-tag-strings
+  d2-cert-generic-test/gen-tag-strings :string [[xs [:vec :string]] [pref :string]] [:vec :string])
+
+(d2/def-auto-d2-cert cert-gen-sum-above ir-gen-sum-above
+  d2-cert-generic-test/gen-sum-above :i32 [[xs [:vec :i32]] [thresh :i32]] :i32)
+
+(d2/def-auto-d2-cert cert-gen-dedup ir-gen-dedup
+  d2-cert-generic-test/gen-dedup :nat [[xs [:vec :i32]]] [:vec :i32])
+
+(d2/def-auto-d2-cert cert-gen-join-strings ir-gen-join-strings
+  d2-cert-generic-test/gen-join-strings :string [[xs [:vec :string]] [sep :string]] :string)
+
+(d2/def-auto-d2-cert cert-gen-default-str ir-gen-default-str
+  d2-cert-generic-test/gen-default-str :nat [[x [:maybe :string]] [fallback :string]] :string)
+
+(d2/def-auto-d2-cert cert-gen-maybe-prefix ir-gen-maybe-prefix
+  d2-cert-generic-test/gen-maybe-prefix :nat [[x [:maybe :string]]] :string)
+
+(d2/def-auto-d2-cert cert-gen-slice-concat ir-gen-slice-concat
+  d2-cert-generic-test/gen-slice-concat :nat
+  [[xs [:vec :i32]] [a :nat] [b :nat] [ys [:vec :i32]]]
+  [:vec :i32])
+
+(d2/def-auto-d2-cert cert-gen-drop-rest ir-gen-drop-rest
+  d2-cert-generic-test/gen-drop-rest :nat [[xs [:vec :i32]] [n :nat]] [:vec :i32])
+
+(d2/def-auto-d2-cert cert-gen-nth-or-default ir-gen-nth-or-default
+  d2-cert-generic-test/gen-nth-or-default :nat [[xs [:vec :i32]] [i :nat] [d :i32]] :i32)
+
+(d2/def-auto-d2-cert cert-gen-head-or-default ir-gen-head-or-default
+  d2-cert-generic-test/gen-head-or-default :nat [[xs [:vec :i32]] [d :i32]] :i32)
+
+(d2/def-auto-d2-cert cert-gen-has-prefix ir-gen-has-prefix
+  d2-cert-generic-test/gen-has-prefix? :nat [[s :string] [pref :string]] :bool)
+
+(d2/def-auto-d2-cert cert-gen-drop-first-char ir-gen-drop-first-char
+  d2-cert-generic-test/gen-drop-first-char :nat [[s :string]] :string)
+
+(d2/def-auto-d2-cert cert-gen-lex-before ir-gen-lex-before
+  d2-cert-generic-test/gen-lex-before? :nat [[a :string] [b :string]] :bool)
+
+;; Custom user struct + `d2/register-type-encoder!` library extensibility check
+(l/defstruct-model GenBox
+  [[:label :string]
+   [:count :nat]])
+
+(defn encode-gen-box [b]
+  (d2/dv-map
+    (assoc (assoc (d2/d2-empty-map)
+                  :label (d2/da-str (:label b)))
+           :count (d2/da-nat (:count b)))))
+(l/defschema encode-gen-box [[b GenBox]] d2/D2Val)
+
+(d2/register-type-encoder! 'GenBox 'd2-cert-generic-test/encode-gen-box)
+
+(defn gen-box-bump [b]
+  (assoc b :count (+ (:count b) 1)))
+(l/defschema gen-box-bump [[b GenBox]] GenBox)
+
+(d2/def-auto-d2-cert cert-gen-custom-encoder-box ir-gen-custom-encoder-box
+  d2-cert-generic-test/gen-box-bump :nat [[b GenBox]] GenBox)
+
+;; Compiled live Analyzer IR for `loop`/`recur`, `try`/`throw`, and multi-atom `swap!`
+(d2/def-auto-d2-ir ir-gen-sum-down d2-cert-generic-test/gen-sum-down :nat)
+(d2/def-auto-d2-ir ir-gen-checked-inc d2-cert-generic-test/gen-checked-inc :i32)
+(d2/def-auto-d2-ir ir-gen-error-msg d2-cert-generic-test/gen-error-msg :i32)
+(d2/def-auto-d2-ir ir-gen-bump-state d2-cert-generic-test/gen-bump-state! :i32)
+
+;; ---------------------------------------------------------------------------
+;; 3. Universal Deep-IR Theorems for `loop`/`recur`, `try`/`throw`, and Multi-Atom State
+;; ---------------------------------------------------------------------------
+
+(defn sum-down-cond-p []
+  [(d2/dm-leaf (d2/dl-const-nat 0))
+   (d2/dm-leaf (d2/dl-bin :lt 2 0))])
+(l/defschema sum-down-cond-p [] [:vec d2/D2Mid])
+
+(defn sum-down-step-ps []
+  [[(d2/dm-leaf (d2/dl-const-nat 1))
+    (d2/dm-leaf (d2/dl-bin :sub-nat 0 2))]
+   [(d2/dm-leaf (d2/dl-bin :add-nat 1 0))]])
+(l/defschema sum-down-step-ps [] [:vec [:vec d2/D2Mid]])
+
+(defn sum-down-ret-p []
+  [])
+(l/defschema sum-down-ret-p [] [:vec d2/D2Mid])
+
+(defn empty-d2-vals [] [])
+(l/defschema empty-d2-vals [] [:vec d2/D2Val])
+
+(l/defthm cert-gen-sum-down-loop-step
+  "Universal loop invariant on `d2-eval-loop` for `gen-sum-down` (∀ n acc :nat)."
+  [[n :nat] [acc :nat]]
+  (= (d2/d2-eval-loop [(d2/dv-nat n) (d2/dv-nat acc)] (empty-d2-vals)
+                      (sum-down-cond-p) (sum-down-step-ps) (sum-down-ret-p) n)
+     (d2/dv-nat (gen-sum-down-spec n acc)))
+  {:proof
+   [(l/induction n :generalizing [acc] :ih ih
+      0 [(l/unfold d2/d2-eval-loop gen-sum-down-spec)
+         (l/simp [sum-down-ret-p empty-d2-vals d2/d2-eval-mid-prog d2/d2-step-mid
+                  d2/d2-eval-mid d2/d2-eval-leaf d2/d2-reg-get])]
+      (inc k) [(l/unfold d2/d2-eval-loop gen-sum-down-spec)
+               (l/simp [sum-down-cond-p sum-down-step-ps sum-down-ret-p empty-d2-vals
+                        d2/d2-eval-mid-prog d2/d2-step-mid
+                        d2/d2-eval-mid d2/d2-eval-leaf d2/d2-eval-bin d2/d2-lt-poly
+                        d2/d2-reg-get d2/d2-as-nat d2/d2-truthy?])
+               (l/exact (ih (+ acc (+ k 1))))])]})
+
+(l/defthm cert-gen-sum-down-universal
+  "UNIVERSAL D2 CERTIFICATE for `loop`/`recur` on REAL `gen-sum-down` (∀ n :nat)."
+  [[n :nat]]
+  (= (d2/d2-eval (ir-gen-sum-down) [(d2/dv-nat n)])
+     (d2/dv-nat (gen-sum-down-spec n 0)))
+  {:uses [cert-gen-sum-down-loop-step]
+   :proof
+   [(l/simp [ir-gen-sum-down d2/d2-eval d2/d2-step d2/d2-eval-pure-ins
+             d2/d2-eval-mid d2/d2-eval-leaf d2/d2-capture-regs d2/d2-reg-get d2/d2-as-nat])
+    (l/have h := (cert-gen-sum-down-loop-step n 0))
+    (l/simp [sum-down-cond-p sum-down-step-ps sum-down-ret-p empty-d2-vals] :at h)
+    (l/exact h)]})
+
+(l/defthm cert-gen-try-throw-universal
+  "UNIVERSAL D2 CERTIFICATE for `try`/`catch`/`throw`/`ex-info`/`ex-message` (∀ x :i32):
+  1. `gen-checked-inc` returns `-1` when `x < 0` and `x + 1` when `x >= 0`.
+  2. `gen-error-msg` catches `ex-info` and returns `\"negative\"` when `x < 0`, else `\"ok\"`."
+  [[x :i32]]
+  (and (= (d2/d2-eval (ir-gen-checked-inc) [(d2/dv-i32 x)])
+          (d2/dv-i32 (if (< x 0) -1 (+ x 1))))
+       (= (d2/d2-eval (ir-gen-error-msg) [(d2/dv-i32 x)])
+          (d2/dv-str (if (< x 0) "negative" "ok"))))
+  {:proof
+   [(l/simp [ir-gen-checked-inc ir-gen-error-msg
+             d2/d2-eval d2/d2-step d2/d2-eval-pure-ins d2/d2-eval-try
+             d2/d2-eval-mid-except d2/d2-step-mid-except
+             d2/d2-eval-mid-prog d2/d2-step-mid d2/d2-eval-mid
+             d2/d2-eval-leaf-prog d2/d2-step-leaf d2/d2-eval-leaf
+             d2/d2-eval-un d2/d2-eval-bin d2/d2-capture-regs d2/d2-reg-get
+             d2/d2-as-i32 d2/d2-as-str d2/d2-truthy? d2/d2-is-ex? d2/d2-ex-msg])
+    (l/if [h (< x 0)]
+      (l/simp [h])
+      (l/simp [h]))]})
+
+(l/defthm cert-gen-multi-atom-swap-universal
+  "UNIVERSAL MULTI-ATOM D2 STATE CERTIFICATE for general `swap!` + `reset!` (∀ k k2 cur delta m0):
+  1. `:counts` map atom increments key `k` by `delta` (`cur + delta`) while leaving `k2 != k` untouched.
+  2. `:last-key` slot atom is reset to `k`.
+  3. `:error` remains `nil`."
+  [[k :keyword] [k2 :keyword] [cur :i32] [delta :i32]
+   [old-last :keyword] [m0 [:map :keyword d2/D2Atom]]]
+  (l/given [hdiff (not= k2 k)
+            hhas  (= (get m0 k (d2/da-nil)) (d2/da-i32 cur))]
+    (let [slots0 (assoc (d2/d2-empty-map) :last-key (d2/da-kw old-last))
+          maps0  (assoc (d2/d2-empty-maps) :counts m0)
+          res    (d2/d2-eval-state (ir-gen-bump-state)
+                                   [(d2/dv-map (d2/d2-empty-map)) (d2/dv-kw k) (d2/dv-i32 delta)]
+                                   slots0 maps0)
+          m1     (get (:maps res) :counts (d2/d2-empty-map))]
+      (and (= (get m1 k (d2/da-nil)) (d2/da-i32 (+ cur delta)))
+           (= (get m1 k2 (d2/da-nil)) (get m0 k2 (d2/da-nil)))
+           (= (get (:slots res) :last-key (d2/da-err)) (d2/da-kw k))
+           (nil? (:error res)))))
+  {:proof
+   [(l/simp [ir-gen-bump-state l/get-after-assoc
+             d2/d2-eval-state d2/d2-step-state d2/d2-eval-pure-ins
+             d2/d2-eval-mid-prog d2/d2-step-mid d2/d2-eval-mid
+             d2/d2-eval-leaf d2/d2-eval-bin d2/d2-capture-regs d2/d2-reg-get
+             d2/d2-empty-map d2/d2-empty-maps d2/d2-val->atom d2/d2-atom->val
+             d2/d2-as-i32 d2/d2-as-kw d2/d2-as-map d2/d2-truthy? hhas hdiff])]})
+
+;; ---------------------------------------------------------------------------
+;; 4. Negative Non-Vacuity Mutants (MUST FAIL -> :error!)
+;; ---------------------------------------------------------------------------
+
+(defn buggy-gen-above [xs thresh]
+  (filterv (fn [x] (>= x thresh)) xs)) ;; BUG: >= instead of >
+(l/defschema buggy-gen-above [[xs [:vec :i32]] [thresh :i32]] [:vec :i32])
+
+(l/defthm mutant-gen-above-ge-fails
+  "NEGATIVE MUTANT: `>=` fails to certify against real live IR of `gen-above` (`>`)."
+  [[xs [:vec :i32]] [thresh :i32]]
+  (= (d2/d2-eval (ir-gen-above) [(d2/dv-vec-i32 xs) (d2/dv-i32 thresh)])
+     (d2/dv-vec-i32 (buggy-gen-above xs thresh)))
+  {:expect :error
+   :proof
+   [(l/simp [ir-gen-above buggy-gen-above d2/d2-eval d2/d2-step d2/d2-eval-pure-ins
+             d2/d2-filter-mid d2/d2-eval-mid-prog d2/d2-step-mid d2/d2-eval-mid
+             d2/d2-eval-leaf d2/d2-eval-bin d2/d2-capture-regs d2/d2-reg-get
+             d2/d2-as-i32 d2/d2-truthy?])
+    l/omega]})
+
+(defn buggy-gen-has-prefix? [s pref]
+  (= (subs s 0 (count pref)) pref)) ;; BUG: misses `(<= (count pref) (count s))`!
+(l/defschema buggy-gen-has-prefix? [[s :string] [pref :string]] :bool)
+
+(l/defthm mutant-gen-has-prefix-missing-len-fails
+  "NEGATIVE MUTANT: omitting length guard fails to certify against real live IR of `gen-has-prefix?`."
+  [[s :string] [pref :string]]
+  (= (d2/d2-eval (ir-gen-has-prefix) [(d2/dv-str s) (d2/dv-str pref)])
+     (d2/dv-bool (buggy-gen-has-prefix? s pref)))
+  {:expect :error
+   :proof
+   [(l/simp [ir-gen-has-prefix buggy-gen-has-prefix? d2/d2-eval d2/d2-step d2/d2-eval-pure-ins
+             d2/d2-eval-mid d2/d2-eval-leaf d2/d2-eval-un d2/d2-eval-bin d2/d2-eval-tern
+             d2/d2-len-poly d2/d2-le-poly d2/d2-val-eq d2/d2-str-subs
+             d2/d2-reg-get d2/d2-as-nat d2/d2-as-str d2/d2-truthy?])
+    l/omega]})
+
+;; ---------------------------------------------------------------------------
+;; 5. Live Runtime Conformance (Real Jank Execution vs Compiled D2 SSA)
+;; ---------------------------------------------------------------------------
+
+(defn live-conformance? []
+  (and (= (d2/d2-eval (ir-gen-above) [(d2/dv-vec-i32 [1 5 2 8 3]) (d2/dv-i32 3)])
+          (d2/dv-vec-i32 (gen-above [1 5 2 8 3] 3)))
+       (= (d2/d2-eval (ir-gen-in-both) [(d2/dv-vec-i32 [1 2 3 4]) (d2/dv-vec-i32 [2 4 6])])
+          (d2/dv-vec-i32 (gen-in-both [1 2 3 4] [2 4 6])))
+       (= (d2/d2-eval (ir-gen-add-offset) [(d2/dv-vec-i32 [10 20]) (d2/dv-i32 5)])
+          (d2/dv-vec-i32 (gen-add-offset [10 20] 5)))
+       (= (d2/d2-eval (ir-gen-tag-strings) [(d2/dv-vec-str ["a" "b"]) (d2/dv-str "k:")])
+          (d2/dv-vec-str (gen-tag-strings ["a" "b"] "k:")))
+       (= (d2/d2-eval (ir-gen-sum-above) [(d2/dv-vec-i32 [1 5 2 8]) (d2/dv-i32 3)])
+          (d2/dv-i32 (gen-sum-above [1 5 2 8] 3)))
+       (= (d2/d2-eval (ir-gen-dedup) [(d2/dv-vec-i32 [3 1 3 2 1])])
+          (d2/dv-vec-i32 (gen-dedup [3 1 3 2 1])))
+       (= (d2/d2-eval (ir-gen-join-strings) [(d2/dv-vec-str ["x" "y"]) (d2/dv-str ",")])
+          (d2/dv-str (gen-join-strings ["x" "y"] ",")))
+       (= (d2/d2-eval (ir-gen-default-str) [(d2/dv-nil) (d2/dv-str "d")])
+          (d2/dv-str (gen-default-str nil "d")))
+       (= (d2/d2-eval (ir-gen-default-str) [(d2/dv-str "v") (d2/dv-str "d")])
+          (d2/dv-str (gen-default-str "v" "d")))
+       (= (d2/d2-eval (ir-gen-maybe-prefix) [(d2/dv-str "hi")])
+          (d2/dv-str (gen-maybe-prefix "hi")))
+       (= (d2/d2-eval (ir-gen-maybe-prefix) [(d2/dv-nil)])
+          (d2/dv-str (gen-maybe-prefix nil)))
+       (= (d2/d2-eval (ir-gen-slice-concat) [(d2/dv-vec-i32 [10 20 30 40]) (d2/dv-nat 1) (d2/dv-nat 3) (d2/dv-vec-i32 [9 8 7])])
+          (d2/dv-vec-i32 (gen-slice-concat [10 20 30 40] 1 3 [9 8 7])))
+       (= (d2/d2-eval (ir-gen-drop-rest) [(d2/dv-vec-i32 [1 2 3 4]) (d2/dv-nat 1)])
+          (d2/dv-vec-i32 (gen-drop-rest [1 2 3 4] 1)))
+       (= (d2/d2-eval (ir-gen-nth-or-default) [(d2/dv-vec-i32 [7 8 9]) (d2/dv-nat 1) (d2/dv-i32 -1)])
+          (d2/dv-i32 (gen-nth-or-default [7 8 9] 1 -1)))
+       (= (d2/d2-eval (ir-gen-head-or-default) [(d2/dv-vec-i32 []) (d2/dv-i32 -1)])
+          (d2/dv-i32 (gen-head-or-default [] -1)))
+       (= (d2/d2-eval (ir-gen-has-prefix) [(d2/dv-str "hello") (d2/dv-str "hel")])
+          (d2/dv-bool (gen-has-prefix? "hello" "hel")))
+       (= (d2/d2-eval (ir-gen-drop-first-char) [(d2/dv-str "kfoo")])
+          (d2/dv-str (gen-drop-first-char "kfoo")))
+       (= (d2/d2-eval (ir-gen-lex-before) [(d2/dv-str "a") (d2/dv-str "b")])
+          (d2/dv-bool (gen-lex-before? "a" "b")))
+       (= (d2/d2-eval (ir-gen-sum-down) [(d2/dv-nat 5)])
+          (d2/dv-nat (gen-sum-down 5)))
+       (= (d2/d2-eval (ir-gen-checked-inc) [(d2/dv-i32 -3)])
+          (d2/dv-i32 (gen-checked-inc -3)))
+       (= (d2/d2-eval (ir-gen-checked-inc) [(d2/dv-i32 4)])
+          (d2/dv-i32 (gen-checked-inc 4)))
+       (= (d2/d2-eval (ir-gen-error-msg) [(d2/dv-i32 -1)])
+          (d2/dv-str (gen-error-msg -1)))
+       (= (d2/d2-eval (ir-gen-error-msg) [(d2/dv-i32 2)])
+          (d2/dv-str (gen-error-msg 2)))))
+
+(deftest live-conformance-test
+  (is (true? (live-conformance?))))

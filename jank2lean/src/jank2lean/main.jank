@@ -1,6 +1,7 @@
 ;; Proofs from the command line: `lein prove` and `prove-all.sh` run this.
 (ns jank2lean.main
   (:require [clojure.string :as str]
+            [clojure.test :as test]
             [jank2lean]
             [jank2lean.host :as host]
             [jank2lean.runtime :as rt]))
@@ -35,9 +36,11 @@ namespace jank2lean::main_ns
   }
 }")
 
+(def failed-entries (atom 0))
+
 (defn check-entry
-  "Check every theorem and search of namespace `ns-sym`, a line each for
-  tools/check_results.py. A namespace without any is a mistake in the manifest."
+  "Check every theorem and search of namespace `ns-sym`. A namespace without any
+  is a mistake in the manifest."
   [ns-sym]
   (when-not (find-ns ns-sym)
     (require ns-sym))
@@ -45,20 +48,40 @@ namespace jank2lean::main_ns
     (when (empty? rows)
       (throw (ex-info (str "no theorem in " ns-sym) {:ns ns-sym})))
     (doseq [row rows]
-      (println "[check]" (:name row) (:status row)
-               (if (jank2lean/expected? row)
-                 "as expected"
-                 (str "but expected " (:expect row) ", reason " (:reason row))))
-      (when-not (jank2lean/expected? row)
-        (println (pr-str (select-keys row [:reason :values :diagnostics])))))))
+      (let [ok? (jank2lean/expected? row)]
+        (println "[check]" (:name row) (:status row)
+                 (if ok?
+                   "as expected"
+                   (str "but expected " (:expect row) ", reason " (:reason row))))
+        (when-not ok?
+          (swap! failed-entries inc)
+          (println (pr-str (select-keys row [:reason :values :diagnostics]))))))))
+
+(defn test-entry
+  "Run every clojure.test `deftest` in namespace `ns-sym`. Fails when zero tests
+  ran or any assertion failed/errored."
+  [ns-sym]
+  (when-not (find-ns ns-sym)
+    (require ns-sym))
+  (let [summary (binding [*ns* (the-ns ns-sym)]
+                  (test/run-tests ns-sym))
+        ran (or (:test summary) 0)
+        ok? (and (pos? ran) (test/successful? summary))]
+    (println "[test]" ns-sym (if ok? :ok :error) (pr-str summary))
+    (when-not ok?
+      (swap! failed-entries inc))))
 
 (defn run-entry
   "Run one entry: a .jank file, evaluated with its definitions recorded;
-  `@check ns`, every theorem and search of the namespace; or `@eval form`."
+  `@check ns`, every theorem and search of the namespace; `@test ns`, its
+  clojure.test suite; or `@eval form`."
   [entry]
   (cond
     (str/starts-with? entry "@check ")
     (check-entry (symbol (str/trim (subs entry 7))))
+
+    (str/starts-with? entry "@test ")
+    (test-entry (symbol (str/trim (subs entry 6))))
 
     (str/starts-with? entry "@eval ")
     (eval (read-string (subs entry 6)))
@@ -66,11 +89,8 @@ namespace jank2lean::main_ns
     :else
     (host/eval-file-captured entry)))
 
-(def failed-entries (atom 0))
-
 (defn run-entry-safely
-  "run-entry, printing what it throws, which tools/check_results.py reports: the entries
-  after it run all the same."
+  "run-entry, printing what it throws: the entries after it run all the same."
   [entry]
   (try
     (host/call-with-big-stack (fn [] (run-entry entry)))
@@ -105,6 +125,6 @@ namespace jank2lean::main_ns
       (run-entry-safely entry)
       (println "[jank-time]" entry (- (cpp/jank2lean.main_ns.now_ms) start))))
   (println "[disk-cache]" (host/cache-stats))
-  ;; What tools/check_results.py takes for a run that got to its end.
+  ;; Marker for prove-parallel.py that the shard got to its end.
   (println "jank result: done")
   (cpp/jank2lean.main_ns.finish (if (zero? (deref failed-entries)) 0 1)))

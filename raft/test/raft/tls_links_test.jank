@@ -1,0 +1,123 @@
+;; TLS links between real sockets, when the other side is slow, silent or broken.
+(ns raft.tls-links-test
+  (:require [clojure.test :refer [deftest is]]
+            [raft.tcp :as tcp]
+            [raft.tls :as tls]))
+
+(def dir "src/raft/testdata")
+(def ca (str dir "/ca.crt"))
+(def server-side (tls/server-ctx (str dir "/server.crt") (str dir "/server.key") ca))
+(def client-side (tls/client-ctx (str dir "/server.crt") (str dir "/server.key") ca))
+
+(defn accept-soon!
+  "The TLS handle of the next connection to `listener`, or nil when none comes."
+  [listener]
+  (loop [i 0]
+    (let [ssl (tls/accept! listener server-side)]
+      (cond
+        (pos? ssl) ssl
+        (> i 200) nil
+        :else (do (tcp/sleep! 5) (recur (inc i)))))))
+
+(defn both-up!
+  "Poll both ends until both are up."
+  [a b]
+  (loop [i 0]
+    (tls/poll! a)
+    (tls/poll! b)
+    (when (and (< i 400) (not (and (tls/up? a) (tls/up? b))))
+      (tcp/sleep! 2)
+      (recur (inc i))))
+  (and (tls/up? a) (tls/up? b)))
+
+(defn linked!
+  "Two ends of a link that is up: the one that connected, and the one that accepted."
+  [port]
+  (let [listener (tls/listen! port)
+        a (tls/connect! client-side "127.0.0.1" port)
+        b (accept-soon! listener)]
+    (both-up! a b)
+    {:a a :b b :listener listener}))
+
+(defn text-of [n c]
+  (loop [s c]
+    (if (< (count s) n) (recur (str s s)) (subs s 0 n))))
+
+(defn frames-of
+  "What arrives at `b` while `a` is polled too: `n` frames, or what came until 5 s passed."
+  [a b n]
+  (loop [i 0 got []]
+    (if (or (= n (count got)) (> i 1000))
+      got
+      (do
+        (tls/poll! a)
+        (let [frame (tls/poll! b)]
+          (when (empty? frame) (tcp/sleep! 5))
+          (recur (inc i) (if (empty? frame) got (conj got frame))))))))
+
+(deftest tls-slow-reader-delivers-all-frames
+  (let [{:keys [a b listener]} (linked! 9421)
+        big (text-of 2000000 "x")
+        sent [(tls/send! a big) (tls/send! a "second") (tls/send! a "third")]
+        got (frames-of a b 3)]
+    (try
+      (is (= [2000000 6 5] sent))
+      (is (= [true ["second" "third"]] [(= big (first got)) (vec (rest got))]))
+      (is (= [false false] [(tls/failed? a) (tls/failed? b)]))
+      (finally
+        (tls/close! a)
+        (tls/close! b)
+        (tcp/close! listener)))))
+
+(deftest tls-stranger-refused-without-breaking-other-links
+  (let [{:keys [a b listener]} (linked! 9422)
+        l2 (tls/listen! 9423)
+        stranger (tls/connect! (tls/client-ctx-nocert ca) "127.0.0.1" 9423)
+        refusing (accept-soon! l2)]
+    (try
+      (loop [i 0]
+        (when (and (< i 200) (not (tls/failed? refusing)))
+          (tls/poll! stranger)
+          (tls/poll! refusing)
+          (tls/poll! a)
+          (tls/poll! b)
+          (tcp/sleep! 2)
+          (recur (inc i))))
+      (is (true? (tls/failed? refusing)))
+      (tls/poll! a)
+      (tls/poll! b)
+      (is (and (not (tls/failed? a)) (not (tls/failed? b))))
+      (finally
+        (tls/close! stranger)
+        (when refusing (tls/close! refusing))
+        (tls/close! a)
+        (tls/close! b)
+        (tcp/close! listener)
+        (tcp/close! l2)))))
+
+(deftest tls-silent-handshake-times-out
+  (let [listener (tls/listen! 9424)
+        silent (tcp/connect! "127.0.0.1" 9424)
+        waiting (accept-soon! listener)
+        mute (tcp/listen! 9425)
+        asking (tls/connect! client-side "127.0.0.1" 9425)
+        started (tcp/now-ms)
+        wait-until (fn [target-ms]
+                     (loop []
+                       (when (< (- (tcp/now-ms) started) target-ms)
+                         (tls/poll! waiting)
+                         (tls/poll! asking)
+                         (tcp/sleep! 20)
+                         (recur)))
+                     (tls/poll! waiting)
+                     (tls/poll! asking)
+                     [(tls/failed? waiting) (tls/failed? asking)])]
+    (try
+      (is (= [false false] (wait-until 800)))
+      (is (= [true true] (wait-until 2800)))
+      (finally
+        (when waiting (tls/close! waiting))
+        (tls/close! asking)
+        (tcp/close! silent)
+        (tcp/close! listener)
+        (tcp/close! mute)))))

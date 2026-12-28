@@ -1,0 +1,119 @@
+(ns raft.runtime-smoke-test
+  (:require [clojure.test :refer [deftest is]]
+            [raft.bin :as bin]
+            [raft.cluster :as cluster]
+            [raft.server :as server]
+            [raft.transport :as transport]
+            [raft.core :as core]
+            [raft.storage :as storage]))
+
+(defn every-command
+  "A store that keeps every command."
+  [commands command]
+  (conj (or commands []) command))
+
+(defn open-store [data id peers]
+  (storage/open! (str data "/" id) (core/new-state id peers)))
+
+(defn saved
+  "What server `s` has on the disk: its term and the commands of its log."
+  [data s]
+  (let [state (storage/state (open-store data (:id s) [1 2 3]))]
+    {:term (:current-term state)
+     :log (mapv :command (rest (:log state)))}))
+
+(deftest runtime-election-failover-compaction-and-membership
+  (let [data (str "/tmp/raft-runtime-smoke-" (cpp/jank.runtime.current_time))
+        now (atom 0)
+        clock (fn [] (deref now))
+        net (transport/memory-network)
+        mk (fn [id] (server/new-server id [1 2 3] net
+                                       {:clock clock
+                                        :apply every-command
+                                        :store (open-store data id [1 2 3])}))
+        servers (into {} (map (fn [id] [id (mk id)]) [1 2 3]))]
+    (loop [i 0]
+      (when (< i 40)
+        (swap! now + 20)
+        (doseq [s (vals servers)] (server/tick! s))
+        (doseq [s (vals servers)] (server/receive! s))
+        (recur (inc i))))
+    (let [leaders (filter server/leader? (vals servers))
+          leader (first leaders)]
+      (is (= [1] (mapv :id leaders)))
+      (is (true? (server/submit! leader :runtime-a)))
+      (loop [i 0]
+        (when (< i 20)
+          (swap! now + 20)
+          (doseq [s (vals servers)] (server/tick! s))
+          (doseq [s (vals servers)] (server/receive! s))
+          (recur (inc i))))
+      (is (= [[1 [:runtime-a]] [2 [:runtime-a]] [3 [:runtime-a]]]
+             (mapv (fn [s] [(:id s) (mapv :command (rest (:log (deref (:state s)))))]) (vals servers))))
+      (is (= [[1 [:runtime-a]] [2 [:runtime-a]] [3 [:runtime-a]]]
+             (mapv (fn [s] [(:id s) (vec (server/committed-commands s))]) (vals servers))))
+      (is (= [[1 {:term 1 :log [:runtime-a]}]
+              [2 {:term 1 :log [:runtime-a]}]
+              [3 {:term 1 :log [:runtime-a]}]]
+             (mapv (fn [s] [(:id s) (saved data s)]) (vals servers))))
+      (server/stop! leader)
+      (loop [i 0]
+        (when (< i 40)
+          (swap! now + 20)
+          (doseq [s (vals servers)] (server/tick! s))
+          (doseq [s (vals servers)] (server/receive! s))
+          (recur (inc i))))
+      (let [alive (filter server/alive? (vals servers))
+            leaders2 (filter server/leader? alive)
+            leader2 (first leaders2)]
+        (is (= [2] (mapv :id leaders2)))
+        (is (true? (server/submit! leader2 :runtime-b)))
+        (loop [i 0]
+          (when (< i 40)
+            (swap! now + 20)
+            (doseq [s alive] (server/tick! s))
+            (doseq [s alive] (server/receive! s))
+            (recur (inc i))))
+        (is (= [[2 [:runtime-a :runtime-b]] [3 [:runtime-a :runtime-b]]]
+               (mapv (fn [s] [(:id s) (mapv :command (rest (:log (deref (:state s)))))]) alive)))
+        (is (= [[2 [:runtime-a :runtime-b]] [3 [:runtime-a :runtime-b]]]
+               (mapv (fn [s] [(:id s) (vec (server/committed-commands s))]) alive)))
+        (server/compact! leader2 (:commit-index (deref (:state leader2))))
+        (is (= [:runtime-a :runtime-b]
+               (:contents (:snapshot-store (deref (:state leader2))))))
+        (let [s4 (server/new-server 4 [] net
+                                    {:clock clock
+                                     :apply every-command
+                                     :store (open-store data 4 [])})
+              alive4 (conj (vec alive) s4)]
+          (server/add-peer! leader2 4)
+          (is (= [1 2 3 4] (server/membership leader2)))
+          (loop [i 0]
+            (when (< i 20)
+              (swap! now + 20)
+              (doseq [s alive4] (server/tick! s))
+              (doseq [s alive4] (server/receive! s))
+              (recur (inc i))))
+          (server/remove-peer! leader2 4)
+          (is (= [1 2 3] (server/membership leader2)))
+          (loop [i 0]
+            (when (< i 20)
+              (swap! now + 20)
+              (doseq [s alive] (server/tick! s))
+              (doseq [s alive] (server/receive! s))
+              (recur (inc i)))))
+        (is (= [[2 3 4 {1 0 2 4 3 4} {1 2 2 2 3 5}]
+                [3 3 4 {} {}]]
+               (mapv (fn [s] [(:id s) (:current-term (deref (:state s)))
+                              (:commit-index (deref (:state s)))
+                              (:match (deref (:state s)))
+                              (:next (deref (:state s)))])
+                     alive)))))))
+
+(deftest entry-sizes-are-exact
+  (is (every? (fn [[command members]]
+                (let [entry {:term 70000 :index 9 :command command :client-id 4 :request-id 2 :config members}]
+                  (= (cluster/entry-size entry) (count (bin/body-bytes entry)))))
+              (for [command [7 -1 9000000000 nil "" "abc" {:a [1 2]}]
+                    members [[] [1] [1 2 3]]]
+                [command members]))))

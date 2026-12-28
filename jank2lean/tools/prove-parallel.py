@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Prove a project's suite in parallel. Run in the project's folder.
 
-tools/manifest.txt lists what to prove: files, `@check ns` (its theorems and searches) and `@eval form`.
-tools/expected-status.txt says what each test that prints must answer. tools/shards.json, if any:
+tools/manifest.txt lists what to prove: files, `@check ns` (every theorem and search,
+each saying itself what it expects), `@test ns` (its clojure.test suite), and `@eval form`.
+tools/shards.json, if any:
 
   shards    [{name, needs, runs}]: entries proved together in one process, after the
             files they need. What needs print is left out, so a check counts once.
@@ -104,6 +105,32 @@ def count_defs(folder):
         for m in re.finditer(r"^\(defn-?\s+([^\s\[\(]+)", src, re.M):
             defs.add(f"{ns}/{m.group(1)}")
     return defs
+
+
+def verify_log_self_checking(log_path, shard_results):
+    """Judge a prove-all log directly from self-checking `@check` and `@test` lines
+    (no tools/expected-status.txt needed)."""
+    with open(log_path, errors="replace") as f:
+        text = f.read()
+    failures = []
+    named = re.findall(r"^\[check\] (\S+) (\S+) (.*)$", text, re.M)
+    for name, status, verdict in named:
+        if verdict != "as expected":
+            failures.append(f"UNEXPECTED {name}: {status}, {verdict}")
+    tested = re.findall(r"^\[test\] (\S+) (\S+) (.*)$", text, re.M)
+    for ns, status, summary in tested:
+        if status != ":ok":
+            failures.append(f"TEST_FAIL {ns}: {summary}")
+    failures.extend(re.findall(r"^jank error in .*$", text, re.M))
+    for name, (rc, _, full_out, _) in shard_results.items():
+        if "jank result: done" not in full_out:
+            failures.append(f"INCOMPLETE shard {name}: no `jank result: done` (rc={rc})")
+    for fl in failures:
+        print(fl)
+    proved = sum(1 for _, s, _ in named if s == ":ok")
+    tests_ok = sum(1 for _, s, _ in tested if s == ":ok")
+    print(f"theorems={len(named)} proved={proved} test-suites={len(tested)} tests-ok={tests_ok} unexpected={len(failures)}")
+    return 1 if failures else 0
 
 
 def main():
@@ -226,15 +253,11 @@ def main():
             print(f"[program] {program} can call {len(program_defs)}/{len(defs)} functions")
         print(f"[audit-report] wrote {os.path.relpath(report_path, ROOT)} (proved_defthms={n_ok_audit}, mutants={n_err_audit})")
 
-    chk = subprocess.run(
-        [sys.executable, os.path.join(TOOLS, "check_results.py"),
-         log_path, os.path.join(ROOT, "tools", "expected-status.txt")],
-        cwd=ROOT,
-    )
+    chk_rc = verify_log_self_checking(log_path, results)
     for pattern in config.get("clean", []):
         for path in glob(pattern):
             shutil.rmtree(path, ignore_errors=True) if os.path.isdir(path) else os.remove(path)
-    failed = any_fail or cov_fail or chk.returncode != 0
+    failed = any_fail or cov_fail or chk_rc != 0
     print(f"prove-parallel exit={1 if failed else 0} wall_seconds={wall:.1f} shards={len(shards)} jobs={args.jobs}")
     sys.exit(1 if failed else 0)
 

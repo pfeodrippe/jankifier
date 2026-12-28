@@ -1,0 +1,97 @@
+;; One node among clients who say nothing, clients who don't read their answer, and one that is
+;; as it should be: the last one is served, and nothing makes the node wait.
+(ns raft.crowd-test
+  (:require [clojure.test :refer [deftest is]]
+            [raft.bin :as bin]
+            [raft.http-obs :as http-obs]
+            [raft.rpc :as rpc]
+            [raft.server :as server]
+            [raft.tcp :as tcp]
+            [raft.transport :as transport]))
+
+(defn hung-up?
+  "Whether the node closed the connection."
+  [fd]
+  (cpp/raft_tcp_raw_recv fd)
+  (neg? (cpp/raft_tcp_raw_recv_status)))
+
+(deftest silent-and-nonreading-crowd-cannot-block-node
+  (let [net (transport/memory-network)
+        node (server/new-server 1 [1] net {:election-timeout 1})
+        rpc-state (rpc/new-rpc-state {:max-pending 64})
+        rpc-server (rpc/start-rpc-server! 9431)
+        http-server (http-obs/start-http-server! 9432)
+        longest-turn (atom 0)
+        total-turns (atom 0)
+        turns-over-100ms (atom 0)
+        turn! (fn []
+                (let [start (tcp/now-ms)]
+                  (server/tick! node)
+                  (rpc/poll-rpc-server! rpc-server node rpc-state)
+                  (http-obs/poll-http-server! http-server node)
+                  (let [dt (- (tcp/now-ms) start)]
+                    (swap! total-turns inc)
+                    (when (>= dt 100) (swap! turns-over-100ms inc))
+                    (swap! longest-turn max dt))
+                  nil))
+        turns-for! (fn [ms done?]
+                     (let [end (+ (tcp/now-ms) ms)]
+                       (loop []
+                         (turn!)
+                         (cond
+                           (done?) true
+                           (> (tcp/now-ms) end) false
+                           :else (do (tcp/sleep! 2) (recur))))))
+        ask! (fn []
+               (let [fd (tcp/connect! "127.0.0.1" 9431)
+                     answer (atom "")]
+                 (tcp/send! fd (bin/encode-frame {:op :status}))
+                 (turns-for! 3000 (fn [] (reset! answer (tcp/recv! fd)) (not (empty? (deref answer)))))
+                 (tcp/close! fd)
+                 (let [reply (bin/decode-frame (deref answer))]
+                   (when (map? reply) (:id reply)))))
+        knock! (fn [n port]
+                 (mapv (fn [i]
+                         (when (zero? (mod i 20)) (turn!))
+                         (tcp/connect! "127.0.0.1" port))
+                       (range n)))
+        silent (atom [])
+        non-readers (atom [])]
+    (try
+      (turns-for! 1000 (fn [] (server/leader? node)))
+      (is (= 1 (ask!)))
+
+      ;; Warm up JIT for all turn/disconnect/close paths before measuring latency.
+      (doseq [fd (into (knock! 1 9431) (knock! 1 9432))]
+        (tcp/send-all-bounded! fd "GET /metrics HTTP/1.1\r\n\r\n")
+        (turns-for! 50 (fn [] false))
+        (tcp/close! fd))
+      (doseq [fd (into (knock! 1 9431) (knock! 1 9432))]
+        (tcp/close! fd))
+      (turns-for! 50 (fn [] false))
+      (reset! longest-turn 0)
+      (reset! total-turns 0)
+      (reset! turns-over-100ms 0)
+
+      ;; 100 at each door who say nothing.
+      (reset! silent (into (knock! 100 9431) (knock! 100 9432)))
+      (is (= 1 (ask!)))
+
+      ;; 40 who ask for the metrics and never read them.
+      (reset! non-readers (knock! 40 9432))
+      (doseq [fd (deref non-readers)]
+        (tcp/send-all-bounded! fd "GET /metrics HTTP/1.1\r\n\r\n"))
+      (is (= 1 (ask!)))
+
+      (turns-for! 2000 (fn [] false))
+      (is (= 200 (count (remove hung-up? (deref silent)))))
+      (turns-for! 9000 (fn [] (every? hung-up? (deref silent))))
+      (is (= 0 (count (remove hung-up? (deref silent)))))
+      (is (= 1 (ask!)))
+      (is (< (deref longest-turn) 500))
+      (is (<= (* 100 (deref turns-over-100ms)) (max 1 (deref total-turns))))
+      (finally
+        (doseq [fd (deref silent)] (tcp/close! fd))
+        (doseq [fd (deref non-readers)] (tcp/close! fd))
+        (rpc/close-rpc-server! rpc-server)
+        (http-obs/close-http-server! http-server)))))

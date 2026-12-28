@@ -1,0 +1,41 @@
+(ns raft.bench-test
+  "Native compiled microbenchmarks for the verified Raft binary codec,
+  saves to the disk, and Raft Prometheus metrics."
+  (:require [clojure.test :refer [deftest is]]
+            [raft.core :as core]
+            [raft.bin :as bin]
+            [raft.storage :as storage]
+            [raft.server :as server]
+            [raft.transport :as transport]))
+
+(deftest binary-codec-storage-and-metrics-smoke
+  (let [now-ms (fn [] (cpp/jank.runtime.current_time))
+        sample-rpc {:type :append-entries :from 1 :to 2 :term 7 :leader-id 1
+                    :prev-log-index 100 :prev-log-term 7 :leader-commit 100
+                    :entries [(core/entry 7 101 42001) (core/entry 7 102 42002)]}
+        t0 (now-ms)
+        n-rpc 1000
+        frame-bytes (atom 0)
+        _ (loop [i 0]
+            (when (< i n-rpc)
+              (let [f (bin/encode-frame sample-rpc)
+                    d (bin/decode-frame f)]
+                (when (= i 0) (reset! frame-bytes (count f)))
+                (when (not= (:term d) 7) (throw (ex-info "codec bench mismatch" {}))))
+              (recur (inc i))))
+        dt-codec (max 1 (- (now-ms) t0))
+        init (core/new-state 1 [1 2 3])
+        dir (str "/tmp/raft-bench-" (now-ms))
+        store (storage/open! dir init)
+        _ (loop [i 0]
+            (when (< i 20)
+              (storage/save! store (assoc init :current-term (inc i) :voted-for 1))
+              (recur (inc i))))
+        loaded (storage/state (storage/open! dir init))
+        net (transport/memory-network)
+        srv (server/new-server 1 [1 2 3] net {})
+        prom (server/metrics-prometheus srv)]
+    (is (= 476 (deref frame-bytes)))
+    (is (and (> (deref frame-bytes) 0) (>= dt-codec 1)))
+    (is (= 20 (:current-term loaded)))
+    (is (> (count prom) 40))))

@@ -1,0 +1,71 @@
+(ns api-test
+  "The REPL-first API (MASTER_PLAN §7a step 1): defthm, check!, status,
+  :uses and the default proof l/auto."
+  (:require [clojure.test :refer [deftest is]]
+            [clojure.string]
+            [jank2lean :as l]))
+
+(defn api-add32 [x] (+ x 1))
+(l/defschema api-add32 [[x :u32]] :u32)
+(defn api-twice [x] (* 2 x))
+(l/defschema api-twice [[x :nat]] :nat)
+
+;; Schema types in binders, plain jank comparison, default proof (l/auto).
+;; Both sides use jank's own +, so this holds for every u32 input.
+(l/defthm add32-adds-one
+  "Adding one is jank's +."
+  (l/forall [x :u32] (= (api-add32 x) (+ x 1))))
+
+;; False at x = 2^31 - 1: jank's + wraps that to -2^31 (both operands fit
+;; Int32). A real bug for code that treats :u32 as unsigned: must not be proved.
+(l/defthm add32-grows
+  (l/forall [x :u32] (> (api-add32 x) x)))
+
+(l/defthm twice-is-sum
+  (l/forall [x :nat] (= (api-twice x) (+ x x))))
+
+;; Reuse a proved theorem by name.
+(l/defthm twice-twice
+  (l/forall [x :nat] (= (api-twice (api-twice x)) (* 4 x)))
+  {:uses [twice-is-sum]})
+
+;; An explicit proof is still available.
+(l/defthm twice-zero
+  (= (api-twice 0) 0)
+  {:by [(l/decide)]})
+
+;; A failing helper lemma whose step maps back to its exact .jank line, step,
+;; and real-code function reference even when checked through an outer theorem.
+(l/deflemma api-step-loc-helper
+  [[x :nat]]
+  (= (api-twice x) (+ x 1))
+  {:proof
+   [(l/unfold api-twice)
+    l/rfl]})
+
+(l/defthm api-step-loc-outer
+  [[x :nat]]
+  (= (api-twice x) (+ x 1))
+  {:proof [(l/exact (api-step-loc-helper x))]})
+
+(deftest checks
+  (is (= :ok (:status (l/check! add32-adds-one))) "api-add32-adds-one")
+  (let [r (l/check! add32-grows)
+        d (first (:diagnostics r))]
+    (is (= :error (:status r)) "api-add32-grows")
+    (is (= "[api-test/add32-grows :theorem 21 [[api-test/api-add32 8]]]" (first (clojure.string/split-lines (str [(:jank-name d) (:jank-kind d) (:jank-line d)
+              (mapv (fn [rf] [(:name rf) (:line rf)]) (:jank-refs d))])))) "api-add32-grows-loc"))
+  (let [r (l/check! api-step-loc-outer)
+        d (first (:diagnostics r))]
+    (is (= :error (:status r)) "api-step-loc-outer")
+    (is (= "[api-test/api-step-loc-helper :lemma 44 l/rfl [[api-test/api-twice 10]]]" (first (clojure.string/split-lines (str [(:jank-name d) (:jank-kind d) (:jank-line d) (:jank-step d)
+              (mapv (fn [rf] [(:name rf) (:line rf)]) (:jank-refs d))])))) "api-step-loc-diag"))
+  (is (= :ok (:status (l/check! twice-is-sum))) "api-twice-is-sum")
+  (let [r (l/check! twice-twice)]
+    (is (= :ok (:status r)) "api-twice-twice")
+    (is (= "[api-test/twice-is-sum]" (first (clojure.string/split-lines (str (:lemmas r))))) "api-twice-twice-lemmas")
+    (is (= "api-test/twice-twice" (first (clojure.string/split-lines (str (:name r))))) "api-result-name"))
+  (is (= :ok (:status (l/check! twice-zero))) "api-twice-zero")
+  (is (= "[[api-test/add32-adds-one :ok] [api-test/add32-grows :error] [api-test/api-step-loc-helper :unchecked] [api-test/api-step-loc-outer :error] [api-test/twice-is-sum :ok] [api-test/twice-twice :ok] [api-test/twice-zero :ok]]" (first (clojure.string/split-lines (str (mapv (fn [row] [(:name row) (:status row)])
+                 (filter (fn [row] (clojure.string/starts-with? (:name row) "api-test/"))
+                         (l/status))))))) "api-status-rows"))

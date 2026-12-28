@@ -1,0 +1,76 @@
+(ns raft.tls-smoke-test
+  (:require [clojure.test :refer [deftest is]]
+            [raft.server :as server]
+            [raft.transport :as transport]
+            [raft.tcp]
+            [raft.tls]))
+
+(deftest tls-cluster-elects-leader-and-replicates
+  (let [dir "src/raft/testdata"
+        cert (str dir "/server.crt")
+        key (str dir "/server.key")
+        ca (str dir "/ca.crt")
+        addresses {1 ["127.0.0.1" 9401]
+                   2 ["127.0.0.1" 9402]
+                   3 ["127.0.0.1" 9403]}
+        net (transport/tls-network addresses {:cert cert :key key :ca ca})
+        now (atom 0)
+        clock (fn [] (deref now))
+        mk (fn [id] (server/new-server id [1 2 3] net {:clock clock}))
+        servers (into {} (map (fn [id] [id (mk id)]) [1 2 3]))]
+    (try
+      (loop [i 0]
+        (when (< i 200)
+          (swap! now + 20)
+          (transport/poll! net)
+          (doseq [s (vals servers)] (server/tick! s))
+          (doseq [s (vals servers)] (server/receive! s))
+          (cpp/raft_tcp_sleep 2)
+          (recur (inc i))))
+      (let [leaders (filter server/leader? (vals servers))
+            leader (first leaders)]
+        (is (= 1 (count leaders)))
+        (is (contains? #{1 2 3} (:id leader)))
+        (is (true? (server/submit! leader :tls-a)))
+        (loop [i 0]
+          (when (< i 80)
+            (swap! now + 20)
+            (transport/poll! net)
+            (doseq [s (vals servers)] (server/tick! s))
+            (doseq [s (vals servers)] (server/receive! s))
+            (cpp/raft_tcp_sleep 2)
+            (recur (inc i))))
+        (is (= [[1 [:tls-a]] [2 [:tls-a]] [3 [:tls-a]]]
+               (mapv (fn [s] [(:id s) (mapv :command (rest (:log (deref (:state s)))))])
+                     (vals servers))))
+        (is (= [[1 [:tls-a]] [2 [:tls-a]] [3 [:tls-a]]]
+               (mapv (fn [s] [(:id s) (vec (server/committed-commands s))])
+                     (vals servers)))))
+      (finally
+        (transport/close-network! net)))))
+
+(deftest tls-rejects-unauthenticated-client
+  (let [dir "src/raft/testdata"
+        cert (str dir "/server.crt")
+        key (str dir "/server.key")
+        ca (str dir "/ca.crt")
+        lfd (raft.tls/listen! 9404)
+        sctx (raft.tls/server-ctx cert key ca)
+        ncctx (raft.tls/client-ctx-nocert ca)
+        server-ssl (atom nil)
+        client-ssl (raft.tls/connect! ncctx "127.0.0.1" 9404)]
+    (try
+      (loop [i 0]
+        (when (< i 100)
+          (when (nil? (deref server-ssl))
+            (let [s (raft.tls/accept! lfd sctx)]
+              (when (pos? s) (reset! server-ssl s))))
+          (when (pos? client-ssl) (raft.tls/poll! client-ssl))
+          (when (deref server-ssl) (raft.tls/poll! (deref server-ssl)))
+          (raft.tcp/sleep! 2)
+          (recur (inc i))))
+      (is (true? (raft.tls/failed? client-ssl)))
+      (finally
+        (when (pos? client-ssl) (raft.tls/close! client-ssl))
+        (when (deref server-ssl) (raft.tls/close! (deref server-ssl)))
+        (when (pos? lfd) (raft.tcp/close! lfd))))))

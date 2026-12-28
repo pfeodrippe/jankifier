@@ -1,0 +1,313 @@
+(ns global-atom-test
+  (:require [clojure.test :refer [deftest is]]
+            [jank2lean :as jl]
+            [jank2lean.runtime :as rt]
+            [clojure.string :as str]
+            [lean.core :refer [Bool Int32 Nat]]))
+
+(def counter (atom 0))
+
+(defn bump-twice
+  "Two global atom updates; the model threads the atom as explicit state."
+  [n]
+  (swap! counter + n)
+  (swap! counter + n)
+  @counter)
+(jl/defschema bump-twice [[n :i32]] :i32)
+
+(defn reset-twice
+  "Reset the same global atom twice and read it back."
+  [a b]
+  (reset! counter a)
+  (reset! counter b)
+  @counter)
+(jl/defschema reset-twice [[a :i32] [b :i32]] :i32)
+
+(def counter-nested (atom 0))
+(defn nested-bump [c]
+  (if c (swap! counter-nested inc) 0)
+  @counter-nested)
+(jl/defschema nested-bump [[c :bool]] :i32)
+
+(def counter-cross (atom 0))
+(defn bump-cross [n]
+  (swap! counter-cross + n)
+  @counter-cross)
+(jl/defschema bump-cross [[n :i32]] :i32)
+(defn bump-cross-twice [n]
+  (bump-cross n)
+  (bump-cross n))
+(jl/defschema bump-cross-twice [[n :i32]] :i32)
+
+(def counter-shared (atom 0))
+(defn set-shared [n]
+  (reset! counter-shared n)
+  @counter-shared)
+(jl/defschema set-shared [[n :i32]] :i32)
+(defn combine-shared [a b]
+  (+ (set-shared a) (set-shared b)))
+(jl/defschema combine-shared [[a :i32] [b :i32]] :i32)
+
+(def counter-rec (atom 0))
+(jl/defschema counter-rec [] :nat)
+(defn countdown-helper [k x]
+  (swap! counter-rec inc)
+  (if (zero? k)
+    (if (zero? x) 0 @counter-rec)
+    (countdown-helper (dec k) x)))
+(jl/defschema countdown-helper [[k :nat] [x :nat]] :nat)
+(defn countdown-state [x] (countdown-helper 4 x))
+(jl/defschema countdown-state [[x :nat]] :nat)
+
+(def counter-indirect (atom 0))
+(defn inc-indirect [n]
+  (swap! counter-indirect + n)
+  @counter-indirect)
+(jl/defschema inc-indirect [[n :i32]] :i32)
+(defn wrap-indirect [n] (inc-indirect n))
+(jl/defschema wrap-indirect [[n :i32]] :i32)
+(defn one-wrapper [n] (wrap-indirect n))
+(jl/defschema one-wrapper [[n :i32]] :i32)
+(defn two-wrappers [a b]
+  (wrap-indirect a)
+  (wrap-indirect b))
+(jl/defschema two-wrappers [[a :i32] [b :i32]] :i32)
+
+(def atom-a (atom 0))
+(def atom-b (atom 0))
+(defn swap-both [n]
+  (swap! atom-a + n)
+  (swap! atom-b inc)
+  (+ @atom-a @atom-b))
+(jl/defschema swap-both [[n :i32]] :i32)
+
+(def counter-try (atom 0))
+(defn bump-try [n]
+  (swap! counter-try + n)
+  @counter-try)
+(jl/defschema bump-try [[n :i32]] :i32)
+
+(defn stateful-try [n]
+  (try
+    (do
+      (bump-try n)
+      (throw "boom"))
+    (catch cpp/jank.runtime.object_ref e
+      @counter-try)))
+(jl/defschema stateful-try [[n :i32]] :i32)
+
+(def counter-loop (atom 0))
+(jl/defschema counter-loop [] :nat)
+(defn loop-state [x]
+  (try
+    (loop [i 0]
+      (if (< i 4)
+        (do
+          (swap! counter-loop inc)
+          (throw "loop")
+          (recur (inc i)))
+        (if (zero? x) 0 @counter-loop)))
+    (catch cpp/jank.runtime.object_ref e @counter-loop)))
+(jl/defschema loop-state [[x :nat]] :nat)
+
+(def counter-loop2 (atom 0))
+(jl/defschema counter-loop2 [] :nat)
+(defn loop-state2 []
+  (try
+    (loop [i 0]
+      (if (< i 4)
+        (do
+          (swap! counter-loop2 inc)
+          (if (= i 1) (throw "loop") 0)
+          (recur (inc i)))
+        @counter-loop2))
+    (catch cpp/jank.runtime.object_ref e @counter-loop2)))
+(jl/defschema loop-state2 [] :nat)
+
+(def bound-counter (atom 0))
+(jl/defschema bound-counter [] :nat)
+(defn loop-bound-state
+  "A stateful throwing loop bound is evaluated before the loop starts."
+  [x]
+  (try
+    (loop [i 0]
+      (if (< i (do (swap! bound-counter inc) (throw "bound")))
+        (recur (inc i))
+        @bound-counter))
+    (catch cpp/jank.runtime.object_ref e @bound-counter)))
+(jl/defschema loop-bound-state [[x :nat]] :nat)
+
+(def top-counter (atom 0))
+(jl/defschema top-counter [] :nat)
+(defn top-state-catch-throw [x]
+  (try
+    (do
+      (swap! top-counter inc)
+      (throw "inner"))
+    (catch cpp/jank.runtime.object_ref e
+      (throw "caught"))))
+(jl/defschema top-state-catch-throw [[x :i32]] :i32)
+
+(def measure-counter (atom 0))
+(jl/defschema measure-counter [] :nat)
+(defn loop-measure-state
+  "A stateful arbitrary-condition loop with a decreasing measure parameter."
+  [x]
+  (try
+    (loop [a 3 b 10]
+      (if (not (= a 0))
+        (do
+          (swap! measure-counter inc)
+          (recur (dec a) (dec b)))
+        @measure-counter))
+    (catch cpp/jank.runtime.object_ref e @measure-counter)))
+(jl/defschema loop-measure-state [[x :nat]] :nat)
+
+(deftest checks
+  (is (= :ok (let [r__ (select-keys
+      (jl/prove-with-effects!
+        [:atom :swap! :deref]
+        (jl/forall [n Int32] (jl/eq (bump-twice n) (+ n n)))
+        (jl/tactics (jl/intro n) (jl/simp bump-twice counter)))
+      [:status :effects :diagnostics])] (if (map? r__) (:status r__) r__))) "runtime-global-atom-swap")
+  (is (= :ok (let [r__ (select-keys
+      (jl/prove-with-effects!
+        [:atom :reset! :deref]
+        (jl/forall [a Int32 b Int32] (jl/eq (reset-twice a b) b))
+        (jl/tactics (jl/intro a) (jl/intro b) (jl/simp reset-twice)))
+      [:status :effects :diagnostics])] (if (map? r__) (:status r__) r__))) "runtime-global-atom-reset")
+  (let [order (rt/model-order-ir
+                '(jl/forall [n Int32] (jl/eq (bump-twice n) (+ n n)))
+                "global-atom-test")
+        names (rt/name-map order)
+        [defs _] (rt/translate-defs-ir
+                   order {:ns "global-atom-test" :bound [] :names names :types {}})]
+    (is (= "def counter : Int32 :=" (first (clojure.string/split-lines (str (subs defs 0 (min 700 (count defs))))))) "runtime-global-atom-defs")
+    (is (true? (and (str/includes? defs "def bump_twice__state")
+           (str/includes? defs "__jank_state"))) "runtime-global-atom-threaded"))
+  (is (= :ok (let [r__ (select-keys
+      (jl/prove-with-effects! [:atom :swap! :deref]
+        (jl/eq (nested-bump true) 1)
+        (jl/tactics (jl/rfl)))
+      [:status :diagnostics])] (if (map? r__) (:status r__) r__))) "runtime-global-atom-nested")
+  (is (= :ok (let [r__ (select-keys
+      (jl/prove-with-effects! [:atom :swap! :deref]
+        (jl/forall [c Bool]
+          (jl/eq (nested-bump c) (if c 1 0)))
+        (jl/tactics
+          (jl/intro c)
+          (jl/cases c)
+          (jl/simp nested-bump counter-nested)
+          (jl/rfl)))
+      [:status :diagnostics])] (if (map? r__) (:status r__) r__))) "runtime-global-atom-if-universal")
+  (let [order (rt/model-order-ir
+                '(jl/forall [n Int32]
+                   (jl/eq (bump-cross-twice n) (+ n n)))
+                "global-atom-test")
+        names (rt/name-map order)
+        [defs _] (rt/translate-defs-ir
+                   order {:ns "global-atom-test" :bound [] :names names :types {}})]
+    (is (= "def counter_cross : Int32 :=" (first (clojure.string/split-lines (str (subs defs 0 (min 900 (count defs))))))) "runtime-global-atom-cross-defs")
+    (is (true? (and (str/includes? defs "def bump_cross__state (__jank_state")
+           (str/includes? defs "bump_cross__state __jank_state"))) "runtime-global-atom-cross-threaded"))
+  (is (= :ok (let [r__ (select-keys
+      (jl/prove-with-effects! [:atom :swap! :deref]
+        (jl/forall [n Int32] (jl/eq (bump-cross-twice n) (+ n n)))
+        (jl/tactics
+          (jl/intro n)
+          (jl/simp bump-cross-twice bump-cross counter-cross)))
+      [:status :diagnostics])] (if (map? r__) (:status r__) r__))) "runtime-global-atom-shared")
+  (is (= :ok (let [r__ (select-keys
+      (jl/prove-with-effects! [:atom :reset! :deref]
+        (jl/eq (combine-shared 1 2) 3)
+        (jl/tactics (jl/rfl)))
+      [:status :diagnostics])] (if (map? r__) (:status r__) r__))) "runtime-global-atom-nested-call")
+  (is (= :ok (let [r__ (select-keys
+      (jl/prove-with-effects! [:atom :reset! :deref]
+        (jl/forall [a Int32 b Int32]
+          (jl/eq (combine-shared a b) (+ a b)))
+        (jl/tactics
+          (jl/intro a)
+          (jl/intro b)
+          (jl/simp combine-shared set-shared counter-shared)))
+      [:status :diagnostics])] (if (map? r__) (:status r__) r__))) "runtime-global-atom-nested-universal")
+  (is (= :ok (let [r__ (select-keys
+      (jl/prove-with-effects! [:atom :swap! :deref]
+        (jl/eq (countdown-state 2) 5)
+        (jl/tactics (jl/simp countdown-state countdown-helper counter-rec)))
+      [:status :diagnostics])] (if (map? r__) (:status r__) r__))) "runtime-global-atom-recursive")
+  (is (= :ok (let [r__ (select-keys
+      (jl/prove-with-effects! [:atom :swap! :deref]
+        (jl/forall [x Nat]
+          (jl/eq (countdown-state x) (if (zero? x) 0 5)))
+        (jl/tactics
+          (jl/intro x)
+          (jl/if [h (jl/eq x 0)]
+            (jl/simp countdown-state countdown-helper counter-rec h)
+            (jl/simp countdown-state countdown-helper counter-rec h))))
+      [:status :diagnostics])] (if (map? r__) (:status r__) r__))) "runtime-global-atom-recursive-universal")
+  (is (= :ok (let [r__ (select-keys
+      (jl/prove-with-effects! [:atom :swap! :deref]
+        (jl/eq (+ (bump-cross 1) (bump-cross 2)) 4)
+        (jl/tactics (jl/rfl)))
+      [:status :diagnostics])] (if (map? r__) (:status r__) r__))) "runtime-global-atom-theorem-shared")
+  (is (= :error (let [r__ (select-keys
+      (jl/prove-with-effects! [:atom :swap! :deref]
+        (jl/eq (+ (bump-cross 1) (bump-cross 2)) 3)
+        (jl/tactics (jl/rfl)))
+      [:status :diagnostics])] (if (map? r__) (:status r__) r__))) "runtime-global-atom-theorem-fresh-negative")
+  (is (= :ok (let [r__ (select-keys
+      (jl/prove-with-effects! [:atom :swap! :deref]
+        (jl/eq (one-wrapper 2) 2)
+        (jl/tactics
+          (jl/simp one-wrapper wrap-indirect inc-indirect counter-indirect)))
+      [:status :diagnostics])] (if (map? r__) (:status r__) r__))) "runtime-global-atom-indirect-single")
+  (is (= :ok (let [r__ (select-keys
+      (jl/prove-with-effects! [:atom :swap! :deref]
+        (jl/forall [a Int32 b Int32]
+          (jl/eq (two-wrappers a b) (+ a b)))
+        (jl/tactics
+          (jl/intro a)
+          (jl/intro b)
+          (jl/simp two-wrappers wrap-indirect inc-indirect counter-indirect)))
+      [:status :diagnostics])] (if (map? r__) (:status r__) r__))) "runtime-global-atom-indirect-shared")
+  (is (= :ok (let [r__ (select-keys
+      (jl/prove-with-effects! [:atom :swap! :deref]
+        (jl/forall [n Int32] (jl/eq (swap-both n) (+ n 1)))
+        (jl/tactics (jl/intro n) (jl/simp swap-both atom-a atom-b)))
+      [:status :diagnostics])] (if (map? r__) (:status r__) r__))) "runtime-global-atom-two-cells")
+  (is (= :ok (let [r__ (select-keys
+      (jl/prove-with-effects! [:atom :swap! :deref :try :throw]
+        (jl/forall [n Int32] (jl/eq (stateful-try n) n))
+        (jl/tactics
+          (jl/intro n)
+          (jl/simp stateful-try bump-try counter-try)))
+      [:status :diagnostics])] (if (map? r__) (:status r__) r__))) "runtime-global-atom-stateful-try")
+  (is (= :ok (let [r__ (select-keys
+      (jl/prove-with-effects! [:atom :swap! :deref :try :throw]
+        (jl/forall [x Nat] (jl/eq (loop-state x) 1))
+        (jl/tactics
+          (jl/intro x)
+          (jl/simp loop-state counter-loop)))
+      [:status :diagnostics])] (if (map? r__) (:status r__) r__))) "runtime-global-atom-loop-try")
+  (is (= :ok (let [r__ (select-keys
+      (jl/prove-with-effects! [:atom :swap! :deref :try :throw]
+        (jl/eq (loop-state2) 2)
+        (jl/tactics (jl/decide)))
+      [:status :diagnostics :source])] (if (map? r__) (:status r__) r__))) "runtime-global-atom-loop-recursive")
+  (is (= :ok (let [r__ (select-keys
+      (jl/prove-with-effects! [:atom :swap! :deref :try :throw]
+        (jl/forall [x Nat] (jl/eq (loop-bound-state x) 1))
+        (jl/tactics (jl/intro x) (jl/simp loop-bound-state bound-counter)))
+      [:status :diagnostics])] (if (map? r__) (:status r__) r__))) "runtime-global-atom-loop-bound")
+  (is (= :ok (let [r__ (select-keys
+      (jl/prove-with-effects! [:atom :swap! :deref :try :throw :uncaught]
+        (jl/forall [x Int32]
+          (jl/eq (jl/state-exception-string (top-state-catch-throw x)) "caught"))
+        (jl/tactics (jl/intro x) (jl/simp top-state-catch-throw)))
+      [:status :diagnostics :effects])] (if (map? r__) (:status r__) r__))) "runtime-global-atom-top-catch-throw")
+  (is (= :ok (let [r__ (select-keys
+      (jl/prove-with-effects! [:atom :swap! :deref :try :throw]
+        (jl/forall [x Nat] (jl/eq (loop-measure-state x) 3))
+        (jl/tactics (jl/intro x) (jl/simp loop-measure-state measure-counter) (jl/decide)))
+      [:status :diagnostics])] (if (map? r__) (:status r__) r__))) "runtime-global-atom-loop-measure"))
