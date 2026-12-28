@@ -156,6 +156,12 @@ def main():
             name, rc, dt, full_out, owned_out = fut.result()
             results[name] = (rc, dt, full_out, owned_out)
             print(f"[shard {name}] exit={rc} seconds={dt:.1f}", flush=True)
+            if rc != 0:
+                tail = full_out.splitlines()[-40:]
+                print(f"--- [shard {name}] tail (exit={rc}) ---", flush=True)
+                for line in tail:
+                    print(f"  {line}", flush=True)
+                print(f"--- end [shard {name}] tail ---", flush=True)
 
     wall = time.time() - t0
     os.makedirs(os.path.join(ROOT, "target"), exist_ok=True)
