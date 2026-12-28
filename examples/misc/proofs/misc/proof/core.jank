@@ -1,0 +1,289 @@
+(ns misc.proof.core
+  "Lean 4 proofs (positive `:ok` invariants AND negative `:expect :error` bug
+  catchers) for every example in `misc.core`."
+  (:require [jank2lean :as l]
+            [db.tuple :as tuple]
+            [misc.core :as c]))
+
+;; ---------------------------------------------------------------------------
+;; 1. DB starter (`db.tuple` loaded directly from Clojars JAR)
+;; ---------------------------------------------------------------------------
+
+(l/defschema db.tuple/flip-sign-u32 [[u :i64]] :i64)
+
+(l/defthm flip-sign-involutive
+  "The DB tuple sign-bit flip used by `misc.core/user-key` is an involution."
+  [[u :i64]]
+  (l/given [_ (<= 0 u)
+            _ (< u 4294967296)]
+    (= (tuple/flip-sign-u32 (tuple/flip-sign-u32 u)) u))
+  {:proof [(l/simp [tuple/flip-sign-u32]) l/omega]})
+
+;; ---------------------------------------------------------------------------
+;; 2. Numbers & nested calls (`add1` -> `add2` -> `add3`)
+;; ---------------------------------------------------------------------------
+
+(l/defschema c/add1 [[x :nat]] :nat)
+(l/defschema c/add2 [[x :nat]] :nat)
+(l/defschema c/add3 [[x :nat]] :nat)
+
+(l/defthm add3-equals-plus-3
+  "Nested calls `(add1 (add2 x))` always equal `(+ x 3)` for all naturals."
+  [[x :nat]]
+  (= (c/add3 x) (+ x 3))
+  {:proof [(l/simp [c/add3 c/add2 c/add1])]})
+
+(l/defthm add3-strictly-greater
+  "Adding 3 strictly increases every natural number."
+  [[x :nat]]
+  (< x (c/add3 x))
+  {:proof [(l/simp [c/add3 c/add2 c/add1]) l/omega]})
+
+;; ---------------------------------------------------------------------------
+;; 3. Real C++ (`misc_cpp::U32Math`) — Lean catches uint32_t overflow!
+;; ---------------------------------------------------------------------------
+
+(l/defschema c/cpp-unsafe-add
+  [[m [:* cpp/misc_cpp.U32Math]] [a :u32] [b :u32]] :u32)
+
+(l/defschema c/cpp-saturating-add
+  [[m [:* cpp/misc_cpp.U32Math]] [a :u32] [b :u32]] :u32)
+
+(l/defthm cpp-unsafe-add-overflow-caught
+  "NEGATIVE PROOF: Naive C++ `uint32_t` addition wraps modulo 2^32
+  (e.g. `4294967295 + 1 = 0 < 4294967295`), so Lean rejects monotonicity."
+  [[m [:* cpp/misc_cpp.U32Math]] [a :u32] [b :u32]]
+  (<= a (c/cpp-unsafe-add m a b))
+  {:expect :error
+   :proof [(l/simp [c/cpp-unsafe-add]) l/omega]})
+
+(l/defthm cpp-saturating-add-never-wraps
+  "PROVED SAFE: C++ `saturating_add` never wraps below either input and stays
+  within `uint32_t` bounds for all 2^64 `(a, b)` pairs."
+  [[m [:* cpp/misc_cpp.U32Math]] [a :u32] [b :u32]]
+  (let [r (c/cpp-saturating-add m a b)]
+    (and (<= a r)
+         (<= b r)
+         (<= r 4294967295)))
+  {:proof [(l/simp [c/cpp-saturating-add])
+           (l/split) [l/omega] [l/omega]]})
+
+;; ---------------------------------------------------------------------------
+;; 4. Functional programming (`map`, `filter`, `reduce`)
+;; ---------------------------------------------------------------------------
+
+(l/defschema c/double-all [[xs [:vec :nat]]] [:vec :nat])
+(l/defschema c/positive-only [[xs [:vec :i64]]] [:vec :i64])
+(l/defschema c/sum-all [[xs [:vec :nat]]] :nat)
+(l/defschema c/sum-doubled [[xs [:vec :nat]]] :nat)
+
+(l/defthm double-all-preserves-count
+  "`map` over any vector preserves its exact length."
+  [[xs [:vec :nat]]]
+  (= (count (c/double-all xs)) (count xs))
+  {:proof [(l/simp [c/double-all])]})
+
+(l/deflemma reduce-add-shift
+  "Shifting the initial accumulator of `(reduce + init xs)` adds `init`."
+  [[xs [:vec :nat]] [init :nat]]
+  (= (reduce (fn [acc y] (+ acc y)) init xs)
+     (+ init (reduce (fn [acc y] (+ acc y)) (l/nat 0) xs)))
+  {:proof [(l/induction xs :generalizing [init] :ih ih
+             [] [(l/simp)]
+             [y & ys] [(l/simp)
+                       (l/rw [(ih (+ init y)) (ih y)])
+                       l/omega])]})
+
+(l/defthm sum-doubled-equals-twice-sum
+  "For EVERY vector of naturals, doubling every element then summing equals
+  twice the sum of the original vector."
+  [[xs [:vec :nat]]]
+  (= (c/sum-doubled xs) (* 2 (c/sum-all xs)))
+  {:uses [reduce-add-shift]
+   :proof [(l/simp [c/sum-doubled c/sum-all c/double-all])
+           (l/induction xs :ih ih
+             [] [(l/simp)]
+             [x & xs'] [(l/simp)
+                        (l/rw [(reduce-add-shift (map (fn [y] (* 2 y)) xs') (* 2 x))
+                               (reduce-add-shift xs' x)
+                               ih])
+                        l/omega])]})
+
+(l/defthm positive-only-keeps-positives
+  "Every element kept by `(positive-only xs)` is strictly positive."
+  [[xs [:vec :i64]]]
+  (l/every? (fn [x] (> x 0)) (c/positive-only xs))
+  {:proof [(l/simp [c/positive-only])]})
+
+;; ---------------------------------------------------------------------------
+;; 5. Stateful `atom` (`reset!`, `swap!`, `deref`)
+;; ---------------------------------------------------------------------------
+
+(l/defschema c/wallet [] :i64)
+(l/defschema c/deposit-and-spend-naive! [[start :i64] [deposit :i64] [spend :i64]] :i64)
+(l/defschema c/deposit-and-spend-safe! [[start :i64] [deposit :i64] [spend :i64]] :i64)
+
+(l/defthm atom-naive-overdraft-caught
+  "NEGATIVE PROOF: Unguarded `swap!` allows the wallet atom to go negative."
+  [[start :i64] [deposit :i64] [spend :i64]]
+  (l/given [_ (<= 0 start)
+            _ (<= 0 deposit)
+            _ (<= 0 spend)]
+    (<= 0 (c/deposit-and-spend-naive! start deposit spend)))
+  {:expect :error
+   :effects #{:atom :reset! :swap! :deref}
+   :proof [(l/simp [c/deposit-and-spend-naive! c/wallet]) l/omega]})
+
+(l/defthm atom-safe-never-overdrafts
+  "PROVED SAFE: Guarded `swap!` keeps the wallet atom non-negative for all
+  non-negative `start`, `deposit`, and `spend`."
+  [[start :i64] [deposit :i64] [spend :i64]]
+  (l/given [_ (<= 0 start)
+            _ (<= 0 deposit)
+            _ (<= 0 spend)
+            _ (<= (+ start deposit) 9223372036854775807)]
+    (<= 0 (c/deposit-and-spend-safe! start deposit spend)))
+  {:effects #{:atom :reset! :swap! :deref}
+   :proof [(l/simp [c/deposit-and-spend-safe! c/wallet])
+           (l/split) [l/omega] [l/omega]]})
+
+;; ---------------------------------------------------------------------------
+;; 6a. Network tricky fault: duplicate / retried delivery double-charge
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model Account [[:balance :i64] [:last-req-id :i64]])
+
+(l/defschema c/charge-naive [[acct Account] [amount :i64]] Account)
+(l/defschema c/charge-idempotent [[acct Account] [req-id :i64] [amount :i64]] Account)
+
+(l/defthm net-naive-double-charge-caught
+  "NEGATIVE PROOF: Under a retried network packet, `charge-naive` deducts twice."
+  [[acct Account] [amount :i64]]
+  (l/given [_ (> amount 0)]
+    (= (:balance (c/charge-naive (c/charge-naive acct amount) amount))
+       (:balance (c/charge-naive acct amount))))
+  {:expect :error
+   :proof [(l/simp [c/charge-naive]) l/omega]})
+
+(l/defthm net-idempotent-retry-safe
+  "PROVED SAFE: Delivering the same request twice leaves the account identical."
+  [[acct Account] [req-id :i64] [amount :i64]]
+  (= (c/charge-idempotent (c/charge-idempotent acct req-id amount) req-id amount)
+     (c/charge-idempotent acct req-id amount))
+  {:proof [(l/simp [c/charge-idempotent])]})
+
+;; ---------------------------------------------------------------------------
+;; 6b. File system fault: crash mid-write (torn overwrite vs atomic rename)
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model FsDisk
+  [[:main-val :i64] [:main-valid :bool] [:tmp-val :i64] [:tmp-valid :bool]])
+
+(l/defschema c/save-in-place [[disk FsDisk] [new-val :i64] [crash-point :i64]] FsDisk)
+(l/defschema c/save-atomic [[disk FsDisk] [new-val :i64] [crash-point :i64]] FsDisk)
+
+(l/defthm fs-in-place-crash-corruption-caught
+  "NEGATIVE PROOF: Overwriting in place leaves `:main-valid false` if power
+  fails at `crash-point = 1`."
+  [[disk FsDisk] [new-val :i64] [crash-point :i64]]
+  (l/given [_ (= (:main-valid disk) true)]
+    (= (:main-valid (c/save-in-place disk new-val crash-point)) true))
+  {:expect :error
+   :proof [(l/simp [c/save-in-place]) l/grind]})
+
+(l/defthm fs-atomic-crash-safe
+  "PROVED SAFE: With temp+fsync+atomic-rename, a crash at ANY point leaves the
+  main file valid with either the old or the new value (never torn)."
+  [[disk FsDisk] [new-val :i64] [crash-point :i64]]
+  (l/given [hv (= (:main-valid disk) true)]
+    (let [r (c/save-atomic disk new-val crash-point)]
+      (and (= (:main-valid r) true)
+           (or (= (:main-val r) (:main-val disk))
+               (= (:main-val r) new-val)))))
+  {:proof [(l/simp [c/save-atomic]) l/grind]})
+
+;; ---------------------------------------------------------------------------
+;; 6c. Other fault: stale leader / GC pause without fencing token
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model Storage [[:val :i64] [:fence :i64]])
+
+(l/defschema c/write-unfenced [[st Storage] [token :i64] [v :i64]] Storage)
+(l/defschema c/write-fenced [[st Storage] [token :i64] [v :i64]] Storage)
+
+(l/defthm lease-unfenced-stale-write-caught
+  "NEGATIVE PROOF: Without a fencing token check, a paused worker with an older
+  token silently overwrites a newer owner's value."
+  [[st Storage] [stale-token :i64] [v :i64]]
+  (l/given [_ (< stale-token (:fence st))]
+    (= (:val (c/write-unfenced st stale-token v)) (:val st)))
+  {:expect :error
+   :proof [(l/simp [c/write-unfenced]) l/omega]})
+
+(l/defthm lease-fenced-stale-write-rejected
+  "PROVED SAFE: A stale worker (`stale-token < (:fence st)`) can never modify
+  storage state."
+  [[st Storage] [stale-token :i64] [v :i64]]
+  (l/given [hstale (< stale-token (:fence st))]
+    (= (c/write-fenced st stale-token v) st))
+  {:proof [(l/simp [c/write-fenced hstale])]})
+
+;; ---------------------------------------------------------------------------
+;; 6d. Combination fault: network retry + crash/reboot + stale fencing token
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model NodeState
+  [[:disk-bal :i64] [:disk-last-req :i64] [:disk-fence :i64] [:ram-last-req :i64]])
+
+(l/defschema c/reboot-ram-only [[node NodeState]] NodeState)
+(l/defschema c/apply-charge-ram-dedup [[node NodeState] [req-id :i64] [amt :i64] [token :i64]] NodeState)
+(l/defschema c/reboot-durable [[node NodeState]] NodeState)
+(l/defschema c/apply-charge-durable [[node NodeState] [req-id :i64] [amt :i64] [token :i64]] NodeState)
+
+(l/defthm combo-ram-dedup-survives-retry-alone
+  "Passes under network retry ALONE (no crash): RAM dedup catches the duplicate."
+  [[node NodeState] [req-id :i64] [amt :i64] [token :i64]]
+  (l/given [ht (>= token (:disk-fence node))]
+    (let [n1 (c/apply-charge-ram-dedup node req-id amt token)
+          n2 (c/apply-charge-ram-dedup n1 req-id amt token)]
+      (= (:disk-bal n2) (:disk-bal n1))))
+  {:proof [(l/simp [c/apply-charge-ram-dedup]) l/grind]})
+
+(l/defthm combo-ram-dedup-survives-crash-alone
+  "Passes under crash/reboot ALONE (no retry): durable balance survives reboot."
+  [[node NodeState] [req-id :i64] [amt :i64] [token :i64]]
+  (let [n1 (c/apply-charge-ram-dedup node req-id amt token)
+        n2 (c/reboot-ram-only n1)]
+    (= (:disk-bal n2) (:disk-bal n1)))
+  {:proof [(l/simp [c/reboot-ram-only])]})
+
+(l/defthm combo-ram-dedup-fails-under-crash-plus-retry
+  "NEGATIVE PROOF (COMBINATION FAULT): `apply-charge-ram-dedup` passes retry
+  alone and crash alone, yet FAILS when a reboot wipes RAM dedup right before
+  the client retries the same request — Lean catches the double-charge!"
+  [[node NodeState] [req-id :i64] [amt :i64] [token :i64]]
+  (l/given [_ (>= req-id 0)
+            _ (> amt 0)
+            _ (>= token (:disk-fence node))]
+    (let [n1 (c/apply-charge-ram-dedup node req-id amt token)
+          n2 (c/reboot-ram-only n1)
+          n3 (c/apply-charge-ram-dedup n2 req-id amt token)]
+      (= (:disk-bal n3) (:disk-bal n1))))
+  {:expect :error
+   :proof [(l/simp [c/apply-charge-ram-dedup c/reboot-ram-only]) l/grind]})
+
+(l/defthm combo-durable-safe-under-crash-retry-and-stale-token
+  "PROVED SAFE (COMBINATION FAULT): Persisting `:disk-last-req` atomically with
+  `:disk-bal` and `:disk-fence` guarantees:
+  1. Crash/reboot + retried network packet NEVER double-charges, AND
+  2. A stale-token writer (`stale-token < token`) after reboot NEVER corrupts balance."
+  [[node NodeState] [req-id :i64] [amt :i64] [token :i64] [stale-token :i64] [stale-req :i64] [stale-amt :i64]]
+  (l/given [ht (>= token (:disk-fence node))
+            hs (< stale-token token)]
+    (let [n1 (c/apply-charge-durable node req-id amt token)
+          n2 (c/reboot-durable n1)
+          n3 (c/apply-charge-durable n2 req-id amt token)
+          n4 (c/apply-charge-durable n3 stale-req stale-amt stale-token)]
+      (and (= (:disk-bal n3) (:disk-bal n1))
+           (= (:disk-bal n4) (:disk-bal n1)))))
+  {:proof [(l/simp [c/apply-charge-durable c/reboot-durable]) l/grind]})

@@ -1,0 +1,229 @@
+(ns misc.core
+  "Miscellaneous standalone jank examples (DB, nested arithmetic, C++ overflow
+  catching, functional programming, stateful atoms, and single + combined faults).
+  All Lean 4 proofs live separately in `proofs/misc/proof/core.jank`."
+  (:require [db.client :as db]
+            [db.tuple :as tuple]))
+
+;; ---------------------------------------------------------------------------
+;; 1. DB starter (`db.client` + `db.tuple` from Clojars)
+;; ---------------------------------------------------------------------------
+
+(defn user-key
+  "Build an order-preserving DB tuple key for a user ID."
+  [user-id]
+  (tuple/pack ["users" user-id]))
+
+;; ---------------------------------------------------------------------------
+;; 2. Numbers & nested function calls (`add1` -> `add2` -> `add3`)
+;; ---------------------------------------------------------------------------
+
+(defn add1 [x] (+ x 1))
+(defn add2 [x] (add1 (add1 x)))
+(defn add3 [x] (add1 (add2 x)))
+
+;; ---------------------------------------------------------------------------
+;; 3. Real C++ (`cpp/raw` struct) + unsigned 32-bit overflow catching
+;; ---------------------------------------------------------------------------
+
+(cpp/raw "namespace misc_cpp {
+  struct U32Math {
+    uint32_t unsafe_add(uint32_t a, uint32_t b) const {
+      return a + b;
+    }
+    uint32_t saturating_add(uint32_t a, uint32_t b) const {
+      return (b > (4294967295u - a)) ? 4294967295u : (a + b);
+    }
+  };
+}")
+
+(defn cpp-unsafe-add
+  "Calls real C++ `uint32_t` addition — wraps silently modulo 2^32 on overflow."
+  [^(:* cpp/misc_cpp.U32Math) m a b]
+  (.unsafe_add m a b))
+
+(defn cpp-saturating-add
+  "Calls real C++ saturating `uint32_t` addition — clamps at 2^32 - 1, never wraps."
+  [^(:* cpp/misc_cpp.U32Math) m a b]
+  (.saturating_add m a b))
+
+;; ---------------------------------------------------------------------------
+;; 4. Functional programming (`map`, `filter`, `reduce`)
+;; ---------------------------------------------------------------------------
+
+(defn double-all
+  "Double every element of `xs`."
+  [xs]
+  (map (fn [x] (* 2 x)) xs))
+
+(defn positive-only
+  "Keep only strictly positive elements of `xs`."
+  [xs]
+  (filter (fn [x] (> x 0)) xs))
+
+(defn sum-all
+  "Sum all elements of `xs` starting from 0."
+  [xs]
+  (reduce (fn [acc x] (+ acc x)) 0 xs))
+
+(defn sum-doubled
+  "Double every element, then sum them."
+  [xs]
+  (sum-all (double-all xs)))
+
+;; ---------------------------------------------------------------------------
+;; 5. Stateful `atom` (`reset!`, `swap!`, `deref`)
+;; ---------------------------------------------------------------------------
+
+(def wallet (atom 0))
+
+(defn deposit-and-spend-naive!
+  "Looks fine when `spend <= start + deposit`, but allows overdraft when not."
+  [start deposit spend]
+  (reset! wallet start)
+  (swap! wallet (fn [b] (+' b deposit)))
+  (swap! wallet (fn [b] (-' b spend)))
+  @wallet)
+
+(defn deposit-and-spend-safe!
+  "Guarded withdrawal: refuses to spend more than the current wallet balance."
+  [start deposit spend]
+  (reset! wallet start)
+  (swap! wallet (fn [b] (+' b deposit)))
+  (when (>= @wallet spend)
+    (swap! wallet (fn [b] (-' b spend))))
+  @wallet)
+
+;; ---------------------------------------------------------------------------
+;; 6a. Network tricky fault: duplicate / retried delivery double-charge
+;; ---------------------------------------------------------------------------
+
+(defn charge-naive
+  "Looks fine when each message arrives once, but double-charges on network retry."
+  [acct amount]
+  (assoc acct :balance (- (:balance acct) amount)))
+
+(defn charge-idempotent
+  "Records `:last-req-id` so a retried network packet is a no-op."
+  [acct req-id amount]
+  (if (= (:last-req-id acct) req-id)
+    acct
+    (assoc acct
+           :balance (- (:balance acct) amount)
+           :last-req-id req-id)))
+
+;; ---------------------------------------------------------------------------
+;; 6b. File system fault: in-place overwrite vs atomic write-temp + rename
+;; ---------------------------------------------------------------------------
+
+(defn save-in-place
+  "Naive in-place file save. `crash-point`: 0=before write, 1=mid-write (torn!),
+  2=completed."
+  [disk new-val crash-point]
+  (cond
+    (= crash-point 0) disk
+    (= crash-point 1) (assoc disk :main-valid false)
+    :else (assoc disk :main-val new-val :main-valid true)))
+
+(defn save-atomic
+  "Atomic write-temp -> fsync -> rename. `crash-point`: 0=before temp write,
+  1=mid temp write, 2=after temp fsync before rename, 3=after atomic rename."
+  [disk new-val crash-point]
+  (cond
+    (= crash-point 0) disk
+    (= crash-point 1) (assoc disk :tmp-valid false)
+    (= crash-point 2) (assoc disk :tmp-val new-val :tmp-valid true)
+    :else (assoc disk
+                 :main-val new-val :main-valid true
+                 :tmp-val new-val :tmp-valid true)))
+
+;; ---------------------------------------------------------------------------
+;; 6c. Other fault: GC pause / stale lease overwrite without fencing token
+;; ---------------------------------------------------------------------------
+
+(defn write-unfenced
+  "Looks fine when workers never pause, but a stale worker can overwrite newer data."
+  [st token v]
+  (assoc st :val v :fence token))
+
+(defn write-fenced
+  "Rejects any write whose fencing token is older than the highest seen token."
+  [st token v]
+  (if (< token (:fence st))
+    st
+    (assoc st :val v :fence token)))
+
+;; ---------------------------------------------------------------------------
+;; 6d. Combination fault: network retry + crash/reboot + stale fencing token
+;;     `apply-charge-ram-dedup` passes network retry alone AND crash alone,
+;;     but FAILS when crash wipes RAM dedup right before a network retry!
+;; ---------------------------------------------------------------------------
+
+(defn reboot-ram-only
+  "Node crashes and restarts: durable disk fields survive, volatile RAM resets to -1."
+  [node]
+  (assoc node :ram-last-req -1))
+
+(defn apply-charge-ram-dedup
+  "BUGGY UNDER COMBINED FAULTS: checks fencing token and RAM dedup, persists balance,
+  but forgets to persist `:disk-last-req`."
+  [node req-id amt token]
+  (cond
+    (< token (:disk-fence node)) node
+    (= req-id (:ram-last-req node)) node
+    :else (assoc node
+                 :disk-bal (- (:disk-bal node) amt)
+                 :disk-fence token
+                 :ram-last-req req-id)))
+
+(defn reboot-durable
+  "Node crashes and restarts, recovering its dedup ID from durable disk."
+  [node]
+  (assoc node :ram-last-req (:disk-last-req node)))
+
+(defn apply-charge-durable
+  "SAFE UNDER ALL COMBINED FAULTS: rejects stale fencing tokens, advances the
+  durable fence token even on duplicate retries (just like Raft updates term
+  first), and persists balance, fence token, and dedup ID together."
+  [node req-id amt token]
+  (cond
+    (< token (:disk-fence node)) node
+    (= req-id (:disk-last-req node)) (assoc node :disk-fence token)
+    :else (assoc node
+                 :disk-bal (-' (:disk-bal node) amt)
+                 :disk-last-req req-id
+                 :disk-fence token
+                 :ram-last-req req-id)))
+
+;; ---------------------------------------------------------------------------
+;; Live demo entrypoint (`lein with-profile -dev run`)
+;; ---------------------------------------------------------------------------
+
+(defn -main [& _args]
+  (let [k (user-key 42)
+        m (cpp/new cpp/misc_cpp.U32Math)
+        mb (cpp/box m)
+        unsafe-wrap (cpp-unsafe-add mb 4294967295 1)
+        safe-sat (cpp-saturating-add mb 4294967295 1)
+        _ (cpp/delete m)
+        xs [-3 2 5 -1 4]
+        n0 {:disk-bal 100 :disk-last-req -1 :disk-fence 1 :ram-last-req -1}
+        n-buggy (-> n0
+                    (apply-charge-ram-dedup 7 30 2)
+                    reboot-ram-only
+                    (apply-charge-ram-dedup 7 30 2))
+        n-fixed (-> n0
+                    (apply-charge-durable 7 30 2)
+                    reboot-durable
+                    (apply-charge-durable 7 30 2))]
+    (println "misc.core demo:"
+             {:db-key (tuple/unpack k)
+              :db-connect? (fn? db/connect)
+              :add3 (add3 10)
+              :cpp-unsafe-wrap unsafe-wrap
+              :cpp-safe-sat safe-sat
+              :sum-doubled (sum-doubled [1 2 3 4])
+              :sum-positive (sum-all (positive-only xs))
+              :atom-safe (deposit-and-spend-safe! 10 5 20)
+              :combo-buggy-bal (:disk-bal n-buggy)
+              :combo-fixed-bal (:disk-bal n-fixed)})))
