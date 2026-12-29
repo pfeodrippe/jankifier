@@ -13,6 +13,8 @@
             [raft.wire :as wire]
             [raft.bin :as bin]
             [raft.proof.bytes]
+            [raft.proof.common-schema :refer [Backoff NetOpts ObserverHandle PeerWireHandle]]
+            [raft.proof.runtime-schema :refer [NodeIO NodeMsg NodeNet NodeServer NodeState]]
             [raft.proof.link-schemas :as links]
             [raft.tcp :as tcp]
             [raft.tls :as tls]
@@ -116,40 +118,16 @@
 (l/defcpp-model "raft_tls_raw_close" fc-tls-raw-close)
 (l/defcpp-model "raft_tls_raw_free_ctx" fc-tls-raw-free-ctx)
 
-(l/defstruct-model FcBackoffEntry
-  [[:fails :i32]
-   [:next-try :i64]])
-
-(l/defstruct-model FcMemOpts
-  [[:drop-every [:maybe :i32]]
-   [:duplicate-every [:maybe :i32]]])
-
-(l/defstruct-model FcMsg
-  [[:type :keyword]
-   [:from :i32]
-   [:to :i32]
-   [:auth [:maybe :string]]])
-
-(l/defstruct-model FcMemNet
-  [[:kind :keyword]
-   [:queues [:atom [:map :i32 [:vec FcMsg]]]]
-   [:inbox [:atom [:map :i32 [:vec FcMsg]]]]
-   [:sent [:atom :i32]]
-   [:opts FcMemOpts]
-   [:token [:maybe :string]]
-   [:partition [:atom [:set [:vec :i32]]]]
-   [:backoff [:maybe [:atom [:map [:vec :i32] [:maybe FcBackoffEntry]]]]]])
-
 (l/defschema raft.transport/enqueue!
-  [[net FcMemNet] [to :i32] [msg FcMsg]] [:map :i32 [:vec FcMsg]])
+  [[net NodeNet] [to :i32] [msg NodeMsg]] [:map :i32 [:vec NodeMsg]])
 (l/defschema raft.transport/memory-send!
-  [[net FcMemNet] [from :i32] [to :i32] [msg FcMsg]] :bool)
+  [[net NodeNet] [from :i32] [to :i32] [msg NodeMsg]] :bool)
 (l/defschema raft.transport/backoff-ready?
-  [[net FcMemNet] [pair [:vec :i32]]] :bool)
+  [[net NodeNet] [pair [:vec :i32]]] :bool)
 
 (defn fc-mk-bo [fails next-try]
   {:fails fails :next-try next-try})
-(l/defschema fc-mk-bo [[fails :i32] [next-try :i64]] FcBackoffEntry)
+(l/defschema fc-mk-bo [[fails :i32] [next-try :i64]] Backoff)
 
 (defn run-fc-memory-send-and-backoff! [now-ms next-try]
   (reset! fc-now-ms now-ms)
@@ -158,10 +136,22 @@
         sent (atom 0)
         part (atom #{[1 3]})
         bo (atom {[1 2] (fc-mk-bo 1 next-try)})
-        net {:kind :memory :queues qs :inbox ib :sent sent
-             :opts {:drop-every nil :duplicate-every 1}
+        net {:kind :memory :wire transport/noop-wire :closed? nil
+             :addresses {} :dyn-addrs nil :verify-hostname false
+             :cert "" :key "" :ca "" :server-ctx -1 :client-ctx -1
+             :listeners (atom {}) :connections (atom {}) :clients (atom {})
+             :queues qs :inbox ib :sent sent
+             :opts {:token nil :cert "" :key "" :ca "" :verify-hostname false
+                    :drop-every nil :duplicate-every 1 :partition nil}
              :token "tok" :partition part :backoff bo}
-        msg {:type :request-vote :from 0 :to 0 :auth nil}
+        msg {:type :request-vote :from 0 :to 0 :auth nil :term 0
+             :candidate-id 0 :last-log-index 0 :last-log-term 0
+             :leader-id 0 :prev-log-index 0 :prev-log-term 0
+             :entries [] :leader-commit 0 :granted false :success false
+             :match-index 0 :last-included-index 0 :last-included-term 0
+             :snapshot-entry {:term 0 :index 0 :command nil :client-id 0 :request-id 0 :config []}
+             :snapshot-store {:contents nil :done {}}
+             :snapshot-config [] :seq 0 :round 0}
         d-blocked (transport/memory-send! net 1 3 msg)
         d-ok (transport/memory-send! net 1 2 msg)
         ready-2 (transport/backoff-ready? net [1 2])
@@ -249,53 +239,56 @@
 ;;   raft.linearizable/check, linearizable?
 ;; ===========================================================================
 
-(l/defstruct-model FcMetricsMap
-  [[:node-id :i32]
-   [:term :i32]
-   [:role-code :i32]
-   [:commit-index :i64]
-   [:snapshot-index :i64]
-   [:log-length :i32]
-   [:peer-count :i32]
-   [:learner-count :i32]
-   [:rpcs-sent :i32]
-   [:rpcs-received :i32]
-   [:wal-fsyncs :i32]
-   [:elections-started :i32]
-   [:transfers-started :i32]
-   [:batches-submitted :i32]])
-
-(l/defstruct-model FcMetricsServer
-  [[:id :i32]
-   [:state [:atom FcRaftState]]
-   [:metrics [:atom FcMetricsMap]]
-   [:learners [:atom [:vec :i32]]]])
-
 (l/defschema raft.metrics/role->code [[role :keyword]] :i32)
-(l/defschema raft.metrics/snapshot-metrics [[server FcMetricsServer]] FcMetricsMap)
-(l/defschema raft.metrics/render-prometheus [[server FcMetricsServer]] :string)
+(l/defschema raft.metrics/snapshot-metrics [[server NodeServer]] [:map :keyword :i32])
+(l/defschema raft.metrics/render-prometheus [[server NodeServer]] :string)
 (l/defschema raft.metrics/log-event!
   [[level :keyword] [node-id :i32] [event :keyword] [fields :any]] :nil)
-(l/defschema raft.server/metrics-prometheus [[server FcMetricsServer]] :string)
+(l/defschema raft.server/metrics-prometheus [[server NodeServer]] :string)
+(l/defschema raft.server/live-server-io [] NodeIO)
+
+(defn fc-clock [] 0)
+(l/defschema fc-clock [] :i64)
+(defn fc-apply [kv cmd] (or kv {}))
+(l/defschema fc-apply [[kv [:maybe [:map :i32 :i32]]] [cmd :i32]] [:map :i32 :i32])
 
 (defn run-fc-metrics-and-log! [term commit-idx]
-  (let [st (atom {:current-term term :role :leader :commit-index commit-idx
-                  :snapshot-index 0 :log [] :peers [1 2 3]})
+  (let [st (atom {:id 1 :peers [1 2 3] :current-term term :voted-for 1
+                  :log [] :commit-index commit-idx
+                  :snapshot-index 0 :snapshot-term 0
+                  :snapshot-store {:contents nil :done {}} :snapshot-config []
+                  :role :leader :leader 1 :votes [1] :match {} :next {}})
         ms (atom {:node-id 1 :term 0 :role-code 0 :commit-index 0 :snapshot-index 0
                   :log-length 0 :peer-count 0 :learner-count 0
                   :rpcs-sent 7 :rpcs-received 5 :wal-fsyncs 3
                   :elections-started 1 :transfers-started 0 :batches-submitted 0})
         lr (atom [4 5])
-        srv {:id 1 :state st :metrics ms :learners lr}
+        srv {:id 1 :peers [1 2 3]
+             :net {:kind :memory :wire transport/noop-wire :closed? nil
+                   :addresses {} :dyn-addrs nil :verify-hostname false
+                   :cert "" :key "" :ca "" :server-ctx -1 :client-ctx -1
+                   :listeners (atom {}) :connections (atom {}) :clients (atom {})
+                   :backoff nil :inbox (atom {}) :queues (atom {}) :sent (atom 0)
+                   :opts {:token nil :cert "" :key "" :ca "" :verify-hostname false
+                          :drop-every nil :duplicate-every nil :partition nil}
+                   :token nil :partition (atom #{})}
+             :clock fc-clock :apply fc-apply :store nil :alive (atom true)
+             :state st :pre-vote (atom {:active false :next-term 0 :round 0 :votes []})
+             :learners lr :asked (atom {})
+             :heard (atom {:term 0 :until 0 :round 0 :from []})
+             :metrics ms :election-deadline (atom 0) :election-timeout 200
+             :next-heartbeat (atom 0) :raft.limits/max-room 1048576
+             :raft.io/observer metrics/stdout-observer
+             :raft.io/io server/live-server-io}
         snap (metrics/snapshot-metrics srv)
         _ (server/metrics-prometheus srv)]
     (metrics/log-event! :info 1 :node-start {:peers [1 2 3] :term term})
-    (and (= (:node-id snap) 1)
-         (= (:term snap) term)
-         (= (:role-code snap) 2)
-         (= (:commit-index snap) commit-idx)
-         (= (:peer-count snap) 3)
-         (= (:learner-count snap) 2))))
+    (and (= (get snap :node-id 0) 1)
+         (= (get snap :term 0) term)
+         (= (get snap :role-code 0) 2)
+         (= (get snap :commit-index 0) commit-idx)
+         (= (get snap :peer-count 0) 3)
+         (= (get snap :learner-count 0) 2))))
 (l/defschema run-fc-metrics-and-log! [[term :i32] [commit-idx :i32]] :bool)
 
 (l/defthm fc-real-metrics-prometheus-and-log-safety
@@ -309,7 +302,7 @@
   {:effects #{:println}
    :proof
    [(l/simp [run-fc-metrics-and-log! metrics/snapshot-metrics
-             metrics/role->code])]})
+             metrics/role->code get assoc])]})
 
 (l/defstruct-model FcLinOp
   [[:op :keyword]

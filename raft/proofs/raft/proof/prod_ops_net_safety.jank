@@ -7,6 +7,8 @@
   (:require [jank2lean :as l :refer [by]]
             [raft.core :as core]
             [raft.proof.link-schemas :as links :refer [TlsCtxPair TlsReloadPlan]]
+            [raft.proof.common-schema :refer [ObserverHandle PeerWireHandle]]
+            [raft.proof.runtime-schema :refer [NodeIO NodeNet NodeServer NodeState]]
             [raft.tcp :as tcp]
             [raft.tls :as tls]
             [raft.metrics :as metrics]
@@ -199,21 +201,11 @@
 ;; Schemas for imperative tls reload, and http-obs server
 
 
-(l/defstruct-model PonState
-  [[:id :i32] [:role :keyword] [:current-term :i32] [:commit-index :i64]
-   [:snapshot-index :i64] [:log [:vec :i32]] [:peers [:vec :i32]]])
-(l/defstruct-model PonServer
-  [[:id :i32]
-   [:alive [:atom :bool]]
-   [:state [:atom PonState]]
-   [:learners [:atom [:vec :i32]]]
-   [:metrics [:atom [:map :keyword :i32]]]])
-
 (l/defschema raft.core/member? [[xs [:vec :i32]] [x :i32]] :bool)
 (l/defschema raft.metrics/role->code [[r :keyword]] :i32)
-(l/defschema raft.metrics/snapshot-metrics [[srv PonServer]] [:map :keyword :i32])
-(l/defschema raft.metrics/render-prometheus [[srv PonServer]] :string)
-(l/defschema raft.server/alive? [[srv PonServer]] :bool)
+(l/defschema raft.metrics/snapshot-metrics [[srv NodeServer]] [:map :keyword :i32])
+(l/defschema raft.metrics/render-prometheus [[srv NodeServer]] :string)
+(l/defschema raft.server/alive? [[srv NodeServer]] :bool)
 (l/defschema raft.tcp/tcp-buffers [] [:map :i32 :string])
 (l/defschema raft.tcp/tcp-dead [] [:map :i32 :bool])
 (l/defschema raft.tcp/send-timeout-ms [] :i64)
@@ -223,25 +215,57 @@
 (l/defschema raft.tcp/listen! [[port :i32]] :i32)
 (l/defschema raft.tcp/accept! [[lfd :i32]] :i32)
 (l/defschema raft.tcp/close! [[fd :i32]] :i32)
-(l/defschema raft.http-obs/render-http-response-with [[raw :string] [srv PonServer] [extra :string]] :string)
-(l/defschema raft.http-obs/render-http-response [[raw :string] [srv PonServer]] :string)
+(l/defschema raft.http-obs/render-http-response-with [[raw :string] [srv NodeServer] [extra :string]] :string)
+(l/defschema raft.http-obs/render-http-response [[raw :string] [srv NodeServer]] :string)
 (l/defschema raft.http-obs/start-http-server! [[port :i32]] HttpSrvHandle)
-(l/defschema raft.http-obs/poll-http-server-with! [[hs HttpSrvHandle] [srv PonServer] [extra :string]] :nat)
-(l/defschema raft.http-obs/poll-http-server! [[hs HttpSrvHandle] [srv PonServer]] :nat)
+(l/defschema raft.http-obs/poll-http-server-with! [[hs HttpSrvHandle] [srv NodeServer] [extra :string]] :nat)
+(l/defschema raft.http-obs/poll-http-server! [[hs HttpSrvHandle] [srv NodeServer]] :nat)
+(l/defschema raft.server/live-server-io [] NodeIO)
 (l/defschema raft.http-obs/close-http-server! [[hs HttpSrvHandle]] :i32)
 
 ;; ===========================================================================
 ;; THEOREM 4: Whole-Stack Imperative TLS Hot-Reload + HTTP Server
 ;; ===========================================================================
 
+(defn pon-clock [] 0)
+(l/defschema pon-clock [] :i64)
+(defn pon-apply [kv cmd] (or kv {}))
+(l/defschema pon-apply [[kv [:maybe [:map :i32 :i32]]] [cmd :i32]] [:map :i32 :i32])
+
 (defn pon-mk-server [alive?]
   {:id 1
+   :peers [1 2 3]
+   :net {:kind :memory :wire (raft.transport/noop-wire) :closed? nil
+         :addresses {} :dyn-addrs nil :verify-hostname false
+         :cert "" :key "" :ca "" :server-ctx -1 :client-ctx -1
+         :listeners (atom {}) :connections (atom {}) :clients (atom {})
+         :backoff nil :inbox (atom {}) :queues (atom {}) :sent (atom 0)
+         :opts {:token nil :cert "" :key "" :ca "" :verify-hostname false
+                :drop-every nil :duplicate-every nil :partition nil}
+         :token nil :partition (atom #{})}
+   :clock pon-clock
+   :apply pon-apply
+   :store nil
    :alive (atom alive?)
-   :state (atom {:id 1 :role :leader :current-term 3 :commit-index 5
-                 :snapshot-index 1 :log [0 1 2] :peers [1 2 3]})
+   :state (atom {:id 1 :peers [1 2 3] :current-term 3 :voted-for 1
+                 :log [{:term 0 :index 0 :command nil :client-id 0 :request-id 0 :config []}
+                       {:term 1 :index 1 :command 1 :client-id 0 :request-id 0 :config []}
+                       {:term 2 :index 2 :command 2 :client-id 0 :request-id 0 :config []}]
+                 :commit-index 5 :snapshot-index 1 :snapshot-term 1
+                 :snapshot-store {:contents nil :done {}} :snapshot-config []
+                 :role :leader :leader 1 :votes [1] :match {} :next {}})
+   :pre-vote (atom {:active false :next-term 0 :round 0 :votes []})
    :learners (atom [])
-   :metrics (atom {:node-id 1 :rpcs-sent 4 :rpcs-received 3 :wal-fsyncs 2})})
-(l/defschema pon-mk-server [[alive? :bool]] PonServer)
+   :asked (atom {})
+   :heard (atom {:term 0 :until 0 :round 0 :from []})
+   :metrics (atom {:node-id 1 :rpcs-sent 4 :rpcs-received 3 :wal-fsyncs 2})
+   :election-deadline (atom 0)
+   :election-timeout 200
+   :next-heartbeat (atom 0)
+   :raft.limits/max-room 1048576
+   :raft.io/observer (metrics/stdout-observer)
+   :raft.io/io server/live-server-io})
+(l/defschema pon-mk-server [[alive? :bool]] NodeServer)
 
 (defn run-real-ops-net-stack! [op]
   (reset! pon-tls-ctx-live 0)

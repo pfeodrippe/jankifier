@@ -11,6 +11,7 @@
      (`has-all-rows?` = false), and `node/has-rows-up-to` reports only `flushed` while behind."
   (:require [db.engine :as engine]
             [db.node :as node]
+            [db.proof.node-schema :as nschema :refer [DbIO DbNet DbNetOpts DbServer LiveNode ReqFailReply ReqReadWait ReqRpc ReqState]]
             [db.proof.reading :as pg :refer [Engine State]]
             [db.proof.ranges]
             [db.proof.ergonomics]
@@ -25,13 +26,16 @@
             [lean.iff :as Iff]
             [lean.int32 :as Int32]
             [lean.list :as List]
+            [lean.option :as Option]
             [lean.or :as Or]
             [raft.core :as core]
             [raft.durable :as durable]
             [raft.guests :as guests]
             [raft.links :as links]
             [raft.metrics :as metrics]
-            [raft.proof.link-schemas :as link-schemas :refer [LinksHandle PeerWireHandle TlsCtxPair]]
+            [raft.proof.model :refer [RaftState]]
+            [raft.proof.common-schema :refer [Backoff PeerWireHandle]]
+            [raft.proof.link-schemas :as link-schemas :refer [LinksHandle TlsCtxPair]]
             [raft.proof.links :as link-proofs]
             [raft.proof.peer-links :as plain]
             [raft.proof.tls-links :as encrypted]
@@ -41,18 +45,12 @@
             [raft.transport :as transport]
             [raft.wire :as wire]))
 
-(l/defstruct-model Requests
-  [[:listener :i32]
-   [:req/links LinksHandle]
-   [:clients [:atom [:vec :i32]]]])
-(l/defstruct-model AskedNode [[:requests Requests]])
-
-(l/defschema requests/open-links [[node AskedNode]] [:vec :i32])
+(l/defschema requests/open-links [[node LiveNode]] [:vec :i32])
 
 (l/defthm a-node-hears-each-client
   "The system wakes a node up for somebody new, if one more may come in, and for each client's
   link, plain or encrypted, and for nothing else."
-  [[w :world] [node AskedNode] [fd :i32]]
+  [[w :world] [node LiveNode] [fd :i32]]
   (l/iff (l/in? fd (l/result w (requests/open-links node)))
          (or (and (= fd (:listener (:requests node)))
                   (= (l/result w (guests/room? (l/int fd))) true))
@@ -70,65 +68,28 @@
 ;; Read-confirmation sequence pairing: begin! and add-read-ack
 ;; ---------------------------------------------------------------------------
 
-(l/defstruct-model DbReadWait
-  [[:fd :i32]
-   [:op :keyword]
-   [:term :i32]
-   [:index :i32]
-   [:client-id :i32]
-   [:request-id :i32]
-   [:seq :i64]
-   [:acks [:vec :i32]]
-   [:deadline :i64]])
-
 (l/defstruct-model ReadAckMsg
   [[:from :i32]
-   [:term :i32]
+   [:term :nat]
    [:seq :i64]])
-
-(l/defstruct-model BeginRaftState
-  [[:id :i32]
-   [:role :keyword]
-   [:current-term :i32]
-   [:snapshot-index :i64]])
-
-(l/defstruct-model BeginServer
-  [[:state [:atom BeginRaftState]]
-   [:clock [:fn :nil :i64]]])
-
-(l/defstruct-model BeginRpc
-  [[:waits [:atom [:vec DbReadWait]]]
-   [:read-seq [:atom :i64]]
-   [:leader-hint [:atom :i32]]])
-
-(l/defstruct-model BeginReply
-  [[:ok :bool]
-   [:error :keyword]
-   [:leader [:maybe [:vec :i32]]]])
-
-(l/defstruct-model BeginNode
-  [[:server BeginServer]
-   [:rpc BeginRpc]
-   [:nodes [:map :i32 [:vec :i32]]]
-   [:live-nodes [:maybe [:atom [:map :i32 [:vec :i32]]]]]])
 
 (l/defschema core/member? [[xs [:vec :i32]] [x :i32]] :bool)
 (l/defschema core/add-vote [[votes [:vec :i32]] [voter :i32]] [:vec :i32])
 (l/defschema rpc/make-wait
-  [[fd :i32] [op :keyword] [term :i32] [index :i32] [cid :i32] [rid :i32] [seq :i64] [deadline :i64]]
-  DbReadWait)
-(l/defschema rpc/add-read-ack [[w DbReadWait] [msg ReadAckMsg]] DbReadWait)
+  [[fd :i32] [op :keyword] [term :nat] [index :i32] [cid :i32] [rid :i32] [seq :i64] [deadline :i64]]
+  ReqReadWait)
+(l/defschema rpc/add-read-ack [[w ReqReadWait] [msg ReadAckMsg]] ReqReadWait)
 (l/defschema requests/patience [] :i64)
-(l/defschema requests/failed [[error :keyword]] BeginReply)
-(l/defschema server/leader? [[srv BeginServer]] :bool)
-(l/defschema requests/leader? [[node BeginNode]] :bool)
-(l/defschema requests/not-leader [[node BeginNode]] [:maybe BeginReply])
-(l/defschema requests/begin! [[node BeginNode] [fd :i32]] [:maybe BeginReply])
+(l/defschema requests/failed [[error :keyword]] ReqFailReply)
+(l/defschema server/leader? [[srv DbServer]] :bool)
+(l/defschema requests/leader? [[node LiveNode]] :bool)
+(l/defschema requests/not-leader [[node LiveNode]] [:maybe ReqFailReply])
+(l/defschema requests/begin! [[node LiveNode] [fd :i32]] [:maybe ReqFailReply])
 
 (l/defthm earlier-read-ack-never-counts
   "An answer to an earlier read-check (`(:seq msg) < (:seq w)` or any different `:seq` /
   `:term`) never adds a vote to `w`."
-  [[w DbReadWait] [msg ReadAckMsg]]
+  [[w ReqReadWait] [msg ReadAckMsg]]
   (l/given [stale [(or (not= (:op w) :read-index)
                        (not= (:term w) (:term msg))
                        (not= (:seq w) (:seq msg)))
@@ -140,7 +101,7 @@
   "When a leader handles `:begin`, it returns nil (waiting), leaves `:read-seq` unchanged,
   and appends a `:read-index` wait whose `:seq` is `(inc (deref (:read-seq rpc)))` — strictly
   newer than every read-check already sent. A non-leader leaves `:waits` untouched."
-  [[w :world] [node BeginNode] [fd :i32]]
+  [[w :world] [node LiveNode] [fd :i32]]
   (l/given [waits-live [(l/in-world? w (:waits (:rpc node))) "RPC wait queue atom is allocated in world w"]]
     (and (l/=> (= (:role (l/deref-in w (:state (:server node)))) :leader)
                (and (= (l/result w (requests/begin! node fd)) nil)
@@ -168,9 +129,9 @@
 ;; Cluster data-preservation gates: peer-has-rows?, has-all-rows?, has-rows-up-to
 ;; ---------------------------------------------------------------------------
 
-(l/defschema requests/has-all-rows? [[state BeginRaftState] [engine Engine]] :bool)
-(l/defschema requests/peer-has-rows? [[state BeginRaftState] [peer-applied [:map :i32 :i64]] [id :i32]] :bool)
-(l/defschema node/has-rows-up-to [[state BeginRaftState] [engine Engine]] :i64)
+(l/defschema requests/has-all-rows? [[state RaftState] [engine Engine]] :bool)
+(l/defschema requests/peer-has-rows? [[state RaftState] [peer-applied [:map :i32 :i64]] [id :i32]] :bool)
+(l/defschema node/has-rows-up-to [[state RaftState] [engine Engine]] :i64)
 
 (l/defthm behind-node-cannot-be-promoted-or-remove-peers
   "No learner behind `:snapshot-index` passes `peer-has-rows?` (so `add-node!` never promotes
@@ -178,7 +139,7 @@
   version is behind `:snapshot-index` passes `has-all-rows?` (so `remove-node!` never removes
   any peer while behind or before rows are durable); and `node/has-rows-up-to` ALWAYS reports
   durable `flushed` (never volatile `applied`, Specular D-1)."
-  [[w :world] [state BeginRaftState] [engine Engine] [peer-applied [:map :i32 :i64]] [id :i32]]
+  [[w :world] [state RaftState] [engine Engine] [peer-applied [:map :i32 :i64]] [id :i32]]
   (and (l/=> (< (get peer-applied id 0) (:snapshot-index state))
              (= (requests/peer-has-rows? state peer-applied id) false))
        (l/=> (<= (:snapshot-index state) (get peer-applied id 0))
@@ -283,84 +244,23 @@
 (l/defschema req-current-time [] :i64)
 (l/defcpp-model "jank.runtime.current_time" req-current-time)
 
-(l/defstruct-model CheckMsg
-  [[:type :keyword]
-   [:from :i32]
-   [:to :i32]
-   [:auth [:maybe :string]]
-   [:term :i32]
-   [:seq :i64]])
-
-(l/defstruct-model CheckBackoff
-  [[:fails :i32]
-   [:next-try :i64]])
-
-(l/defstruct-model CheckNetOpts
-  [[:token [:maybe :string]]
-   [:drop-every [:maybe :i32]]
-   [:duplicate-every [:maybe :i32]]
-   [:partition [:maybe [:atom [:set [:vec :i32]]]]]])
-
-(l/defstruct-model CheckNet
-  [[:kind :keyword]
-   [:wire PeerWireHandle]
-   [:closed? [:maybe [:atom :bool]]]
-   [:addresses [:map :i32 [:pair :string :i32]]]
-   [:dyn-addrs [:maybe [:atom [:map :i32 [:pair :string :i32]]]]]
-   [:verify-hostname :bool]
-   [:server-ctx :i32]
-   [:client-ctx :i32]
-   [:clients [:atom [:map [:vec :i32] [:maybe :i32]]]]
-   [:backoff [:maybe [:atom [:map [:vec :i32] [:maybe CheckBackoff]]]]]
-   [:inbox [:atom [:map :i32 [:vec CheckMsg]]]]
-   [:queues [:atom [:map :i32 [:vec CheckMsg]]]]
-   [:sent [:atom :i32]]
-   [:opts CheckNetOpts]
-   [:token [:maybe :string]]
-   [:partition [:atom [:set [:vec :i32]]]]])
-
-(l/defstruct-model CheckRaftState
-  [[:id :i32]
-   [:role :keyword]
-   [:current-term :i32]
-   [:peers [:vec :i32]]])
-
-(l/model-cprotocols! CheckIO
-  [server/ServerIO]
-  [server/LiveServerIO]
-  {:io-send! {:state [:atom CheckRaftState]
-              :net CheckNet
-              :metrics [:atom [:map :keyword :i32]]
-              :msg CheckMsg}})
-
-(l/defstruct-model CheckServer
-  [[:id :i32]
-   [:net CheckNet]
-   [:state [:atom CheckRaftState]]
-   [:metrics [:atom [:map :keyword :i32]]]
-   [:raft.io/io CheckIO]])
-
-(l/defstruct-model CheckNode
-  [[:server CheckServer]
-   [:rpc BeginRpc]])
-
-(l/defschema metrics/inc-counter! [[m [:atom [:map :keyword :i32]]] [k :keyword]] [:map :keyword :i32])
+(l/defschema metrics/inc-counter! [[m [:maybe [:atom [:map :keyword :i32]]]] [k :keyword]] :nil)
 (l/defschema wire/frame-size-ok? [[n :i32]] :bool)
 (l/defschema transport/tls-live-ctxs [] [:map :i32 [:maybe TlsCtxPair]])
-(l/defschema transport/net-closed? [[net CheckNet]] :bool)
-(l/defschema transport/peer-address-with [[net CheckNet] [dm [:map :i32 [:pair :string :i32]]] [to :i32]] [:maybe [:pair :string :i32]])
-(l/defschema transport/peer-address [[net CheckNet] [to :i32]] [:maybe [:pair :string :i32]])
-(l/defschema transport/active-client-ctx [[net CheckNet]] :i32)
+(l/defschema transport/net-closed? [[net DbNet]] :bool)
+(l/defschema transport/peer-address-with [[net DbNet] [dm [:map :i32 [:vec :any]]] [to :i32]] [:maybe [:vec :any]])
+(l/defschema transport/peer-address [[net DbNet] [to :i32]] [:maybe [:vec :any]])
+(l/defschema transport/active-client-ctx [[net DbNet]] :i32)
 (l/defschema transport/backoff-delay-ms [[fails :i32]] :i32)
-(l/defschema transport/backoff-ready? [[net CheckNet] [pair [:vec :i32]]] :bool)
-(l/defschema transport/record-backoff! [[net CheckNet] [pair [:vec :i32]]] :nil)
-(l/defschema transport/evict-client! [[net CheckNet] [pair [:vec :i32]] [fd [:maybe :i32]] [tls? :bool]] :nil)
-(l/defschema transport/enqueue! [[net CheckNet] [to :i32] [msg CheckMsg]] [:map :i32 [:vec CheckMsg]])
-(l/defschema transport/memory-send! [[net CheckNet] [from :i32] [to :i32] [msg CheckMsg]] :bool)
-(l/defschema transport/send! [[net CheckNet] [from :i32] [to :i32] [msg CheckMsg]] :bool)
-(l/defschema server/send! [[srv CheckServer] [to :i32] [msg CheckMsg]] :nil)
-(l/defschema rpc/send-read-check! [[srv CheckServer] [seq :i64]] :nil)
-(l/defschema requests/check-leader! [[node CheckNode]] :nil)
+(l/defschema transport/backoff-ready? [[net DbNet] [pair [:vec :i32]]] :bool)
+(l/defschema transport/record-backoff! [[net DbNet] [pair [:vec :i32]]] :nil)
+(l/defschema transport/evict-client! [[net DbNet] [pair [:vec :i32]] [fd [:maybe :i32]] [tls? :bool]] :nil)
+(l/defschema transport/enqueue! [[net DbNet] [to :i32] [msg :any]] [:map :i32 [:vec :any]])
+(l/defschema transport/memory-send! [[net DbNet] [from :i32] [to :i32] [msg :any]] :bool)
+(l/defschema transport/send! [[net DbNet] [from :i32] [to :i32] [msg :any]] :bool)
+(l/defschema server/send! [[srv DbServer] [to :i32] [msg :any]] :nil)
+(l/defschema rpc/send-read-check! [[srv DbServer] [seq :i64]] :nil)
+(l/defschema requests/check-leader! [[node LiveNode]] :nil)
 
 (l/deflean int-default-eq-zero "Int.default_eq_zero")
 (l/deflean lean-if-neg "ite_eq_right")
@@ -368,20 +268,24 @@
 
 (l/defprop clean-memory-net?
   "A memory transport with no drops, duplicates, or partitions."
-  [[w :world] [net CheckNet]]
+  [[w :world] [net DbNet]]
   (and (= (:kind net) :memory)
        (= (:drop-every (:opts net)) nil)
        (= (:duplicate-every (:opts net)) nil)
        (= (empty? (l/deref-in w (:partition net))) true)))
 
-(l/defspec mk-read-check
-  [[from :i32] [to :i32] [auth [:maybe :string]] [term :i32] [seq :i64]] CheckMsg
-  {:type :read-check :from from :to to :auth auth :term term :seq seq})
+(defn mk-read-check [from to term seq]
+  {:type :read-check :from from :to to :term term :seq seq})
+(l/defschema mk-read-check [[from :i32] [to :i32] [term :nat] [seq :i64]] :any)
+
+(defn mk-read-check-sent [from to auth term seq]
+  (assoc (assoc (assoc (mk-read-check from to term seq) :from from) :to to) :auth auth))
+(l/defschema mk-read-check-sent [[from :i32] [to :i32] [auth [:maybe :string]] [term :nat] [seq :i64]] :any)
 
 (l/defthm check-leader-is-noop-without-matching-waiter
   "When no waiting `:begin` request has `:seq = (inc (deref (:read-seq rpc)))`,
   `check-leader!` leaves `:read-seq` and the entire world unchanged (sends zero messages)."
-  [[w :world] [node CheckNode]]
+  [[w :world] [node LiveNode]]
   (l/given [no-waiter [(l/forall [wait :in (l/deref-in w (:waits (:rpc node)))]
                          (not= (:seq wait) (inc (l/deref-in w (:read-seq (:rpc node))))))
                        "no waiting :begin request matches the next read-check sequence number"]]
@@ -395,15 +299,21 @@
            (l/simp :only [List/getD-eq-getElem?-getD int-default-eq-zero] :at no-match)
            (l/simp [requests/check-leader! no-match])]})
 
+(l/deflemma metrics-option-cases
+  "Any optional metrics atom is either `nil` or `some` atom."
+  [[m [:maybe [:atom [:map :keyword :i32]]]]]
+  (or (= m nil) (l/exists [a [:atom [:map :keyword :i32]]] (= m (l/some-val a))))
+  {:proof [(l/cases m) (l/all-goals (l/simp))]})
+
 (l/deflemma send-to-peer-enqueues-read-check
   "Sending one `:read-check` on a clean memory network succeeds, appends the exact message to
   `(:queues net)` for `to`, leaves every other peer's queue untouched, and preserves `:read-seq`
   and `:partition`."
-  [[w :world] [srv CheckServer] [to :i32] [term :i32] [seq Int] [rseq [:atom :i64]]]
+  [[w :world] [srv DbServer] [to :i32] [term :nat] [seq Int] [rseq [:atom :i64]]]
   (l/given [clean (clean-memory-net? w (:net srv))
             q-live [(l/in-world? w (:queues (:net srv))) "atom srv.net.queues is allocated in world w"]]
-    (l/let [msg (mk-read-check (:id srv) to nil term seq)
-            sent (mk-read-check (:id srv) to (:token (:net srv)) term seq)]
+    (l/let [msg (mk-read-check (:id srv) to term seq)
+            sent (mk-read-check-sent (:id srv) to (:token (:net srv)) term seq)]
       (and (l/returns? w (server/send! srv to msg))
            (clean-memory-net? (l/after w (server/send! srv to msg)) (:net srv))
            (l/in-world? (l/after w (server/send! srv to msg)) (:queues (:net srv)))
@@ -418,25 +328,33 @@
    :proof [(l/intro msg sent)
            (l/obtain [is-mem no-drop no-dup no-part] := clean)
            (l/simp [List/getD-eq-getElem?-getD] :at no-part)
-           (l/simp [msg sent mk-read-check server/send! cproto-CheckIO-ServerIO-io-send! server/LiveServerIO-ServerIO-io-send!
-                    transport/send! transport/memory-send!
-                    transport/enqueue! metrics/inc-counter! clean-memory-net?
-                    List/getD-eq-getElem?-getD
-                    is-mem no-drop no-dup no-part q-live l/get-after-assoc])
-           (l/intro other hne)
-           (l/simp [l/get-after-assoc hne])]})
+           (l/rcases (metrics-option-cases (:metrics srv)) [hmet [ma hma]])
+           [(l/simp [msg sent mk-read-check mk-read-check-sent server/send! nschema/cproto-DbIO-ServerIO-io-send! server/LiveServerIO-ServerIO-io-send!
+                     transport/send! transport/memory-send!
+                     transport/enqueue! metrics/inc-counter! clean-memory-net?
+                     List/getD-eq-getElem?-getD
+                     is-mem no-drop no-dup no-part q-live hmet l/get-after-assoc])
+            (l/intro other hne)
+            (l/simp [l/get-after-assoc hne])]
+           [(l/simp [msg sent mk-read-check mk-read-check-sent server/send! nschema/cproto-DbIO-ServerIO-io-send! server/LiveServerIO-ServerIO-io-send!
+                     transport/send! transport/memory-send!
+                     transport/enqueue! metrics/inc-counter! clean-memory-net?
+                     List/getD-eq-getElem?-getD
+                     is-mem no-drop no-dup no-part q-live hma l/get-after-assoc])
+            (l/intro other hne)
+            (l/simp [l/get-after-assoc hne])]]})
 
 (defn broadcast-loop! [srv term seq peers]
   (doseq [p peers]
     (when (not= p (:id srv))
       (server/send! srv p {:type :read-check :from (:id srv) :to p
                            :term term :seq seq}))))
-(l/defschema broadcast-loop! [[srv CheckServer] [term :i32] [seq :i64] [peers [:vec :i32]]] :nil)
+(l/defschema broadcast-loop! [[srv DbServer] [term :nat] [seq :i64] [peers [:vec :i32]]] :nil)
 
 (l/deflemma broadcast-loop-delivers-to-every-other-peer
   "Iterating over any peer list `peers` enqueues `:read-check` for every `q ∈ peers` with
   `q ≠ (:id srv)`, never touches `(:id srv)`'s own queue or non-members, and preserves `rseq`."
-  [[w :world] [srv CheckServer] [term :i32] [seq Int] [peers [:vec :i32]] [rseq [:atom :i64]]]
+  [[w :world] [srv DbServer] [term :nat] [seq Int] [peers [:vec :i32]] [rseq [:atom :i64]]]
   (l/given [clean (clean-memory-net? w (:net srv))
             q-live [(l/in-world? w (:queues (:net srv))) "atom srv.net.queues is allocated in world w"]]
     (l/let [net (:net srv)
@@ -449,9 +367,9 @@
                       (get (l/deref-in w (:queues net)) q []))))
            (l/forall [q :i32]
              (l/=> (and (l/in? q peers) (not= q (:id srv)))
-                   (l/in? (mk-read-check (:id srv) q (:token net) term seq)
+                   (l/in? (mk-read-check-sent (:id srv) q (:token net) term seq)
                           (get (l/deref-in after (:queues net)) q []))))
-           (l/forall [q :i32 m CheckMsg]
+           (l/forall [q :i32 m :any]
              (l/=> (l/in? m (get (l/deref-in w (:queues net)) q []))
                    (l/in? m (get (l/deref-in after (:queues net)) q [])))))))
   {:effects #{:throw :uncaught :try}
@@ -467,7 +385,7 @@
                  (l/obtain [ok1 clean1 qlive1 keep-rseq added-p same-other] := step)
                  (l/obtain [_ w1 is1 _] := (l/returned ok1))
                  (l/simp :only [is1] :at [clean1 qlive1 keep-rseq added-p same-other])
-                 (l/simp :only [mk-read-check] :at is1)
+                 (l/simp [mk-read-check] :at is1)
                  (l/have rec := (ih w1 clean1 qlive1))
                  (l/obtain [ok2 keep-rseq2 untouch2 sent2 mono2] := rec)
                  (l/simp [after net broadcast-loop! is-self is1] :at [ok2 keep-rseq2 untouch2 sent2 mono2 keep-rseq added-p same-other :goal])
@@ -491,7 +409,7 @@
   when at least one waiting `:begin` has `:seq = (inc (deref (:read-seq rpc)))`, `check-leader!`
   advances `:read-seq` to `next`, broadcasts `{:type :read-check :from (:id srv) :to p :term term :seq next}`
   to every peer `p ∈ (:peers state)` with `p ≠ (:id srv)`, and never sends to itself."
-  [[w :world] [node CheckNode] [wait DbReadWait]]
+  [[w :world] [node LiveNode] [wait ReqReadWait]]
   (l/given [has-wait [(l/in? wait (l/deref-in w (:waits (:rpc node)))) "wait is queued in (:waits (:rpc node))"]
             matches [(= (:seq wait) (inc (l/deref-in w (:read-seq (:rpc node))))) "wait targets the next read-check sequence number"]
             rseq-live [(l/in-world? w (:read-seq (:rpc node))) "RPC :read-seq atom is allocated in world w"]
@@ -508,7 +426,7 @@
               (get (l/deref-in w (:queues net)) (:id srv) []))
            (l/forall [p :i32]
              (l/=> (and (l/in? p (:peers s)) (not= p (:id srv)))
-                   (l/in? (mk-read-check (:id srv) p (:token net) (:current-term s) next)
+                   (l/in? (mk-read-check-sent (:id srv) p (:token net) (:current-term s) next)
                           (get (l/deref-in after (:queues net)) p [])))))))
   {:effects #{:throw :uncaught :try}
    :proof [(l/intro srv net s next after)
@@ -561,21 +479,18 @@
 ;; Phase B: Disk-space guardrail & dynamic node address validation
 ;; ---------------------------------------------------------------------------
 
-(l/defstruct-model DiskNode
-  [[:db.limits/min-free-bytes [:maybe :i64]]
-   [:disk-free-fn [:maybe [:fn :nil :i64]]]])
-
 (l/defschema durable/has-disk-room? [[free-bytes :i64] [min-free-bytes :i64]] :bool)
-(l/defschema requests/disk-full? [[node DiskNode]] :bool)
+(l/defschema requests/disk-full? [[node LiveNode]] :bool)
 (l/defschema requests/valid-node-addr? [[addr :any]] :bool)
 
 (l/defthm disk-full-guardrail-sound
-  "Proofs D-6 strengthened: for ANY `min-free : [:maybe :i64]` (explicitly including `nil`!),
+  "Proofs D-6 strengthened: for ANY `LiveNode` and ANY `min-free : [:maybe :i64]` (explicitly including `nil`!),
   when `:db.limits/min-free-bytes` is `nil` or `<= 0`, `requests/disk-full?` returns `false`;
   when positive, it returns `true` iff `free < min-free`."
-  [[min-free [:maybe :i64]] [free :i64]]
-  (let [n {:db.limits/min-free-bytes min-free
-           :disk-free-fn (l/some-val (fn [[_ :nil]] free))}]
+  [[node LiveNode] [min-free [:maybe :i64]] [free :i64]]
+  (let [n (assoc node
+                 :db.limits/min-free-bytes min-free
+                 :disk-free-fn (l/some-val (fn [[_ :nil]] free)))]
     (and (l/=> (= min-free nil)
                (= (requests/disk-full? n) false))
          (l/forall [mf :i64]
@@ -769,19 +684,16 @@
    [:prefix [:maybe :string]]
    [:limit [:maybe :i64]]])
 
-(l/defstruct-model WatchWrapNode
-  [[:engine [:atom Engine]]])
-
 (l/defschema txn/user-key [[key :string]] :string)
 (l/defschema txn/end-key [[end [:maybe :string]]] :string)
-(l/defschema requests/watch! [[node WatchWrapNode] [req WatchReq]] :any)
+(l/defschema requests/watch! [[node LiveNode] [req WatchReq]] :any)
 
 (l/defthm watch-wrapper-rejects-too-old-and-bad-params-cleanly
   "Proofs D-10 wrapper proof over `requests/watch!`:
   1. When `from-version < oldest` (with `oldest > 0`), `requests/watch!` returns `{:ok false :error :too-old}`
      cleanly without throwing or invoking `watch/watch!`.
   2. When `limit <= 0`, `requests/watch!` returns `{:ok false :error :bad-request}`."
-  [[w :world] [node WatchWrapNode] [from-v :i64] [bad-lim :i64]]
+  [[w :world] [node LiveNode] [from-v :i64] [bad-lim :i64]]
   (l/given [pos-old [(< 0 (:oldest (l/deref-in w (:state (l/deref-in w (:engine node))))))
                      "engine has already compacted versions up to a positive oldest watermark"]
             too-old [(< from-v (:oldest (l/deref-in w (:state (l/deref-in w (:engine node))))))

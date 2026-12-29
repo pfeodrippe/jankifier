@@ -14,8 +14,10 @@
             [raft.bin :as bin]
             [raft.wire :as wire]
             [raft.proof.bytes]
-            [raft.proof.disk :refer [DiskHandle Store StoreOpts]]
-            [raft.proof.link-schemas :as links :refer [CertificateFiles LinksHandle ObserverHandle PeerWireHandle TlsCtxPair]]
+            [raft.proof.disk]
+            [raft.proof.common-schema :refer [Backoff NetOpts ObserverHandle PeerWireHandle Received]]
+            [raft.proof.runtime-schema :refer [DiskHandle NodeAppliedStore NodeAsked NodeEntry NodeHandleRes NodeHeard NodeIO NodeMsg NodeNet NodePreVote NodePromoteRes NodeServer NodeServerOpts NodeState NodeTaken Store StoreOpts]]
+            [raft.proof.link-schemas :as links :refer [CertificateFiles LinksHandle TlsCtxPair]]
             [raft.tcp :as tcp]
             [raft.tls :as tls]
             [raft.transport :as transport]
@@ -332,272 +334,131 @@
 ;; Typed Structs for Whole-Process CLI Node Runner
 ;; ===========================================================================
 
-(l/defstruct-model FccEntry
-  [[:term :i32]
-   [:index :i32]
-   [:command [:maybe :i32]]   ; nil in a new node's first entry
-   [:client-id :i32]
-   [:request-id :i32]
-   [:config [:vec :i32]]])
-
-(l/defstruct-model AppliedStore
-  [[:contents [:maybe [:map :i32 :i32]]]
-   [:done [:map :i32 :i32]]])
-
-(l/defstruct-model FccState
-  [[:id :i32]
-   [:peers [:vec :i32]]
-   [:current-term :i32]
-   [:voted-for :i32]
-   [:log [:vec FccEntry]]
-   [:commit-index :i32]
-   [:snapshot-index :i32]
-   [:snapshot-term :i32]
-   [:snapshot-store AppliedStore]
-   [:snapshot-config [:vec :i32]]
-   [:role :keyword]
-   [:leader :i32]
-   [:votes [:vec :i32]]
-   [:match [:map :i32 :i32]]
-   [:next [:map :i32 :i32]]])
-
-(l/defstruct-model FccMsg
-  [[:type :keyword]
-   [:from :i32]
-   [:to :i32]
-   [:auth [:maybe :string]]
-   [:term :i32]
-   [:candidate-id :i32]
-   [:last-log-index :i32]
-   [:last-log-term :i32]
-   [:leader-id :i32]
-   [:prev-log-index :i32]
-   [:prev-log-term :i32]
-   [:entries [:vec FccEntry]]
-   [:leader-commit :i32]
-   [:granted :bool]
-   [:success :bool]
-   [:match-index :i32]
-   [:last-included-index :i32]
-   [:last-included-term :i32]
-   [:snapshot-entry FccEntry]
-   [:snapshot-store AppliedStore]
-   [:snapshot-config [:vec :i32]]
-   [:seq :i32]
-   [:round :i32]])
-
-(l/defstruct-model FccHandleRes
-  [[:state FccState]
-   [:reply FccMsg]])
-
-(l/defstruct-model FccPreVote
-  [[:active :bool]
-   [:next-term :i32]
-   [:round :i32]
-   [:votes [:vec :i32]]])
-
-(l/defstruct-model FccBackoff
-  [[:fails :i32]
-   [:next-try :i64]])
-
-(l/defstruct-model FccNetOpts
-  [[:token [:maybe :string]]
-   [:cert :string]
-   [:key :string]
-   [:ca :string]
-   [:verify-hostname [:maybe :bool]]
-   [:drop-every [:maybe :i32]]
-   [:duplicate-every [:maybe :i32]]
-   [:partition [:maybe [:atom [:set [:vec :i32]]]]]])
-
-(l/defstruct-model FccNet
-  [[:kind :keyword]
-   [:wire PeerWireHandle]
-   [:closed? [:maybe [:atom :bool]]]
-   [:addresses [:map :i32 [:pair :string :i32]]]
-   [:dyn-addrs [:maybe [:atom [:map :i32 [:pair :string :i32]]]]]
-   [:verify-hostname :bool]
-   [:cert :string]
-   [:key :string]
-   [:ca :string]
-   [:server-ctx :i32]
-   [:client-ctx :i32]
-   [:listeners [:atom [:map :i32 :i32]]]
-   [:connections [:atom [:map :i32 [:maybe :i32]]]]
-   [:clients [:atom [:map [:vec :i32] [:maybe :i32]]]]
-   [:backoff [:maybe [:atom [:map [:vec :i32] [:maybe FccBackoff]]]]]
-   [:inbox [:atom [:map :i32 [:vec FccMsg]]]]
-   [:queues [:atom [:map :i32 [:vec FccMsg]]]]
-   [:sent [:atom :i32]]
-   [:opts FccNetOpts]
-   [:token [:maybe :string]]
-   [:partition [:atom [:set [:vec :i32]]]]])
-
-(l/defstruct-model FccTcpRecvRes
-  [[:buf :string] [:eof :bool] [:overflow :bool]])
 
 
-(l/defstruct-model FccServerOpts
-  [[:clock [:maybe [:fn :nil :i64]]]
-   [:election-timeout [:maybe :i64]]
-   [:apply [:maybe [:fn [:maybe [:map :i32 :i32]] :i32 [:map :i32 :i32]]]]
-   [:store [:maybe Store]]
-   [:state [:maybe FccState]]
-   [:learners [:maybe [:vec :i32]]]
-   [:raft.limits/max-room [:maybe :i64]]
-   [:raft.io/observer [:maybe ObserverHandle]]])
 
-(l/defstruct-model FccHeard
-  [[:term :i32]
-   [:until :i64]
-   [:round :i32]
-   [:from [:vec :i32]]])
 
-(l/model-cprotocols! FccIO
-  [server/ServerIO]
-  [server/LiveServerIO]
-  {:io-send! {:state [:atom FccState]
-              :net FccNet
-              :metrics [:atom [:map :keyword :i32]]
-              :msg FccMsg}
-   :io-persist! {:state [:atom FccState]
-                 :store [:maybe Store]
-                 :metrics [:atom [:map :keyword :i32]]}})
-(l/defschema raft.server/live-server-io [] FccIO)
 
-(l/defstruct-model FccAsked [[:up-to :i32] [:until :i64]])
-(l/defstruct-model FccServer
-  [[:id :i32]
-   [:peers [:vec :i32]]
-   [:net FccNet]
-   [:clock [:fn :nil :i64]]
-   [:apply [:fn [:maybe [:map :i32 :i32]] :i32 [:map :i32 :i32]]]
-   [:store [:maybe Store]]
-   [:alive [:atom :bool]]
-   [:state [:atom FccState]]
-   [:pre-vote [:atom FccPreVote]]
-   [:learners [:atom [:vec :i32]]]
-   [:asked [:atom [:map :i32 FccAsked]]]
-   [:heard [:atom FccHeard]]
-   [:metrics [:atom [:map :keyword :i32]]]
-   [:election-deadline [:atom :i64]]
-   [:election-timeout :i64]
-   [:next-heartbeat [:atom :i64]]
-   [:raft.limits/max-room :i64]
-   [:raft.io/observer ObserverHandle]
-   [:raft.io/io FccIO]])
+
+
+
+
+
+
+
+
+(l/defschema raft.server/live-server-io [] NodeIO)
+
 
 ;; ===========================================================================
 ;; Schemas for Whole-Process Raft Stack
 ;; ===========================================================================
 
-(l/defschema raft.core/entry [[term :i32] [idx :i32] [cmd [:maybe :i32]]] FccEntry)
-(l/defschema raft.core/config-entry [[term :i32] [idx :i32] [cfg [:vec :i32]]] FccEntry)
-(l/defschema raft.core/config-entry? [[e FccEntry]] :bool)
-(l/defschema raft.core/client-entry? [[e FccEntry]] :bool)
-(l/defschema raft.core/initial-log [] [:vec FccEntry])
+(l/defschema raft.core/entry [[term :i32] [idx :i32] [cmd [:maybe :i32]]] NodeEntry)
+(l/defschema raft.core/config-entry [[term :i32] [idx :i32] [cfg [:vec :i32]]] NodeEntry)
+(l/defschema raft.core/config-entry? [[e NodeEntry]] :bool)
+(l/defschema raft.core/client-entry? [[e NodeEntry]] :bool)
+(l/defschema raft.core/initial-log [] [:vec NodeEntry])
 (l/defschema raft.core/empty-peer-map [] [:map :i32 :i32])
-(l/defschema raft.core/restarted [[state FccState]] FccState)
-(l/defschema raft.core/new-state [[id :i32] [peers [:vec :i32]]] FccState)
-(l/defschema raft.core/missing-entry [] FccEntry)
-(l/defschema raft.core/last-entry [[log [:vec FccEntry]]] FccEntry)
-(l/defschema raft.core/last-index [[log [:vec FccEntry]]] :i32)
-(l/defschema raft.core/last-term [[log [:vec FccEntry]]] :i32)
-(l/defschema raft.core/entry-at [[log [:vec FccEntry]] [i :i32]] FccEntry)
+(l/defschema raft.core/restarted [[state NodeState]] NodeState)
+(l/defschema raft.core/new-state [[id :i32] [peers [:vec :i32]]] NodeState)
+(l/defschema raft.core/missing-entry [] NodeEntry)
+(l/defschema raft.core/last-entry [[log [:vec NodeEntry]]] NodeEntry)
+(l/defschema raft.core/last-index [[log [:vec NodeEntry]]] :i32)
+(l/defschema raft.core/last-term [[log [:vec NodeEntry]]] :i32)
+(l/defschema raft.core/entry-at [[log [:vec NodeEntry]] [i :i32]] NodeEntry)
 (l/defschema raft.core/quorum [[peers [:vec :i32]]] :nat)
 (l/defschema raft.core/member? [[xs [:vec :i32]] [x :i32]] :bool)
 (l/defschema raft.core/add-vote [[votes [:vec :i32]] [id :i32]] [:vec :i32])
 (l/defschema raft.core/add-vote-acc [[acc [:vec :i32]] [v :i32]] [:vec :i32])
 (l/defschema raft.core/distinct-votes [[votes [:vec :i32]]] [:vec :i32])
 (l/defschema raft.core/majority? [[peers [:vec :i32]] [votes [:vec :i32]]] :bool)
-(l/defschema raft.core/next-index [[state FccState] [peer :i32]] :i32)
-(l/defschema raft.core/up-to-date? [[state FccState] [term :i32] [index :i32]] :bool)
-(l/defschema raft.core/step-down [[state FccState] [term :i32]] FccState)
-(l/defschema raft.core/become-candidate [[state FccState]] FccState)
-(l/defschema raft.core/become-leader [[state FccState]] FccState)
-(l/defschema raft.core/start-election [[state FccState]] FccState)
+(l/defschema raft.core/next-index [[state NodeState] [peer :i32]] :i32)
+(l/defschema raft.core/up-to-date? [[state NodeState] [term :i32] [index :i32]] :bool)
+(l/defschema raft.core/step-down [[state NodeState] [term :i32]] NodeState)
+(l/defschema raft.core/become-candidate [[state NodeState]] NodeState)
+(l/defschema raft.core/become-leader [[state NodeState]] NodeState)
+(l/defschema raft.core/start-election [[state NodeState]] NodeState)
 (l/defschema raft.core/vote-next-term [[current :i32] [term :i32]] :i32)
-(l/defschema raft.core/vote-advance-state [[state FccState] [term :i32]] FccState)
-(l/defschema raft.core/vote-grant-condition? [[state FccState] [msg FccMsg]] :bool)
-(l/defschema raft.core/request-vote-granted? [[state FccState] [msg FccMsg]] :bool)
-(l/defschema raft.core/request-vote-state [[state FccState] [msg FccMsg]] FccState)
-(l/defschema raft.core/reply-vote [[from :i32] [to :i32] [term :i32] [granted :bool]] FccMsg)
-(l/defschema raft.core/handle-request-vote [[state FccState] [msg FccMsg]] FccHandleRes)
-(l/defschema raft.core/vote-request [[from :i32] [to :i32] [term :i32] [cid :i32] [li :i32] [lt :i32]] FccMsg)
-(l/defschema raft.core/append-request [[from :i32] [to :i32] [term :i32] [lid :i32] [pi :i32] [pt :i32] [es [:vec FccEntry]] [lc :i32]] FccMsg)
-(l/defschema raft.core/reply-append [[from :i32] [to :i32] [term :i32] [succ :bool] [mi :i32]] FccMsg)
-(l/defschema raft.core/vote-response-eligible? [[state FccState] [term :i32] [granted :bool]] :bool)
-(l/defschema raft.core/vote-response-state [[state FccState] [term :i32] [granted :bool] [from :i32]] FccState)
-(l/defschema raft.core/handle-vote-response [[state FccState] [msg FccMsg]] FccState)
-(l/defschema raft.core/merge-log [[log [:vec FccEntry]] [entries [:vec FccEntry]]] [:vec FccEntry])
-(l/defschema raft.core/active-config [[base [:vec :i32]] [log [:vec FccEntry]]] [:vec :i32])
-(l/defschema raft.core/merge-entry [[log [:vec FccEntry]] [e FccEntry]] [:vec FccEntry])
-(l/defschema raft.core/append-entries-state [[state FccState] [msg FccMsg]] FccState)
-(l/defschema raft.core/handle-append-entries [[state FccState] [msg FccMsg]] FccHandleRes)
+(l/defschema raft.core/vote-advance-state [[state NodeState] [term :i32]] NodeState)
+(l/defschema raft.core/vote-grant-condition? [[state NodeState] [msg NodeMsg]] :bool)
+(l/defschema raft.core/request-vote-granted? [[state NodeState] [msg NodeMsg]] :bool)
+(l/defschema raft.core/request-vote-state [[state NodeState] [msg NodeMsg]] NodeState)
+(l/defschema raft.core/reply-vote [[from :i32] [to :i32] [term :i32] [granted :bool]] NodeMsg)
+(l/defschema raft.core/handle-request-vote [[state NodeState] [msg NodeMsg]] NodeHandleRes)
+(l/defschema raft.core/vote-request [[from :i32] [to :i32] [term :i32] [cid :i32] [li :i32] [lt :i32]] NodeMsg)
+(l/defschema raft.core/append-request [[from :i32] [to :i32] [term :i32] [lid :i32] [pi :i32] [pt :i32] [es [:vec NodeEntry]] [lc :i32]] NodeMsg)
+(l/defschema raft.core/reply-append [[from :i32] [to :i32] [term :i32] [succ :bool] [mi :i32]] NodeMsg)
+(l/defschema raft.core/vote-response-eligible? [[state NodeState] [term :i32] [granted :bool]] :bool)
+(l/defschema raft.core/vote-response-state [[state NodeState] [term :i32] [granted :bool] [from :i32]] NodeState)
+(l/defschema raft.core/handle-vote-response [[state NodeState] [msg NodeMsg]] NodeState)
+(l/defschema raft.core/merge-log [[log [:vec NodeEntry]] [entries [:vec NodeEntry]]] [:vec NodeEntry])
+(l/defschema raft.core/active-config [[base [:vec :i32]] [log [:vec NodeEntry]]] [:vec :i32])
+(l/defschema raft.core/merge-entry [[log [:vec NodeEntry]] [e NodeEntry]] [:vec NodeEntry])
+(l/defschema raft.core/append-entries-state [[state NodeState] [msg NodeMsg]] NodeState)
+(l/defschema raft.core/handle-append-entries [[state NodeState] [msg NodeMsg]] NodeHandleRes)
 (l/defschema raft.core/commit-candidate [[peers [:vec :i32]] [match [:map :i32 :i32]]] :i32)
-(l/defschema raft.core/advance-commit [[state FccState]] FccState)
-(l/defschema raft.core/next-after-reject [[state FccState] [from :i32] [last-index-there :i32]] :i32)
-(l/defschema raft.core/append-response-state [[state FccState] [term :i32] [success :bool] [from :i32] [match-index :i32]] FccState)
-(l/defschema raft.core/handle-append-response [[state FccState] [msg FccMsg]] FccState)
-(l/defschema raft.core/append-command [[state FccState] [cmd :i32]] FccState)
+(l/defschema raft.core/advance-commit [[state NodeState]] NodeState)
+(l/defschema raft.core/next-after-reject [[state NodeState] [from :i32] [last-index-there :i32]] :i32)
+(l/defschema raft.core/append-response-state [[state NodeState] [term :i32] [success :bool] [from :i32] [match-index :i32]] NodeState)
+(l/defschema raft.core/handle-append-response [[state NodeState] [msg NodeMsg]] NodeState)
+(l/defschema raft.core/append-command [[state NodeState] [cmd :i32]] NodeState)
 (l/defschema raft.core/match-values [[peers [:vec :i32]] [match [:map :i32 :i32]]] [:vec :i32])
 (l/defschema raft.core/count-at-least [[vals [:vec :i32]] [n :i32]] :nat)
-(l/defschema raft.core/latest-config-index [[state FccState]] :i32)
+(l/defschema raft.core/latest-config-index [[state NodeState]] :i32)
 (l/defschema raft.core/commit-index-next [[commit :i32] [current-term :i32] [candidate :i32] [candidate-term :i32]] :i32)
-(l/defschema raft.core/advance-commit-to [[state FccState] [n :i32]] FccState)
-(l/defschema raft.core/last-new-index [[msg FccMsg]] :i32)
-(l/defschema raft.core/append-entries-reply [[state FccState] [msg FccMsg]] FccMsg)
-(l/defschema raft.core/install-snapshot-state [[state FccState] [msg FccMsg]] FccState)
-(l/defschema raft.core/install-snapshot-reply [[state FccState] [msg FccMsg]] FccMsg)
-(l/defschema raft.core/handle-install-snapshot [[state FccState] [msg FccMsg]] FccHandleRes)
-(l/defschema raft.core/new-client-request? [[state FccState] [cid :i32] [rid :i32]] :bool)
-(l/defschema raft.core/append-client-entry [[state FccState] [cid :i32] [rid :i32] [cmd :i32]] FccState)
-(l/defschema raft.core/can-change-config? [[state FccState]] :bool)
-(l/defschema raft.core/can-add-peer? [[state FccState] [peer :i32]] :bool)
-(l/defschema raft.core/can-remove-peer? [[state FccState] [peer :i32]] :bool)
-(l/defschema raft.core/append-add-peer [[state FccState] [peer :i32]] FccState)
+(l/defschema raft.core/advance-commit-to [[state NodeState] [n :i32]] NodeState)
+(l/defschema raft.core/last-new-index [[msg NodeMsg]] :i32)
+(l/defschema raft.core/append-entries-reply [[state NodeState] [msg NodeMsg]] NodeMsg)
+(l/defschema raft.core/install-snapshot-state [[state NodeState] [msg NodeMsg]] NodeState)
+(l/defschema raft.core/install-snapshot-reply [[state NodeState] [msg NodeMsg]] NodeMsg)
+(l/defschema raft.core/handle-install-snapshot [[state NodeState] [msg NodeMsg]] NodeHandleRes)
+(l/defschema raft.core/new-client-request? [[state NodeState] [cid :i32] [rid :i32]] :bool)
+(l/defschema raft.core/append-client-entry [[state NodeState] [cid :i32] [rid :i32] [cmd :i32]] NodeState)
+(l/defschema raft.core/can-change-config? [[state NodeState]] :bool)
+(l/defschema raft.core/can-add-peer? [[state NodeState] [peer :i32]] :bool)
+(l/defschema raft.core/can-remove-peer? [[state NodeState] [peer :i32]] :bool)
+(l/defschema raft.core/append-add-peer [[state NodeState] [peer :i32]] NodeState)
 (l/defschema raft.core/remove-from-vec [[xs [:vec :i32]] [x :i32]] [:vec :i32])
 (l/defschema raft.core/remove-peer-key [[m [:map :i32 :i32]] [p :i32]] [:map :i32 :i32])
-(l/defschema raft.core/append-remove-peer [[state FccState] [peer :i32]] FccState)
+(l/defschema raft.core/append-remove-peer [[state NodeState] [peer :i32]] NodeState)
 
-(l/defschema raft.cluster/request-vote-msg [[state FccState] [peer :i32]] FccMsg)
-(l/defschema raft.cluster/append-msg [[leader FccState] [peer :i32] [room :i64]] FccMsg)
-(l/defschema raft.cluster/install-snapshot-msg [[state FccState] [peer :i32]] FccMsg)
-(l/defschema raft.cluster/replicate-msg [[state FccState] [peer :i32] [room :i64]] FccMsg)
+(l/defschema raft.cluster/request-vote-msg [[state NodeState] [peer :i32]] NodeMsg)
+(l/defschema raft.cluster/append-msg [[leader NodeState] [peer :i32] [room :i64]] NodeMsg)
+(l/defschema raft.cluster/install-snapshot-msg [[state NodeState] [peer :i32]] NodeMsg)
+(l/defschema raft.cluster/replicate-msg [[state NodeState] [peer :i32] [room :i64]] NodeMsg)
 
 (l/defschema raft.sm/kv-radix [] :i32)
 (l/defschema raft.sm/kv-put? [[cmd :i32]] :bool)
 (l/defschema raft.sm/decode-key [[cmd :i32]] :i32)
 (l/defschema raft.sm/decode-val [[cmd :i32]] :i32)
-(l/defschema raft.protocol/empty-pre-vote [] FccPreVote)
-(l/defschema raft.protocol/clear-pre-vote [[pv FccPreVote]] FccPreVote)
-(l/defschema raft.protocol/pre-vote-request-round [[state FccState] [to :i32] [round :i32]] FccMsg)
-(l/defschema raft.protocol/pre-vote-request [[state FccState] [to :i32]] FccMsg)
+(l/defschema raft.protocol/empty-pre-vote [] NodePreVote)
+(l/defschema raft.protocol/clear-pre-vote [[pv NodePreVote]] NodePreVote)
+(l/defschema raft.protocol/pre-vote-request-round [[state NodeState] [to :i32] [round :i32]] NodeMsg)
+(l/defschema raft.protocol/pre-vote-request [[state NodeState] [to :i32]] NodeMsg)
 (l/defschema raft.protocol/reply-pre-vote
-  ([[from :i32] [to :i32] [term :i32] [granted :bool]] FccMsg)
-  ([[from :i32] [to :i32] [term :i32] [granted :bool] [round :i32]] FccMsg))
-(l/defschema raft.protocol/handle-pre-vote [[state FccState] [msg FccMsg]] FccHandleRes)
-(l/defschema raft.protocol/start-pre-vote-round [[state FccState] [round :i32]] FccPreVote)
-(l/defschema raft.protocol/start-pre-vote [[state FccState]] FccPreVote)
-(l/defschema raft.protocol/pre-vote-won? [[state FccState] [pv FccPreVote]] :bool)
-(l/defschema raft.protocol/record-pre-vote [[state FccState] [pv FccPreVote] [msg FccMsg]] FccPreVote)
-(l/defschema raft.protocol/step-up-from-pre-vote-reject [[state FccState] [msg FccMsg]] FccState)
-(l/defschema raft.protocol/should-step-down-removed? [[state FccState]] :bool)
-(l/defschema raft.protocol/step-down-live [[state FccState]] FccState)
+  ([[from :i32] [to :i32] [term :i32] [granted :bool]] NodeMsg)
+  ([[from :i32] [to :i32] [term :i32] [granted :bool] [round :i32]] NodeMsg))
+(l/defschema raft.protocol/handle-pre-vote [[state NodeState] [msg NodeMsg]] NodeHandleRes)
+(l/defschema raft.protocol/start-pre-vote-round [[state NodeState] [round :i32]] NodePreVote)
+(l/defschema raft.protocol/start-pre-vote [[state NodeState]] NodePreVote)
+(l/defschema raft.protocol/pre-vote-won? [[state NodeState] [pv NodePreVote]] :bool)
+(l/defschema raft.protocol/record-pre-vote [[state NodeState] [pv NodePreVote] [msg NodeMsg]] NodePreVote)
+(l/defschema raft.protocol/step-up-from-pre-vote-reject [[state NodeState] [msg NodeMsg]] NodeState)
+(l/defschema raft.protocol/should-step-down-removed? [[state NodeState]] :bool)
+(l/defschema raft.protocol/step-down-live [[state NodeState]] NodeState)
 (l/defschema raft.protocol/member-acks [[peers [:vec :i32]] [acks [:vec :i32]]] [:vec :i32])
-(l/defschema raft.protocol/pre-vote-grant-condition? [[state FccState] [msg FccMsg]] :bool)
-(l/defschema raft.ops/timeout-now-accepted? [[state FccState] [msg FccMsg]] :bool)
-(l/defschema raft.ops/handle-timeout-now [[state FccState] [msg FccMsg]] FccState)
+(l/defschema raft.protocol/pre-vote-grant-condition? [[state NodeState] [msg NodeMsg]] :bool)
+(l/defschema raft.ops/timeout-now-accepted? [[state NodeState] [msg NodeMsg]] :bool)
+(l/defschema raft.ops/handle-timeout-now [[state NodeState] [msg NodeMsg]] NodeState)
 (l/defschema raft.metrics/new-metrics [[node-id :i32]] [:atom [:map :keyword :i32]])
 (l/defschema raft.metrics/inc-counter! [[m [:atom [:map :keyword :i32]]] [k :keyword]] [:map :keyword :i32])
 (l/defschema raft.metrics/log-event! [[level :keyword] [node-id :i32] [event :keyword] [fields :any]] :nil)
 
 (l/defschema raft.wire/max-frame-bytes [] :i32)
 (l/defschema raft.wire/frame-size-ok? [[n :i32]] :bool)
-(l/defschema raft.wire/valid-msg-type? [[msg FccMsg]] :bool)
+(l/defschema raft.wire/valid-msg-type? [[msg NodeMsg]] :bool)
 
-(l/defstruct-model FccTcpRecvRes
-  [[:buf :string] [:eof :bool] [:overflow :bool]])
 (l/defstruct-model FccRpcOpts
   [[:max-pending [:maybe :i32]] [:wait-ms [:maybe :i64]]])
 (l/defstruct-model FccRpcWait
@@ -619,25 +480,25 @@
   [[:ok :bool] [:error :keyword] [:leader-hint :i32] [:term :i32] [:value :i32]
    [:role :keyword] [:id :i32] [:commit :i32] [:peers [:vec :i32]]])
 
-(l/defschema raft.cli/committed-pairs [[state FccState]] [:vec [:pair :i32 [:maybe :i32]]])
+(l/defschema raft.cli/committed-pairs [[state NodeState]] [:vec [:pair :i32 [:maybe :i32]]])
 (l/defschema raft.sm/empty-kv [] [:map :i32 :i32])
 (l/defschema raft.sm/apply-kv-cmd [[kv [:maybe [:map :i32 :i32]]] [cmd :i32]] [:map :i32 :i32])
-(l/defschema raft.core/empty-store [] AppliedStore)
-(l/defschema raft.core/last-request [[s FccState] [cid :i32]] :i32)
-(l/defschema raft.core/commands-after-snapshot [[s FccState]] [:vec FccEntry])
-(l/defschema raft.core/committed-store [[s FccState] [apply-entry [:fn AppliedStore FccEntry AppliedStore]]] AppliedStore)
+(l/defschema raft.core/empty-store [] NodeAppliedStore)
+(l/defschema raft.core/last-request [[s NodeState] [cid :i32]] :i32)
+(l/defschema raft.core/commands-after-snapshot [[s NodeState]] [:vec NodeEntry])
+(l/defschema raft.core/committed-store [[s NodeState] [apply-entry [:fn NodeAppliedStore NodeEntry NodeAppliedStore]]] NodeAppliedStore)
 (l/defschema raft.core/max-snapshot-bytes [] :i64)
-(l/defschema raft.core/snapshot-ok? [[e FccEntry] [store AppliedStore] [config [:vec :i32]]] :bool)
-(l/defschema raft.core/compact! [[s FccState] [idx :i32] [apply-entry [:fn AppliedStore FccEntry AppliedStore]]] FccState)
-(l/defschema raft.core/install-snapshot-request [[from :i32] [to :i32] [term :i32] [lid :i32] [lii :i32] [lit :i32] [se FccEntry] [store AppliedStore] [scfg [:vec :i32]]] FccMsg)
-(l/defschema raft.sm/done? [[store AppliedStore] [cid :i32] [rid :i32]] :bool)
-(l/defschema raft.sm/apply-entry [[apply-command [:fn [:maybe [:map :i32 :i32]] :i32 [:map :i32 :i32]]] [store AppliedStore] [e FccEntry]] AppliedStore)
-(l/defschema raft.sm/committed-store [[s FccState] [apply-command [:fn [:maybe [:map :i32 :i32]] :i32 [:map :i32 :i32]]]] AppliedStore)
-(l/defschema raft.sm/compact! [[s FccState] [idx :i32] [apply-command [:fn [:maybe [:map :i32 :i32]] :i32 [:map :i32 :i32]]]] FccState)
-(l/defschema raft.server/contents [[srv FccServer]] [:maybe [:map :i32 :i32]])
+(l/defschema raft.core/snapshot-ok? [[e NodeEntry] [store NodeAppliedStore] [config [:vec :i32]]] :bool)
+(l/defschema raft.core/compact! [[s NodeState] [idx :i32] [apply-entry [:fn NodeAppliedStore NodeEntry NodeAppliedStore]]] NodeState)
+(l/defschema raft.core/install-snapshot-request [[from :i32] [to :i32] [term :i32] [lid :i32] [lii :i32] [lit :i32] [se NodeEntry] [store NodeAppliedStore] [scfg [:vec :i32]]] NodeMsg)
+(l/defschema raft.sm/done? [[store NodeAppliedStore] [cid :i32] [rid :i32]] :bool)
+(l/defschema raft.sm/apply-entry [[apply-command [:fn [:maybe [:map :i32 :i32]] :i32 [:map :i32 :i32]]] [store NodeAppliedStore] [e NodeEntry]] NodeAppliedStore)
+(l/defschema raft.sm/committed-store [[s NodeState] [apply-command [:fn [:maybe [:map :i32 :i32]] :i32 [:map :i32 :i32]]]] NodeAppliedStore)
+(l/defschema raft.sm/compact! [[s NodeState] [idx :i32] [apply-command [:fn [:maybe [:map :i32 :i32]] :i32 [:map :i32 :i32]]]] NodeState)
+(l/defschema raft.server/contents [[srv NodeServer]] [:maybe [:map :i32 :i32]])
 (l/defschema raft.rpc/wait-for-put! [[rs FccRpcState] [fd :i32] [req FccRpcReq] [term :i32] [index :i32] [now :i64]] FccRpcReply)
 (l/defschema raft.rpc/wait-for-config! [[rs FccRpcState] [fd :i32] [op :keyword] [term :i32] [index :i32] [peer :i32] [now :i64]] FccRpcReply)
-(l/defschema raft.rpc/finish-wait! [[srv FccServer] [rs FccRpcState] [w FccRpcWait] [outcome :keyword]] FccRpcReply)
+(l/defschema raft.rpc/finish-wait! [[srv NodeServer] [rs FccRpcState] [w FccRpcWait] [outcome :keyword]] FccRpcReply)
 (l/defstruct-model FccHttpSrv
   [[:port :i32] [:listener :i32] [:clients [:atom [:vec :i32]]]])
 (l/defstruct-model FccHttpRoute
@@ -646,8 +507,6 @@
   [[:method :string] [:path :string]])
 (l/defstruct-model FccReadIdxRes
   [[:ok :bool] [:read-index :i32] [:term :i32]])
-(l/defstruct-model FccPromoteRes
-  [[:promoted :bool] [:state FccState] [:learners [:vec :i32]]])
 
 (l/defschema raft.tcp/tcp-buffers [] [:map :i32 :string])
 (l/defschema raft.tcp/tcp-dead [] [:map :i32 :bool])
@@ -679,118 +538,117 @@
 (l/defschema raft.tls/should-free-ctx? [[ctx :i32]] :bool)
 
 (l/defschema raft.transport/tls-live-ctxs [] [:map :i32 [:maybe TlsCtxPair]])
-(l/defschema raft.transport/net-closed? [[net FccNet]] :bool)
-(l/defschema raft.transport/peer-address-with [[net FccNet] [dm [:map :i32 [:pair :string :i32]]] [to :i32]] [:maybe [:pair :string :i32]])
-(l/defschema raft.transport/peer-address [[net FccNet] [to :i32]] [:maybe [:pair :string :i32]])
-(l/defschema raft.transport/set-peer-address! [[net FccNet] [id :i32] [addr [:pair :string :i32]]] :nil)
-(l/defschema raft.transport/active-server-ctx [[net FccNet]] :i32)
-(l/defschema raft.transport/active-client-ctx [[net FccNet]] :i32)
-(l/defschema raft.transport/reload-tls! [[net FccNet] [cert :string] [key :string] [ca :string]] :bool)
+(l/defschema raft.transport/net-closed? [[net NodeNet]] :bool)
+(l/defschema raft.transport/peer-address-with [[net NodeNet] [dm [:map :i32 [:pair :string :i32]]] [to :i32]] [:maybe [:pair :string :i32]])
+(l/defschema raft.transport/peer-address [[net NodeNet] [to :i32]] [:maybe [:pair :string :i32]])
+(l/defschema raft.transport/set-peer-address! [[net NodeNet] [id :i32] [addr [:pair :string :i32]]] :nil)
+(l/defschema raft.transport/active-server-ctx [[net NodeNet]] :i32)
+(l/defschema raft.transport/active-client-ctx [[net NodeNet]] :i32)
+(l/defschema raft.transport/reload-tls! [[net NodeNet] [cert :string] [key :string] [ca :string]] :bool)
 (l/defschema raft.transport/valid-listener-fd? [[fd :i32]] :bool)
 (l/defschema raft.transport/valid-tls-handles? [[sctx :i32] [cctx :i32] [ok :bool]] :bool)
-(l/defschema raft.transport/tcp-network [[addresses [:map :i32 [:pair :string :i32]]] [opts FccNetOpts]] FccNet)
-(l/defschema raft.transport/tls-network [[addresses [:map :i32 [:pair :string :i32]]] [opts FccNetOpts]] FccNet)
-(l/defschema raft.transport/enqueue! [[net FccNet] [to :i32] [msg FccMsg]] [:map :i32 [:vec FccMsg]])
-(l/defschema raft.transport/memory-send! [[net FccNet] [from :i32] [to :i32] [msg FccMsg]] :bool)
+(l/defschema raft.transport/tcp-network [[addresses [:map :i32 [:pair :string :i32]]] [opts NetOpts]] NodeNet)
+(l/defschema raft.transport/tls-network [[addresses [:map :i32 [:pair :string :i32]]] [opts NetOpts]] NodeNet)
+(l/defschema raft.transport/enqueue! [[net NodeNet] [to :i32] [msg NodeMsg]] [:map :i32 [:vec NodeMsg]])
+(l/defschema raft.transport/memory-send! [[net NodeNet] [from :i32] [to :i32] [msg NodeMsg]] :bool)
 (l/defschema raft.transport/backoff-delay-ms [[fails :i32]] :i32)
-(l/defschema raft.transport/record-backoff! [[net FccNet] [pair [:vec :i32]]] :nil)
-(l/defschema raft.transport/evict-client! [[net FccNet] [pair [:vec :i32]] [fd [:maybe :i32]] [tls? :bool]] :nil)
-(l/defschema raft.transport/backoff-ready? [[net FccNet] [pair [:vec :i32]]] :bool)
-(l/defschema raft.transport/auth-ok-with? [[net FccNet] [dm [:map :i32 [:pair :string :i32]]] [msg FccMsg]] :bool)
-(l/defschema raft.transport/auth-ok? [[net FccNet] [msg FccMsg]] :bool)
-(l/defschema raft.transport/safe-read-msg [[raw :string]] [:maybe FccMsg])
-(l/defschema raft.transport/send! [[net FccNet] [from :i32] [to :i32] [msg FccMsg]] :bool)
-(l/defschema raft.transport/poll! [[net FccNet]] :i32)
-(l/defschema raft.transport/take! [[net FccNet] [id :i32]] [:vec FccMsg])
-(l/defschema raft.transport/open-links [[net FccNet]] [:vec :i32])
-(l/defschema raft.transport/close-network! [[net FccNet]] :nil)
+(l/defschema raft.transport/record-backoff! [[net NodeNet] [pair [:vec :i32]]] :nil)
+(l/defschema raft.transport/evict-client! [[net NodeNet] [pair [:vec :i32]] [fd [:maybe :i32]] [tls? :bool]] :nil)
+(l/defschema raft.transport/backoff-ready? [[net NodeNet] [pair [:vec :i32]]] :bool)
+(l/defschema raft.transport/auth-ok-with? [[net NodeNet] [dm [:map :i32 [:pair :string :i32]]] [msg NodeMsg]] :bool)
+(l/defschema raft.transport/auth-ok? [[net NodeNet] [msg NodeMsg]] :bool)
+(l/defschema raft.transport/safe-read-msg [[raw :string]] [:maybe NodeMsg])
+(l/defschema raft.transport/send! [[net NodeNet] [from :i32] [to :i32] [msg NodeMsg]] :bool)
+(l/defschema raft.transport/poll! [[net NodeNet]] :i32)
+(l/defschema raft.transport/take! [[net NodeNet] [id :i32]] [:vec NodeMsg])
+(l/defschema raft.transport/open-links [[net NodeNet]] [:vec :i32])
+(l/defschema raft.transport/close-network! [[net NodeNet]] :nil)
 
-(l/defschema raft.core/append-commands [[s FccState] [cmds [:vec :i32]]] FccState)
-(l/defstruct-model FccTaken [[:entries [:vec FccEntry]] [:room :i64]])
+(l/defschema raft.core/append-commands [[s NodeState] [cmds [:vec :i32]]] NodeState)
 (l/defschema raft.cluster/max-room [] :i64)
 (l/defschema raft.cluster/max-log-bytes [] :i64)
-(l/defschema raft.cluster/entry-size [[e FccEntry]] :i64)
+(l/defschema raft.cluster/entry-size [[e NodeEntry]] :i64)
 (l/defschema raft.cluster/max-batch-bytes [] :i64)
 (l/defschema raft.bin/size-together [[size-of [:fn :i32 :i64]] [xs [:vec :i32]]] :i64)
 (l/defschema raft.cluster/new-entry-size [[command :i32]] :i64)
 (l/defschema raft.cluster/batch-size [[commands [:vec :i32]]] :i64)
 (l/defschema raft.cluster/batch-fits? [[commands [:vec :i32]]] :bool)
-(l/defschema raft.cluster/takes? [[state FccState] [commands [:vec :i32]]] :bool)
-(l/defschema raft.cluster/take-entry [[next :i32] [taken FccTaken] [e FccEntry]] FccTaken)
-(l/defschema raft.cluster/entries-for [[log [:vec FccEntry]] [next :i32] [room :i64]] [:vec FccEntry])
+(l/defschema raft.cluster/takes? [[state NodeState] [commands [:vec :i32]]] :bool)
+(l/defschema raft.cluster/take-entry [[next :i32] [taken NodeTaken] [e NodeEntry]] NodeTaken)
+(l/defschema raft.cluster/entries-for [[log [:vec NodeEntry]] [next :i32] [room :i64]] [:vec NodeEntry])
 (l/defschema raft.server/answer-ms [] :i64)
-(l/defschema raft.server/owes-answer? [[srv FccServer] [peer :i32]] :bool)
-(l/defschema raft.server/room [[srv FccServer] [peer :i32]] :i64)
-(l/defschema raft.server/note-asked! [[srv FccServer] [peer :i32] [msg FccMsg]] :nil)
-(l/defschema raft.server/send-entries! [[srv FccServer] [s FccState] [peer :i32]] :nil)
-(l/defschema raft.server/note-answer! [[srv FccServer] [msg FccMsg]] :nil)
-(l/defschema raft.server/sends-more? [[old FccState] [s FccState] [msg FccMsg] [room :i64]] :bool)
-(l/defschema raft.server/submit-batch! [[srv FccServer] [cmds [:vec :i32]]] :bool)
+(l/defschema raft.server/owes-answer? [[srv NodeServer] [peer :i32]] :bool)
+(l/defschema raft.server/room [[srv NodeServer] [peer :i32]] :i64)
+(l/defschema raft.server/note-asked! [[srv NodeServer] [peer :i32] [msg NodeMsg]] :nil)
+(l/defschema raft.server/send-entries! [[srv NodeServer] [s NodeState] [peer :i32]] :nil)
+(l/defschema raft.server/note-answer! [[srv NodeServer] [msg NodeMsg]] :nil)
+(l/defschema raft.server/sends-more? [[old NodeState] [s NodeState] [msg NodeMsg] [room :i64]] :bool)
+(l/defschema raft.server/submit-batch! [[srv NodeServer] [cmds [:vec :i32]]] :bool)
 (l/defschema raft.server/default-clock [] :i64)
-(l/defschema raft.server/first-state [[id :i32] [peers [:vec :i32]] [opts FccServerOpts]] FccState)
-(l/defschema raft.server/new-server [[id :i32] [peers [:vec :i32]] [net FccNet] [opts FccServerOpts]] FccServer)
-(l/defschema raft.server/alive? [[srv FccServer]] :bool)
-(l/defschema raft.server/leader? [[srv FccServer]] :bool)
-(l/defschema raft.server/persist! [[srv FccServer]] :nil)
-(l/defschema raft.server/send! [[srv FccServer] [to :i32] [msg FccMsg]] :nil)
-(l/defschema raft.server/broadcast-vote! [[srv FccServer]] :nil)
+(l/defschema raft.server/first-state [[id :i32] [peers [:vec :i32]] [opts NodeServerOpts]] NodeState)
+(l/defschema raft.server/new-server [[id :i32] [peers [:vec :i32]] [net NodeNet] [opts NodeServerOpts]] NodeServer)
+(l/defschema raft.server/alive? [[srv NodeServer]] :bool)
+(l/defschema raft.server/leader? [[srv NodeServer]] :bool)
+(l/defschema raft.server/persist! [[srv NodeServer]] :nil)
+(l/defschema raft.server/send! [[srv NodeServer] [to :i32] [msg NodeMsg]] :nil)
+(l/defschema raft.server/broadcast-vote! [[srv NodeServer]] :nil)
 (l/defschema raft.server/should-reset-deadline? [[old-term :i32] [msg-term :i32]] :bool)
 (l/defschema raft.server/became-leader? [[old-role :keyword] [new-role :keyword]] :bool)
-(l/defschema raft.server/broadcast-learners! [[srv FccServer]] :nil)
-(l/defschema raft.server/broadcast-append! [[srv FccServer]] :nil)
-(l/defschema raft.server/start-election! [[srv FccServer] [now :i64]] :nil)
+(l/defschema raft.server/broadcast-learners! [[srv NodeServer]] :nil)
+(l/defschema raft.server/broadcast-append! [[srv NodeServer]] :nil)
+(l/defschema raft.server/start-election! [[srv NodeServer] [now :i64]] :nil)
 (l/defschema raft.protocol/pre-election-retry-ms [[election-timeout :i64] [id :i32]] :i64)
 (l/defschema raft.protocol/id-digit64 [[id :i64] [slot :i64]] :i64)
 (l/defschema raft.protocol/next-election-deadline-for-term [[now :i64] [election-timeout :i64] [id :i32] [term :i32]] :i64)
 (l/defschema raft.protocol/next-election-deadline [[now :i64] [election-timeout :i64] [id :i32]] :i64)
-(l/defschema raft.server/reset-deadline! [[srv FccServer]] :nil)
-(l/defschema raft.server/hears-leader? [[srv FccServer]] :bool)
-(l/defschema raft.server/broadcast-pre-vote! [[srv FccServer]] :nil)
-(l/defschema raft.server/answer-pre-vote! [[srv FccServer] [msg FccMsg]] :nil)
-(l/defschema raft.server/start-pre-election! [[srv FccServer]] :nil)
-(l/defschema raft.server/tick-at! [[srv FccServer] [now :i64]] :nil)
-(l/defschema raft.protocol/nobody-heard [] FccHeard)
+(l/defschema raft.server/reset-deadline! [[srv NodeServer]] :nil)
+(l/defschema raft.server/hears-leader? [[srv NodeServer]] :bool)
+(l/defschema raft.server/broadcast-pre-vote! [[srv NodeServer]] :nil)
+(l/defschema raft.server/answer-pre-vote! [[srv NodeServer] [msg NodeMsg]] :nil)
+(l/defschema raft.server/start-pre-election! [[srv NodeServer]] :nil)
+(l/defschema raft.server/tick-at! [[srv NodeServer] [now :i64]] :nil)
+(l/defschema raft.protocol/nobody-heard [] NodeHeard)
 (l/defschema raft.protocol/heard-from
-  ([[heard FccHeard] [peer :i32] [term :i32]] FccHeard)
-  ([[heard FccHeard] [peer :i32] [term :i32] [round :i32]] FccHeard))
-(l/defschema raft.protocol/majority-answers? [[state FccState] [heard FccHeard]] :bool)
-(l/defschema raft.protocol/cut-off? [[state FccState] [heard FccHeard] [now :i64]] :bool)
-(l/defschema raft.protocol/listen [[state FccState] [heard FccHeard] [now :i64] [timeout :i64]] FccHeard)
-(l/defschema raft.server/step-aside! [[srv FccServer]] :nil)
-(l/defschema raft.server/heartbeat-or-election! [[srv FccServer]] :nil)
-(l/defschema raft.server/tick! [[srv FccServer]] :nil)
-(l/defschema raft.server/handle! [[srv FccServer] [msg FccMsg]] :nil)
-(l/defschema raft.server/handle-ext! [[srv FccServer] [msg FccMsg]] :nil)
-(l/defschema raft.server/sender-allowed? [[s FccState] [learners [:vec :i32]] [has-addr? :bool] [msg FccMsg]] :bool)
-(l/defschema raft.server/receive! [[srv FccServer]] :nat)
-(l/defschema raft.server/submit! [[srv FccServer] [cmd :i32]] :bool)
-(l/defschema raft.server/submit-client! [[srv FccServer] [cid :i32] [rid :i32] [cmd :i32]] :bool)
-(l/defschema raft.server/read-index [[srv FccServer] [acks [:vec :i32]]] FccReadIdxRes)
-(l/defschema raft.server/add-peer! [[srv FccServer] [p :i32]] :bool)
-(l/defschema raft.server/remove-peer! [[srv FccServer] [p :i32]] :bool)
-(l/defschema raft.server/add-learner! [[srv FccServer] [p :i32]] [:vec :i32])
-(l/defschema raft.server/promote-learner! [[srv FccServer] [p :i32]] :bool)
-(l/defschema raft.server/transfer-leadership! [[srv FccServer] [target :i32]] :bool)
-(l/defschema raft.server/compact! [[srv FccServer] [idx :i32]] :nil)
+  ([[heard NodeHeard] [peer :i32] [term :i32]] NodeHeard)
+  ([[heard NodeHeard] [peer :i32] [term :i32] [round :i32]] NodeHeard))
+(l/defschema raft.protocol/majority-answers? [[state NodeState] [heard NodeHeard]] :bool)
+(l/defschema raft.protocol/cut-off? [[state NodeState] [heard NodeHeard] [now :i64]] :bool)
+(l/defschema raft.protocol/listen [[state NodeState] [heard NodeHeard] [now :i64] [timeout :i64]] NodeHeard)
+(l/defschema raft.server/step-aside! [[srv NodeServer]] :nil)
+(l/defschema raft.server/heartbeat-or-election! [[srv NodeServer]] :nil)
+(l/defschema raft.server/tick! [[srv NodeServer]] :nil)
+(l/defschema raft.server/handle! [[srv NodeServer] [msg NodeMsg]] :nil)
+(l/defschema raft.server/handle-ext! [[srv NodeServer] [msg NodeMsg]] :nil)
+(l/defschema raft.server/sender-allowed? [[s NodeState] [learners [:vec :i32]] [has-addr? :bool] [msg NodeMsg]] :bool)
+(l/defschema raft.server/receive! [[srv NodeServer]] :nat)
+(l/defschema raft.server/submit! [[srv NodeServer] [cmd :i32]] :bool)
+(l/defschema raft.server/submit-client! [[srv NodeServer] [cid :i32] [rid :i32] [cmd :i32]] :bool)
+(l/defschema raft.server/read-index [[srv NodeServer] [acks [:vec :i32]]] FccReadIdxRes)
+(l/defschema raft.server/add-peer! [[srv NodeServer] [p :i32]] :bool)
+(l/defschema raft.server/remove-peer! [[srv NodeServer] [p :i32]] :bool)
+(l/defschema raft.server/add-learner! [[srv NodeServer] [p :i32]] [:vec :i32])
+(l/defschema raft.server/promote-learner! [[srv NodeServer] [p :i32]] :bool)
+(l/defschema raft.server/transfer-leadership! [[srv NodeServer] [target :i32]] :bool)
+(l/defschema raft.server/compact! [[srv NodeServer] [idx :i32]] :nil)
 
 (l/defschema raft.protocol/all-members? [[peers [:vec :i32]] [ids [:vec :i32]]] :bool)
-(l/defschema raft.protocol/read-index-ready? [[s FccState]] :bool)
-(l/defschema raft.protocol/confirm-read-index [[s FccState] [acks [:vec :i32]]] FccReadIdxRes)
-(l/defschema raft.ops/can-transfer-leadership? [[s FccState] [target :i32]] :bool)
-(l/defschema raft.ops/can-transfer-to? [[s FccState] [heard FccHeard] [target :i32]] :bool)
+(l/defschema raft.protocol/read-index-ready? [[s NodeState]] :bool)
+(l/defschema raft.protocol/confirm-read-index [[s NodeState] [acks [:vec :i32]]] FccReadIdxRes)
+(l/defschema raft.ops/can-transfer-leadership? [[s NodeState] [target :i32]] :bool)
+(l/defschema raft.ops/can-transfer-to? [[s NodeState] [heard NodeHeard] [target :i32]] :bool)
 (l/defschema raft.ops/pick-transfer-target
-  ([[s FccState]] [:maybe :i32])
-  ([[s FccState] [heard FccHeard]] [:maybe :i32]))
+  ([[s NodeState]] [:maybe :i32])
+  ([[s NodeState] [heard NodeHeard]] [:maybe :i32]))
 (l/defschema raft.ops/graceful-handoff-step? [[role :keyword] [elapsed-ms :i64] [max-grace-ms :i64]] :bool)
-(l/defschema raft.ops/timeout-now-msg [[s FccState] [target :i32]] FccMsg)
-(l/defschema raft.ops/add-learner [[s FccState] [ls [:vec :i32]] [p :i32]] [:vec :i32])
-(l/defschema raft.ops/promote-learner [[s FccState] [ls [:vec :i32]] [p :i32]] FccPromoteRes)
-(l/defschema raft.ops/learner-caught-up? [[s FccState] [p :i32]] :bool)
-(l/defschema raft.ops/can-promote-learner? [[s FccState] [ls [:vec :i32]] [p :i32]] :bool)
+(l/defschema raft.ops/timeout-now-msg [[s NodeState] [target :i32]] NodeMsg)
+(l/defschema raft.ops/add-learner [[s NodeState] [ls [:vec :i32]] [p :i32]] [:vec :i32])
+(l/defschema raft.ops/promote-learner [[s NodeState] [ls [:vec :i32]] [p :i32]] NodePromoteRes)
+(l/defschema raft.ops/learner-caught-up? [[s NodeState] [p :i32]] :bool)
+(l/defschema raft.ops/can-promote-learner? [[s NodeState] [ls [:vec :i32]] [p :i32]] :bool)
 (l/defschema raft.ops/remove-learner [[ls [:vec :i32]] [p :i32]] [:vec :i32])
 (l/defschema raft.metrics/role->code [[r :keyword]] :i32)
-(l/defschema raft.metrics/snapshot-metrics [[srv FccServer]] [:map :keyword :i32])
-(l/defschema raft.metrics/render-prometheus [[srv FccServer]] :string)
+(l/defschema raft.metrics/snapshot-metrics [[srv NodeServer]] [:map :keyword :i32])
+(l/defschema raft.metrics/render-prometheus [[srv NodeServer]] :string)
 
 (l/defschema raft.rpc/can-accept-proposal? [[p :i32] [mp :i32]] :bool)
 (l/defschema raft.rpc/accept-proposal [[p :i32] [mp :i32]] :i32)
@@ -800,31 +658,31 @@
 (l/defschema raft.rpc/not-leader-reply [[h :i32] [t :i32]] FccRpcReply)
 (l/defschema raft.rpc/overloaded-reply [[t :i32]] FccRpcReply)
 (l/defschema raft.rpc/ok-reply [[t :i32] [v :i32]] FccRpcReply)
-(l/defschema raft.rpc/leader-hint-for-msg [[ch :i32] [ct :i32] [m FccMsg]] :i32)
-(l/defschema raft.rpc/record-leader-hint! [[rs FccRpcState] [ct :i32] [m FccMsg]] :i32)
+(l/defschema raft.rpc/leader-hint-for-msg [[ch :i32] [ct :i32] [m NodeMsg]] :i32)
+(l/defschema raft.rpc/record-leader-hint! [[rs FccRpcState] [ct :i32] [m NodeMsg]] :i32)
 (l/defschema raft.rpc/new-rpc-state [[opts FccRpcOpts]] FccRpcState)
 (l/defschema raft.rpc/make-wait [[fd :i32] [op :keyword] [term :i32] [index :i32] [cid :i32] [rid :i32] [seq :i32] [deadline :i64]] FccRpcWait)
-(l/defschema raft.rpc/wait-done? [[state FccState] [w FccRpcWait]] :bool)
-(l/defschema raft.rpc/wait-outcome [[state FccState] [w FccRpcWait] [now-ms :i64]] :keyword)
-(l/defschema raft.rpc/read-check-answer? [[state FccState] [msg FccMsg]] :bool)
-(l/defschema raft.rpc/add-read-ack [[w FccRpcWait] [msg FccMsg]] FccRpcWait)
-(l/defschema raft.rpc/log-request-index [[log [:vec FccEntry]] [cid :i32] [rid :i32]] :i32)
+(l/defschema raft.rpc/wait-done? [[state NodeState] [w FccRpcWait]] :bool)
+(l/defschema raft.rpc/wait-outcome [[state NodeState] [w FccRpcWait] [now-ms :i64]] :keyword)
+(l/defschema raft.rpc/read-check-answer? [[state NodeState] [msg NodeMsg]] :bool)
+(l/defschema raft.rpc/add-read-ack [[w FccRpcWait] [msg NodeMsg]] FccRpcWait)
+(l/defschema raft.rpc/log-request-index [[log [:vec NodeEntry]] [cid :i32] [rid :i32]] :i32)
 (l/defschema raft.rpc/error-reply [[error :keyword] [hint :i32] [term :i32]] FccRpcReply)
 (l/defschema raft.rpc/answer! [[l LinksHandle] [link :i32] [reply FccRpcReply]] :nil)
 (l/defschema raft.rpc/waiting-reply [[term :i32]] FccRpcReply)
-(l/defschema raft.rpc/own-leader-hint [[srv FccServer] [rs FccRpcState]] :i32)
-(l/defschema raft.rpc/send-read-check! [[srv FccServer] [seq :i32]] :nil)
-(l/defschema raft.rpc/handle-read-msg! [[srv FccServer] [rs FccRpcState] [msg FccMsg]] :nil)
+(l/defschema raft.rpc/own-leader-hint [[srv NodeServer] [rs FccRpcState]] :i32)
+(l/defschema raft.rpc/send-read-check! [[srv NodeServer] [seq :i32]] :nil)
+(l/defschema raft.rpc/handle-read-msg! [[srv NodeServer] [rs FccRpcState] [msg NodeMsg]] :nil)
 (l/defschema raft.rpc/add-wait! [[rs FccRpcState] [w FccRpcWait]] FccRpcReply)
-(l/defschema raft.rpc/start-put! [[srv FccServer] [rs FccRpcState] [fd :i32] [req FccRpcReq] [now :i64]] FccRpcReply)
-(l/defschema raft.rpc/start-read-index! [[srv FccServer] [rs FccRpcState] [fd :i32] [now :i64]] FccRpcReply)
-(l/defschema raft.rpc/finish-waits! [[l LinksHandle] [srv FccServer] [rs FccRpcState]] :nat)
+(l/defschema raft.rpc/start-put! [[srv NodeServer] [rs FccRpcState] [fd :i32] [req FccRpcReq] [now :i64]] FccRpcReply)
+(l/defschema raft.rpc/start-read-index! [[srv NodeServer] [rs FccRpcState] [fd :i32] [now :i64]] FccRpcReply)
+(l/defschema raft.rpc/finish-waits! [[l LinksHandle] [srv NodeServer] [rs FccRpcState]] :nat)
 (l/defschema raft.rpc/valid-rpc-request? [[req FccRpcReq]] :bool)
-(l/defschema raft.rpc/handle-rpc-request! [[srv FccServer] [rs FccRpcState] [fd :i32] [req FccRpcReq]] FccRpcReply)
+(l/defschema raft.rpc/handle-rpc-request! [[srv NodeServer] [rs FccRpcState] [fd :i32] [req FccRpcReq]] FccRpcReply)
 (l/defschema raft.rpc/start-rpc-server!
   ([[port :i32]] FccRpcSrv)
   ([[port :i32] [l LinksHandle]] FccRpcSrv))
-(l/defschema raft.rpc/poll-rpc-server! [[rpc-srv FccRpcSrv] [srv FccServer] [rs FccRpcState]] :nat)
+(l/defschema raft.rpc/poll-rpc-server! [[rpc-srv FccRpcSrv] [srv NodeServer] [rs FccRpcState]] :nat)
 (l/defschema raft.rpc/open-links [[rs FccRpcSrv]] [:vec :i32])
 (l/defschema raft.rpc/close-rpc-server! [[rpc-srv FccRpcSrv]] :nil)
 
@@ -833,11 +691,11 @@
 (l/defschema raft.http-obs/content-type-for-kind [[k :keyword]] :string)
 (l/defschema raft.http-obs/parse-http-request-line [[raw :string]] FccHttpLine)
 (l/defschema raft.http-obs/format-http-response [[st :i32] [reason :string] [ct :string] [body :string]] :string)
-(l/defschema raft.http-obs/render-http-response-with [[raw :string] [srv FccServer] [extra :string]] :string)
-(l/defschema raft.http-obs/render-http-response [[raw :string] [srv FccServer]] :string)
+(l/defschema raft.http-obs/render-http-response-with [[raw :string] [srv NodeServer] [extra :string]] :string)
+(l/defschema raft.http-obs/render-http-response [[raw :string] [srv NodeServer]] :string)
 (l/defschema raft.http-obs/start-http-server! [[port :i32]] FccHttpSrv)
-(l/defschema raft.http-obs/poll-http-server-with! [[hs FccHttpSrv] [srv FccServer] [extra :string]] :nat)
-(l/defschema raft.http-obs/poll-http-server! [[hs FccHttpSrv] [srv FccServer]] :nat)
+(l/defschema raft.http-obs/poll-http-server-with! [[hs FccHttpSrv] [srv NodeServer] [extra :string]] :nat)
+(l/defschema raft.http-obs/poll-http-server! [[hs FccHttpSrv] [srv NodeServer]] :nat)
 (l/defschema raft.http-obs/open-links [[hs FccHttpSrv]] [:vec :i32])
 (l/defschema raft.http-obs/close-http-server! [[hs FccHttpSrv]] :i32)
 
@@ -876,16 +734,16 @@
    [:raft.limits/max-log-bytes [:maybe :i64]]
    [:raft.limits/long-file-bytes [:maybe :i64]]
    [:raft.limits/part-bytes [:maybe :i64]]
-   [:net [:maybe FccNet]]
+   [:net [:maybe NodeNet]]
    [:clock [:maybe [:fn :nil :i64]]]])
 (l/defstruct-model CliNode
   [[:settings CliSettings]
    [:raft.io/disk DiskHandle]
    [:raft.io/observer ObserverHandle]
    [:raft.limits/max-log-bytes :i64]
-   [:net FccNet]
+   [:net NodeNet]
    [:store Store]
-   [:server FccServer]
+   [:server NodeServer]
    [:rpc FccRpcState]
    [:rpc-server [:maybe FccRpcSrv]]
    [:http-server [:maybe FccHttpSrv]]
@@ -1061,7 +919,7 @@
    :snapshot-entry {:term 0 :index 0 :command nil :client-id 0 :request-id 0 :config []}
    :snapshot-store {:contents nil :done {}}
    :snapshot-config [] :seq 0 :round 0})
-(l/defschema fcc-sample-vote-msg [] FccMsg)
+(l/defschema fcc-sample-vote-msg [] NodeMsg)
 
 (defn run-fcc-peer-dial! []
   (reset! fcc-blocking-connects 0)

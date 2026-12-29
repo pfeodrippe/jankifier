@@ -18,7 +18,10 @@
             [raft.durable :as durable]
             [raft.storage :as storage]
             [raft.proof.bytes]
+            [raft.proof.common-schema :refer [PeerWireHandle]]
+            [raft.proof.runtime-schema :refer [NodeMsg NodeNet]]
             [raft.proof.link-schemas :as links :refer [TlsLink]]
+            [raft.proof.world :as w :refer [Server]]
             [raft.guests :as guests]
             [raft.tcp :as tcp]
             [raft.tls :as tls]
@@ -681,28 +684,14 @@
 ;; Real raft.transport auth-ok?, enqueue!, take!, pending? Whole-Stack Proof
 ;; ---------------------------------------------------------------------------
 
-(l/defstruct-model AuthMsg
-  [[:type :keyword]
-   [:from :i32]
-   [:to :i32]
-   [:auth [:maybe :string]]])
-
-(l/defstruct-model AuthNet
-  [[:kind :keyword]
-   [:token [:maybe :string]]
-   [:addresses [:map :i32 [:pair :string :i32]]]
-   [:dyn-addrs [:maybe [:atom [:map :i32 [:pair :string :i32]]]]]
-   [:inbox [:atom [:map :i32 [:vec AuthMsg]]]]
-   [:queues [:atom [:map :i32 [:vec AuthMsg]]]]])
-
-(l/defschema raft.wire/valid-msg-type? [[msg AuthMsg]] :bool)
-(l/defschema raft.transport/peer-address-with [[net AuthNet] [dm [:map :i32 [:pair :string :i32]]] [to :i32]] [:maybe [:pair :string :i32]])
-(l/defschema raft.transport/peer-address [[net AuthNet] [to :i32]] [:maybe [:pair :string :i32]])
-(l/defschema raft.transport/auth-ok-with? [[net AuthNet] [dm [:map :i32 [:pair :string :i32]]] [msg AuthMsg]] :bool)
-(l/defschema raft.transport/auth-ok? [[net AuthNet] [msg AuthMsg]] :bool)
-(l/defschema raft.transport/enqueue! [[net AuthNet] [to :i32] [msg AuthMsg]] [:map :i32 [:vec AuthMsg]])
-(l/defschema raft.transport/take! [[net AuthNet] [id :i32]] [:vec AuthMsg])
-(l/defschema raft.transport/pending? [[net AuthNet] [id :i32]] [:vec AuthMsg])
+(l/defschema raft.wire/valid-msg-type? [[msg NodeMsg]] :bool)
+(l/defschema raft.transport/peer-address-with [[net NodeNet] [dm [:map :i32 [:pair :string :i32]]] [to :i32]] [:maybe [:pair :string :i32]])
+(l/defschema raft.transport/peer-address [[net NodeNet] [to :i32]] [:maybe [:pair :string :i32]])
+(l/defschema raft.transport/auth-ok-with? [[net NodeNet] [dm [:map :i32 [:pair :string :i32]]] [msg NodeMsg]] :bool)
+(l/defschema raft.transport/auth-ok? [[net NodeNet] [msg NodeMsg]] :bool)
+(l/defschema raft.transport/enqueue! [[net NodeNet] [to :i32] [msg NodeMsg]] [:map :i32 [:vec NodeMsg]])
+(l/defschema raft.transport/take! [[net NodeNet] [id :i32]] [:vec NodeMsg])
+(l/defschema raft.transport/pending? [[net NodeNet] [id :i32]] [:vec NodeMsg])
 
 (l/defstruct-model TransportAuthResult
   [[:delivered-count :nat]
@@ -711,14 +700,33 @@
 
 (defn run-real-transport-auth! [kind tok forged-tok]
   (let [net {:kind kind
+             :wire transport/noop-wire
+             :closed? nil
              :token tok
              :addresses {}
              :dyn-addrs nil
+             :verify-hostname false
+             :cert "" :key "" :ca ""
+             :server-ctx -1 :client-ctx -1
+             :listeners (atom {}) :connections (atom {}) :clients (atom {})
+             :backoff nil
              :inbox (atom {})
-             :queues (atom {})}
-        m-valid {:type :request-vote :from 1 :to 2 :auth tok}
-        m-forged {:type :request-vote :from 1 :to 2 :auth forged-tok}
-        m-badtype {:type :bogus-rpc :from 1 :to 2 :auth tok}]
+             :queues (atom {})
+             :sent (atom 0)
+             :opts {:token nil :cert "" :key "" :ca "" :verify-hostname false
+                    :drop-every nil :duplicate-every nil :partition nil}
+             :partition (atom #{})}
+        base {:from 1 :to 2 :term 0
+              :candidate-id 0 :last-log-index 0 :last-log-term 0
+              :leader-id 0 :prev-log-index 0 :prev-log-term 0
+              :entries [] :leader-commit 0 :granted false :success false
+              :match-index 0 :last-included-index 0 :last-included-term 0
+              :snapshot-entry {:term 0 :index 0 :command nil :client-id 0 :request-id 0 :config []}
+              :snapshot-store {:contents nil :done {}}
+              :snapshot-config [] :seq 0 :round 0}
+        m-valid (assoc base :type :request-vote :auth tok)
+        m-forged (assoc base :type :request-vote :auth forged-tok)
+        m-badtype (assoc base :type :bogus-rpc :auth tok)]
     (transport/enqueue! net 2 m-forged)
     (transport/enqueue! net 2 m-badtype)
     (transport/enqueue! net 2 m-valid)
@@ -766,7 +774,7 @@
   Any message with non-positive `:from`, non-positive `:to`, forged `:auth` token,
   or an unknown sender absent from non-empty `:addresses` (with no `:dyn-addrs`) is
   ALWAYS rejected by `transport/auth-ok?`."
-  [[w :world] [net AuthNet] [msg AuthMsg]]
+  [[w :world] [net NodeNet] [msg NodeMsg]]
   (and
     (l/=> (or (<= (:from msg) 0) (<= (:to msg) 0))
           (= (l/result w (transport/auth-ok? net msg)) false))
@@ -810,25 +818,18 @@
 
 (l/defschema raft.metrics/inc-counter! [[m [:atom [:map :keyword :i32]]] [k :keyword]] [:map :keyword :i32])
 
-(l/defstruct-model ExtServer
-  [[:id :i32]
-   [:peers [:vec :i32]]
-   [:alive [:atom :bool]]
-   [:state [:atom RaftState]]
-   [:learners [:atom [:vec :i32]]]])
-
 (l/defstruct-model ReadIndexRes
   [[:ok :bool]
    [:read-index :i64]
    [:term :nat]])
 
 (l/defschema raft.core/membership [[state RaftState]] [:vec :i32])
-(l/defschema raft.server/stop! [[srv ExtServer]] :nil)
-(l/defschema raft.server/alive? [[srv ExtServer]] :bool)
-(l/defschema raft.server/leader? [[srv ExtServer]] :bool)
-(l/defschema raft.server/membership [[srv ExtServer]] [:vec :i32])
-(l/defschema raft.server/read-index [[srv ExtServer] [acks [:vec :i32]]] ReadIndexRes)
-(l/defschema raft.server/add-learner! [[srv ExtServer] [peer :i32]] [:vec :i32])
+(l/defschema raft.server/stop! [[srv Server]] :nil)
+(l/defschema raft.server/alive? [[srv Server]] :bool)
+(l/defschema raft.server/leader? [[srv Server]] :bool)
+(l/defschema raft.server/membership [[srv Server]] [:vec :i32])
+(l/defschema raft.server/read-index [[srv Server] [acks [:vec :i32]]] ReadIndexRes)
+(l/defschema raft.server/add-learner! [[srv Server] [peer :i32]] [:vec :i32])
 (l/defschema raft.ops/add-learner [[state RaftState] [learners [:vec :i32]] [peer :i32]] [:vec :i32])
 (l/defschema raft.protocol/all-members? [[peers [:vec :i32]] [acks [:vec :i32]]] :bool)
 (l/defschema raft.protocol/member-acks [[peers [:vec :i32]] [acks [:vec :i32]]] [:vec :i32])
@@ -850,13 +851,32 @@
    [:counter-after :i32]
    [:env-resolved :string]])
 
+(defn ext-clock [] 0)
+(l/defschema ext-clock [] :i64)
+(defn ext-apply [kv cmd] kv)
+(l/defschema ext-apply [[kv :any] [cmd :any]] :any)
+
 (defn run-real-server-stopped-shell! [st peer env-v]
   (reset! cli-env-val env-v)
   (let [srv {:id (:id st)
              :peers (:peers st)
-             :alive (atom true)
+             :net nil
+             :clock ext-clock
+             :store nil
+             :apply ext-apply
              :state (atom st)
-             :learners (atom [99])}
+             :pre-vote (atom (protocol/empty-pre-vote))
+             :metrics nil
+             :election-deadline (atom 0)
+             :election-timeout 200
+             :next-heartbeat (atom 0)
+             :learners (atom [99])
+             :asked (atom {})
+             :heard (atom (protocol/nobody-heard))
+             :alive (atom true)
+             :raft.limits/max-room 1048576
+             :raft.io/observer metrics/stdout-observer
+             :raft.io/io w/world-server-io}
         m (atom {:wal-fsyncs 4})
         was-l (server/leader? srv)]
     (server/stop! srv)

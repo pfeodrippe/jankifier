@@ -31,8 +31,10 @@
             [db.proof.reading :as pread :refer [Engine State]]
             [db.proof.transactions :as ptxn :refer [Answer Txn]]
             [db.proof.zig-db-test :as pzig :refer [PathQuery]]
-            [db.proof.full-coverage-core-safety :as pcore :refer [CopyBackoff]]
-            [db.proof.full-coverage-client-backup-safety :refer [DbDiskHandle Store]]
+            [db.proof.disk :refer [DbDiskHandle]]
+            [db.proof.node-schema :refer [DbIO DbNet DbNetOpts DbServer DbStore DbStoreOpts HttpBufEntry HttpKvSrv HttpWaitEntry LiveNode NodeTlsFiles ReqCommitWait ReqFailReply ReqNewItem ReqReadWait ReqRpc ReqState]]
+            [db.proof.full-coverage-core-safety :as pcore]
+            [db.proof.full-coverage-client-backup-safety]
             [jank2lean :as l :refer [by ?_]]
             [lean.and :as And]
             [lean.core :as lean]
@@ -53,7 +55,8 @@
             [raft.tcp :as tcp]
             [raft.tls :as tls]
             [raft.transport :as transport]
-            [raft.proof.link-schemas :as link-schemas :refer [LinksHandle ObserverHandle]]
+            [raft.proof.common-schema :refer [Backoff ObserverHandle PeerWireHandle]]
+            [raft.proof.link-schemas :as link-schemas :refer [LinksHandle]]
             [raft.proof.links :as link-proofs]
             [raft.proof.model :refer [Entry Heard Message PreVoteState RaftState]]
             [raft.proof.node :as rnode]
@@ -65,128 +68,10 @@
 ;; 1. Shared Struct Models & Schemas for the 44 Remaining Functions
 ;; ---------------------------------------------------------------------------
 
-(l/defstruct-model ReqNewItem [[:fd :i32] [:txn :any]])
-(l/defstruct-model ReqCommitWait
-  [[:fd :i32] [:client :string] [:request :i64] [:index :i64] [:deadline :i64]])
-(l/defstruct-model ReqState
-  [[:listener :i32]
-   [:req/links LinksHandle]
-   [:clients [:atom [:vec :i32]]]
-   [:new [:atom [:vec ReqNewItem]]]
-   [:commits [:atom [:vec ReqCommitWait]]]])
 
-(l/defstruct-model ReqReadWait
-  [[:fd :i32] [:op :keyword] [:term :i32] [:index :i32]
-   [:client-id :i32] [:request-id :i32] [:seq :i64]
-   [:acks [:vec :i32]] [:deadline :i64]])
-(l/defstruct-model ReqRpc
-  [[:waits [:atom [:vec ReqReadWait]]]
-   [:read-seq [:atom :i64]]
-   [:wait-ms :i64]
-   [:pending [:atom :i64]]
-   [:leader-hint [:atom :i32]]
-   [:max-pending :i64]])
-(l/defstruct-model ReqFailReply
-  [[:ok :bool] [:error :keyword] [:leader [:maybe [:vec :any]]]])
-(l/defstruct-model NodeTlsFiles
-  [[:cert :string] [:key :string] [:ca :string]
-   [:client-ca [:maybe :string]] [:verify-hostname :bool]])
-(l/defstruct-model ReqBackoff [[:fails :i32] [:next-try :i64]])
-(l/model-cprotocols! PeerWireHandle [transport/PeerWire])
-(l/defstruct-model ReqNetOpts
-  [[:token [:maybe :string]]
-   [:cert :string] [:key :string] [:ca :string]
-   [:verify-hostname :bool]
-   [:drop-every [:maybe :i64]]
-   [:duplicate-every [:maybe :i64]]
-   [:partition [:maybe [:atom [:set [:vec :i32]]]]]])
-(l/defstruct-model ReqNet
-  [[:kind :keyword]
-   [:wire PeerWireHandle]
-   [:closed? [:maybe [:atom :bool]]]
-   [:addresses [:map :i32 [:vec :any]]]
-   [:dyn-addrs [:maybe [:atom [:map :i32 [:vec :any]]]]]
-   [:verify-hostname :bool]
-   [:cert :string] [:key :string] [:ca :string]
-   [:server-ctx :i32] [:client-ctx :i32]
-   [:listeners [:atom [:map :i32 :i32]]]
-   [:connections [:atom [:map :i32 [:maybe :i32]]]]
-   [:clients [:atom [:map [:vec :i32] [:maybe :i32]]]]
-   [:backoff [:maybe [:atom [:map [:vec :i32] [:maybe CopyBackoff]]]]]
-   [:inbox [:atom [:map :i32 [:vec :any]]]]
-   [:queues [:atom [:map :i32 [:vec :any]]]]
-   [:sent [:atom :i32]]
-   [:opts ReqNetOpts]
-   [:token [:maybe :string]]
-   [:partition [:atom [:set [:vec :i32]]]]])
-(l/model-cprotocols! DbIO
-  [server/ServerIO]
-  [server/LiveServerIO]
-  {:io-send! {:state [:atom RaftState]
-              :net ReqNet
-              :metrics [:maybe [:atom [:map :keyword :i32]]]}
-   :io-persist! {:state [:atom RaftState]
-                 :store [:maybe Store]
-                 :metrics [:maybe [:atom [:map :keyword :i32]]]}})
 
-(l/defstruct-model DbServer
-  [[:id :i32]
-   [:peers [:vec :i32]]
-   [:net ReqNet]
-   [:clock [:fn :nil :i64]]
-   [:store [:maybe Store]]
-   [:apply [:fn :any :any :any]]
-   [:state [:atom RaftState]]
-   [:pre-vote [:atom PreVoteState]]
-   [:metrics [:maybe [:atom [:map :keyword :i32]]]]
-   [:election-deadline [:atom :i64]]
-   [:election-timeout :i64]
-   [:next-heartbeat [:atom :i64]]
-   [:learners [:atom [:vec :i32]]]
-   [:asked [:atom [:map :i32 Asked]]]
-   [:heard [:atom Heard]]
-   [:alive [:atom :bool]]
-   [:raft.limits/max-room :i64]
-   [:raft.io/observer ObserverHandle]
-   [:raft.io/io DbIO]])
-(l/defstruct-model HttpBufEntry [[:buf :string] [:deadline :i64]])
-(l/defstruct-model HttpWaitEntry [[:cfd :i32] [:client :string] [:request :i64] [:deadline :i64]])
-(l/defstruct-model HttpKvSrv
-  [[:port :i32]
-   [:listener :i32]
-   [:clients [:atom [:vec :i32]]]
-   [:http-boot :string]
-   [:http-seq [:atom :i64]]
-   [:http-bufs [:atom [:map :i32 HttpBufEntry]]]
-   [:http-waits [:atom [:vec HttpWaitEntry]]]])
-(l/defstruct-model ReqNode
-  [[:server DbServer]
-   [:net [:maybe ReqNet]]
-   [:store Store]
-   [:dir :string]
-   [:db.io/disk DbDiskHandle]
-   [:db.io/opts EngineOpts]
-   [:files [:maybe NodeTlsFiles]]
-   [:db.limits/kept-entries :i64]
-   [:db.limits/most-kept :i64]
-   [:raft.limits/max-log-bytes :i64]
-   [:nodes [:map :i32 [:vec :any]]]
-   [:live-nodes [:maybe [:atom [:map :i32 [:vec :any]]]]]
-   [:token [:maybe :string]]
-   [:engine [:atom Engine]]
-   [:copy [:atom [:maybe Copy]]]
-   [:peer-applied [:atom [:map :i32 :i64]]]
-   [:reported-applied [:atom [:maybe [:vec :i64]]]]
-   [:begun-term [:atom :i64]]
-   [:log-seen [:atom :i64]]
-   [:http-server [:maybe HttpKvSrv]]
-   [:rpc ReqRpc]
-   [:requests ReqState]
-   [:db.limits/min-free-bytes [:maybe :i64]]
-   [:disk-free-fn [:maybe [:fn :nil :i64]]]
-   [:raft.io/observer ObserverHandle]])
 
-(l/defschema raft.transport/set-peer-address! [[net ReqNet] [id :i32] [addr [:vec :any]]] :nil)
+(l/defschema raft.transport/set-peer-address! [[net DbNet] [id :i32] [addr [:vec :any]]] :nil)
 (l/defschema raft.http-obs/format-http-response [[st :i32] [reason :string] [ct :string] [body :string]] :string)
 (l/defschema raft.server/leader? [[srv DbServer]] :bool)
 (l/defschema raft.server/alive? [[srv DbServer]] :bool)
@@ -220,58 +105,58 @@
 (l/defschema raft.server/remove-peer! [[srv DbServer] [peer :i32]] :bool)
 (l/defschema raft.server/compact! [[srv DbServer] [index :i64]] :nil)
 (l/defschema raft.rpc/make-wait
-  [[fd :i32] [op :keyword] [term :i32] [index :i32] [cid :i32] [rid :i32] [seq :i64] [deadline :i64]]
+  [[fd :i32] [op :keyword] [term :nat] [index :i32] [cid :i32] [rid :i32] [seq :i64] [deadline :i64]]
   ReqReadWait)
 (l/defschema raft.server/contents [[srv DbServer]] [:maybe [:map :any :any]])
 (l/defschema raft.durable/os-free-bytes [[path :string]] :i64)
 (l/defschema raft.durable/has-disk-room? [[free-bytes :i64] [min-free-bytes :i64]] :bool)
 (l/defschema db.requests/patience [] :i64)
 (l/defschema db.requests/failed [[error :keyword]] ReqFailReply)
-(l/defschema db.requests/leader? [[node ReqNode]] :bool)
-(l/defschema db.requests/not-leader [[node ReqNode]] [:maybe ReqFailReply])
-(l/defschema db.requests/begin! [[node ReqNode] [fd :i32]] [:maybe ReqFailReply])
+(l/defschema db.requests/leader? [[node LiveNode]] :bool)
+(l/defschema db.requests/not-leader [[node LiveNode]] [:maybe ReqFailReply])
+(l/defschema db.requests/begin! [[node LiveNode] [fd :i32]] [:maybe ReqFailReply])
 (l/defschema db.requests/has-all-rows? [[state RaftState] [engine Engine]] :bool)
 (l/defschema db.requests/peer-has-rows? [[state RaftState] [peer-applied [:map :i32 :i64]] [id :i32]] :bool)
-(l/defschema db.requests/newest-version [[node ReqNode]] [:maybe :i64])
+(l/defschema db.requests/newest-version [[node LiveNode]] [:maybe :i64])
 (l/defschema db.requests/valid-node-addr? [[addr :any]] :bool)
 (l/defschema db.requests/apply-node-addr-cmd [[contents [:maybe [:map :any :any]]] [command :any]] [:map :any :any])
 (l/defschema db.requests/node-addr-committed? [[committed-addrs :any] [id :i32] [addr :any]] :bool)
 (l/defschema db.requests/answer-of [[engine Engine] [client :string] [request :i64]] [:maybe :any])
-(l/defschema db.requests/open-links [[node ReqNode]] [:vec :i32])
-(l/defschema db.requests/watch! [[node ReqNode] [req :any]] :any)
-(l/defschema db.requests/disk-full? [[node ReqNode]] :bool)
-(l/defschema db.requests/check-leader! [[node ReqNode]] :nil)
+(l/defschema db.requests/open-links [[node LiveNode]] [:vec :i32])
+(l/defschema db.requests/watch! [[node LiveNode] [req :any]] :any)
+(l/defschema db.requests/disk-full? [[node LiveNode]] :bool)
+(l/defschema db.requests/check-leader! [[node LiveNode]] :nil)
 
 ;; db.requests (27)
 (l/defschema db.requests/listen! [[port :i32] [l LinksHandle]] ReqState)
 (l/defschema db.requests/max-waiting [] :i64)
 (l/defschema db.requests/max-files [] :i64)
-(l/defschema db.requests/lookup-node [[node ReqNode] [id :i32]] [:maybe [:vec :any]])
-(l/defschema db.requests/register-node-addr! [[node ReqNode] [id :i32] [addr :any]] :nil)
-(l/defschema db.requests/read-with [[node ReqNode] [version :any] [f [:sefn Engine :any]]] :any)
-(l/defschema db.requests/read! [[node ReqNode] [req :any]] :any)
-(l/defschema db.requests/scan! [[node ReqNode] [req :any]] :any)
-(l/defschema db.requests/status [[node ReqNode]] :any)
-(l/defschema db.requests/copy! [[node ReqNode] [question :any]] :any)
-(l/defschema db.requests/begin-reply [[node ReqNode] [outcome :keyword]] :any)
-(l/defschema db.requests/crowded? [[node ReqNode]] :bool)
-(l/defschema db.requests/commit! [[node ReqNode] [fd :i32] [txn :any]] :any)
-(l/defschema db.requests/log-new! [[node ReqNode]] :nil)
+(l/defschema db.requests/lookup-node [[node LiveNode] [id :i32]] [:maybe [:vec :any]])
+(l/defschema db.requests/register-node-addr! [[node LiveNode] [id :i32] [addr :any]] :nil)
+(l/defschema db.requests/read-with [[node LiveNode] [version :any] [f [:sefn Engine :any]]] :any)
+(l/defschema db.requests/read! [[node LiveNode] [req :any]] :any)
+(l/defschema db.requests/scan! [[node LiveNode] [req :any]] :any)
+(l/defschema db.requests/status [[node LiveNode]] :any)
+(l/defschema db.requests/copy! [[node LiveNode] [question :any]] :any)
+(l/defschema db.requests/begin-reply [[node LiveNode] [outcome :keyword]] :any)
+(l/defschema db.requests/crowded? [[node LiveNode]] :bool)
+(l/defschema db.requests/commit! [[node LiveNode] [fd :i32] [txn :any]] :any)
+(l/defschema db.requests/log-new! [[node LiveNode]] :nil)
 (l/defschema db.requests/commit-reply [[engine Engine] [now :i64] [w ReqCommitWait]] :any)
 (l/defschema db.requests/nodes-reply [[state RaftState]] :any)
 (l/defschema db.requests/add-node!
-  ([[node ReqNode] [id :i32]] :any)
-  ([[node ReqNode] [id :i32] [addr :any]] :any))
+  ([[node LiveNode] [id :i32]] :any)
+  ([[node LiveNode] [id :i32] [addr :any]] :any))
 (l/defschema db.requests/hand-over! [[srv DbServer] [peer-applied [:atom [:map :i32 :i64]]]] :nil)
-(l/defschema db.requests/remove-node! [[node ReqNode] [id :i32]] :any)
-(l/defschema db.requests/reply! [[node ReqNode] [fd :i32] [reply :any]] :nil)
-(l/defschema db.requests/token-ok? [[node ReqNode] [req :any]] :bool)
-(l/defschema db.requests/handle! [[node ReqNode] [fd :i32] [req :any]] :any)
+(l/defschema db.requests/remove-node! [[node LiveNode] [id :i32]] :any)
+(l/defschema db.requests/reply! [[node LiveNode] [fd :i32] [reply :any]] :nil)
+(l/defschema db.requests/token-ok? [[node LiveNode] [req :any]] :bool)
+(l/defschema db.requests/handle! [[node LiveNode] [fd :i32] [req :any]] :any)
 (l/defschema db.requests/accept! [[reqs ReqState]] :nil)
-(l/defschema db.requests/hang-up! [[node ReqNode] [fd :i32]] :nil)
-(l/defschema db.requests/take! [[node ReqNode]] :nil)
-(l/defschema db.requests/answer! [[node ReqNode]] :nil)
-(l/defschema db.requests/close! [[node ReqNode]] :nil)
+(l/defschema db.requests/hang-up! [[node LiveNode] [fd :i32]] :nil)
+(l/defschema db.requests/take! [[node LiveNode]] :nil)
+(l/defschema db.requests/answer! [[node LiveNode]] :nil)
+(l/defschema db.requests/close! [[node LiveNode]] :nil)
 
 ;; db.http-kv (17; `json-str` and `split-path-query` are declared in `db.proof.zig-db-test`)
 (l/defschema db.http-kv/parse-query [[q :string]] [:map :string :string])
@@ -279,18 +164,18 @@
 (l/defschema db.http-kv/frame-http-request [[buf :string]] HttpFrame)
 (l/defschema db.http-kv/http-body-of [[raw :string]] :string)
 (l/defschema db.http-kv/json-response [[status :i32] [reason :string] [body :string]] :string)
-(l/defschema db.http-kv/handle-kv-get [[node ReqNode] [params [:map :string :string]]] :string)
+(l/defschema db.http-kv/handle-kv-get [[node LiveNode] [params [:map :string :string]]] :string)
 (l/defschema db.http-kv/render-kv-pairs-json [[pairs [:vec [:pair :string :string]]]] :string)
-(l/defschema db.http-kv/handle-scan [[node ReqNode] [params [:map :string :string]]] :string)
+(l/defschema db.http-kv/handle-scan [[node LiveNode] [params [:map :string :string]]] :string)
 (l/defschema db.http-kv/render-events-json [[events [:vec WatchEvent]]] :string)
-(l/defschema db.http-kv/handle-watch [[node ReqNode] [params [:map :string :string]]] :string)
-(l/defschema db.http-kv/start-http-write! [[node ReqNode] [hs HttpKvSrv] [cfd :i32] [key [:maybe :string]] [value :string]] [:maybe :string])
+(l/defschema db.http-kv/handle-watch [[node LiveNode] [params [:map :string :string]]] :string)
+(l/defschema db.http-kv/start-http-write! [[node LiveNode] [hs HttpKvSrv] [cfd :i32] [key [:maybe :string]] [value :string]] [:maybe :string])
 (l/defschema db.http-kv/start-http-kv-server! [[port :i32]] HttpKvSrv)
 (l/defschema db.http-kv/send-http-close! [[cfd :i32] [resp :string]] :nil)
-(l/defschema db.http-kv/answer-http-writes! [[node ReqNode] [hs HttpKvSrv]] :nil)
+(l/defschema db.http-kv/answer-http-writes! [[node LiveNode] [hs HttpKvSrv]] :nil)
 (l/defschema db.http-kv/drain-http-fd! [[cfd :i32] [prev :string]] [:pair :string :bool])
-(l/defschema db.http-kv/dispatch-http-request! [[hs HttpKvSrv] [node ReqNode] [extra :string] [cfd :i32] [head :string] [body :string]] :nil)
-(l/defschema db.http-kv/poll-http-kv-server! [[hs HttpKvSrv] [node ReqNode] [extra :string]] :nil)
+(l/defschema db.http-kv/dispatch-http-request! [[hs HttpKvSrv] [node LiveNode] [extra :string] [cfd :i32] [head :string] [body :string]] :nil)
+(l/defschema db.http-kv/poll-http-kv-server! [[hs HttpKvSrv] [node LiveNode] [extra :string]] :nil)
 
 ;; ---------------------------------------------------------------------------
 ;; 2. `db.requests` Behavioral Safety Theorems
@@ -306,7 +191,7 @@
 (l/defthm requests-token-auth-enforced
   "`token-ok?` allows any request when node `:token` is `nil`, and rejects any request
   whose `:token` differs from a non-nil node token."
-  [[node ReqNode] [tok :string] [bad :string]]
+  [[node LiveNode] [tok :string] [bad :string]]
   (l/given [hset [(= (:token node) tok) "node requires shared secret token"]
             hdiff [(not= tok bad) "client supplied a wrong token"]]
     (and (= (requests/token-ok? node {:token tok}) true)
@@ -316,7 +201,7 @@
 (l/defthm requests-handle-rejects-wrong-token-and-non-map
   "`requests/handle!` rejects non-maps and wrong tokens with `:bad-request`
   without touching any node state."
-  [[w :world] [node ReqNode] [fd :i32] [tok :string] [bad :string]]
+  [[w :world] [node LiveNode] [fd :i32] [tok :string] [bad :string]]
   (l/given [hset [(= (:token node) tok) "node enforces shared secret token"]
             hdiff [(not= tok bad) "incoming request carries wrong token"]]
     (and (= (:ok (l/result w (requests/handle! node fd nil))) false)
@@ -330,7 +215,7 @@
 
 (l/defthm requests-lookup-node-prefers-live-nodes
   "`lookup-node` prefers dynamic `:live-nodes` over static `:nodes` when `id` is registered live."
-  [[w :world] [node ReqNode] [live [:atom [:map :i32 [:vec :any]]]] [id :i32] [addr [:vec :any]]]
+  [[w :world] [node LiveNode] [live [:atom [:map :i32 [:vec :any]]]] [id :i32] [addr [:vec :any]]]
   (l/given [hlive [(= (:live-nodes node) live) "node has dynamic live-nodes atom"]
             hreg [(= (List/lookup id (l/deref-in w live)) (l/some-val addr)) "live-nodes maps id to addr"]]
     (= (l/result w (requests/lookup-node node id)) (l/some-val addr)))
@@ -339,7 +224,7 @@
 
 (l/defthm requests-register-node-addr-ignores-invalid
   "`register-node-addr!` leaves world `w` untouched when `id <= 0` or `addr` is invalid."
-  [[w :world] [node ReqNode] [id :i32] [addr :any]]
+  [[w :world] [node LiveNode] [id :i32] [addr :any]]
   (l/given [hbad [(<= id 0) "non-positive node ID is rejected"]]
     (= (l/after w (requests/register-node-addr! node id addr)) w))
   {:proof [(l/simp [requests/register-node-addr!])
@@ -349,7 +234,7 @@
 (l/defthm requests-read-with-rejects-out-of-window-versions
   "`read-with` rejects non-integer versions with `:bad-request`, versions `< oldest` with `:too-old`,
   and versions `> applied` with `:too-new`, without invoking the read callback `f`."
-  [[w :world] [node ReqNode] [v-old :i64] [v-new :i64] [f [:sefn Engine :any]]]
+  [[w :world] [node LiveNode] [v-old :i64] [v-new :i64] [f [:sefn Engine :any]]]
   (l/given [hold [(< v-old (:oldest (l/deref-in w (:state (l/deref-in w (:engine node))))))
                   "v-old precedes engine oldest retained version"]
             hnew [(> v-new (:applied (l/deref-in w (:state (l/deref-in w (:engine node))))))
@@ -369,7 +254,7 @@
 (l/defthm requests-read-and-scan-reject-malformed-requests
   "`requests/read!` rejects non-string keys and `requests/scan!` rejects non-string `:from`
   or non-positive `:limit` with `:bad-request`."
-  [[w :world] [node ReqNode] [v :i64]]
+  [[w :world] [node LiveNode] [v :i64]]
   (and (= (:error (l/result w (requests/read! node {:version v :key nil}))) :bad-request)
        (= (:error (l/result w (requests/scan! node {:version v :from nil :end nil :limit nil :reverse? false :keys-only? false})))
           :bad-request)
@@ -380,7 +265,7 @@
 
 (l/defthm requests-status-reports-exact-node-fields
   "`requests/status` returns `:ok true` with exact `:id`, `:role`, `:term`, `:applied`, `:flushed`, `:oldest`."
-  [[w :world] [node ReqNode]]
+  [[w :world] [node LiveNode]]
   (let [res (l/result w (requests/status node))
         s (l/deref-in w (:state (:server node)))
         eng (l/deref-in w (:engine node))
@@ -396,7 +281,7 @@
 
 (l/defthm requests-crowded-triggers-on-wait-or-file-cap
   "`crowded?` returns `true` whenever waiting commits reach `max-waiting` (4096) or SST runs exceed `max-files` (40)."
-  [[w :world] [node ReqNode]]
+  [[w :world] [node LiveNode]]
   (l/given [hwait [(>= (count (l/deref-in w (:commits (:requests node)))) 4096)
                    "pending commits reached the backpressure cap"]]
     (= (l/result w (requests/crowded? node)) true))
@@ -420,7 +305,7 @@
 
 (l/defthm requests-begin-reply-behind-when-not-applied
   "When leader confirmation succeeds (`:ok`) but `applied < commit-index`, `begin-reply` returns `:behind`."
-  [[w :world] [node ReqNode]]
+  [[w :world] [node LiveNode]]
   (l/given [hbehind [(< (:applied (l/deref-in w (:state (l/deref-in w (:engine node)))))
                         (:commit-index (l/deref-in w (:state (:server node)))))
                      "node has not yet applied all committed Raft entries"]]
@@ -445,7 +330,7 @@
 
 (l/defthm requests-remove-node-refuses-last-node
   "A leader strictly refuses to remove the sole remaining member of the cluster (`:last-node`)."
-  [[w :world] [node ReqNode] [id :i32]]
+  [[w :world] [node LiveNode] [id :i32]]
   (l/given [hldr [(= (:role (l/deref-in w (:state (:server node)))) :leader)
                   "node is the current Raft leader"]
             hsole [(= (:peers (l/deref-in w (:state (:server node)))) [id])
@@ -458,7 +343,7 @@
 
 (l/defthm requests-hang-up-clears-fd-from-all-queues
   "`hang-up!` removes `fd` from `:clients`, `:new`, `:commits`, and `:rpc/:waits` and closes the link."
-  [[w :world] [node ReqNode] [fd :i32]]
+  [[w :world] [node LiveNode] [fd :i32]]
   (l/given [hcl [(l/in-world? w (:clients (:requests node))) "clients atom is allocated in world w"]
             hnew [(l/in-world? w (:new (:requests node))) "new atom is allocated in world w"]
             hcom [(l/in-world? w (:commits (:requests node))) "commits atom is allocated in world w"]
@@ -480,7 +365,7 @@
 
 (l/defthm requests-log-new-noop-when-empty
   "When `:new` has no queued commits, `log-new!` leaves world `w` completely unchanged."
-  [[w :world] [node ReqNode]]
+  [[w :world] [node LiveNode]]
   (l/given [hempty [(= (count (l/deref-in w (:new (:requests node)))) 0)
                     "no new commits are queued"]]
     (= (l/after w (requests/log-new! node)) w))
@@ -490,7 +375,7 @@
 
 (l/defthm requests-copy-rejects-invalid-question
   "`requests/copy!` rejects malformed copy questions with `:bad-request`."
-  [[w :world] [node ReqNode]]
+  [[w :world] [node LiveNode]]
   (= (:error (l/result w (requests/copy! node {:say :part? :of "x" :id 1 :at -5})))
      :bad-request)
   {:effects #{:throw :uncaught :try :random-uuid}
@@ -544,7 +429,7 @@
 
 (l/defthm http-kv-handle-get-rejects-missing-key
   "`handle-kv-get` returns HTTP 400 JSON when `\"key\"` is missing or empty."
-  [[w :world] [node ReqNode]]
+  [[w :world] [node LiveNode]]
   (= (l/result w (http-kv/handle-kv-get node {}))
      (http-kv/json-response 400 "Bad Request" "{\"ok\":false,\"error\":\"missing-key\"}"))
   {:effects #{:throw :uncaught}
@@ -553,7 +438,7 @@
 (l/defthm http-kv-start-write-rejects-missing-key-and-non-leader
   "`start-http-write!` rejects empty/missing key with 400 without mutating `:new` or `:http-waits`,
   and rejects non-leader writes with 503."
-  [[w :world] [node ReqNode] [hs HttpKvSrv] [cfd :i32] [val :string]]
+  [[w :world] [node LiveNode] [hs HttpKvSrv] [cfd :i32] [val :string]]
   (l/given [hnotldr [(not= (:role (l/deref-in w (:state (:server node)))) :leader)
                      "node is not the Raft leader"]]
     (and (= (l/result w (http-kv/start-http-write! node hs cfd nil val))
@@ -569,7 +454,7 @@
 
 (l/defthm http-kv-answer-writes-noop-when-empty
   "When `:http-waits` is empty, `answer-http-writes!` performs zero side effects."
-  [[w :world] [node ReqNode] [hs HttpKvSrv]]
+  [[w :world] [node LiveNode] [hs HttpKvSrv]]
   (l/given [hempty [(= (l/deref-in w (:http-waits hs)) [])
                     "no pending HTTP writes"]]
     (= (l/after w (http-kv/answer-http-writes! node hs)) w))

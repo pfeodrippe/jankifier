@@ -1,0 +1,203 @@
+(ns db.proof.node-schema
+  "Single canonical registration point for live `db` runtime struct models shared
+  across proofs and Zig lowering (`DbDiskHandle`, `DbStore`, `DbStoreOpts`,
+  `DbNetOpts`, `DbNet`, `DbIO`, `DbServer`, `ReqState`, `ReqRpc`, `HttpKvSrv`,
+  `LiveNode`).
+
+  Reuses `Backoff`, `StoreFiles`, `Loaded`, `ObserverHandle`, and `PeerWireHandle`
+  from `raft.proof.runtime-schema`, `LinksHandle` from `raft.proof.link-schemas`,
+  and `RaftState`/`PreVoteState`/`Heard`/`Asked` from `raft.proof.model`/`world`."
+  (:require [db.disk :as db-disk]
+            [db.proof.copying :refer [Copy]]
+            [db.proof.disk :refer [DbDiskHandle]]
+            [db.proof.opening :refer [EngineOpts]]
+            [db.proof.reading :refer [Engine]]
+            [jank2lean :as l]
+            [raft.durable :as durable]
+            [raft.server :as server]
+            [raft.proof.link-schemas :refer [LinksHandle]]
+            [raft.proof.model :refer [Heard PreVoteState RaftState]]
+            [raft.proof.common-schema :refer [Backoff Loaded ObserverHandle PeerWireHandle StoreFiles]]
+            [raft.proof.world :refer [Asked]]))
+
+;; ---------------------------------------------------------------------------
+;; Unified DB + Raft durable store layouts (reuses `db.proof.disk/DbDiskHandle`)
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model DbStoreOpts
+  [[:raft.io/disk [:maybe DbDiskHandle]]
+   [:raft.limits/long-file-bytes [:maybe :i64]]
+   [:raft.limits/part-bytes [:maybe :i64]]
+   [:raft.limits/max-log-bytes [:maybe :i64]]])
+
+(l/defstruct-model DbStore
+  [[:store/path :string]
+   [:store/disk DbDiskHandle]
+   [:store/files [:atom StoreFiles]]
+   [:store/saved [:atom :any]]
+   [:raft.limits/long-file-bytes :i64]
+   [:raft.limits/part-bytes :i64]
+   [:raft.limits/max-log-bytes :i64]])
+
+;; ---------------------------------------------------------------------------
+;; DB transport, ServerIO, Server, RPC, HTTP, and LiveNode layouts
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model DbNetOpts
+  [[:token [:maybe :string]]
+   [:cert :string]
+   [:key :string]
+   [:ca :string]
+   [:verify-hostname :bool]
+   [:drop-every [:maybe :i64]]
+   [:duplicate-every [:maybe :i64]]
+   [:partition [:maybe [:atom [:set [:vec :i32]]]]]])
+
+(l/defstruct-model DbNet
+  [[:kind :keyword]
+   [:wire PeerWireHandle]
+   [:closed? [:maybe [:atom :bool]]]
+   [:addresses [:map :i32 [:vec :any]]]
+   [:dyn-addrs [:maybe [:atom [:map :i32 [:vec :any]]]]]
+   [:verify-hostname :bool]
+   [:cert :string]
+   [:key :string]
+   [:ca :string]
+   [:server-ctx :i32]
+   [:client-ctx :i32]
+   [:listeners [:atom [:map :i32 :i32]]]
+   [:connections [:atom [:map :i32 [:maybe :i32]]]]
+   [:clients [:atom [:map [:vec :i32] [:maybe :i32]]]]
+   [:backoff [:maybe [:atom [:map [:vec :i32] [:maybe Backoff]]]]]
+   [:inbox [:atom [:map :i32 [:vec :any]]]]
+   [:queues [:atom [:map :i32 [:vec :any]]]]
+   [:sent [:atom :i32]]
+   [:opts DbNetOpts]
+   [:token [:maybe :string]]
+   [:partition [:atom [:set [:vec :i32]]]]])
+
+(l/model-cprotocols! DbIO
+  [server/ServerIO]
+  [server/LiveServerIO]
+  {:io-send! {:state [:atom RaftState]
+              :net DbNet
+              :metrics [:maybe [:atom [:map :keyword :i32]]]}
+   :io-persist! {:state [:atom RaftState]
+                 :store [:maybe DbStore]
+                 :metrics [:maybe [:atom [:map :keyword :i32]]]}})
+
+(l/defstruct-model DbServer
+  [[:id :i32]
+   [:peers [:vec :i32]]
+   [:net DbNet]
+   [:clock [:fn :nil :i64]]
+   [:store [:maybe DbStore]]
+   [:apply [:fn :any :any :any]]
+   [:state [:atom RaftState]]
+   [:pre-vote [:atom PreVoteState]]
+   [:metrics [:maybe [:atom [:map :keyword :i32]]]]
+   [:election-deadline [:atom :i64]]
+   [:election-timeout :i64]
+   [:next-heartbeat [:atom :i64]]
+   [:learners [:atom [:vec :i32]]]
+   [:asked [:atom [:map :i32 Asked]]]
+   [:heard [:atom Heard]]
+   [:alive [:atom :bool]]
+   [:raft.limits/max-room :i64]
+   [:raft.io/observer ObserverHandle]
+   [:raft.io/io DbIO]])
+
+(l/defstruct-model ReqNewItem
+  [[:fd :i32]
+   [:txn :any]])
+
+(l/defstruct-model ReqCommitWait
+  [[:fd :i32]
+   [:client :string]
+   [:request :i64]
+   [:index :i64]
+   [:deadline :i64]])
+
+(l/defstruct-model ReqState
+  [[:listener :i32]
+   [:req/links LinksHandle]
+   [:clients [:atom [:vec :i32]]]
+   [:new [:atom [:vec ReqNewItem]]]
+   [:commits [:atom [:vec ReqCommitWait]]]])
+
+(l/defstruct-model ReqReadWait
+  [[:fd :i32]
+   [:op :keyword]
+   [:term :nat]
+   [:index :i32]
+   [:client-id :i32]
+   [:request-id :i32]
+   [:seq :i64]
+   [:acks [:vec :i32]]
+   [:deadline :i64]])
+
+(l/defstruct-model ReqRpc
+  [[:waits [:atom [:vec ReqReadWait]]]
+   [:read-seq [:atom :i64]]
+   [:wait-ms :i64]
+   [:pending [:atom :i64]]
+   [:leader-hint [:atom :i32]]
+   [:max-pending :i64]])
+
+(l/defstruct-model ReqFailReply
+  [[:ok :bool]
+   [:error :keyword]
+   [:leader [:maybe [:vec :any]]]])
+
+(l/defstruct-model NodeTlsFiles
+  [[:cert :string]
+   [:key :string]
+   [:ca :string]
+   [:client-ca [:maybe :string]]
+   [:verify-hostname :bool]])
+
+(l/defstruct-model HttpBufEntry
+  [[:buf :string]
+   [:deadline :i64]])
+
+(l/defstruct-model HttpWaitEntry
+  [[:cfd :i32]
+   [:client :string]
+   [:request :i64]
+   [:deadline :i64]])
+
+(l/defstruct-model HttpKvSrv
+  [[:port :i32]
+   [:listener :i32]
+   [:clients [:atom [:vec :i32]]]
+   [:http-boot :string]
+   [:http-seq [:atom :i64]]
+   [:http-bufs [:atom [:map :i32 HttpBufEntry]]]
+   [:http-waits [:atom [:vec HttpWaitEntry]]]])
+
+(l/defstruct-model LiveNode
+  [[:server DbServer]
+   [:net [:maybe DbNet]]
+   [:store DbStore]
+   [:dir :string]
+   [:db.io/disk DbDiskHandle]
+   [:db.io/opts EngineOpts]
+   [:files [:maybe NodeTlsFiles]]
+   [:db.limits/kept-entries :i64]
+   [:db.limits/most-kept :i64]
+   [:raft.limits/max-log-bytes :i64]
+   [:nodes [:map :i32 [:vec :any]]]
+   [:live-nodes [:maybe [:atom [:map :i32 [:vec :any]]]]]
+   [:token [:maybe :string]]
+   [:engine [:atom Engine]]
+   [:copy [:atom [:maybe Copy]]]
+   [:peer-applied [:atom [:map :i32 :i64]]]
+   [:reported-applied [:atom [:maybe [:vec :i64]]]]
+   [:begun-term [:atom :i64]]
+   [:log-seen [:atom :i64]]
+   [:http-server [:maybe HttpKvSrv]]
+   [:rpc ReqRpc]
+   [:requests ReqState]
+   [:db.limits/min-free-bytes [:maybe :i64]]
+   [:disk-free-fn [:maybe [:fn :nil :i64]]]
+   [:raft.io/observer ObserverHandle]])
