@@ -742,6 +742,8 @@
    16 "<" 17 ">" 26 "bit-shift-left" 27 "bit-shift-right"
    30 "=" 31 "not=" 32 "<=" 33 ">=" 35 "and" 36 "or"})
 
+(declare resolve-callee-key)
+
 (defn ir-short-op [e env]
   (let [e (unwrap-ir e)
         kind (when (map? e) (get e "kind"))]
@@ -749,13 +751,22 @@
       (= kind "cpp_builtin_operator_call")
         (get cpp-builtin-op-map (get e "op"))
       (contains? #{"call" "cpp_call"} kind)
-        (let [raw (or (rt/ir-core-op e env)
-                      (let [src (unwrap-ir (get e "source"))
-                            q (when (map? src) (get src "qualified_name"))
-                            qs (when q (str q))
-                            qns (when qs (namespace (symbol qs)))]
-                        (when (and qs (contains? #{"clojure.core" "clojure.string" "jank.compiler" "jank.runtime" "jank2lean"} qns))
-                          (name (symbol qs)))))]
+        (let [src (unwrap-ir (get e "source"))
+              q (when (map? src) (get src "qualified_name"))
+              qs (when q (str q))
+              user-fn? (boolean
+                         (when qs
+                           (let [ck (resolve-callee-key (symbol qs) (:ns env))]
+                             (and (not (str/starts-with? ck "clojure.core/"))
+                                  (not (str/starts-with? ck "clojure.string/"))
+                                  (or (some? (schema/schema-for ck))
+                                      (seq (rt/lookup-def ck)))))))
+              raw (when-not user-fn?
+                    (or (rt/ir-core-op e env)
+                        (when qs
+                          (let [qns (when (str/includes? qs "/") (namespace (symbol qs)))]
+                            (when (contains? #{"clojure.core" "clojure.string" "jank.compiler" "jank.runtime" "jank2lean"} qns)
+                              (name (symbol qs)))))))]
           (get canonical-core-ops raw raw))
       :else nil)))
 
@@ -2578,9 +2589,14 @@
                   ret-kind (:c-kind ret-info)
                   ret-schema (:schema-t ret-info)
                   zffi (str "__jank_zig_ffi_" (zig-ident cpp-nm))
+                  cstr-decls (atom [])
                   cargs (mapv (fn [a pinfo]
                                 (case (:c-kind pinfo)
-                                  :cstr (str "try jankToCStr(alloc, " (emit-typed a env :string) ")")
+                                  :cstr
+                                    (let [cv (fresh-blk! env "__cs")]
+                                      (swap! cstr-decls conj
+                                             (str "var " cv " = try JankCStrTmp.init(" (emit-typed a env :string) "); defer " cv ".deinit();"))
+                                      (str cv ".ptr()"))
                                   :object-ref (str "jankToJankCStr(" (emit-typed a env :string) ")")
                                   :bool (emit-typed a env :bool)
                                   :f64 (emit-typed a env :f64)
@@ -2590,8 +2606,11 @@
                   blk (fresh-blk! env "ffi_blk")
                   wrapped (if (= ret-kind :object-ref)
                             (str "jankFromCStr(" raw-call ")")
-                            raw-call)]
-              [(str blk ": { jank_c_alloc = alloc; break :" blk " " wrapped "; }")
+                            raw-call)
+                  pre (if (seq (deref cstr-decls))
+                        (str " " (str/join " " (deref cstr-decls)))
+                        "")]
+              [(str blk ": { jank_c_alloc = alloc;" pre " break :" blk " " wrapped "; }")
                ret-schema])
 
           ;; ADT constructor call (`l/defdata`)
@@ -3134,9 +3153,22 @@
                           [(str "try jankConcat(" (schema-type->zig et) ", alloc, " c0 ", " (coerce-zig c1 t1 t0) ")") t0])
                       (map-schema? t0)
                         (let [[kt vt] (map-kv-schema t0)]
-                          [(str "try jankMapMerge(" (schema-type->zig kt) ", " (schema-type->zig vt)
-                                ", alloc, " c0 ", " (coerce-zig c1 t1 t0) ")")
-                           t0])
+                          (cond
+                            (and (vec-schema? t1) (pair-schema? (vec-elem-schema t1)))
+                              (let [pt (vec-elem-schema t1)]
+                                [(str "try jankMapMerge(" (schema-type->zig kt) ", " (schema-type->zig vt)
+                                      ", alloc, " c0 ", try jankPairsToMap(" (schema-type->zig (second pt)) ", "
+                                      (schema-type->zig (nth pt 2)) ", alloc, " c1 "))")
+                                 t0])
+                            (and (vec-schema? t1) (vec-schema? (vec-elem-schema t1)))
+                              (let [et (vec-elem-schema (vec-elem-schema t1))]
+                                [(str "try jankMapMerge(" (schema-type->zig kt) ", " (schema-type->zig vt)
+                                      ", alloc, " c0 ", try jankVecPairsToMap(" (schema-type->zig et) ", alloc, " c1 "))")
+                                 t0])
+                            :else
+                              [(str "try jankMapMerge(" (schema-type->zig kt) ", " (schema-type->zig vt)
+                                    ", alloc, " c0 ", " (coerce-zig c1 t1 t0) ")")
+                               t0]))
                       (= t0 :any)
                         [(str "try jankValInto(alloc, " c0 ", " (coerce-zig c1 t1 :any) ")") :any]
                       :else
@@ -3218,9 +3250,13 @@
                                              " else " acc ")"))
                                       def-c
                                       (reverse compat-fields))]
-                    (if opt?
-                      [(str blk ": { const " kv " = " kc "; if (" c ") |" sv "| break :" blk " " chain "; break :" blk " " def-c "; }") ret-t]
-                      [(str blk ": { const " kv " = " kc "; const " sv " = " c "; break :" blk " " chain "; }") ret-t]))
+                    (cond
+                      (empty? compat-fields)
+                        [(str blk ": { _ = " kc "; _ = " c "; break :" blk " " def-c "; }") ret-t]
+                      opt?
+                        [(str blk ": { const " kv " = " kc "; if (" c ") |" sv "| break :" blk " " chain "; break :" blk " " def-c "; }") ret-t]
+                      :else
+                        [(str blk ": { const " kv " = " kc "; const " sv " = " c "; break :" blk " " chain "; }") ret-t]))
                 :else
                   (throw (ex-info (str "jank2lean.zig: unsupported get target type " t) {:type t}))))
 
@@ -4161,8 +4197,12 @@
         init-env
         (reduce (fn [acc [b v]]
                   (let [nm (name b)
+                        vu (unwrap-ir v)
+                        empty-map? (or (and (map? vu) (= (get vu "kind") "map") (empty? (get vu "pairs")))
+                                       (and (map? vu) (= (get vu "kind") "primitive_literal") (map? (get vu "data")) (empty? (get vu "data"))))
                         vt (cond
                              (and (ir-empty-vec-lit? v) (vec-schema? (:expect env))) (:expect env)
+                             (and empty-map? (map-schema? (:expect env))) (:expect env)
                              :else (or (infer-ir-schema v (dissoc acc :expect)) :i64))]
                     (assoc-in acc [:local-types nm] vt)))
                 env
@@ -5402,6 +5442,34 @@ pub fn jankToCStr(alloc: std.mem.Allocator, s: []const u8) std.mem.Allocator.Err
     return @ptrCast(buf.ptr);
 }
 
+pub const JankCStrTmp = struct {
+    stack_buf: [4096]u8 = undefined,
+    heap_buf: ?[]u8 = null,
+
+    pub fn init(s: []const u8) std.mem.Allocator.Error!JankCStrTmp {
+        var self = JankCStrTmp{};
+        if (s.len < self.stack_buf.len) {
+            if (s.len > 0) @memcpy(self.stack_buf[0..s.len], s);
+            self.stack_buf[s.len] = 0;
+            return self;
+        }
+        const buf = try std.heap.page_allocator.alloc(u8, s.len + 1);
+        @memcpy(buf[0..s.len], s);
+        buf[s.len] = 0;
+        self.heap_buf = buf;
+        return self;
+    }
+
+    pub fn ptr(self: *const JankCStrTmp) [*:0]const u8 {
+        if (self.heap_buf) |b| return @ptrCast(b.ptr);
+        return @ptrCast(&self.stack_buf);
+    }
+
+    pub fn deinit(self: *JankCStrTmp) void {
+        if (self.heap_buf) |b| std.heap.page_allocator.free(b);
+    }
+};
+
 pub fn jankFromCStr(cs: JankCString) []const u8 {
     return if (cs.len == 0) \"\" else cs.ptr[0..cs.len];
 }
@@ -5490,6 +5558,13 @@ pub fn jankEql(a: anytype, b: @TypeOf(a)) bool {
                 break :blk true;
             }
             break :blk jankEql(a.*, b.*);
+        },
+        .array => |ar| blk: {
+            if (ar.child == u8) break :blk std.mem.eql(u8, &a, &b);
+            for (a, b) |x, y| {
+                if (!jankEql(x, y)) break :blk false;
+            }
+            break :blk true;
         },
         .optional => if (a == null and b == null) true else if (a == null or b == null) false else jankEql(a.?, b.?),
         .@\"struct\" => |st| blk: {

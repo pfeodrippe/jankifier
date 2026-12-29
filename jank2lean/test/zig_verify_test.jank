@@ -20,6 +20,8 @@
             [jank2lean.bin-ingest :as bi]
             [jank2lean.zig :as zig]
             [jank2lean.zig-verify :as zv]
+            [jankifier.core :refer [defcprotocol defcstruct]]
+            [lean.and :as And]
             [zig-codegen-test :as zc :refer [ZEntry ZNode ZExpr]]))
 
 ;; ---------------------------------------------------------------------------
@@ -289,3 +291,125 @@
     (is (contains? (:structs parsed) "ZEntry"))
     (is (contains? (:fns parsed) "zig_codegen_test__z_step_down"))
     (is (contains? (:fns parsed) "zig_codegen_test__z_member_p"))))
+
+;; ---------------------------------------------------------------------------
+;; 6. Stateful `*JankAtom`, `doseq`, `defcprotocol` `union(enum)` `switch`,
+;;    and Throwing `JankError!` Zig -> Lean 4 Translation Proofs
+;; ---------------------------------------------------------------------------
+
+(defn z-bump-counter! [box delta]
+  (let [prev (deref box)]
+    (reset! box (+' prev delta))
+    (swap! box (fn [cur] (+' cur 1)))))
+(l/defschema z-bump-counter! [[box [:atom :i64]] [delta :i64]] :i64)
+
+(zv/defzig-equiv zig-bump-counter-equiv
+  "Parsed stateful Zig `z-bump-counter!` (`*JankAtom(i64)` deref + `jankAtomReset` + `swap!` block) has identical final world and return value to jank for ALL worlds, atoms, and deltas."
+  z-bump-counter!
+  {:stateful true
+   :mirror-name zig-bump-counter!})
+
+(defn z-sum-into-atom! [box xs]
+  (doseq [x xs]
+    (swap! box (fn [cur] (+' cur x))))
+  (deref box))
+(l/defschema z-sum-into-atom! [[box [:atom :i64]] [xs [:vec :i64]]] :i64)
+
+(zv/defzig-equiv zig-sum-into-atom-equiv
+  "Parsed stateful Zig `doseq` `for`-loop `z-sum-into-atom!` has identical final world and return value to jank for ALL worlds, atoms, and vectors."
+  z-sum-into-atom!
+  {:stateful true
+   :mirror-name zig-sum-into-atom!})
+
+(defcprotocol ZCounter
+  "Strictly-typed stateful counter protocol lowered to zero-vtable Zig `union(enum)` `switch`."
+  (record! :i64 [[this ZCounter] [box :any] [delta :i64]]))
+
+(defcstruct PlainZCounter
+  []
+  ZCounter
+  (record! :i64 [[this PlainZCounter] [box :any] [delta :i64]]
+    (swap! box (fn [cur] (+' cur delta)))))
+
+(defcstruct ScaledZCounter
+  [[:scale :i64]]
+  ZCounter
+  (record! :i64 [[this ScaledZCounter] [box :any] [delta :i64]]
+    (swap! box (fn [cur] (+' cur (*' scale delta))))))
+
+(l/model-cprotocols! ZCounterHandle [ZCounter] nil
+  {:record! {:box [:atom :i64]}})
+
+(defn z-protocol-record! [h box delta]
+  (record! h box delta))
+(l/defschema z-protocol-record! [[h ZCounterHandle] [box [:atom :i64]] [delta :i64]] :i64)
+
+(zv/defzig-equiv zig-protocol-record-equiv
+  "Parsed zero-vtable Zig `defcprotocol` `union(enum)` `switch` dispatch for `z-protocol-record!` has identical final world and return value to jank across ALL `ZCounterHandle` implementations."
+  z-protocol-record!
+  {:stateful true
+   :mirror-name zig-protocol-record!})
+
+(defn z-checked-reset! [box v]
+  (if (< v 0)
+    (throw (ex-info "negative" {}))
+    (reset! box v)))
+(l/defschema z-checked-reset! [[box [:atom :i64]] [v :i64]] :i64)
+
+(zv/defzig-equiv zig-checked-reset-equiv
+  "Parsed throwing stateful Zig `z-checked-reset!` (`JankError!` + `jankThrow` + `jankAtomReset`) has identical `returns?`, final world, and return value to jank for ALL worlds, atoms, and values."
+  z-checked-reset!
+  {:stateful true
+   :throws true
+   :mirror-name zig-checked-reset!})
+
+;; Stateful theorem transport onto parsed Zig code
+(l/defthm zig-bump-counter-transported-increments-by-delta-plus-one
+  "Transports stateful behavior directly onto the parsed Zig function `zig-bump-counter!`."
+  [[w :world] [box [:atom :i64]] [delta :i64]]
+  (l/given [hmem [(l/in-world? w box) "box is allocated in world w"]
+            hfit [(and (<= 0 (l/deref-in w box)) (<= (l/deref-in w box) 1000000)
+                       (<= 0 delta) (<= delta 1000000))
+                  "keep additions in non-wrapping Int32 range"]]
+    (= (l/deref-in (l/after w (zig-bump-counter! box delta)) box)
+       (+ (+ (l/deref-in w box) delta) 1)))
+  {:uses [zig-bump-counter-equiv]
+   :proof [(l/have heq := (zig-bump-counter-equiv w box delta (by l/omega)))
+           (l/rw [(And/left heq)])
+           (l/simp [z-bump-counter!])
+           (l/simp [hmem] :at hfit)
+           (l/have h1 := (l/add-of-fits (l/deref-in w box) delta (by (l/simp [hmem]) l/omega)))
+           (l/simp [hmem] :at h1)
+           (l/have h2 := (l/add-of-fits (+' (l/deref-in w box) delta) 1 (by (l/simp [hmem]) l/omega)))
+           (l/simp [hmem] :at h2)
+           (l/simp [hmem h1 h2])]})
+
+;; Raw `.zig` mutation tests proving Lean 4 catches stateful & protocol Zig miscompilations!
+(zv/defzig-equiv zig-mutant-stateful-atom-wrong-op
+  "Mutating `+%` -> `-%` in emitted stateful Zig `z-bump-counter!` is caught by Lean 4."
+  z-bump-counter!
+  {:stateful true
+   :mutate (fn [src] (str/replace src "(prev +% delta)" "(prev -% delta)"))
+   :expect :error})
+
+(zv/defzig-equiv zig-mutant-stateful-doseq-wrong-op
+  "Mutating `+%` -> `-%` inside emitted stateful Zig `for` (`doseq`) loop is caught by Lean 4."
+  z-sum-into-atom!
+  {:stateful true
+   :mutate (fn [src] (str/replace src "+% x)" "-% x)"))
+   :expect :error})
+
+(zv/defzig-equiv zig-mutant-cprotocol-switch-wrong-impl
+  "Mutating `*%` -> `+%` inside the `.ScaledZCounter` `defcprotocol` `switch` impl in emitted `.zig` is caught by Lean 4."
+  z-protocol-record!
+  {:stateful true
+   :mutate (fn [src] (str/replace src "(scale *% delta)" "(scale +% delta)"))
+   :expect :error})
+
+(zv/defzig-equiv zig-mutant-throw-guard-flipped
+  "Flipping `(v < @as(i64, 0))` -> `(v > @as(i64, 0))` in emitted throwing stateful Zig `z-checked-reset!` is caught by Lean 4."
+  z-checked-reset!
+  {:stateful true
+   :throws true
+   :mutate (fn [src] (str/replace src "(v < @as(i64, 0))" "(v > @as(i64, 0))"))
+   :expect :error})

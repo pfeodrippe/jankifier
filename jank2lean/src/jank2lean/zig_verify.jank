@@ -39,7 +39,7 @@
   #{"pub" "export" "fn" "const" "var" "return" "if" "else" "switch" "while"
     "for" "break" "continue" "try" "catch" "orelse" "and" "or" "struct"
     "union" "enum" "true" "false" "null" "void" "inline" "comptime"
-    "threadlocal" "undefined" "anytype" "error"})
+    "threadlocal" "undefined" "anytype" "error" "defer"})
 
 (defn- ws-byte? [b]
   (or (= b 32) (= b 9) (= b 10) (= b 13)))
@@ -475,7 +475,7 @@
                              "jankIntCompare" "jankPeek" "jankFirstOpt" "jankFirst" "jankNthOpt" "jankNth"
                              "jankRest" "jankButlast" "jankTake" "jankDrop" "jankSubvec" "jankVecLit"
                              "jankConj" "jankCons" "jankSetConj" "jankConcat" "jankReverse" "jankVecSet"
-                             "jankSliceContains"
+                             "jankSliceContains" "jankAtomNew" "jankAtomReset" "jankFromVal"
                              "std.mem.startsWith" "std.mem.endsWith" "std.mem.indexOf" "std.mem.eql"} fn-path) 1
                 (= fn-path "std.mem.concat") :second-arg-type
                 :else 0)]
@@ -573,7 +573,25 @@
 (defn- parse-or [toks i] (parse-bin-level toks i parse-and :kw #{"or"}))
 
 (defn parse-expr [toks i]
-  (parse-bin-level toks i parse-or :kw #{"orelse" "catch"}))
+  (let [[lhs j] (parse-or toks i)]
+    (loop [acc lhs k j]
+      (let [t (tok-at toks k)]
+        (cond
+          (and (= (:k t) :kw) (= (:v t) "orelse"))
+          (let [[rhs k2] (parse-or toks (inc k))]
+            (recur {:op :bin :bop "orelse" :lhs acc :rhs rhs} k2))
+
+          (and (= (:k t) :kw) (= (:v t) "catch"))
+          (let [k1 (inc k)
+                [cap k2] (if (is-tok? toks k1 :op "|")
+                           (let [cnm (:v (tok-at toks (inc k1)))
+                                 ke (expect-tok! toks (+ k1 2) :op "|")]
+                             [cnm ke])
+                           [nil k1])
+                [rhs k3] (parse-or toks k2)]
+            (recur {:op :catch :lhs acc :err-cap cap :rhs rhs} k3))
+
+          :else [acc k])))))
 
 (defn parse-block-stmts
   "Parse `{ stmt1 stmt2 ... }` starting at `{` index `i`. Returns `[stmts next-i]`."
@@ -643,28 +661,53 @@
                       (let [[s k] (parse-stmt toks j5)] [[s] k]))]
       [{:stmt :for :iter xs :var vnm :body body} j6])
 
-    ;; `while (cond) { ... }`
+    ;; `defer expr;`
+    (is-tok? toks i :kw "defer")
+    (let [[e j] (parse-expr toks (inc i))
+          j2 (expect-tok! toks j :op ";")]
+      [{:stmt :defer :expr e} j2])
+
+    ;; `while (cond) [: (step)] { ... }`
     (is-tok? toks i :kw "while")
     (let [j (expect-tok! toks (inc i) :op "(")
           [cond-e j2] (parse-expr toks j)
           j3 (expect-tok! toks j2 :op ")")
-          [body j4] (parse-block-stmts toks j3)]
-      [{:stmt :while :cond cond-e :body body} j4])
+          [step-s j4] (if (is-tok? toks j3 :op ":")
+                        (let [s0 (expect-tok! toks (inc j3) :op "(")
+                              [lhs s1] (parse-expr toks s0)
+                              [st s2] (cond
+                                        (is-tok? toks s1 :op "+=")
+                                        (let [[rhs r2] (parse-expr toks (inc s1))]
+                                          [{:stmt :add-assign :lhs lhs :rhs rhs} r2])
+                                        (is-tok? toks s1 :op "=")
+                                        (let [[rhs r2] (parse-expr toks (inc s1))]
+                                          [{:stmt :assign :lhs lhs :rhs rhs} r2])
+                                        :else [{:stmt :expr :expr lhs} s1])
+                              s3 (expect-tok! toks s2 :op ")")]
+                          [st s3])
+                        [nil j3])
+          [body j5] (parse-block-stmts toks j4)]
+      [{:stmt :while :cond cond-e :step step-s :body body} j5])
 
-    ;; `if (cond) { ... } [else { ... }]` or single-stmt `if (cond) stmt`
+    ;; `if (cond) [|cap|] { ... } [else { ... }]` or single-stmt `if (cond) [|cap|] stmt`
     (is-tok? toks i :kw "if")
     (let [j (expect-tok! toks (inc i) :op "(")
           [cond-e j2] (parse-expr toks j)
           j3 (expect-tok! toks j2 :op ")")
-          [then-s j4] (if (is-tok? toks j3 :op "{")
-                        (parse-block-stmts toks j3)
-                        (let [[s k] (parse-stmt toks j3)] [[s] k]))
+          [cap j3b] (if (is-tok? toks j3 :op "|")
+                      (let [cnm (:v (tok-at toks (inc j3)))
+                            je (expect-tok! toks (+ j3 2) :op "|")]
+                        [cnm je])
+                      [nil j3])
+          [then-s j4] (if (is-tok? toks j3b :op "{")
+                        (parse-block-stmts toks j3b)
+                        (let [[s k] (parse-stmt toks j3b)] [[s] k]))
           [else-s j5] (if (is-tok? toks j4 :kw "else")
                         (if (is-tok? toks (inc j4) :op "{")
                           (parse-block-stmts toks (inc j4))
                           (let [[s k] (parse-stmt toks (inc j4))] [[s] k]))
                         [nil j4])]
-      [{:stmt :if :cond cond-e :then then-s :else else-s} j5])
+      [{:stmt :if :cond cond-e :cap cap :then then-s :else else-s} j5])
 
     ;; Expression statement, assignment `lhs = rhs;`, or `lhs += rhs;`
     :else
@@ -681,11 +724,17 @@
           [{:stmt :add-assign :lhs e :rhs rhs} j3])
 
         :else
-        (let [j2 (expect-tok! toks j :op ";")]
+        (let [j2 (if (and (contains? #{:block :switch} (:op e)) (not (is-tok? toks j :op ";")))
+                   j
+                   (expect-tok! toks j :op ";"))]
           [{:stmt :expr :expr e} j2])))))
 
 (def ^:private prelude-names
   #{"std" "jank_builtin" "TigerPool" "JankError" "JankVal" "JankEntry" "JankPair"
+    "JankAtom" "jankAtomNew" "jankAtomReset" "jankDiscard" "jankSetErrMsg" "jankThrow"
+    "JankCString" "jankToCStr" "JankCStrTmp" "jankFromCStr" "jankToJankCStr"
+    "jankValGet" "jankValFind" "jankValNth" "jankValSeq" "jankValCount" "jankValSlice"
+    "jankToVal" "jankFromVal" "jankPrint" "jankPrintln" "jankPrStr"
     "jankAdd" "jankSub" "jankMul" "jankNeg" "jankEql" "jankBox" "jankQuot"
     "jankRem" "jankMod" "jankShl" "jankShr" "jankUshr" "jankIntCompare"
     "jankStrCompare" "jankPeek" "jankFirstOpt" "jankFirst" "jankNthOpt" "jankNth"
@@ -722,8 +771,8 @@
               exp? (is-tok? toks i :kw "export")
               k (if (or pub? exp?) (inc i) i)]
           (cond
-            ;; Skip `threadlocal var ...;`
-            (is-tok? toks i :kw "threadlocal")
+            ;; Skip `threadlocal var ...;` or top-level global atom `var __g_... = ...;`
+            (or (is-tok? toks i :kw "threadlocal") (is-tok? toks k :kw "var"))
             (let [semi (loop [m i] (if (or (>= m n) (is-tok? toks m :op ";")) (inc m) (recur (inc m))))]
               (recur semi structs adts fns fn-order))
 
@@ -843,7 +892,11 @@
     (case (first zt)
       :ztype-err (ztype->schema-hint (nth zt 2))
       :ztype-opt [:maybe (ztype->schema-hint (second zt))]
-      :ztype-ptr (ztype->schema-hint (second zt))
+      :ztype-ptr
+      (let [inner (second zt)]
+        (if (and (vector? inner) (= (first inner) :ztype-app) (= (second inner) "JankAtom"))
+          [:atom (ztype->schema-hint (first (nth inner 2)))]
+          (ztype->schema-hint inner)))
       :ztype-slice
       (let [el (second zt)]
         (cond
@@ -854,6 +907,7 @@
           :else [:vec (ztype->schema-hint el)]))
       :ztype-app
       (case (second zt)
+        "JankAtom" [:atom (ztype->schema-hint (first (nth zt 2)))]
         "JankPair" [:pair (ztype->schema-hint (first (nth zt 2)))
                           (ztype->schema-hint (second (nth zt 2)))]
         "JankEntry" [:entry (ztype->schema-hint (first (nth zt 2)))
@@ -888,7 +942,9 @@
                   cmap (into {} (map (fn [c]
                                        [(zig/zig-ident (:name c))
                                         {:kw (:kw c)
-                                         :ctor-sym (symbol (str (:ns c) "/" (:name c)))
+                                         :ctor-sym (if (:ctor-key c)
+                                                     (symbol (:ctor-key c))
+                                                     (symbol (str (:ns c) "/" (:name c))))
                                          :fields (mapv (fn [[fnm ft]]
                                                          [(zig/zig-field-name fnm) (keyword (name fnm)) ft])
                                                        (or (:fields c) []))}])
@@ -928,10 +984,12 @@
       :unwrap (let [t (zexpr-schema-hint (:expr e) ctx)]
                 (if (zig/maybe-schema? t) (zig/maybe-inner-schema t) t))
       :try (zexpr-schema-hint (:expr e) ctx)
+      :catch (zexpr-schema-hint (:lhs e) ctx)
       :field
       (let [tt (zexpr-schema-hint (:target e) ctx)
             f (:field e)]
         (cond
+          (and (= f "val") (zig/atom-schema? tt)) (zig/atom-inner-schema tt)
           (= f "len") :i64
           (= f "items") tt
           (= f "_0") (when (zig/pair-schema? tt) (second tt))
@@ -961,6 +1019,10 @@
                        "jankSubs" "jankKwName" "std.mem.concat"} cn) :string
           (contains? #{"jankIndexOf" "jankLastIndexOf"} cn) [:maybe :i64]
           (= cn "jankRange") [:vec :i64]
+          (= cn "jankAtomNew") [:atom (ztype->schema-hint (first (:type-args e)))]
+          (= cn "jankAtomReset") (ztype->schema-hint (first (:type-args e)))
+          (= cn "jankFromVal") (ztype->schema-hint (first (:type-args e)))
+          (= cn "jankToVal") :any
           (= cn "jankMapGet") [:maybe (ztype->schema-hint (second (:type-args e)))]
           (= cn "jankMapGetDefault") (ztype->schema-hint (second (:type-args e)))
           (contains? #{"jankMapAssoc" "jankMapDissoc" "jankMapMerge" "jankMapLit"} cn)
@@ -1299,6 +1361,29 @@
                               {:body fbody})))]
         (list 'reduce (list 'fn [bsym vsym] step-j) [] xs-j))
 
+      ;; Pattern D2: Stateful `doseq` block
+      ;;   for (xs) |v| { stmts... }
+      ;;   break :blk {};
+      (and (= n 2)
+           (= (:stmt (first stmts)) :for)
+           (= (:stmt (second stmts)) :break)
+           (or (nil? (:expr (second stmts))) (= (:op (:expr (second stmts))) :lit-void)))
+      (let [fstmt (first stmts)
+            xs-t (zexpr-schema-hint (:iter fstmt) ctx)
+            item-t (cond
+                     (= xs-t :string) :char
+                     (zig/map-schema? xs-t) (let [[kt vt] (zig/map-kv-schema xs-t)] [:entry kt vt])
+                     :else (or (zig/vec-elem-schema xs-t) :i32))
+            xs-raw (zexpr->jank (:iter fstmt) ctx xs-t)
+            xs-j (if (= xs-t :string) (list 'vec xs-raw) xs-raw)
+            vnm (:var fstmt)
+            vsym (symbol vnm)
+            ctx2 (-> ctx
+                     (assoc-in [:local-types vnm] item-t)
+                     (assoc-in [:local-syms vnm] vsym))
+            body-j (zblock->jank (str lbl "_body") (conj (vec (:body fstmt)) {:stmt :break :label (str lbl "_body") :expr {:op :lit-void}}) ctx2 :nil)]
+        (list 'doseq [vsym xs-j] body-j))
+
       ;; Pattern E: General imperative `reduce` `for` loop
       ;;   var acc: T = init; for (xs) |v| { acc = step; } break :blk acc;
       (and (= n 3)
@@ -1358,7 +1443,7 @@
                     var-stmts)]
         (list 'loop bind-vec (translate-while-body (:body wstmt) loop-vars ctx2 expect)))
 
-      ;; Pattern G: Sequential `const` / `_ =` / `break :blk expr;` block (`let` / `do` / `case_blk`)
+      ;; Pattern G: Sequential `const` / `_ =` / `expr;` / `atom.val = v;` / `if` / `for` / `break :blk expr;` block
       :else
       (let [body-stmts (butlast stmts)
             last-st (last stmts)
@@ -1379,11 +1464,65 @@
                                (assoc-in [:local-syms nm] sym))])
                         :discard
                         [(conj acc [:do (zexpr->jank (:expr st) c nil)]) c]
+                        :expr
+                        [(conj acc [:do (zexpr->jank (:expr st) c nil)]) c]
+                        :defer
+                        [acc c]
+                        :assign
+                        (let [lhs (:lhs st)]
+                          (cond
+                            (and (= (:op lhs) :var)
+                                 (contains? #{"jank_last_err_data" "jank_last_err_msg" "jank_c_alloc"} (:name lhs)))
+                              [acc c]
+                            (and (= (:op lhs) :field) (= (:field lhs) "val"))
+                              (let [at (zexpr-schema-hint (:target lhs) c)
+                                    inner-t (if (zig/atom-schema? at) (zig/atom-inner-schema at) nil)]
+                                [(conj acc [:do (list 'reset!
+                                                      (zexpr->jank (:target lhs) c at)
+                                                      (zexpr->jank (:rhs st) c inner-t))])
+                                 c])
+                            :else
+                              (throw (ex-info (str "jank2lean.zig-verify: unsupported assign in block: " (pr-str st))
+                                              {:stmt st}))))
+                        :if
+                        (let [cap (:cap st)
+                              then-j (zblock->jank (str lbl "_t") (conj (vec (:then st)) {:stmt :break :label (str lbl "_t") :expr {:op :lit-void}})
+                                                   (if cap
+                                                     (let [ct (zexpr-schema-hint (:cond st) c)
+                                                           it (if (zig/maybe-schema? ct) (zig/maybe-inner-schema ct) ct)]
+                                                       (-> c (assoc-in [:local-types cap] it) (assoc-in [:local-syms cap] (symbol cap))))
+                                                     c)
+                                                   :nil)
+                              else-j (when (:else st)
+                                       (zblock->jank (str lbl "_e") (conj (vec (:else st)) {:stmt :break :label (str lbl "_e") :expr {:op :lit-void}}) c :nil))
+                              if-form (cond
+                                        (and cap else-j)
+                                          (list 'if-let [(symbol cap) (zexpr->jank (:cond st) c (zexpr-schema-hint (:cond st) c))] then-j else-j)
+                                        cap
+                                          (list 'when-let [(symbol cap) (zexpr->jank (:cond st) c (zexpr-schema-hint (:cond st) c))] then-j)
+                                        else-j
+                                          (list 'if (zexpr->jank (:cond st) c :bool) then-j else-j)
+                                        :else
+                                          (list 'when (zexpr->jank (:cond st) c :bool) then-j))]
+                          [(conj acc [:do if-form]) c])
+                        :for
+                        (let [xs-t (zexpr-schema-hint (:iter st) c)
+                              item-t (cond
+                                       (= xs-t :string) :char
+                                       (zig/map-schema? xs-t) (let [[kt vt] (zig/map-kv-schema xs-t)] [:entry kt vt])
+                                       :else (or (zig/vec-elem-schema xs-t) :i32))
+                              xs-raw (zexpr->jank (:iter st) c xs-t)
+                              xs-j (if (= xs-t :string) (list 'vec xs-raw) xs-raw)
+                              vnm (:var st)
+                              vsym (symbol vnm)
+                              c2 (-> c (assoc-in [:local-types vnm] item-t) (assoc-in [:local-syms vnm] vsym))
+                              fb (zblock->jank (str lbl "_f") (conj (vec (:body st)) {:stmt :break :label (str lbl "_f") :expr {:op :lit-void}}) c2 :nil)]
+                          [(conj acc [:do (list 'doseq [vsym xs-j] fb)]) c])
                         (throw (ex-info (str "jank2lean.zig-verify: unexpected stmt in let-block: " (pr-str st))
                                         {:stmt st}))))
                     [[] ctx]
                     body-stmts)
-            res-j (zexpr->jank (:expr last-st) ctx2 expect)]
+            res-j (if (:expr last-st) (zexpr->jank (:expr last-st) ctx2 expect) nil)]
         (reduce (fn [inner [tag a b]]
                   (if (= tag :bind)
                     (list 'let [a b] inner)
@@ -1458,6 +1597,13 @@
       (= cn "jankJoinStr") (list 'apply 'str (zexpr->jank a1 ctx [:vec :string]))
       (= cn "jankJoinStrSep") (list 'clojure.string/join (zexpr->jank a1 ctx :string) (zexpr->jank a2 ctx [:vec :string]))
       (= cn "jankRange") (list 'range (zexpr->jank a1 ctx :i64) (zexpr->jank a2 ctx :i64))
+      (= cn "jankAtomNew") (list 'atom (zexpr->jank a1 ctx t0))
+      (= cn "jankAtomReset") (list 'reset! (zexpr->jank a0 ctx [:atom t0]) (zexpr->jank a1 ctx t0))
+      (= cn "jankThrow") (list 'throw (list 'ex-info (zexpr->jank a0 ctx :string) {}))
+      (= cn "jankSetErrMsg") nil
+      (= cn "jankDiscard") (zexpr->jank a0 ctx nil)
+      (= cn "jankToVal") (zexpr->jank a1 ctx (zexpr-schema-hint a1 ctx))
+      (= cn "jankFromVal") (zexpr->jank a1 ctx t0)
       (= cn "jankIndexOf") (list 'clojure.string/index-of (zexpr->jank a0 ctx :string) (zexpr->jank a1 ctx :string))
       (= cn "jankLastIndexOf") (list 'clojure.string/last-index-of (zexpr->jank a0 ctx :string) (zexpr->jank a1 ctx :string))
       (= cn "jankStrBlank") (list 'clojure.string/blank? (zexpr->jank a0 ctx :string))
@@ -1520,6 +1666,8 @@
               sn (zig/struct-schema-name tt)
               sinfo (when sn (get (:structs ctx) (zig/zig-ident sn)))]
           (cond
+            (and (= f "val") (zig/atom-schema? tt))
+              (list 'deref (zexpr->jank tgt ctx tt))
             (and sinfo (contains? (:fields sinfo) f))
               (list (or (:kw (get-in sinfo [:fields f])) (keyword f)) (zexpr->jank tgt ctx tt))
             (and (= f "key") (zig/entry-schema? tt))
@@ -1669,7 +1817,14 @@
       (= op :lit-null) nil
       (= op :lit-void) nil
       (= op :lit-str) (if (= expect :keyword) (parse-kw-string (:val e)) (:val e))
-      (= op :var) (let [nm (:name e)] (or (get (:local-syms ctx) nm) (symbol nm)))
+      (= op :var) (let [nm (:name e)]
+                    (or (get (:local-syms ctx) nm)
+                        (get (:global-atoms ctx) nm)
+                        (symbol nm)))
+      (= op :catch)
+        (let [esym (if (:err-cap e) (symbol (:err-cap e)) '_)]
+          (list 'try (zexpr->jank (:lhs e) ctx expect)
+                (list 'catch 'Exception esym (zexpr->jank (:rhs e) ctx expect))))
       (or (= op :try) (= op :deref) (= op :addr) (= op :unwrap)) (zexpr->jank (:expr e) ctx expect)
       (= op :as)
         (let [ty (ztype->schema-hint (:type e))
@@ -1705,7 +1860,9 @@
       (= op :switch) (zswitch->jank e ctx expect)
       (= op :block) (zblock->jank (:label e) (:stmts e) ctx expect)
       (= op :call) (zcall->jank e ctx expect)
-      (= op :return) (list 'throw (list 'ex-info "JankThrow" {}))
+      (= op :return) (if (= (:op (:expr e)) :call)
+                       (zexpr->jank (:expr e) ctx expect)
+                       (list 'throw (list 'ex-info "JankThrow" {})))
       :else (throw (ex-info (str "jank2lean.zig-verify: unsupported Zig AST expr op " op) {:expr e})))))
 
 ;; ---------------------------------------------------------------------------
@@ -1735,6 +1892,10 @@
          root-zfn (zig/zig-fn-name (or (:base-key root-f) (:key root-f)) (:argc root-f) (:multi? root-f))
          structs-map (build-struct-field-kw-map)
          adts-map (build-adt-ctor-map)
+         global-atoms-map (into {} (for [f fn-order :when (= (:kind f) :global-atom)]
+                                     [(str "__g_" (zig/zig-ident (:key f))) (symbol (:key f))]))
+         global-atom-types (into {} (for [f fn-order :when (= (:kind f) :global-atom)]
+                                      [(str "__g_" (zig/zig-ident (:key f))) (:ret (:schema f))]))
          ;; Pre-assign mirror symbols for every parsed function in dependency order
          mirror-info
          (reduce (fn [acc zfn-name]
@@ -1778,8 +1939,9 @@
                  (throw (ex-info (str "jank2lean.zig-verify: Zig fn " zfn-name " must end with return")
                                  {:fn zfn-name :last ret-stmt})))
              zparams (if needs-alloc? (rest (:params zfn)) (:params zfn))
-             ctx {:local-types (into {} (map (fn [[zp _] [_ pt]] [zp pt]) zparams params))
+             ctx {:local-types (merge global-atom-types (into {} (map (fn [[zp _] [_ pt]] [zp pt]) zparams params)))
                   :local-syms (into {} (map (fn [[zp _] [ps _]] [zp ps]) zparams params))
+                  :global-atoms global-atoms-map
                   :arraylist-vars {}
                   :structs structs-map
                   :adts adts-map
@@ -1856,20 +2018,45 @@
          target-q (symbol target-k)
          lhs (cons msym pnames)
          rhs (cons target-q pnames)
+         stateful? (boolean (:stateful opts))
+         throws? (boolean (:throws opts))
+         wsym (or (:world-sym opts) '__w)
+         thm-sig (if stateful? (into [[wsym :world]] sig) sig)
+         thm-prop (cond
+                    (and stateful? throws?)
+                      (list 'and
+                            (list '= (list 'jank2lean/returns? wsym lhs)
+                                     (list 'jank2lean/returns? wsym rhs))
+                            (list '= (list 'jank2lean/after wsym lhs)
+                                     (list 'jank2lean/after wsym rhs))
+                            (list 'jank2lean/given ['__hret [(list 'jank2lean/returns? wsym rhs)
+                                                             "return values match whenever the call returns"]]
+                                  (list '= (list 'jank2lean/result wsym lhs)
+                                           (list 'jank2lean/result wsym rhs))))
+                    stateful?
+                      (list 'and
+                            (list '= (list 'jank2lean/after wsym lhs)
+                                     (list 'jank2lean/after wsym rhs))
+                            (list '= (list 'jank2lean/result wsym lhs)
+                                     (list 'jank2lean/result wsym rhs)))
+                    :else
+                      (list '= lhs rhs))
          all-simp-syms (vec (distinct (concat (:all-mirror-syms info) (:all-orig-syms info))))
          base-simp (list 'jank2lean/simp all-simp-syms)
          default-proof [base-simp
                         (list 'jank2lean/try-step 'jank2lean/rfl)
                         (list 'jank2lean/try-step 'jank2lean/grind)]
-         thm-opts (cond-> (dissoc opts :mutate :mirror-name :after-simp)
+         thm-opts (cond-> (dissoc opts :mutate :mirror-name :after-simp :stateful :throws :world-sym)
+                    throws?
+                    (update :effects (fn [es] (into #{:throw :uncaught} (or es #{}))))
                     (:after-simp opts)
                     (assoc :proof (into [base-simp] (:after-simp opts)))
                     (and (not (contains? opts :proof)) (not (:after-simp opts)))
                     (assoc :proof default-proof))]
      `(jank2lean/defthm ~thm-name
         ~doc
-        ~sig
-        (= ~lhs ~rhs)
+        ~thm-sig
+        ~thm-prop
         ~thm-opts))))
 
 ;; ---------------------------------------------------------------------------
