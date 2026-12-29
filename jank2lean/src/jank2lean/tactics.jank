@@ -1,0 +1,1805 @@
+(ns jank2lean.tactics
+  "Jank proof forms -> Lean 4 tactic scripts and proof terms.
+  NON-TCB: emits proof scripts checked by Lean 4's kernel."
+  (:require [clojure.string :as str]
+            [jank2lean.schema :as schema]
+            [jank2lean.lean-core :refer [contains-sym? current-step indent-block join-str lean-ident lookup-def named-fuels spec-registry unresolved! unsupported!]]
+            [jank2lean.slicing :refer [binder-triples ensure-posix-loaded! jank-var? kw-field-name lean-fact-of lemma-of-sym rebuilt resolved-key spec-lean-name spec-of-sym symbol->lean var-in]]
+            [jank2lean.expr :refer [arg->lean auto-fail-msg binder-type expr->lean known-prop-struct-field? known-struct-field? known-type letrec-locals list-element-type literal? lookup->lean matching-prop-specs option-inner option-type? strip-outer-parens]]
+            [jank2lean.posix-auto :refer [lemma-lean-name pa-add-bound pa-bullet pa-derive-append-prefixes pa-desugar-cond pa-eval-cond pa-eval-pure pa-expr-str pa-fresh pa-int-expr-str pa-key-ns pa-lemma pa-neq-proof pa-parse-defn pa-parse-theorem pa-resolve-callee pa-transfer-same-all pa-transfer-same-except]]))
+
+(declare generated? pa-step-expr proof-body tactic->lean tactics->lean term->lean)
+
+(def core-models
+  "The prelude definition that models each clojure.core function, so a proof
+  names it by the jank function: (unfold assoc get) unfolds jank_assoc and
+  jank_get."
+  {"clojure.core/get" "jank_get" "clojure.core/assoc" "jank_assoc"
+   "clojure.core/dissoc" "jank_dissoc" "clojure.core/update" "jank_update"
+   "clojure.core/into" "jank_map_into"
+   "clojure.core/reduce" "jank_reduce" "clojure.core/rem" "jank_rem"
+   "clojure.core/subs" "jank_subs"
+   "clojure.core/mod" "jank_mod" "clojure.core/quot" "jank_quot"
+   "clojure.core/bit-and" "jank_band" "clojure.core/bit-or" "jank_bor"
+   "clojure.core/bit-xor" "jank_bxor" "clojure.core/bit-not" "jank_bnot"
+   "clojure.core/bit-shift-left" "jank_shl" "clojure.core/bit-shift-right" "jank_shr"
+   "clojure.core/unsigned-bit-shift-right" "jank_ushr"})
+
+(defn core-model-of
+  "The prelude name of the clojure.core function s names, or nil."
+  [s env]
+  (when-let [v (var-in s (:ns env))]
+    (get core-models (subs (str v) 2))))
+
+(defn proof-name [s env]
+  (if (contains-sym? s (:bound env))
+    (lean-ident (name s))
+    (let [key (resolved-key s (:ns env))
+          names (:names env)
+          sp (spec-of-sym s env)
+          l (lemma-of-sym s env)]
+      (cond
+        (generated? s) (name s)
+        (contains? names key) (get names key)
+        sp (spec-lean-name sp)
+        l (lemma-lean-name (:name l))
+        (lean-fact-of s env) (lean-fact-of s env)
+        (core-model-of s env) (core-model-of s env)
+        :else (unresolved! s)))))
+
+(defn definitions-of
+  "A simp or rw argument. A jank function is its Lean definitions, with
+  the local recursive functions (letfn) Lean defines inside them."
+  [a env]
+  (if (symbol? a)
+    (let [key (resolved-key a (:ns env))
+          arities (get (:fn-arities env) key)
+          locals (get (deref letrec-locals) key)
+          base (if arities
+                 (concat (vals arities)
+                         (for [d (vals arities) l locals] (str d "." l)))
+                 [(proof-name a env)])
+          stateful? (contains? (:stateful-keys env) key)
+          equation (if (contains? (or (:opened-by-definition-keys env) #{}) key) ".eq_def" "")
+          qualify-ambig (fn [n] (if (contains? #{"get" "set" "modify"} n) (str "JankModel." n) n))
+          names (if stateful?
+                  (concat (map qualify-ambig base) (map (fn [n] (str n "__state" equation)) base))
+                  (map qualify-ambig base))
+          names (if (contains? (deref named-fuels) key)
+                  (let [fueled (get (:fueled-names env) key)
+                        fbase (if fueled (filter (fn [n] (contains? fueled n)) base) base)]
+                    (concat names (map (fn [n] (str n (if stateful? "__state__fuel" "__fuel"))) fbase)))
+                  names)]
+      (join-str ", " (distinct names)))
+    (expr->lean a env)))
+
+(defn with-lookups
+  "The rules for simp that `rule` stands for: one for a get with a default and one for a
+  get without."
+  [rule]
+  (cond
+    (= rule "jank_get") "jank_get, jank_lookup_first, List.lookup_nil"
+    (= rule "jank_lookup_assoc") "jank_lookup_assoc, jank_get_assoc"
+    :else rule))
+
+(defn simp-arg [a env]
+  (with-lookups (definitions-of a env)))
+
+(defn definitions-to-unfold
+  "The Lean definitions of the function `a`, one for each arity, the one with the fewest
+  parameters first. Those that thread the world (name__state) if it touches atoms."
+  [a env]
+  (let [key (when (symbol? a) (resolved-key a (:ns env)))
+        arities (when key (get (:fn-arities env) key))
+        world? (contains? (or (:stateful-keys env) #{}) key)]
+    (if (and arities (or world? (> (count arities) 1)))
+      (vec (distinct (map (fn [n] (str (get arities n) (if world? "__state" "")))
+                          (sort (keys arities)))))
+      [(proof-name a env)])))
+
+(defn unfold-step
+  "The step for one function: of several arities, those that occur, and at least one."
+  [definitions where]
+  (let [opened (fn [names] (str "(unfold " (first names) where
+                                (apply str (map (fn [n] (str "; try unfold " n where)) (rest names))) ")"))]
+    (str "(first" (apply str (map (fn [i] (str " | " (opened (drop i definitions)))) (range (count definitions)))) ")")))
+
+(defn unfold->lean
+  "(unfold f g ..): each function in turn, in the goal or `where`. `each` has the definitions
+  of each."
+  [each where]
+  (if (every? (fn [definitions] (= 1 (count definitions))) each)
+    (str "unfold " (join-str " " (map first each)) where)
+    (str "(" (join-str "; " (map (fn [definitions]
+                                   (if (= 1 (count definitions))
+                                     (str "unfold " (first definitions) where)
+                                     (unfold-step definitions where)))
+                                 each)) ")")))
+
+(defn pattern->lean
+  "A destructuring pattern: a name, [a b] for an anonymous constructor,
+  (or p q) for alternatives, _ and rfl."
+  [p]
+  (cond
+    (symbol? p) (lean-ident (name p))
+    (vector? p) (str "⟨" (join-str ", " (map pattern->lean p)) "⟩")
+    (and (seq? p) (symbol? (first p)) (= (name (first p)) "or"))
+      (str "(" (join-str " | " (map pattern->lean (rest p))) ")")
+    :else (unsupported! "rcases pattern")))
+
+(defn prop-field-order-vec
+  "Exact Lean declaration order of fields of a `:struct-prop?` spec:
+  `:exists` witnesses first, then `:prop-order` Prop fields."
+  [sp]
+  (into (mapv (fn [[w _]] (name w)) (partition 2 (or (:exists-binders sp) [])))
+        (mapv kw-field-name (:prop-order sp))))
+
+(defn order-obtain-bindings
+  "Order `[[sym field-str] ...]` bindings in the Lean structure's field declaration
+  order so dependent fields (e.g. `id-eq` referencing `fid`) always appear AFTER
+  the witness fields they depend on."
+  [bindings]
+  (let [req (set (map second bindings))
+        sp (first (filter (fn [s]
+                            (and (:struct-prop? s)
+                                 (every? (fn [f] (contains? (:prop-field-names s) f)) req)))
+                          (vals (deref spec-registry))))]
+    (if sp
+      (let [order (prop-field-order-vec sp)
+            idx-map (into {} (map-indexed (fn [i f] [f i]) order))]
+        (vec (sort-by (fn [[_ fld]] (get idx-map fld 999999)) bindings)))
+      bindings)))
+
+(defn parse-map-pattern
+  "Parse a Clojure-style map destructuring pattern for `l/obtain`:
+  `{:keys [a b]}`, `{local-a :a, local-b :b}`, `:as w`, or combinations.
+  Returns `{:bindings [[local-sym field-str] ...], :as as-sym}`."
+  [m]
+  (let [as-sym (:as m)
+        _ (when (and (contains? m :as) (not (symbol? as-sym)))
+            (unsupported! (str "obtain map pattern :as requires a symbol, got " (pr-str as-sym))))
+        keys-vec (:keys m)
+        _ (when (and (contains? m :keys)
+                     (not (and (vector? keys-vec) (every? symbol? keys-vec))))
+            (unsupported! (str "obtain map pattern :keys requires a vector of symbols, got " (pr-str keys-vec))))
+        from-keys (mapv (fn [s] [s (name s)]) (or keys-vec []))
+        rest-entries (sort-by (fn [[k _]] (pr-str k)) (dissoc m :keys :as))
+        from-pairs (mapv (fn [[k v]]
+                           (when-not (and (symbol? k) (keyword? v))
+                             (unsupported! (str "obtain map pattern expects `local :field`, `:keys [...]`, or `:as sym`, got "
+                                                (pr-str k) " " (pr-str v))))
+                           [k (kw-field-name v)])
+                         rest-entries)
+        bindings (order-obtain-bindings (into from-keys from-pairs))]
+    (when (and (empty? bindings) (nil? as-sym))
+      (unsupported! "obtain map pattern must bind at least one field or :as alias"))
+    {:bindings bindings :as as-sym}))
+
+(defn pattern-names [p]
+  (cond
+    (symbol? p) (if (and (not= (name p) "rfl") (not= (name p) "_")) [p] [])
+    (vector? p) (vec (mapcat pattern-names p))
+    (map? p)
+      (let [{:keys [bindings as]} (parse-map-pattern p)
+            syms (concat (map first bindings) (when as [as]))]
+        (vec (filter (fn [s] (and (not= (name s) "rfl") (not= (name s) "_"))) syms)))
+    (seq? p) (vec (mapcat pattern-names (rest p)))
+    :else []))
+
+(defn qualify-in
+  "Proof data made in namespace ns with the names it means there written in
+  full, so another namespace can translate it: a symbol through an alias
+  (List/nodup-append, ss/lemma), and a lemma, spec, Lean fact or type ns
+  refers, or a var ns interns. clojure.core names and binders stay."
+  [data ns]
+  (cond
+    (symbol? data)
+      (let [v (var-in data ns)
+            m (when v (meta v))
+            vs (when v (subs (str v) 2))]
+        (if (and v (or (namespace data)
+                       (:jank2lean/lean m) (:jank2lean/type m)
+                       (:jankifier/struct m) (:jank2lean/proof m)
+                       (str/starts-with? vs (str ns "/"))))
+          (with-meta (symbol vs) (meta data))
+          data))
+    (seq? data) (with-meta (apply list (map (fn [x] (qualify-in x ns)) data)) (meta data))
+    (vector? data) (with-meta (mapv (fn [x] (qualify-in x ns)) data) (meta data))
+    (map? data) (into {} (map (fn [[k v]]
+                                [(if (keyword? k) k (qualify-in k ns))
+                                 (if (= k :keys) v (qualify-in v ns))])
+                              data))
+    :else data))
+
+(defn generated? [s]
+  (and (symbol? s) (true? (:jank2lean/generated (meta s)))))
+
+(defn lower-lean-names
+  "Statement or proof data with each Lean fact var (a deflean: List/foldl,
+  Iff/mp, rfl) replaced by the Lean name deflean checked, a symbol marked
+  :jank2lean/generated. The translator dispatches on a call's name, and
+  List.foldl must not read as jank's foldl."
+  [form ns]
+  (cond
+    (symbol? form)
+      (if-let [ln (when (not= "_" (name form)) (lean-fact-of form {:ns ns}))]
+        (with-meta (symbol ln) {:jank2lean/generated true})
+        form)
+    (seq? form) (with-meta (apply list (map (fn [x] (lower-lean-names x ns)) form)) (meta form))
+    (vector? form) (with-meta (mapv (fn [x] (lower-lean-names x ns)) form) (meta form))
+    (map? form) (into {} (map (fn [[k v]] [(lower-lean-names k ns) (lower-lean-names v ns)]) form))
+    :else form))
+
+(defn proof-special? [op nm]
+  (and (symbol? op)
+       (= (name op) nm)
+       (or (nil? (namespace op)) (= (namespace op) "jank2lean")
+           (= (namespace op) "l"))))
+
+(defn steps->lean
+  "Steps as one tactic block. No steps leave the goal open, and Lean reports it."
+  [steps env]
+  (if (every? nil? steps)
+    "skip"
+    (first (tactics->lean steps env))))
+
+(defn by->lean [steps env]
+  (let [s (steps->lean steps env)]
+    (if (str/includes? s "\n")
+      (str "(by\n" (indent-block s 2) ")")
+      (str "(by " s ")"))))
+
+(defn hole-binders
+  "The names a proof term's fns bind around a ?_ hole: Lean makes the hole a
+  goal with them in its context, (fn [_ granted] ?_) gives a goal with
+  granted."
+  [t]
+  (letfn [(hole? [x] (cond (symbol? x) (= (name x) "?_")
+                           (coll? x) (some hole? x)
+                           :else false))
+          (walk [x]
+            (cond
+              (and (seq? x) (symbol? (first x)) (= (name (first x)) "fn")
+                   (vector? (second x)) (hole? (last x)))
+                (concat (mapcat pattern-names (second x)) (walk (last x)))
+              (coll? x) (mapcat walk x)
+              :else []))]
+    (vec (walk t))))
+
+(defn fn-term->lean [args env]
+  (let [params (first args)
+        body (last args)
+        names (vec (mapcat pattern-names params))
+        env2 (assoc env :bound (into (:bound env) names))]
+    (str "(fun " (join-str " " (map pattern->lean params)) " => "
+         (term->lean body env2) ")")))
+
+(defn claimed-types
+  "The types of what `stmt` is for all of, in order. A nil is for a fact: that a number is in
+  its type's range, or that something is in its collection."
+  [stmt env]
+  (loop [s stmt types []]
+    (if (and (seq? s) (symbol? (first s)) (= "forall" (name (first s))) (vector? (second s)))
+      (recur (last s)
+             (into types (mapcat (fn [[_ kind ty]]
+                                   (cond
+                                     (not= kind :type) [nil nil]
+                                     (and (keyword? ty) (get schema/width-ranges ty)) [(binder-type ty env) nil]
+                                     :else [(binder-type ty env)]))
+                                 (binder-triples (second s)))))
+      types)))
+
+(defn term-args->lean
+  "Arguments in a proof's term. What goes where any value does is made one, when it is a
+  literal or a name whose type is known. {:a 1} and [x y] are what the parameter's type
+  says: a struct or a collection."
+  [args types env]
+  (reduce (fn [acc [i a]]
+            (let [ty (get types i)
+                  value? (cond
+                           (= "JankVal" ty) (or (literal? a) (and (symbol? a) (get (:local-types env) (name a))))
+                           ;; One that is there, or what a lookup finds.
+                           (option-type? ty)
+                             (or (lookup->lean a env)
+                                 (let [known (known-type a env)]
+                                   (and known (not (option-type? known)))))
+                           (map? a) ty
+                           (vector? a) (and ty (seq a) (str/starts-with? ty "List ")))]
+              (str acc " " (if value? (arg->lean a env ty) (term->lean a env)))))
+          "" (map-indexed vector args)))
+
+(defn prop-struct-literal->lean
+  "Format a map literal `{:f1 v1 ...}` as a Lean structure term `{ f1 := v1, ... }`,
+  wrapped in `Nonempty.intro` when `witness?` is true."
+  [m witness? env]
+  (let [entries (sort-by (fn [[k _]] (kw-field-name k)) m)
+        fields-s (join-str ", " (map (fn [[k v]]
+                                       (str (lean-ident (kw-field-name k)) " := " (term->lean v env)))
+                                     entries))
+        body (str "{ " fields-s " }")]
+    (if witness?
+      (str "(Nonempty.intro " body ")")
+      body)))
+
+(defn term->lean [t env]
+  (cond
+    ;; Whichever nil the goal has a place for: never a number.
+    (nil? t) "(by first | exact JankVal.vnil | exact none | exact ())"
+    (symbol? t)
+      (let [n (name t)
+            l (lemma-of-sym t env)]
+        (cond
+          (and (nil? (namespace t)) (or (= n "_") (= n "?_"))) n
+          (generated? t) n
+          (contains-sym? t (:bound env)) (lean-ident n)
+          l (lemma-lean-name (:name l))
+          (lean-fact-of t env) (lean-fact-of t env)
+          (jank-var? t env) (symbol->lean t env)
+          :else (unresolved! t)))
+    (vector? t)
+      (if (empty? t)
+        "[]"
+        (str "⟨" (join-str ", " (map (fn [x] (term->lean x env)) t)) "⟩"))
+    (and (map? t) (seq t) (every? keyword? (keys t)))
+      (let [matches (matching-prop-specs (set (map kw-field-name (keys t))))]
+        (cond
+          (and (seq matches) (every? (fn [sp] (not (:has-witnesses? sp))) matches))
+            (prop-struct-literal->lean t false env)
+          (and (seq matches) (every? :has-witnesses? matches))
+            (prop-struct-literal->lean t true env)
+          :else (expr->lean t env)))
+    (and (seq? t) (seq t))
+      (let [op (first t)
+            args (rest t)
+            opn (if (symbol? op) (name op) nil)
+            app (fn [f] (str "(" f (reduce (fn [acc a] (str acc " " (term->lean a env))) "" args) ")"))]
+        (cond
+          (= op :jank2lean/by) (by->lean args env)
+          ;; (fn* [[x T] [h P]] body): typed binders, translated as before.
+          (and (symbol? op) (= opn "fn*")) (expr->lean t env)
+          (generated? op) (app opn)
+          ;; (unfold-eq f a …): the equation f a … = body the translator
+          ;; proves for a recursive f, Lean's f_unfold
+          (proof-special? op "unfold-eq")
+            (let [[f & args] args
+                  key (resolved-key f (:ns env))]
+              (str "(" (proof-name f env) "_unfold"
+                   (term-args->lean args
+                                    (mapv (fn [i] (schema/lean-param-hint-at key i nil (count args)))
+                                          (range (count args)))
+                                    env)
+                   ")"))
+          (proof-special? op "fn") (fn-term->lean args env)
+          (proof-special? op "rw")
+            (str "(" (term->lean (first args) env) " ▸ " (term->lean (second args) env) ")")
+          (and opn (nil? (namespace op)) (str/starts-with? opn ".") (> (count opn) 1))
+            (unsupported! (str "(" opn " …) in a proof: name the Lean fact instead,"
+                               " (And/left h), (Iff/mp h x), with its lean.* namespace required"))
+          ;; Direct field projection `(:field h)` or `(:field (some-lemma x))` on a struct or named defprop.
+          (and (keyword? op) (= 1 (count args))
+               (let [fld (kw-field-name op)
+                     ty (when (symbol? (first args)) (get (:local-types env) (name (first args))))]
+                 (and (not= ty "JankVal")
+                      (not (and ty (str/starts-with? ty "List (")))
+                      (or (known-struct-field? fld) (known-prop-struct-field? fld)))))
+            (str "(" (term->lean (first args) env) ")." (lean-ident (kw-field-name op)))
+          ;; Explicit named-defprop constructor `(PropName {:f1 v1 ...})` for disambiguation.
+          (and (symbol? op) (= 1 (count args)) (map? (first args))
+               (let [sp (spec-of-sym op env)] (and sp (:struct-prop? sp))))
+            (let [sp (spec-of-sym op env)]
+              (prop-struct-literal->lean (first args) (:has-witnesses? sp) env))
+          (and (symbol? op) (contains-sym? op (:bound env))) (app (lean-ident opn))
+          (lemma-of-sym op env)
+            (let [l (lemma-of-sym op env)]
+              (str "(" (lemma-lean-name (:name l))
+                   (term-args->lean args (claimed-types (:stmt l) {:ns (:ns l)}) env) ")"))
+          (lean-fact-of op env) (app (lean-fact-of op env))
+          ;; ((f a) b): the applied term, applied again.
+          (seq? op) (app (term->lean op env))
+          (or (keyword? op) (not (symbol? op)) (jank-var? op env)
+              (contains? #{"if" "let" "let*" "do" "and" "or" "not" "=" "not=" "<" "<="
+                           ">" ">=" "+" "-" "*" "inc" "dec" "count"} opn))
+            (expr->lean t env)
+          :else (unresolved! op)))
+    :else (expr->lean t env)))
+
+(defn rule->lean
+  "A rewrite or simp rule: a lemma, a hypothesis, (<- rule), a jank
+  definition to unfold, or a Lean library fact."
+  [a env]
+  (cond
+    (and (seq? a) (proof-special? (first a) "<-"))
+      (str "← " (rule->lean (second a) env))
+    (symbol? a)
+      (let [l (lemma-of-sym a env)
+            sp (spec-of-sym a env)]
+        (cond
+          (generated? a) (name a)
+          (contains-sym? a (:bound env)) (lean-ident (name a))
+          l (lemma-lean-name (:name l))
+          sp (spec-lean-name sp)
+          (lean-fact-of a env) (lean-fact-of a env)
+          (jank-var? a env) (definitions-of a env)
+          :else (unresolved! a)))
+    :else (term->lean a env)))
+
+(defn location->lean
+  "`:at h`, `:at [h1 h2 :goal]` or `:at :all`."
+  [loc env]
+  (cond
+    (nil? loc) ""
+    (= loc :all) " at *"
+    (= loc :goal) " at ⊢"
+    (vector? loc) (str " at " (join-str " " (map (fn [x] (if (= x :goal) "⊢" (lean-ident (name x)))) loc)))
+    :else (str " at " (lean-ident (name loc)))))
+
+(defn proof-rhs
+  "What follows := in have/obtain: (:term t) or (:steps s …)."
+  [how env]
+  (if (= (first how) :term)
+    (term->lean (second how) env)
+    (str "by\n" (indent-block (steps->lean (rest how) env) 2))))
+
+;; While a failed proof is elaborated again to see what is left to prove
+;; (check-showing-goals!): whether cases without a branch stay goals, and the steps
+;; (step-id) whose goal Lean prints.
+(defonce open-cases? (atom false))
+
+(defonce traced-steps (atom #{}))
+
+(defn step-id [loc]
+  [(:line loc) (:col loc) (:step loc)])
+
+(defn branch-env
+  "The env of the steps in the branch `b` of the step (opn args …): its names, and the types
+  of the parts of a collection, a number or a value that may be nil whose type is known."
+  [b opn args env]
+  (let [target (first args)
+        ty (when (and (contains? #{"cases-of" "induction-of"} opn) (symbol? target))
+             (get (:local-types env) (name target)))
+        types (case (name (nth b 1))
+                "cons" (when-let [item (list-element-type ty)] [(strip-outer-parens item) ty])
+                "succ" [ty]
+                "some" (when (option-type? ty) [(option-inner ty)])
+                nil)
+        typed (if ty (filter (fn [[x t]] (and x t)) (map vector (nth b 2) types)) [])]
+    (assoc env
+           :bound (into (:bound env) (nth b 2))
+           :local-types (into (apply dissoc (:local-types env) (map name (nth b 2)))
+                              (map (fn [[x t]] [(name x) t]) typed)))))
+
+(defn branch->lean
+  "(:branch ctor binders step …) as one `| ctor x y =>` alternative, or as the
+  tactic `case ctor x y =>` (open-cases?), which leaves the other cases as goals. `env2` is
+  the branch's (branch-env)."
+  [b env2]
+  (let [ctor (nth b 1)
+        binders (nth b 2)
+        steps (drop 3 b)]
+    (str (if (deref open-cases?) "case " "| ") (lean-ident (name ctor))
+         (if (seq binders) (str " " (join-str " " (map (fn [x] (lean-ident (name x))) binders))) "")
+         " =>\n" (indent-block (steps->lean steps env2) 2))))
+
+(defn cases-head
+  "What stands before the branches of a :cases-of, :induction-of or :induction step
+  with `args`, and the branches."
+  [opn args env]
+  (cond
+    (= opn "cases-of") [(str "cases " (term->lean (first args) env)) (rest args)]
+    (= opn "induction-of")
+      (let [[target gen & branches] args]
+        [(str "induction " (term->lean target env)
+              (if (seq gen)
+                (str " generalizing " (join-str " " (map (fn [x] (lean-ident (name x))) gen)))
+                ""))
+         branches])
+    :else
+      (let [[vars f & branches] args
+            by (proof-name f env)
+            vars (if (vector? vars) vars [vars])]
+        [(str "induction " (join-str ", " (map (fn [v] (proof-name v env)) vars)) " using "
+              (if (contains? #{"List.rec" "List.recOn" "Nat.rec" "Nat.recOn"} by)
+                by
+                (str by ".induct")))
+         branches])))
+
+(defn branches->lean
+  "A :cases-of, :induction-of or :induction step with its branches. Without any, every
+  case is a goal for the steps after it."
+  [opn args env]
+  (let [[head branches] (cases-head opn args env)]
+    (apply str head
+           (if (or (empty? branches) (deref open-cases?)) "" " with")
+           (map (fn [b] (str "\n" (branch->lean b (branch-env b opn args env)))) branches))))
+
+(defn goal->lean
+  "The steps for one goal: a Lean bullet."
+  [steps env]
+  (str "·" (subs (indent-block (steps->lean steps env) 2) 1)))
+
+(defn test-head
+  "`by_cases h : test`, which `if` and `when` start with."
+  [[h test] env]
+  (str "by_cases " (lean-ident (name h)) " : " (expr->lean test env)))
+
+(defn as-one-step
+  "The Lean steps of `body` in parentheses. Steps with clauses or goals of their own
+  stay on their own lines, where Lean looks for them."
+  [body]
+  (if (some (fn [line] (or (str/starts-with? line " ") (str/starts-with? line "|") (str/starts-with? line "·")))
+            (str/split-lines body))
+    (str "(\n" (indent-block body 2) ")")
+    (str "(" (str/replace body "\n" "; ") ")")))
+
+(defn one-line-step*
+  "A step (or a vector of steps) on one line, for <;> and first, and the
+  environment after it (the names it introduces)."
+  [s env]
+  (let [[body env2] (if (vector? s) (tactics->lean s env) (tactic->lean s env))]
+    [(if (str/includes? body "\n") (as-one-step body) body)
+     env2]))
+
+(defn one-line-step [s env]
+  (first (one-line-step* s env)))
+
+(defn grouped-step*
+  "A one-line step as an operand of <;> or first: in parentheses when it is
+  itself combined (<;>, first, try), so Lean groups it as one step. With the
+  environment after it."
+  [s env]
+  (let [[body env2] (one-line-step* s env)]
+    [(if (or (str/includes? body "<;>") (str/includes? body " | ")
+             (str/starts-with? body "try ") (str/starts-with? body "first"))
+       (if (str/starts-with? body "(") body (str "(" body ")"))
+       body)
+     env2]))
+
+(defn grouped-step [s env]
+  (first (grouped-step* s env)))
+
+(defn steps-in-turn
+  "a <;> b <;> c: each step sees the names the steps before it introduce."
+  [steps env]
+  (reduce (fn [[bodies e] s]
+            (let [[b e2] (grouped-step* s e)]
+              [(conj bodies b) (assoc e :bound (:bound e2))]))
+          [[] env]
+          steps))
+
+(defn steps-either
+  "Alternatives (first, try): after them, the names any of them introduces."
+  [steps env]
+  (reduce (fn [[bodies e] s]
+            (let [[b e2] (grouped-step* s env)]
+              [(conj bodies b) (assoc e :bound (into (:bound e) (:bound e2)))]))
+          [[] env]
+          steps))
+
+(defn proof-step->lean
+  "The structured steps of the proof language; nil for any other step."
+  [t env]
+  (let [op (first t)
+        opn (name op)
+        args (rest t)]
+    (cond
+      ;; Names and destructuring patterns; Lean reads the types from the goal.
+      (= opn "intro")
+        [(str (if (every? symbol? args) "intro " "rintro ")
+              (join-str " " (map pattern->lean args)))
+         (assoc env :bound (into (:bound env) (vec (mapcat pattern-names args))))]
+      (= opn "obtain")
+        (let [pat (nth args 0)
+              ty (nth args 1)
+              how (nth args 2)]
+          (if (map? pat)
+            (let [{:keys [bindings as]} (parse-map-pattern pat)
+                  ty-ann (if (nil? ty) "" (str " : " (expr->lean ty env)))
+                  w-name (if as (lean-ident (name as)) "__obt_w")
+                  fields-pat (join-str ", " (map (fn [[sym fld]]
+                                                   (str (lean-ident fld) " := " (lean-ident (name sym))))
+                                                 bindings))
+                  ne-branch (if (seq bindings)
+                              (str "(have __obt_ne : Nonempty _ := __obt_src; obtain ⟨" w-name "⟩ := __obt_ne; let { " fields-pat ", .. } := " w-name ")")
+                              (str "(have __obt_ne : Nonempty _ := __obt_src; obtain ⟨" w-name "⟩ := __obt_ne)"))
+                  pure-branch (cond
+                                (and as (seq bindings))
+                                  (str "(have " w-name " := __obt_src; let { " fields-pat ", .. } := " w-name ")")
+                                as
+                                  (str "(have " w-name " := __obt_src)")
+                                :else
+                                  (str "(let { " fields-pat ", .. } := __obt_src)"))]
+              [(str "have __obt_src" ty-ann " := " (proof-rhs how env)
+                    "\nfirst | " ne-branch " | " pure-branch)
+               (assoc env :bound (into (:bound env) (pattern-names pat)))])
+            [(str "obtain " (pattern->lean pat)
+                  (if (nil? ty) "" (str " : " (expr->lean ty env)))
+                  " := " (proof-rhs how env))
+             (assoc env :bound (into (:bound env) (pattern-names pat)))]))
+      (= opn "have2")
+        (let [h (nth args 0)
+              ty (nth args 1)
+              how (nth args 2)
+              named? (and (symbol? h) (not= (name h) "_"))]
+          [(str "have" (if named? (str " " (lean-ident (name h))) "")
+                (if (nil? ty) "" (str " : " (expr->lean ty env)))
+                " := " (proof-rhs how env))
+           (if named? (assoc env :bound (conj (:bound env) h)) env)])
+      (= opn "exact") [(str "exact " (term->lean (first args) env)) env]
+      (= opn "apply") [(str "apply " (term->lean (first args) env)) env]
+      (= opn "refine")
+        [(str "refine " (term->lean (first args) env))
+         (assoc env :bound (into (:bound env) (hole-binders (first args))))]
+      (= opn "specialize") [(str "specialize " (term->lean (first args) env)) env]
+      (= opn "exists-intro")
+        [(str "exists " (join-str ", " (map (fn [a] (term->lean a env)) args))) env]
+      (= opn "show") [(str "show " (expr->lean (first args) env)) env]
+      (= opn "rewrite")
+        [(str "rw [" (join-str ", " (map (fn [r] (rule->lean r env)) (first args))) "]"
+              (location->lean (second args) env)) env]
+      (= opn "simp2")
+        (let [o (first args)
+              ls (:lemmas o)
+              items (concat (when (:star o) ["*"])
+                            (map (fn [r] (with-lookups (rule->lean r env))) ls))]
+          [(str (if (:using o) "simpa" (if (:all o) "simp_all" "simp"))
+                (if (:only o) " only" "")
+                (if (seq items) (str " [" (join-str ", " items) "]") "")
+                (location->lean (:at o) env)
+                (if (:using o) (str " using " (term->lean (:using o) env)) ""))
+           env])
+      (= opn "split-at-plain") [(str "split" (location->lean (first args) env)) env]
+      (= opn "left") ["left" env]
+      (= opn "right") ["right" env]
+      (= opn "exfalso") ["exfalso" env]
+      (= opn "clear") [(str "clear " (join-str " " (map (fn [x] (lean-ident (name x))) args))) env]
+      ;; (rename h …): name the newest unnamed hypotheses (after split, cases).
+      (= opn "rename")
+        [(str "rename_i " (join-str " " (map (fn [x] (lean-ident (name x))) args)))
+         (assoc env :bound (into (:bound env) args))]
+      (= opn "trivial") ["trivial" env]
+      (= opn "symm") ["symm" env]
+      (= opn "congr") [(str "congr" (if (seq args) (str " " (first args)) "")) env]
+      (= opn "funext")
+        [(str "funext" (if (seq args) (str " " (join-str " " (map (fn [x] (lean-ident (name x))) args))) ""))
+         (assoc env :bound (into (:bound env) args))]
+      (= opn "then")
+        (let [[bodies env2] (steps-in-turn args env)]
+          [(join-str " <;> " bodies) env2])
+      (= opn "first-of")
+        (let [[bodies env2] (steps-either args env)]
+          [(str "first" (reduce (fn [acc b] (str acc " | " b)) "" bodies)) env2])
+      (= opn "try-step")
+        (let [[body env2] (one-line-step* (first args) env)]
+          [(str "try (" body ")") (assoc env :bound (:bound env2))])
+      :else nil)))
+
+(defn tactics->lean [forms env]
+  (loop [fs forms
+         e env
+         acc []]
+    (if (empty? fs)
+      [(join-str "\n" acc) e]
+      (let [f (first fs)]
+        (cond
+          (nil? f) (recur (rest fs) e acc)
+          ;; A nested vector is one goal's branch: a Lean bullet.
+          (vector? f) (recur (rest fs) e (conj acc (goal->lean f e)))
+          (not (seq? f))
+            (do (unsupported! (str "a step of a proof is a tactic, (l/simp) or (l/exact term), not "
+                                   (if (fn? f) "a function: (l/exact (fn [x] …))" (pr-str f))))
+                (recur (rest fs) e acc))
+          :else
+            (do
+              (when-let [loc (:jank2lean/loc (meta f))]
+                (reset! current-step loc))
+              (let [[text e2] (tactic->lean f e)
+                    traced? (contains? (deref traced-steps) (step-id (:jank2lean/loc (meta f))))]
+                (recur (rest fs) e2 (conj acc (if traced? (str "trace_state; " text) text))))))))))
+
+(defn all-goals->lean
+  "all_goals: the names its steps introduce are names in every goal after."
+  [args env]
+  (let [[body env2] (tactics->lean args env)]
+    [(str "all_goals " (as-one-step body))
+     (assoc env :bound (:bound env2))]))
+
+(defn pa-close-leaf
+  "At a symbolic execution leaf, derive kernel-verified crash/durability facts
+  for tracked paths on `(:w st)`, unfold the stepped functions + path equations,
+  and close the leaf goal cleanly (failing honestly if the property is false)."
+  [st ret-val]
+  (let [lines (atom [])
+        extra-facts (atom [])
+        w (:w st)
+        ;; 1. Derive crash-recovery lemmas from proved facts on `w`
+        _ (doseq [[p info] (:durables st)]
+            (let [hc (pa-fresh st "hcrash")]
+              (swap! lines conj (str "have " hc " := " (pa-lemma "durable-file-survives-crash")
+                                     " " w " (" (pa-expr-str p st) ") (" (pa-expr-str (:data info) st) ") " (:hyp info)))
+              (swap! extra-facts into [(:hyp info) hc])))
+        _ (doseq [[[p old new] hc] (:candidates st)]
+            (let [hco (pa-fresh st "hcrash")]
+              (swap! lines conj (str "have " hco " := " (pa-lemma "atomic-candidate-survives-crash")
+                                     " " w " (" (pa-expr-str p st) ") (" (pa-expr-str old st) ") (" (pa-expr-str new st) ") " hc))
+              (swap! extra-facts into [hc hco])))
+        _ (doseq [[[p pref] hp] (:prefixes st)]
+            (let [hcp (pa-fresh st "hcrash")]
+              (swap! lines conj (str "have " hcp " := " (pa-lemma "durable-prefix-survives-crash")
+                                     " " w " (" (pa-expr-str p st) ") (" (pa-expr-str pref st) ") " hp))
+              (swap! extra-facts into [hp hcp])))
+        _ (doseq [[_ hdir] (:dirs st)]
+            (swap! extra-facts conj hdir))
+        _ (doseq [[_ info] (:files st)]
+            (swap! extra-facts conj (:hyp info)))
+        ;; 2. Build simp lists
+        env (:lean-env st)
+        unfold-names (vec (distinct
+                            (mapcat (fn [k]
+                                      (let [ds (definitions-to-unfold (symbol k) env)]
+                                        (if (seq ds) ds [(simp-arg (symbol k) env)])))
+                                    (deref (:unfold-fns st)))))
+        concl-spec-names (vec (distinct (map (fn [s] (simp-arg s env)) (:concl-specs st))))
+        has-clock? (deref (:used-clock? st))
+        has-disk? (deref (:used-disk? st))
+        base-lemmas (vec (distinct
+                           (concat unfold-names
+                                   (:eqs st)
+                                   (deref extra-facts)
+                                   (when has-clock? [(pa-lemma "ts-reconstruct")])
+                                   (when has-disk? [(pa-lemma "subs-concat-prefix")
+                                                    (pa-lemma "subs-all-chars")]))))
+        base-s (join-str ", " base-lemmas)
+        spec-unfold-lemmas (vec (distinct
+                                  (concat concl-spec-names
+                                          (when has-disk?
+                                            (keep (fn [k]
+                                                    (when-let [sp (get (deref spec-registry) k)]
+                                                      (spec-lean-name sp)))
+                                                  ["jank2lean.posix/file-state?"
+                                                   "jank2lean.posix/durable-file?"
+                                                   "jank2lean.posix/file-live"
+                                                   "jank2lean.posix/file-durable"
+                                                   "jank2lean.posix/is-dir?"])))))
+        spec-s (join-str ", " (concat spec-unfold-lemmas
+                                      (when has-disk? [(pa-lemma "subs-concat-prefix")
+                                                       (pa-lemma "subs-all-chars")])))
+        close-lines
+        [(str "try simp [" base-s "]")
+         (str "first"
+              "\n  | done"
+              "\n  | assumption"
+              "\n  | jank_omega"
+              "\n  | (intro _; jank_omega)"
+              "\n  | (constructor <;> (first | done | assumption | jank_omega | (intro _; jank_omega) | (simp [" base-s "]; first | done | assumption | jank_omega | (intro _; jank_omega))))"
+              (when (not (empty? spec-s))
+                (str "\n  | (simp_all [" spec-s "]; all_goals (first | done | assumption | jank_omega | (intro _; jank_omega) | grind))"))
+              "\n  | (simp_all; all_goals (first | done | assumption | jank_omega | (intro _; jank_omega)))"
+              "\n  | grind")]]
+    (join-str "\n" (concat (deref lines) close-lines))))
+
+(defn pa-step-args [args st acc k]
+  (if (empty? args)
+    (k st acc)
+    (pa-step-expr (first args) st
+                  (fn [st1 v1]
+                    (pa-step-args (rest args) st1 (conj acc v1) k)))))
+
+(defn pa-step-posix-call [ckey arg-vals st k]
+  (let [w (:w st)]
+    (case ckey
+      "jank2lean.posix/posix-open2"
+        (do
+          (swap! (:unfold-fns st) conj "jank2lean.posix/posix-open2")
+          (pa-step-posix-call "jank2lean.posix/posix-open"
+                              [(nth arg-vals 0) (nth arg-vals 1) {:kind :int :eq 0 :expr 0}]
+                              st k))
+
+      "jank2lean.posix/posix-fdatasync"
+        (do
+          (swap! (:unfold-fns st) conj "jank2lean.posix/posix-fdatasync")
+          (pa-step-posix-call "jank2lean.posix/posix-fsync" arg-vals st k))
+
+      "jank2lean.posix/posix-fcntl2"
+        (do
+          (swap! (:unfold-fns st) conj "jank2lean.posix/posix-fcntl2")
+          (pa-step-posix-call "jank2lean.posix/posix-fcntl"
+                              [(nth arg-vals 0) (nth arg-vals 1) {:kind :int :eq 0 :expr 0}]
+                              st k))
+
+      "jank2lean.posix/posix-fcntl"
+        (let [fdv (nth arg-vals 0)
+              cmdv (nth arg-vals 1)]
+          (swap! (:unfold-fns st) conj "jank2lean.posix/posix-fcntl")
+          (if (= 51 (:eq cmdv))
+            (pa-step-posix-call "jank2lean.posix/posix-fsync" [fdv] st k)
+            (k st {:kind :int :eq 0 :expr 0})))
+
+      "jank2lean.posix/posix-open"
+        (let [_ (reset! (:used-disk? st) true)
+              path (:expr (nth arg-vals 0))
+              fval (:eq (nth arg-vals 1))
+              mode (:expr (nth arg-vals 2))
+              flags-e (:expr (nth arg-vals 1))
+              ro? (and (integer? fval) (= (mod (if (< fval 0) 0 fval) 4) 0))
+              creat? (and (integer? fval) (= (mod (quot fval 64) 2) 1))
+              trunc? (and (integer? fval) (= (mod (quot fval 512) 2) 1))
+              app? (and (integer? fval) (= (mod (quot fval 1024) 2) 1))
+              call-form (list 'jank2lean.posix/posix-open path flags-e mode)
+              w1 (pa-fresh st "w")
+              fd1 (pa-fresh st "fd")
+              w1-eq (str w1 "_eq")
+              fd1-eq (str fd1 "_eq")
+              h (pa-fresh st "hop")
+              gen-lines [(str "generalize " w1-eq " : " (pa-expr-str (list 'jank2lean/after (symbol w) call-form) st) " = " w1)
+                         (str "generalize " fd1-eq " : " (pa-expr-str (list 'jank2lean/result (symbol w) call-form) st) " = " fd1)]
+              st-gen (-> st
+                         (update :lean-env (fn [le] (-> le (pa-add-bound w1 "JankState") (pa-add-bound fd1 "Int"))))
+                         (update :eqs into [w1-eq fd1-eq]))]
+          (cond
+            ;; Case 1: O_RDONLY on known directory
+            (and ro? (get (:dirs st) path))
+              (let [hdir (get (:dirs st) path)
+                    hf-eq (pa-fresh st "hfd")
+                    hf-same (pa-fresh st "hs")
+                    hf-err (pa-fresh st "he")
+                    ho-lo (pa-fresh st "hlo")
+                    ho-hi (pa-fresh st "hhi")
+                    ho-w (pa-fresh st "hw")
+                    ho-same (pa-fresh st "hs")
+                    ho-dfd (pa-fresh st "hdfd")
+                    elim-lines (concat gen-lines
+                                       [(str "have " h " := " (pa-lemma "posix-open-dir-elim") " " w " (" (pa-expr-str path st) ") ("
+                                             (pa-int-expr-str flags-e st) ") (" (pa-int-expr-str mode st) ") " hdir
+                                             " (by simp [" (simp-arg 'jank2lean.posix/o-rdonly-flags? (:lean-env st)) ", jank_mod])"
+                                             " (by simp [" (simp-arg 'jank2lean.posix/no-o-creat-flags? (:lean-env st)) ", "
+                                             (simp-arg 'jank2lean.posix/flag-set? (:lean-env st)) ", jank_mod, jank_quot])")
+                                        (str "rw [" w1-eq ", " fd1-eq "] at " h)
+                                        (str "obtain (⟨" hf-eq ", " hf-same ", " hf-err "⟩ | ⟨" ho-lo ", " ho-hi ", " ho-w ", " ho-same ", " ho-dfd "⟩) := " h)])
+                    [flines fst] (pa-transfer-same-all st-gen w w1 hf-same)
+                    fst (-> fst (update :eqs conj hf-eq) (assoc :errno-nz hf-err))
+                    f-body (join-str "\n" (concat flines [(k fst {:kind :int :eq -1 :sym fd1 :expr (symbol fd1)})]))
+                    [olines ost] (pa-transfer-same-all st-gen w w1 ho-same)
+                    ost (-> ost
+                            (update :eqs conj ho-w)
+                            (assoc-in [:open-fds fd1] {:mode :dir :path path :hyp ho-dfd}))
+                    o-body (join-str "\n" (concat olines [(k ost {:kind :int :lo 3 :hi 2147483647 :sym fd1 :expr (symbol fd1)})]))]
+                (join-str "\n" (concat elim-lines [(pa-bullet f-body) (pa-bullet o-body)])))
+
+            ;; Case 2: O_APPEND (without O_TRUNC) on existing append-state / durable file
+            (and (not ro?) (not trunc?) app? (or (get (:appends st) path) (get (:durables st) path)))
+              (let [pre-lines (atom [])
+                    st0 (if (get (:appends st) path)
+                          st
+                          (let [dinfo (get (:durables st) path)
+                                happ (pa-fresh st "happ")
+                                hpref (pa-fresh st "hpref")
+                                d-s (pa-expr-str (:data dinfo) st)]
+                            (swap! pre-lines conj (str "have " happ " := " (pa-lemma "durable-implies-append-state")
+                                                       " " w " (" (pa-expr-str path st) ") (" d-s ") " (:hyp dinfo)))
+                            (swap! pre-lines conj (str "have " hpref " := " (pa-lemma "durable-implies-prefix")
+                                                       " " w " (" (pa-expr-str path st) ") (" d-s ") " (:hyp dinfo)))
+                            (-> st
+                                (assoc-in [:appends path] {:bytes (:data dinfo) :kept (list 'jank2lean/int (list 'count (:data dinfo))) :hyp happ})
+                                (assoc-in [:prefixes [path (:data dinfo)]] hpref))))
+                    ainfo (get (:appends st0) path)
+                    st-gen0 (-> st0
+                                (update :lean-env (fn [le] (-> le (pa-add-bound w1 "JankState") (pa-add-bound fd1 "Int"))))
+                                (update :eqs into [w1-eq fd1-eq]))
+                    hf-eq (pa-fresh st "hfd")
+                    hf-same (pa-fresh st "hs")
+                    hf-err (pa-fresh st "he")
+                    ho-lo (pa-fresh st "hlo")
+                    ho-hi (pa-fresh st "hhi")
+                    ho-w (pa-fresh st "hw")
+                    ho-same (pa-fresh st "hs")
+                    ho-ofd (pa-fresh st "hofd")
+                    elim-lines (concat (deref pre-lines)
+                                       gen-lines
+                                       [(str "have " h " := " (pa-lemma "posix-open-append-elim") " " w " (" (pa-expr-str path st0) ") ("
+                                             (pa-int-expr-str flags-e st0) ") (" (pa-int-expr-str mode st0) ") ("
+                                             (pa-expr-str (:bytes ainfo) st0) ") (" (pa-int-expr-str (:kept ainfo) st0) ") " (:hyp ainfo)
+                                             " (by simp [" (simp-arg 'jank2lean.posix/o-writable-flags? (:lean-env st0)) ", jank_mod])"
+                                             " (by simp [" (simp-arg 'jank2lean.posix/no-o-excl-flags? (:lean-env st0)) ", "
+                                             (simp-arg 'jank2lean.posix/flag-set? (:lean-env st0)) ", jank_mod, jank_quot])"
+                                             " (by simp [" (simp-arg 'jank2lean.posix/no-o-trunc-flags? (:lean-env st0)) ", "
+                                             (simp-arg 'jank2lean.posix/flag-set? (:lean-env st0)) ", jank_mod, jank_quot])"
+                                             " (by simp [" (simp-arg 'jank2lean.posix/o-append-flags? (:lean-env st0)) ", "
+                                             (simp-arg 'jank2lean.posix/flag-set? (:lean-env st0)) ", jank_mod, jank_quot])")
+                                        (str "rw [" w1-eq ", " fd1-eq "] at " h)
+                                        (str "obtain (⟨" hf-eq ", " hf-same ", " hf-err "⟩ | ⟨" ho-lo ", " ho-hi ", " ho-w ", " ho-same ", " ho-ofd "⟩) := " h)])
+                    [flines fst] (pa-transfer-same-all st-gen0 w w1 hf-same)
+                    fst (-> fst (update :eqs conj hf-eq) (assoc :errno-nz hf-err))
+                    f-body (join-str "\n" (concat flines [(k fst {:kind :int :eq -1 :sym fd1 :expr (symbol fd1)})]))
+                    [olines ost] (pa-transfer-same-all st-gen0 w w1 ho-same)
+                    ost (-> ost
+                            (update :eqs conj ho-w)
+                            (assoc-in [:open-fds fd1] {:mode :append :path path :hyp ho-ofd}))
+                    o-body (join-str "\n" (concat olines [(k ost {:kind :int :lo 3 :hi 2147483647 :sym fd1 :expr (symbol fd1)})]))]
+                (join-str "\n" (concat elim-lines [(pa-bullet f-body) (pa-bullet o-body)])))
+
+            ;; Case 3: O_CREAT | O_WRONLY/RDWR | O_TRUNC
+            (and (not ro?) creat? trunc? (not app?))
+              (let [hf-eq (pa-fresh st "hfd")
+                    hf-same (pa-fresh st "hs")
+                    hf-err (pa-fresh st "he")
+                    ho-lo (pa-fresh st "hlo")
+                    ho-hi (pa-fresh st "hhi")
+                    ho-w (pa-fresh st "hw")
+                    ho-same (pa-fresh st "hs")
+                    ho-ofd (pa-fresh st "hofd")
+                    ho-fs (pa-fresh st "hfs")
+                    fset-s (simp-arg 'jank2lean.posix/flag-set? (:lean-env st))
+                    elim-lines (concat gen-lines
+                                       [(str "have " h " := " (pa-lemma "posix-open-trunc-elim") " " w " (" (pa-expr-str path st) ") ("
+                                             (pa-int-expr-str flags-e st) ") (" (pa-int-expr-str mode st) ")"
+                                             " (by simp [" (simp-arg 'jank2lean.posix/o-writable-flags? (:lean-env st)) ", jank_mod])"
+                                             " (by simp [" (simp-arg 'jank2lean.posix/o-creat-flags? (:lean-env st)) ", " fset-s ", jank_mod, jank_quot])"
+                                             " (by simp [" (simp-arg 'jank2lean.posix/no-o-excl-flags? (:lean-env st)) ", " fset-s ", jank_mod, jank_quot])"
+                                             " (by simp [" (simp-arg 'jank2lean.posix/o-trunc-flags? (:lean-env st)) ", " fset-s ", jank_mod, jank_quot])"
+                                             " (by simp [" (simp-arg 'jank2lean.posix/no-o-append-flags? (:lean-env st)) ", " fset-s ", jank_mod, jank_quot])")
+                                        (str "rw [" w1-eq ", " fd1-eq "] at " h)
+                                        (str "obtain (⟨" hf-eq ", " hf-same ", " hf-err "⟩ | ⟨" ho-lo ", " ho-hi ", " ho-w ", " ho-same ", " ho-ofd ", " ho-fs "⟩) := " h)])
+                    [flines fst] (pa-transfer-same-all st-gen w w1 hf-same)
+                    fst (-> fst (update :eqs conj hf-eq) (assoc :errno-nz hf-err))
+                    f-body (join-str "\n" (concat flines [(k fst {:kind :int :eq -1 :sym fd1 :expr (symbol fd1)})]))
+                    [olines ost] (pa-transfer-same-except st-gen w w1 path ho-same)
+                    ost (-> ost
+                            (update :eqs conj ho-w)
+                            (assoc-in [:open-fds fd1] {:mode :file :path path :pos 0 :hyp ho-ofd})
+                            (assoc-in [:files path] {:bytes "" :kept 0 :synced? false :hyp ho-fs}))
+                    o-body (join-str "\n" (concat olines [(k ost {:kind :int :lo 3 :hi 2147483647 :sym fd1 :expr (symbol fd1)})]))]
+                (join-str "\n" (concat elim-lines [(pa-bullet f-body) (pa-bullet o-body)])))
+
+            :else
+              (pa-close-leaf st {:kind :expr :expr nil})))
+
+      "jank2lean.posix/posix-write"
+        (let [_ (reset! (:used-disk? st) true)
+              fdv (nth arg-vals 0)
+              datav (nth arg-vals 1)
+              lenv (nth arg-vals 2)
+              fd-sym (:sym fdv)
+              fd-info (when fd-sym (get (:open-fds st) fd-sym))
+              data-e (:expr datav)
+              pre-lines (atom [])
+              st0 (if (:wrapped-u64? lenv)
+                    (let [hu (pa-fresh st "hu64")]
+                      (swap! pre-lines conj (str "have " hu " := " (pa-lemma "cpp-wrap-u64-in-range")
+                                                 " (" (pa-int-expr-str (:expr lenv) st) ") (by jank_omega) (by jank_omega)"))
+                      (update st :eqs conj hu))
+                    st)
+              count-match? (and (= :count (:kind lenv)) (= (:of lenv) data-e))]
+          (cond
+            ;; Full write to empty O_TRUNC file
+            (and fd-info (= :file (:mode fd-info)) count-match?
+                 (let [fi (get (:files st0) (:path fd-info))]
+                   (and fi (= "" (:bytes fi)) (= 0 (:kept fi)))))
+              (let [path (:path fd-info)
+                    fi (get (:files st0) path)
+                    call-form (list 'jank2lean.posix/posix-write (symbol fd-sym) data-e (list 'count data-e))
+                    w1 (pa-fresh st0 "w")
+                    nw (pa-fresh st0 "nw")
+                    w1-eq (str w1 "_eq")
+                    nw-eq (str nw "_eq")
+                    h (pa-fresh st0 "hwr")
+                    gen-lines [(str "generalize " w1-eq " : " (pa-expr-str (list 'jank2lean/after (symbol w) call-form) st0) " = " w1)
+                               (str "generalize " nw-eq " : " (pa-expr-str (list 'jank2lean/result (symbol w) call-form) st0) " = " nw)]
+                    st-gen (-> st0
+                               (update :lean-env (fn [le] (-> le (pa-add-bound w1 "JankState") (pa-add-bound nw "Int"))))
+                               (update :eqs into [w1-eq nw-eq]))
+                    hf-eq (pa-fresh st0 "hnw")
+                    hf-same (pa-fresh st0 "hs")
+                    hf-err (pa-fresh st0 "he")
+                    hs-lo (pa-fresh st0 "hlo")
+                    hs-lt (pa-fresh st0 "hlt")
+                    hs-same (pa-fresh st0 "hs")
+                    ho-eq (pa-fresh st0 "hnw")
+                    ho-same (pa-fresh st0 "hs")
+                    ho-ofd (pa-fresh st0 "hofd")
+                    ho-fs (pa-fresh st0 "hfs")
+                    elim-lines (concat (deref pre-lines) gen-lines
+                                       [(str "have " h " := " (pa-lemma "posix-write-full-elim") " " w " " fd-sym
+                                             " (" (pa-expr-str path st0) ") (" (pa-expr-str data-e st0) ") "
+                                             (:hyp fd-info) " " (:hyp fi))
+                                        (str "rw [" w1-eq ", " nw-eq "] at " h)
+                                        (str "obtain (⟨" hf-eq ", " hf-same ", " hf-err "⟩ | ⟨"
+                                             hs-lo ", " hs-lt ", " hs-same "⟩ | ⟨"
+                                             ho-eq ", " ho-same ", " ho-ofd ", " ho-fs "⟩) := " h)])
+                    [flines fst] (pa-transfer-same-all st-gen w w1 hf-same)
+                    fst (-> fst (update :eqs conj hf-eq) (assoc :errno-nz hf-err))
+                    f-body (join-str "\n" (concat flines [(k fst {:kind :int :eq -1 :sym nw :expr (symbol nw)})]))
+                    [slines sst] (pa-transfer-same-except st-gen w w1 path hs-same)
+                    sst (update sst :eqs conj hs-lt)
+                    s-body (join-str "\n" (concat slines [(k sst {:kind :int :lo 0 :lt-expr (list 'count data-e) :sym nw :expr (symbol nw)})]))
+                    [olines ost] (pa-transfer-same-except st-gen w w1 path ho-same)
+                    ost (-> ost
+                            (update :eqs conj ho-eq)
+                            (assoc-in [:open-fds fd-sym] {:mode :file :path path :pos (list 'jank2lean/int (list 'count data-e)) :hyp ho-ofd})
+                            (assoc-in [:files path] {:bytes data-e :kept 0 :synced? false :hyp ho-fs}))
+                    o-body (join-str "\n" (concat olines [(k ost {:kind :int :eq-expr (list 'count data-e) :sym nw :expr (symbol nw)})]))]
+                (join-str "\n" (concat elim-lines [(pa-bullet f-body) (pa-bullet s-body) (pa-bullet o-body)])))
+
+            ;; Append-mode write (WAL!)
+            (and fd-info (= :append (:mode fd-info)) count-match? (get (:appends st0) (:path fd-info)))
+              (let [path (:path fd-info)
+                    ai (get (:appends st0) path)
+                    cur (:bytes ai)
+                    kept (:kept ai)
+                    call-form (list 'jank2lean.posix/posix-write (symbol fd-sym) data-e (list 'count data-e))
+                    w1 (pa-fresh st0 "w")
+                    nw (pa-fresh st0 "nw")
+                    w1-eq (str w1 "_eq")
+                    nw-eq (str nw "_eq")
+                    h (pa-fresh st0 "hwr")
+                    gen-lines [(str "generalize " w1-eq " : " (pa-expr-str (list 'jank2lean/after (symbol w) call-form) st0) " = " w1)
+                               (str "generalize " nw-eq " : " (pa-expr-str (list 'jank2lean/result (symbol w) call-form) st0) " = " nw)]
+                    st-gen (-> st0
+                               (update :lean-env (fn [le] (-> le (pa-add-bound w1 "JankState") (pa-add-bound nw "Int"))))
+                               (update :eqs into [w1-eq nw-eq]))
+                    hf-eq (pa-fresh st0 "hnw")
+                    hf-same (pa-fresh st0 "hs")
+                    hf-err (pa-fresh st0 "he")
+                    hs-lo (pa-fresh st0 "hlo")
+                    hs-lt (pa-fresh st0 "hlt")
+                    hs-same (pa-fresh st0 "hs")
+                    hs-app (pa-fresh st0 "happ")
+                    ho-eq (pa-fresh st0 "hnw")
+                    ho-same (pa-fresh st0 "hs")
+                    ho-ofd (pa-fresh st0 "hofd")
+                    ho-app (pa-fresh st0 "happ")
+                    elim-lines (concat (deref pre-lines) gen-lines
+                                       [(str "have " h " := " (pa-lemma "posix-write-append-elim") " " w " " fd-sym
+                                             " (" (pa-expr-str path st0) ") (" (pa-expr-str cur st0) ") ("
+                                             (pa-int-expr-str kept st0) ") (" (pa-expr-str data-e st0) ") "
+                                             (:hyp fd-info) " " (:hyp ai))
+                                        (str "rw [" w1-eq ", " nw-eq "] at " h)
+                                        (str "obtain (⟨" hf-eq ", " hf-same ", " hf-err "⟩ | ⟨"
+                                             hs-lo ", " hs-lt ", " hs-same ", " hs-app "⟩ | ⟨"
+                                             ho-eq ", " ho-same ", " ho-ofd ", " ho-app "⟩) := " h)])
+                    ;; Fail
+                    [flines fst] (pa-transfer-same-all st-gen w w1 hf-same)
+                    fst (-> fst (update :eqs conj hf-eq) (assoc :errno-nz hf-err))
+                    f-body (join-str "\n" (concat flines [(k fst {:kind :int :eq -1 :sym nw :expr (symbol nw)})]))
+                    ;; Short
+                    [slines sst0] (pa-transfer-same-except st-gen w w1 path hs-same)
+                    short-bytes (list 'str cur (list 'subs data-e 0 (symbol nw)))
+                    sst1 (-> sst0
+                             (update :eqs conj hs-lt)
+                             (assoc-in [:appends path] {:bytes short-bytes :kept kept :hyp hs-app}))
+                    [spref-lines sst] (pa-derive-append-prefixes st-gen sst1 w1 path cur short-bytes kept hs-app)
+                    s-body (join-str "\n" (concat slines spref-lines
+                                                  [(k sst {:kind :int :lo 0 :lt-expr (list 'count data-e) :sym nw :expr (symbol nw)})]))
+                    ;; Full
+                    [olines ost0] (pa-transfer-same-except st-gen w w1 path ho-same)
+                    full-bytes (list 'str cur data-e)
+                    ost1 (-> ost0
+                             (update :eqs conj ho-eq)
+                             (assoc-in [:open-fds fd-sym] {:mode :append :path path :hyp ho-ofd})
+                             (assoc-in [:appends path] {:bytes full-bytes :kept kept :hyp ho-app}))
+                    [opref-lines ost] (pa-derive-append-prefixes st-gen ost1 w1 path cur full-bytes kept ho-app)
+                    o-body (join-str "\n" (concat olines opref-lines
+                                                  [(k ost {:kind :int :eq-expr (list 'count data-e) :sym nw :expr (symbol nw)})]))]
+                (join-str "\n" (concat elim-lines [(pa-bullet f-body) (pa-bullet s-body) (pa-bullet o-body)])))
+
+            :else
+              (pa-close-leaf st0 {:kind :expr :expr nil})))
+
+      "jank2lean.posix/posix-fsync"
+        (let [_ (reset! (:used-disk? st) true)
+              fdv (nth arg-vals 0)
+              fd-sym (:sym fdv)
+              fd-info (when fd-sym (get (:open-fds st) fd-sym))
+              call-form (list 'jank2lean.posix/posix-fsync (symbol (or fd-sym "0")))
+              w1 (pa-fresh st "w")
+              rc (pa-fresh st "rfs")
+              w1-eq (str w1 "_eq")
+              rc-eq (str rc "_eq")
+              h (pa-fresh st "hfs")]
+          (cond
+            ;; File fsync
+            (and fd-info (= :file (:mode fd-info)) (get (:files st) (:path fd-info)))
+              (let [path (:path fd-info)
+                    fi (get (:files st) path)
+                    gen-lines [(str "generalize " w1-eq " : " (pa-expr-str (list 'jank2lean/after (symbol w) call-form) st) " = " w1)
+                               (str "generalize " rc-eq " : " (pa-expr-str (list 'jank2lean/result (symbol w) call-form) st) " = " rc)]
+                    st-gen (-> st
+                               (update :lean-env (fn [le] (-> le (pa-add-bound w1 "JankState") (pa-add-bound rc "Int"))))
+                               (update :eqs into [w1-eq rc-eq]))
+                    hf-eq (pa-fresh st "hrc")
+                    hf-same (pa-fresh st "hs")
+                    hf-err (pa-fresh st "he")
+                    ho-eq (pa-fresh st "hrc")
+                    ho-same (pa-fresh st "hs")
+                    ho-fs (pa-fresh st "hfs")
+                    elim-lines (concat gen-lines
+                                       [(str "have " h " := " (pa-lemma "posix-fsync-file-elim") " " w " " fd-sym
+                                             " (" (pa-expr-str path st) ") (" (pa-expr-str (:bytes fi) st) ") ("
+                                             (pa-int-expr-str (:pos fd-info) st) ") (" (pa-int-expr-str (:kept fi) st) ") "
+                                             (:hyp fd-info) " " (:hyp fi))
+                                        (str "rw [" w1-eq ", " rc-eq "] at " h)
+                                        (str "obtain (⟨" hf-eq ", " hf-same ", " hf-err "⟩ | ⟨" ho-eq ", " ho-same ", " ho-fs "⟩) := " h)])
+                    [flines fst] (pa-transfer-same-all st-gen w w1 hf-same)
+                    fst (-> fst (update :eqs conj hf-eq) (assoc :errno-nz hf-err))
+                    f-body (join-str "\n" (concat flines [(k fst {:kind :int :eq -1 :sym rc :expr (symbol rc)})]))
+                    [olines ost] (pa-transfer-same-except st-gen w w1 path ho-same)
+                    ost (-> ost
+                            (update :eqs conj ho-eq)
+                            (assoc-in [:files path] {:bytes (:bytes fi)
+                                                     :kept (list 'jank2lean/int (list 'count (:bytes fi)))
+                                                     :synced? true
+                                                     :hyp ho-fs}))
+                    o-body (join-str "\n" (concat olines [(k ost {:kind :int :eq 0 :sym rc :expr (symbol rc)})]))]
+                (join-str "\n" (concat elim-lines [(pa-bullet f-body) (pa-bullet o-body)])))
+
+            ;; Append-mode WAL fsync
+            (and fd-info (= :append (:mode fd-info)) (get (:appends st) (:path fd-info)))
+              (let [path (:path fd-info)
+                    ai (get (:appends st) path)
+                    gen-lines [(str "generalize " w1-eq " : " (pa-expr-str (list 'jank2lean/after (symbol w) call-form) st) " = " w1)
+                               (str "generalize " rc-eq " : " (pa-expr-str (list 'jank2lean/result (symbol w) call-form) st) " = " rc)]
+                    st-gen (-> st
+                               (update :lean-env (fn [le] (-> le (pa-add-bound w1 "JankState") (pa-add-bound rc "Int"))))
+                               (update :eqs into [w1-eq rc-eq]))
+                    hf-eq (pa-fresh st "hrc")
+                    hf-same (pa-fresh st "hs")
+                    hf-err (pa-fresh st "he")
+                    ho-eq (pa-fresh st "hrc")
+                    ho-same (pa-fresh st "hs")
+                    ho-dur (pa-fresh st "hdur")
+                    elim-lines (concat gen-lines
+                                       [(str "have " h " := " (pa-lemma "posix-fsync-append-elim") " " w " " fd-sym
+                                             " (" (pa-expr-str path st) ") (" (pa-expr-str (:bytes ai) st) ") ("
+                                             (pa-int-expr-str (:kept ai) st) ") "
+                                             (:hyp fd-info) " " (:hyp ai))
+                                        (str "rw [" w1-eq ", " rc-eq "] at " h)
+                                        (str "obtain (⟨" hf-eq ", " hf-same ", " hf-err "⟩ | ⟨" ho-eq ", " ho-same ", " ho-dur "⟩) := " h)])
+                    [flines fst] (pa-transfer-same-all st-gen w w1 hf-same)
+                    fst (-> fst (update :eqs conj hf-eq) (assoc :errno-nz hf-err))
+                    f-body (join-str "\n" (concat flines [(k fst {:kind :int :eq -1 :sym rc :expr (symbol rc)})]))
+                    [olines ost] (pa-transfer-same-except st-gen w w1 path ho-same)
+                    ost (-> ost
+                            (update :eqs conj ho-eq)
+                            (assoc-in [:durables path] {:data (:bytes ai) :hyp ho-dur}))
+                    o-body (join-str "\n" (concat olines [(k ost {:kind :int :eq 0 :sym rc :expr (symbol rc)})]))]
+                (join-str "\n" (concat elim-lines [(pa-bullet f-body) (pa-bullet o-body)])))
+
+            ;; Directory fsync
+            (and fd-info (= :dir (:mode fd-info)))
+              (let [gen-lines [(str "generalize " w1-eq " : " (pa-expr-str (list 'jank2lean/after (symbol w) call-form) st) " = " w1)
+                               (str "generalize " rc-eq " : " (pa-expr-str (list 'jank2lean/result (symbol w) call-form) st) " = " rc)]
+                    st-gen (-> st
+                               (update :lean-env (fn [le] (-> le (pa-add-bound w1 "JankState") (pa-add-bound rc "Int"))))
+                               (update :eqs into [w1-eq rc-eq]))
+                    hf-eq (pa-fresh st "hrc")
+                    hf-same (pa-fresh st "hs")
+                    hf-err (pa-fresh st "he")
+                    ho-eq (pa-fresh st "hrc")
+                    ho-sync (pa-fresh st "hds")
+                    elim-lines (concat gen-lines
+                                       [(str "have " h " := " (pa-lemma "posix-fsync-dir-elim") " " w " " fd-sym " " (:hyp fd-info))
+                                        (str "rw [" w1-eq ", " rc-eq "] at " h)
+                                        (str "obtain (⟨" hf-eq ", " hf-same ", " hf-err "⟩ | ⟨" ho-eq ", " ho-sync "⟩) := " h)])
+                    ;; Fail
+                    [flines fst] (pa-transfer-same-all st-gen w w1 hf-same)
+                    fst (-> fst (update :eqs conj hf-eq) (assoc :errno-nz hf-err))
+                    f-body (join-str "\n" (concat flines [(k fst {:kind :int :eq -1 :sym rc :expr (symbol rc)})]))
+                    ;; Ok: commit live -> durable for all tracked paths & synced files
+                    olines (atom [])
+                    oeqs (atom (conj (:eqs st-gen) ho-eq))
+                    _ (doseq [p (:tracked-paths st-gen)]
+                        (let [hl (pa-fresh st-gen "hl")
+                              hd (pa-fresh st-gen "hd")]
+                          (swap! olines conj (str "obtain ⟨" hl ", " hd "⟩ := " ho-sync " (" (pa-expr-str p st-gen) ")"))
+                          (swap! oeqs into [hl hd])))
+                    new-dirs (into {}
+                                   (map (fn [[d hdir]]
+                                          (let [h2 (pa-fresh st-gen "hdir")]
+                                            (swap! olines conj (str "have " h2 " := " (pa-lemma "fsync-dir-preserves-dir")
+                                                                    " " w1 " " w " (" (pa-expr-str d st-gen) ") " ho-sync " " hdir))
+                                            [d h2]))
+                                        (:dirs st-gen)))
+                    new-files (into {}
+                                    (map (fn [[p info]]
+                                           (let [h2 (pa-fresh st-gen "hfs")]
+                                             (swap! olines conj (str "have " h2 " := " (pa-lemma "fsync-dir-preserves-file-state")
+                                                                     " " w1 " " w " (" (pa-expr-str p st-gen) ") (" (pa-expr-str (:bytes info) st-gen) ") ("
+                                                                     (pa-int-expr-str (:kept info) st-gen) ") " ho-sync " " (:hyp info)))
+                                             [p (assoc info :hyp h2)]))
+                                         (:files st-gen)))
+                    new-cands (into {}
+                                    (map (fn [[[p old new] hc]]
+                                           (let [h2 (pa-fresh st-gen "hcand")]
+                                             (swap! olines conj (str "have " h2 " := " (pa-lemma "fsync-dir-preserves-candidate")
+                                                                     " " w1 " " w " (" (pa-expr-str p st-gen) ") (" (pa-expr-str old st-gen) ") ("
+                                                                     (pa-expr-str new st-gen) ") " ho-sync " " hc))
+                                             [[p old new] h2]))
+                                         (:candidates st-gen)))
+                    new-durs (reduce (fn [m [p info]]
+                                       (if (:synced? info)
+                                         (let [h2 (pa-fresh st-gen "hdur")]
+                                           (swap! olines conj (str "have " h2 " := " (pa-lemma "fsync-dir-makes-durable")
+                                                                   " " w1 " " w " (" (pa-expr-str p st-gen) ") (" (pa-expr-str (:bytes info) st-gen) ") "
+                                                                   ho-sync " " (:hyp info)))
+                                           (assoc m p {:data (:bytes info) :hyp h2}))
+                                         m))
+                                     {}
+                                     (:files st-gen))
+                    ost (assoc st-gen
+                               :w w1
+                               :eqs (deref oeqs)
+                               :dirs new-dirs
+                               :files new-files
+                               :candidates new-cands
+                               :durables new-durs)
+                    o-body (join-str "\n" (concat (deref olines) [(k ost {:kind :int :eq 0 :sym rc :expr (symbol rc)})]))]
+                (join-str "\n" (concat elim-lines [(pa-bullet f-body) (pa-bullet o-body)])))
+
+            :else
+              (pa-close-leaf st {:kind :expr :expr nil})))
+
+      "jank2lean.posix/posix-close"
+        (let [_ (reset! (:used-disk? st) true)
+              fdv (nth arg-vals 0)
+              fd-e (:expr fdv)
+              call-form (list 'jank2lean.posix/posix-close fd-e)
+              w1 (pa-fresh st "w")
+              rc (pa-fresh st "rcls")
+              w1-eq (str w1 "_eq")
+              rc-eq (str rc "_eq")
+              h (pa-fresh st "hcls")
+              hrc (pa-fresh st "hrc")
+              hsame (pa-fresh st "hs")
+              herr-p (pa-fresh st "hep")
+              gen-lines [(str "generalize " w1-eq " : " (pa-expr-str (list 'jank2lean/after (symbol w) call-form) st) " = " w1)
+                         (str "generalize " rc-eq " : " (pa-expr-str (list 'jank2lean/result (symbol w) call-form) st) " = " rc)
+                         (str "have " h " := " (pa-lemma "posix-close-elim") " " w " (" (pa-int-expr-str fd-e st) ")")
+                         (str "rw [" w1-eq ", " rc-eq "] at " h)
+                         (str "obtain ⟨" hrc ", " hsame ", " herr-p "⟩ := " h)]
+              st-gen (-> st
+                         (update :lean-env (fn [le] (-> le (pa-add-bound w1 "JankState") (pa-add-bound rc "Int"))))
+                         (update :eqs into [w1-eq rc-eq hrc]))
+              [tlines st1] (pa-transfer-same-all st-gen w w1 hsame)
+              [elines st2] (if-let [enz (:errno-nz st)]
+                             (let [enz2 (pa-fresh st1 "he")]
+                               [[(str "have " enz2 " := " herr-p " " enz)]
+                                (assoc st1 :errno-nz enz2)])
+                             [[] st1])
+              st3 (if (:sym fdv) (update st2 :open-fds dissoc (:sym fdv)) st2)]
+          (join-str "\n" (concat gen-lines tlines elines
+                                 [(k st3 {:kind :int :eq 0 :sym rc :expr (symbol rc)})])))
+
+      "jank2lean.posix/posix-rename"
+        (let [_ (reset! (:used-disk? st) true)
+              src (:expr (nth arg-vals 0))
+              dst (:expr (nth arg-vals 1))
+              sinfo (get (:files st) src)
+              neq-sd (pa-neq-proof src dst st)]
+          (if (and sinfo neq-sd)
+            (let [call-form (list 'jank2lean.posix/posix-rename src dst)
+                  w1 (pa-fresh st "w")
+                  rc (pa-fresh st "rren")
+                  w1-eq (str w1 "_eq")
+                  rc-eq (str rc "_eq")
+                  h (pa-fresh st "hren")
+                  hf-eq (pa-fresh st "hrc")
+                  hf-same (pa-fresh st "hs")
+                  hf-err (pa-fresh st "he")
+                  ho-eq (pa-fresh st "hrc")
+                  ho-dur (pa-fresh st "hdall")
+                  ho-lo (pa-fresh st "hloth")
+                  ho-ld (pa-fresh st "hldst")
+                  ho-fs (pa-fresh st "hfs")
+                  gen-lines [(str "generalize " w1-eq " : " (pa-expr-str (list 'jank2lean/after (symbol w) call-form) st) " = " w1)
+                             (str "generalize " rc-eq " : " (pa-expr-str (list 'jank2lean/result (symbol w) call-form) st) " = " rc)
+                             (str "have " h " := " (pa-lemma "posix-rename-elim") " " w " (" (pa-expr-str src st) ") (" (pa-expr-str dst st) ") ("
+                                  (pa-expr-str (:bytes sinfo) st) ") (" (pa-int-expr-str (:kept sinfo) st) ") "
+                                  (:hyp sinfo) " (by " neq-sd ")")
+                             (str "rw [" w1-eq ", " rc-eq "] at " h)
+                             (str "obtain (⟨" hf-eq ", " hf-same ", " hf-err "⟩ | ⟨"
+                                  ho-eq ", " ho-dur ", " ho-lo ", " ho-ld ", " ho-fs "⟩) := " h)]
+                  st-gen (-> st
+                             (update :lean-env (fn [le] (-> le (pa-add-bound w1 "JankState") (pa-add-bound rc "Int"))))
+                             (update :eqs into [w1-eq rc-eq]))
+                  ;; Fail
+                  [flines fst] (pa-transfer-same-all st-gen w w1 hf-same)
+                  fst (-> fst (update :eqs conj hf-eq) (assoc :errno-nz hf-err))
+                  f-body (join-str "\n" (concat flines [(k fst {:kind :int :eq -1 :sym rc :expr (symbol rc)})]))
+                  ;; Ok
+                  olines (atom [])
+                  oeqs (atom (conj (:eqs st-gen) ho-eq))
+                  _ (doseq [p (:tracked-paths st-gen)]
+                      (let [hd (pa-fresh st-gen "hd")]
+                        (swap! olines conj (str "have " hd " := " ho-dur " (" (pa-expr-str p st-gen) ")"))
+                        (swap! oeqs conj hd))
+                      (when-let [nps (pa-neq-proof p src st-gen)]
+                        (when-let [npd (pa-neq-proof p dst st-gen)]
+                          (let [hl (pa-fresh st-gen "hl")]
+                            (swap! olines conj (str "have " hl " := " ho-lo " (" (pa-expr-str p st-gen) ") (by " nps ") (by " npd ")"))
+                            (swap! oeqs conj hl)))))
+                  new-dirs (into {}
+                                 (keep (fn [[d hdir]]
+                                         (when-let [nds (pa-neq-proof d src st-gen)]
+                                           (when-let [ndd (pa-neq-proof d dst st-gen)]
+                                             (let [h2 (pa-fresh st-gen "hdir")]
+                                               (swap! olines conj (str "have " h2 " := " (pa-lemma "rename-preserves-dir")
+                                                                       " " w1 " " w " (" (pa-expr-str src st-gen) ") (" (pa-expr-str dst st-gen) ") ("
+                                                                       (pa-expr-str d st-gen) ") " ho-dur " " ho-lo " (by " nds ") (by " ndd ") " hdir))
+                                               [d h2]))))
+                                       (:dirs st-gen)))
+                  new-cands (if (and (:synced? sinfo) (get (:durables st-gen) dst))
+                              (let [old-info (get (:durables st-gen) dst)
+                                    hd-dst (pa-fresh st-gen "hddst")
+                                    hc (pa-fresh st-gen "hcand")]
+                                (swap! olines conj (str "have " hd-dst " := " ho-dur " (" (pa-expr-str dst st-gen) ")"))
+                                (swap! olines conj (str "have " hc " := " (pa-lemma "rename-makes-atomic-candidate")
+                                                        " " w1 " " w " (" (pa-expr-str dst st-gen) ") (" (pa-expr-str (:data old-info) st-gen) ") ("
+                                                        (pa-expr-str (:bytes sinfo) st-gen) ") " hd-dst " " (:hyp old-info) " " ho-fs))
+                                (assoc (:candidates st-gen) [dst (:data old-info) (:bytes sinfo)] hc))
+                              (:candidates st-gen))
+                  ost (-> st-gen
+                          (assoc :w w1
+                                 :eqs (deref oeqs)
+                                 :dirs new-dirs
+                                 :candidates new-cands)
+                          (update :durables dissoc src dst)
+                          (update :files (fn [fm] (-> fm (dissoc src) (assoc dst (assoc sinfo :hyp ho-fs))))))
+                  o-body (join-str "\n" (concat (deref olines) [(k ost {:kind :int :eq 0 :sym rc :expr (symbol rc)})]))]
+              (join-str "\n" (concat gen-lines [(pa-bullet f-body) (pa-bullet o-body)])))
+            (pa-close-leaf st {:kind :expr :expr nil})))
+
+      "jank2lean.posix/posix-errno"
+        (let [_ (reset! (:used-disk? st) true)
+              call-form (list 'jank2lean.posix/posix-errno)
+              w1 (pa-fresh st "w")
+              e1 (pa-fresh st "e")
+              w1-eq (str w1 "_eq")
+              e1-eq (str e1 "_eq")
+              h (pa-fresh st "herr")
+              hw-eq (pa-fresh st "hweq")
+              hnz-fn (pa-fresh st "hnzf")
+              gen-lines (atom [(str "generalize " w1-eq " : " (pa-expr-str (list 'jank2lean/after (symbol w) call-form) st) " = " w1)
+                               (str "generalize " e1-eq " : " (pa-expr-str (list 'jank2lean/result (symbol w) call-form) st) " = " e1)
+                               (str "have " h " := " (pa-lemma "posix-errno-elim") " " w)
+                               (str "rw [" w1-eq ", " e1-eq "] at " h)
+                               (str "obtain ⟨" hw-eq ", " hnz-fn "⟩ := " h)])
+              st1 (-> st
+                      (update :lean-env (fn [le] (-> le (pa-add-bound w1 "JankState") (pa-add-bound e1 "Int"))))
+                      (update :eqs into [w1-eq e1-eq hw-eq]))
+              [st2 ret-v] (if-let [enz (:errno-nz st)]
+                            (let [hlo (pa-fresh st1 "helo")
+                                  hhi (pa-fresh st1 "hehi")
+                                  hw0 (pa-fresh st1 "hew0")
+                                  hwn (pa-fresh st1 "hewn")]
+                              (swap! gen-lines conj (str "obtain ⟨" hlo ", " hhi ", " hw0 ", " hwn "⟩ := " hnz-fn " " enz))
+                              [(update st1 :eqs into [hw0 hwn])
+                               {:kind :int :lo 1 :hi 4096 :sym e1 :expr (symbol e1)}])
+                            [st1 {:kind :int :sym e1 :expr (symbol e1)}])]
+          (join-str "\n" (concat (deref gen-lines) [(k st2 ret-v)])))
+
+      "jank2lean.posix/posix-clock-gettime-ns"
+        (let [_ (reset! (:used-clock? st) true)
+              clk-v (nth arg-vals 0)]
+          (if (= 1 (:eq clk-v))
+            (let [call-form (list 'jank2lean.posix/posix-clock-gettime-ns 1)
+                  w1 (pa-fresh st "w")
+                  t1 (pa-fresh st "t")
+                  w1-eq (str w1 "_eq")
+                  t1-eq (str t1 "_eq")
+                  h (pa-fresh st "hclk")
+                  hge (pa-fresh st "hge")
+                  hmono (pa-fresh st "hmono")
+                  gen-lines [(str "generalize " w1-eq " : " (pa-expr-str (list 'jank2lean/after (symbol w) call-form) st) " = " w1)
+                             (str "generalize " t1-eq " : " (pa-expr-str (list 'jank2lean/result (symbol w) call-form) st) " = " t1)
+                             (str "have " h " := " (pa-lemma "posix-clock-mono-elim") " " w)
+                             (str "rw [" w1-eq ", " t1-eq "] at " h)
+                             (str "obtain ⟨" hge ", " hmono "⟩ := " h)]
+                  st1 (-> st
+                          (assoc :w w1)
+                          (update :lean-env (fn [le] (-> le (pa-add-bound w1 "JankState") (pa-add-bound t1 "Int"))))
+                          (update :eqs into [w1-eq t1-eq hmono]))]
+              (join-str "\n" (concat gen-lines [(k st1 {:kind :int :sym t1 :expr (symbol t1)})])))
+            (pa-close-leaf st {:kind :expr :expr nil})))
+
+      (pa-close-leaf st {:kind :expr :expr nil}))))
+
+(defn pa-step-let [pairs body st k]
+  (if (empty? pairs)
+    (pa-step-expr body st k)
+    (let [[b rhs] (first pairs)]
+      (pa-step-expr rhs st
+                    (fn [st1 v1]
+                      (pa-step-let (rest pairs) body
+                                   (assoc-in st1 [:locals b] v1)
+                                   k))))))
+
+(defn pa-step-do [forms st k]
+  (cond
+    (empty? forms) (k st {:kind :nil :expr nil})
+    (= 1 (count forms)) (pa-step-expr (first forms) st k)
+    :else (pa-step-expr (first forms) st
+                        (fn [st1 _] (pa-step-do (rest forms) st1 k)))))
+
+(defn pa-step-expr [expr st k]
+  (if-not (seq? expr)
+    (k st (pa-eval-pure expr st))
+    (let [op (first expr)
+          opn (when (symbol? op) (name op))
+          args (rest expr)]
+      (cond
+        (and (or (= opn "let") (= opn "let*")) (vector? (first args)))
+          (let [pairs (partition 2 (first args))
+                body (if (= 1 (count (rest args))) (second args) (cons 'do (rest args)))]
+            (pa-step-let pairs body st k))
+
+        (= opn "do")
+          (pa-step-do args st k)
+
+        (= opn "cond")
+          (pa-step-expr (pa-desugar-cond args) st k)
+
+        (= opn "if")
+          (let [test-e (first args)
+                then-e (second args)
+                else-e (nth args 2 nil)]
+            ;; Step the test expression first (supports effectful tests like `(if (not= (cpp/fsync fd) 0) ...)`)!
+            (if (and (seq? test-e) (symbol? (first test-e))
+                     (contains? #{"=" "not=" "<" "<=" ">" ">=" "not"} (name (first test-e))))
+              (let [top (first test-e)
+                    targs (rest test-e)]
+                (pa-step-args targs st []
+                              (fn [st1 tvals]
+                                (let [norm-test (apply list top (map :expr tvals))
+                                      ;; Bind temporary symbols for evaluated args so pa-eval-cond sees intervals
+                                      st1' (reduce (fn [s [i v]]
+                                                     (if (:sym v) (assoc-in s [:locals (symbol (:sym v))] v) s))
+                                                   st1 (map-indexed vector tvals))
+                                      ev (pa-eval-cond norm-test st1')
+                                      st2 (update st1' :eqs into (:eqs ev))]
+                                  (case (:dec ev)
+                                    :true  (join-str "\n" (concat (:lines ev) [(pa-step-expr then-e st2 k)]))
+                                    :false (join-str "\n" (concat (:lines ev) [(pa-step-expr else-e st2 k)]))
+                                    (if (>= (:branch-depth st2) 4)
+                                      (pa-close-leaf st2 {:kind :expr :expr nil})
+                                      (let [hc (pa-fresh st2 "hif")
+                                            st-t (-> st2 (update :branch-depth inc) (update :eqs conj hc))
+                                            st-f (-> st2 (update :branch-depth inc) (update :eqs conj hc))]
+                                        (join-str "\n"
+                                                  [(str "by_cases " hc " : " (pa-expr-str norm-test st2))
+                                                   (pa-bullet (pa-step-expr then-e st-t k))
+                                                   (pa-bullet (pa-step-expr else-e st-f k))]))))))))
+              (pa-step-expr test-e st
+                            (fn [st1 tv]
+                              (cond
+                                (and (= :bool (:kind tv)) (:val tv)) (pa-step-expr then-e st1 k)
+                                (and (= :bool (:kind tv)) (not (:val tv))) (pa-step-expr else-e st1 k)
+                                (>= (:branch-depth st1) 4) (pa-close-leaf st1 {:kind :expr :expr nil})
+                                :else
+                                  (let [hc (pa-fresh st1 "hif")
+                                        st-t (-> st1 (update :branch-depth inc) (update :eqs conj hc))
+                                        st-f (-> st1 (update :branch-depth inc) (update :eqs conj hc))]
+                                    (join-str "\n"
+                                              [(str "by_cases " hc " : " (pa-expr-str (:expr tv) st1))
+                                               (pa-bullet (pa-step-expr then-e st-t k))
+                                               (pa-bullet (pa-step-expr else-e st-f k))])))))))
+
+        ;; Callee dispatch (POSIX builtin, synthesized C++ fn, or user helper defn)
+        :else
+          (let [ck (pa-resolve-callee op (count args) (:cur-ns st))]
+            (cond
+              (and ck (contains? #{"jank2lean.posix/posix-ns-to-sec"
+                                   "jank2lean.posix/posix-ns-to-nsec"} ck))
+                (pa-step-args args st []
+                              (fn [st1 arg-vals]
+                                (let [rebuilt (apply list op (map :expr arg-vals))
+                                      st1' (reduce (fn [s v]
+                                                     (if (:sym v) (assoc-in s [:locals (symbol (:sym v))] v) s))
+                                                   st1 arg-vals)]
+                                  (k st1' (pa-eval-pure rebuilt st1')))))
+
+              (and ck (str/starts-with? ck "jank2lean.posix/posix-"))
+                (pa-step-args args st []
+                              (fn [st1 arg-vals]
+                                (pa-step-posix-call ck arg-vals st1 k)))
+
+              (and ck (not (contains? (:call-stack st) ck)))
+                (if-let [parsed (pa-parse-defn (lookup-def ck))]
+                  (do
+                    (swap! (:unfold-fns st) conj ck)
+                    (pa-step-args args st []
+                                  (fn [st1 arg-vals]
+                                    (let [saved-locals (:locals st1)
+                                          saved-ns (:cur-ns st1)
+                                          new-locals (into {} (map vector (:params parsed) arg-vals))
+                                          st-in (assoc st1
+                                                       :locals new-locals
+                                                       :cur-ns (or (pa-key-ns ck) saved-ns)
+                                                       :call-stack (conj (:call-stack st1) ck))]
+                                      (pa-step-expr (:body parsed) st-in
+                                                    (fn [st-out ret-v]
+                                                      (k (assoc st-out
+                                                                :locals saved-locals
+                                                                :cur-ns saved-ns
+                                                                :call-stack (:call-stack st1))
+                                                         ret-v)))))))
+                  (k st (pa-eval-pure expr st)))
+
+              ;; Pure wrapper around a potentially effectful expression (e.g. `cpp-wrap-i32`, `-'`, `+'`, `*'`, `quot`, `rem`)
+              (and (symbol? op) (contains? #{"cpp-wrap-i32" "cpp-wrap-u64" "cpp-wrap-u32" "cpp-wrap-i64"
+                                             "+" "+'" "-" "-'" "*" "*'" "quot" "rem" "mod"} opn))
+                (pa-step-args args st []
+                              (fn [st1 arg-vals]
+                                (let [rebuilt (apply list op (map :expr arg-vals))
+                                      st1' (reduce (fn [s v]
+                                                     (if (:sym v) (assoc-in s [:locals (symbol (:sym v))] v) s))
+                                                   st1 arg-vals)]
+                                  (k st1' (pa-eval-pure rebuilt st1')))))
+
+              :else
+                (k st (pa-eval-pure expr st))))))))
+
+(defn posix-auto->lean
+  "Compile `(:posix-auto [target ...])` into kernel-checked Lean 4 tactics."
+  [args env]
+  (ensure-posix-loaded!)
+  (let [targets (first args)
+        theorem (:theorem env)]
+    (if (nil? theorem)
+      ["fail \"os/posix-auto requires a theorem or lemma context\"" env]
+      (let [info (pa-parse-theorem theorem env targets)
+            calls (:calls info)]
+        (if (empty? calls)
+          ["fail \"os/posix-auto found no matching (l/after w (f ...)) or (l/result w (f ...)) call in theorem\"" env]
+          (let [c0 (first calls)
+                w0-str (if (symbol? (:w c0)) (lean-ident (name (:w c0))) (expr->lean (:w c0) env))
+                st0 {:w w0-str
+                     :lean-env env
+                     :cur-ns (:ns env)
+                     :locals {}
+                     :call-stack #{}
+                     :branch-depth 0
+                     :counter (atom 0)
+                     :unfold-fns (atom [(:fn-key c0)])
+                     :used-disk? (atom false)
+                     :used-clock? (atom false)
+                     :eqs []
+                     :dirs (:dirs info)
+                     :durables (:durables info)
+                     :appends (:appends info)
+                     :prefixes (:prefixes info)
+                     :files (:files info)
+                     :candidates {}
+                     :open-fds {}
+                     :errno-nz nil
+                     :neq-hyps (:neq-hyps info)
+                     :tracked-paths (:tracked-paths info)
+                     :concl-specs (:concl-specs info)}
+                call-expr (apply list (symbol (:fn-key c0)) (:args c0))
+                fits-spec-name (when-let [sp (get (deref spec-registry) "jank2lean.posix/fits-write-len?")]
+                                 (spec-lean-name sp))
+                unfold-fits (if fits-spec-name
+                              (mapv (fn [h] (str "simp only [" fits-spec-name "] at " h))
+                                    (:fits-hyps info))
+                              [])
+                body-s (pa-step-expr call-expr st0
+                                     (fn [st-leaf ret-v]
+                                       (pa-close-leaf st-leaf ret-v)))
+                tactic-s (if (seq unfold-fits)
+                           (str (join-str "\n" unfold-fits) "\n" body-s)
+                           body-s)]
+            [tactic-s env]))))))
+
+(defn tactic->lean [t env]
+  (let [op (first t)
+        opn (name op)
+        args (rest t)
+        structured (proof-step->lean t env)]
+    (cond
+      structured structured
+      (= opn "tactics") (tactics->lean args env)
+      (= opn "posix-auto") (posix-auto->lean args env)
+
+      (= opn "intro")
+        (let [names (map (fn [x] (if (vector? x) (first x) x)) args)
+              types (into {}
+                          (keep (fn [x]
+                                  (when (vector? x)
+                                    [(name (first x)) (binder-type (second x) env)]))
+                                args))]
+          [(str "intro " (join-str " " (map (fn [x] (lean-ident (name x))) names)))
+           (assoc env
+                  :bound (into (:bound env) names)
+                  :local-types (into (:local-types env) types))])
+
+      (= opn "subst")
+        [(str "subst " (join-str " " (map (fn [x] (proof-name x env)) args)))
+         env]
+      (= opn "rfl") ["rfl" env]
+      (= opn "omega") ["jank_omega" env]
+      (= opn "grind")
+        [(str "grind"
+              (when (seq (first args))
+                (str " [" (join-str ", " (map (fn [a] (simp-arg a env)) (first args))) "]")))
+         env]
+      ;; l/auto: the default proof. Introduce binders, then try the cheap
+      ;; closers in order, unfolding the slice's jank definitions.
+      (= opn "auto")
+        (let [ds (join-str ", " (:auto-unfold env))
+              unfold (if (empty? (:auto-unfold env)) "" (str " [" ds "]"))]
+          [(str "intros\nfirst\n  | rfl\n  | decide\n  | omega\n"
+                "  | (simp_all" unfold "; done)\n"
+                "  | (simp_all" unfold "; omega)\n"
+                (if (empty? (:auto-unfold env)) ""
+                  (str "  | (simp" unfold "; omega)\n"
+                       "  | (simp" unfold "; grind)\n"
+                       "  | (simp only" unfold "; split <;> omega)\n"
+                       "  | (simp only" unfold "; (repeat' split); all_goals omega)\n"
+                       "  | (simp only" unfold "; grind)\n"))
+                "  | grind" unfold "\n"
+                "  | grind\n"
+                ;; Last: fail showing the goal as stated, so the error and
+                ;; l/goals say where it is stuck (not grind's internals).
+                "  | fail \"" auto-fail-msg "\"")
+           env])
+      (= opn "grind-with")
+        (let [ls (join-str ", " (map (fn [a] (simp-arg a env)) args))]
+          [(if (empty? ls) "grind" (str "simp [" ls "]; grind")) env])
+      (= opn "raw-tactic")
+        [(str (first args)) env]
+      (= opn "cases-on")
+        (let [e (term->lean (first args) env)]
+          [(str "cases " e) env])
+      (= opn "decide") ["decide" env]
+      (= opn "decide-kernel") ["decide +kernel" env]
+      (= opn "assumption") ["assumption" env]
+      (= opn "constructor") ["constructor" env]
+      (= opn "or-left") ["left" env]
+      (= opn "or-right") ["right" env]
+      (= opn "contradiction") ["contradiction" env]
+      (= opn "all-goals") (all-goals->lean args env)
+
+      (= opn "split") ["split" env]
+      (= opn "dsimp") [(str "dsimp only" (location->lean (first args) env)) env]
+
+      (= opn "simp-all")
+        [(str "simp_all"
+              (if (seq args)
+                (str " [" (join-str ", " (map (fn [a] (simp-arg a env)) args)) "]")
+                ""))
+         env]
+
+      (= opn "simp-at")
+        (let [hyp (first args)
+              lemmas (rest args)]
+          [(str "simp"
+                (if (seq lemmas)
+                  (str " [" (join-str ", " (map (fn [a] (simp-arg a env)) lemmas)) "]")
+                  "")
+                " at " (proof-name hyp env)) env])
+
+      (= opn "simp-only-all")
+        [(str "simp only ["
+              (join-str ", " (map (fn [a] (simp-arg a env)) args))
+              "] at *") env]
+
+      (= opn "split-at")
+        (let [hyp (first args)
+              [body _] (proof-body (nth args 1) env)]
+          [(str "first | (split at " (proof-name hyp env)
+                " <;> (" (str/replace body "\n" "; ") ")) | skip") env])
+
+      (= opn "rw-all")
+        [(str "rw [" (join-str ", " (map (fn [a] (expr->lean a env)) args)) "] at *")
+         env]
+
+      (= opn "exists-witness")
+        (let [ty (first args)
+              witness (second args)
+              lemmas (rest (rest args))
+              simp-s (if (seq lemmas)
+                       (str " [" (join-str ", " (map (fn [a] (simp-arg a env)) lemmas)) "]")
+                       "")]
+          [(str "first | exact ⟨(" (expr->lean witness env ty) "), by simp" simp-s "⟩ | skip") env])
+
+      (= opn "simp")
+        [(str "simp [" (join-str ", " (map (fn [a] (simp-arg a env)) args)) "]")
+         env]
+      (= opn "simp-only")
+        [(str "simp only [" (join-str ", " (map (fn [a] (simp-arg a env)) args)) "]")
+         env]
+      (= opn "rw")
+        [(str "rw [" (join-str ", " (map (fn [a] (rule->lean a env)) args)) "]")
+         env]
+      (= opn "unfold")
+        [(unfold->lean (map (fn [a] (definitions-to-unfold a env)) args) "") env]
+      (= opn "unfold2")
+        [(unfold->lean (map (fn [a]
+                              (if (and (symbol? a)
+                                       (not (contains-sym? a (:bound env)))
+                                       (nil? (lemma-of-sym a env))
+                                       (nil? (spec-of-sym a env))
+                                       (jank-var? a env))
+                                (definitions-to-unfold a env)
+                                [(rule->lean a env)]))
+                            (first args))
+                       (location->lean (second args) env))
+         env]
+      (contains? #{"cases-of" "induction-of" "induction"} opn)
+        [(branches->lean opn args env) env]
+      ;; Its steps after it (when), and all the ones after both, know the test by name.
+      (or (= opn "if") (= opn "when"))
+        (let [env2 (assoc env :bound (conj (:bound env) (first args)))]
+          [(join-str "\n" (cons (test-head args env)
+                                (map (fn [steps] (goal->lean steps env2)) (drop 2 args))))
+           env2])
+
+      (= opn "set-local")
+        (let [n (first args)
+              ty (second args)
+              value (nth args 2)
+              ty-s (binder-type ty env)
+              eqname (str (name n) "_eq")]
+          [(str "generalize " (lean-ident eqname) " : "
+                (expr->lean value env) " = " (lean-ident (name n)))
+           (assoc env
+                  :bound (conj (:bound env) (symbol eqname) n)
+                  :local-types (assoc (:local-types env) (name n) ty-s))])
+
+      (= opn "unfold-at")
+        (let [hyp (first args)
+              names (rest args)]
+          [(unfold->lean (map (fn [a] (definitions-to-unfold a env)) names)
+                         (str " at " (proof-name hyp env)))
+           env])
+      (= opn "exact")
+        [(str "exact " (expr->lean (first args) env)) env]
+      (= opn "apply")
+        [(str "apply " (expr->lean (first args) env)) env]
+
+      (= opn "use-lemma")
+        (let [h (first args)
+              qname (second args)]
+          [(str "have " (lean-ident (name h)) " := " (lemma-lean-name qname))
+           (assoc env :bound (conj (:bound env) h))])
+
+      (= opn "have")
+        (let [hname (first args)
+              type (second args)
+              proof (nth args 2)
+              binders (when (and (seq? type)
+                                 (symbol? (first type))
+                                 (= (name (first type)) "forall"))
+                        (second type))
+              env2 (reduce (fn [e [b ty]]
+                             (assoc e
+                                    :bound (conj (:bound e) b)
+                                    :local-types (assoc (:local-types e)
+                                                        (name b)
+                                                        (binder-type ty e))))
+                           (assoc env :bound (conj (:bound env) hname))
+                           (if (seq binders) (partition 2 binders) []))
+              [proof-s _] (proof-body proof env2)]
+          [(str "have " (lean-ident (name hname)) " : " (expr->lean type env)
+                " := by\n" (indent-block proof-s 2))
+           env2])
+
+      (= opn "cases")
+        [(str "cases " (join-str " " (map (fn [x] (lean-ident (name x))) args)))
+         env]
+
+      (= opn "rcases")
+        (let [hyp (first args)
+              pats (second args)
+              introduced (reduce (fn [acc p] (into acc (pattern-names p))) [] pats)]
+          [(str "rcases " (if (symbol? hyp) (proof-name hyp env) (term->lean hyp env)) " with "
+                (join-str " | " (map pattern->lean pats)))
+           (assoc env :bound (into (:bound env) introduced))])
+
+      :else
+        (unsupported! (str "proof tactic " opn)))))
+
+(defn proof-body [proof env]
+  (cond
+    (string? proof) [proof env]
+    (vector? proof) (tactics->lean proof env)
+    (seq? proof) (tactics->lean [proof] env)
+    :else (unsupported! "proof")))

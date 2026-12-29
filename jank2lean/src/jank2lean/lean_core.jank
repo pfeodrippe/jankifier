@@ -1,0 +1,403 @@
+(ns jank2lean.lean-core
+  "Shared state registries, diagnostics, Lean naming/formatting, and Lean type utilities.
+  Part of the minimal soundness-critical TCB."
+  (:require [clojure.string :as str]))
+
+;; Late-bound dispatch hook registered by `jank2lean.ir-state` so `ir-fn->lean`
+;; can lower stateful `[:sfn ...]` / `[:sefn ...]` closures without a circular require.
+(defonce state-fn-lower-hook (atom nil))
+
+(declare lean-name)
+
+;; Internal model builder and proof translator. The documented public API is in
+;; jank2lean.jank (prove!, proof macros, logic vars). The bridge to Lean is
+;; installed by jank2lean.host, which jank2lean loads.
+(defonce unsupported-reason (atom nil))
+
+;; T3: places where the model reads jank's nil (or a partial operation) as a
+;; type default. Each check reports them in :assumptions; strict mode rejects.
+(defonce nil-default-notes (atom #{}))
+
+(defonce strict-nil? (atom false))
+
+;; T6: Int32 operations where live jank promotes instead of wrapping.
+(defonce int-notes (atom #{}))
+
+(defonce strict-int? (atom false))
+
+(defonce measure-proofs (atom {}))
+
+(defonce named-measures (atom {}))
+
+(defonce named-fuels (atom {}))
+
+(defonce dynamic-defaults (atom {}))
+
+(defonce loop-proof-obligations (atom []))
+
+;; Value types of the heap atoms a model uses: each gets a JankState field
+;; `heap_T : List T`, and an atom is a `JankRef T` address into it.
+(defonce heap-types (atom #{}))
+
+;; Search (see search-runtime!): bind state results with projections, so a
+;; statement's Decidable instance is found through its state bindings.
+(defonce projection-lets? (atom false))
+
+(defonce search-request (atom nil))
+
+;; Why the analyzer-IR translation of the last slice that fell back to the
+;; source translator was rejected (the source path's error can hide it).
+(defonce last-ir-reason (atom nil))
+
+(defonce cpp-raw-decls (atom []))
+
+(defonce cpp-raw-models (atom {}))
+
+;; Var models (l/defmodel): "ns/var" -> "ns/model". Wherever the translator
+;; meets the var it uses the model's definition instead: I/O boundaries,
+;; clocks, anything whose real code is outside the model.
+(defonce var-models (atom {}))
+
+;; Protocol dispatchers synthesized by `l/model-cprotocols!`: "ns/method" -> "ns/cproto-..."
+;; Tracked separately from abstract `var-models` so codegen backends (e.g. `jank2lean.zig`)
+;; can lower real `defcprotocol` dispatch without ever substituting abstract proof models.
+(defonce cprotocol-dispatchers (atom {}))
+
+;; C++ syscall models (l/defcpp-model): "raft_open_write" -> "ns/model-fn"
+(defonce cpp-fn-models (atom {}))
+
+;; The functions of `defunknown`.
+(defonce unknown-fns (atom #{}))
+
+;; Functions of a Lean library that translated code calls (deflean's :takes), by their var:
+;; what Lean calls each.
+(defonce lean-fns (atom {}))
+
+;; The modules that Lean needs for a name of a Lean library (deflean's :imports).
+(defonce modules-of (atom {}))
+
+(defn modules-for
+  "`imports` and the modules of each Lean library that `text` uses a name of."
+  [imports text]
+  (reduce (fn [found [lean-name modules]]
+            (if (clojure.string/includes? text lean-name)
+              (into found (remove (set found) modules))
+              found))
+          (vec imports)
+          (sort (deref modules-of))))
+
+(defonce cpp-model-notes (atom #{}))
+
+;; Machine-verified proof coverage: every var key translated into a Lean
+;; module that passed Lean's kernel with :status :ok.
+(defonce proved-vars (atom #{}))
+
+;; Types of the fresh locals that stand for stateful calls in a theorem.
+(defonce fresh-result-types (atom {}))
+
+(defonce backend-available? (atom false))
+
+;; Calls a function while no other thread is proving. The translator keeps what it
+;; finds out about a proof in this namespace's atoms, and a REPL's sessions (yours, an
+;; agent's) evaluate on different threads.
+(defonce call-alone-fn (atom (fn [f] (f))))
+
+(defn call-alone [f] ((deref call-alone-fn) f))
+
+(defonce lookup-def-fn (atom (fn [_] "")))
+
+(defonce raw-fns-fn (atom (fn ([] "[]") ([_] "[]"))))
+
+(defonce analyze-code-fn (atom nil))
+
+;; Records a source string's top-level definitions for proofs (set by host).
+(defonce capture-code-fn (atom nil))
+
+(defn thrown-message
+  "What a caught value says. jank throws its own errors as strings, and ex-message takes
+  only what ex-info made."
+  [thrown]
+  (if (string? thrown)
+    thrown
+    (or (ex-message thrown) (pr-str thrown))))
+
+;; Makes `load` record what it loads (jank2lean.host), called before an evaluation.
+(defonce record-loads-fn (atom (fn [] nil)))
+
+(defonce elab-fn
+  (atom (fn [_] "error: theorem proving needs jank2lean.host (require jank2lean)")))
+
+;; What each step of a proof was given and left (jank2lean.host/steps), and whether
+;; a check that fails asks for it (check-explained!).
+(defonce steps-fn (atom (fn [_] "[]")))
+
+(defonce wanted-steps? (atom false))
+
+(defonce macro-def-sources (atom {}))
+
+(defn register-macro-def! [key src]
+  (swap! macro-def-sources assoc (str key) (str src)))
+
+(def forms-with-their-own-recur
+  "Forms in which a recur doesn't go back to the function around them."
+  '#{fn fn* loop loop* letfn letfn* quote})
+
+(defn recur->call
+  "The form with each recur of the function `f` written as the call it is."
+  [f form]
+  (cond
+    (and (seq? form) (contains? forms-with-their-own-recur (first form))) form
+    (seq? form) (let [form (map (fn [x] (recur->call f x)) form)]
+                  (if (= 'recur (first form)) `(~f ~@(rest form)) form))
+    (vector? form) (mapv (fn [x] (recur->call f x)) form)
+    :else form))
+
+(defn recur-in-defn->call
+  "The source of a defn, in which it calls itself by its name where it had a
+  recur. With & rest a recur takes the rest as one argument, so that one stays."
+  [src]
+  (let [form (when (str/includes? src "(recur ") (read-string src))]
+    (if (and (seq? form)
+             (contains? '#{defn defn-} (first form))
+             (not (some (fn [x] (= '& x)) (tree-seq coll? seq form))))
+      (let [called (recur->call (second form) form)]
+        (if (= called form) src (pr-str called)))
+      src)))
+
+(defn lookup-def [key]
+  (let [s ((deref lookup-def-fn) key)]
+    (if (empty? s)
+      (or (get (deref macro-def-sources) key) "")
+      (recur-in-defn->call s))))
+
+(defn elab [source] ((deref elab-fn) source))
+
+;; ---------------------------------------------------------------------------
+;; Forms and dependency slicing
+;; ---------------------------------------------------------------------------
+(defn contains-sym? [s ss]
+  (cond
+    (empty? ss) false
+    (= s (first ss)) true
+    :else (contains-sym? s (rest ss))))
+
+(defn var-key [v]
+  (let [s (str v)]
+    (subs s 2)))
+
+(defn model-key
+  "The key the translator uses for var key `k`: its registered model, if any."
+  [k]
+  (get (deref var-models) k k))
+
+(defonce spec-registry (atom {}))
+
+;; Lean's short name -> the names of the propositions and specs that have it.
+(defonce specs-of-a-name (atom {}))
+
+(defn proof-var-kind
+  "`:lemma` for a var defined by deflemma/defthm, `:spec` for defprop/defspec."
+  [v]
+  (:jank2lean/proof (meta v)))
+
+;; ---------------------------------------------------------------------------
+;; Translated names and types
+;; ---------------------------------------------------------------------------
+(def lean-keywords
+  "Words that are never names in Lean (Lean.Parser.getTokenTable, v4.38, with
+  `import Lean`): a jank name spelled like one gets an underscore."
+  #{"abbrev" "add_decl_doc" "assert_not_exists" "assert_not_imported" "at" "attribute"
+    "axiom" "bif" "binder_predicate" "break" "builtin_cbv_simproc"
+    "builtin_cbv_simproc_decl" "builtin_dsimproc" "builtin_dsimproc_decl"
+    "builtin_grind_propagator" "builtin_initialize" "builtin_simproc"
+    "builtin_simproc_decl" "by" "by_elab" "calc" "catch" "cbv_eval" "cbv_simproc"
+    "cbv_simproc_decl" "class" "coinductive" "coinductive_fixpoint" "continue"
+    "dbg_trace" "declare_bitwise_int_theorems" "declare_bitwise_uint_theorems"
+    "declare_command_config_elab" "declare_command_config_elab_legacy"
+    "declare_config_elab" "declare_config_elab_legacy" "declare_core_config_elab"
+    "declare_decidable_int_quantifiers" "declare_decidable_uint_quantifiers"
+    "declare_eval_bin" "declare_eval_bin_bitwise" "declare_eval_bin_bool_pred"
+    "declare_int_theorems" "declare_simp_like_tactic" "declare_sint_simprocs"
+    "declare_syntax_cat" "declare_term_config_elab" "declare_uint_simprocs"
+    "declare_uint_theorems" "decreasing_by" "def" "def_eval_config_item"
+    "deprecated_module" "deprecated_syntax" "deriving" "do" "docs_to_verso" "dsimproc"
+    "dsimproc_decl" "elab" "elab_rules" "elab_stx_quot" "else" "end" "eval_prec"
+    "eval_prio" "example" "exists" "export" "extends" "finally" "for" "forall" "from"
+    "fun" "generalizing" "given" "grind_annotated" "grind_pattern" "grind_propagator" "have"
+    "haveI" "hiding" "if" "import" "in" "include" "include_str" "inductive"
+    "inductive_fixpoint" "inferInstanceAs" "infix" "infixl" "infixr" "init_grind_norm"
+    "init_quot" "initialize" "instance" "leading_parser" "let" "let_delayed" "let_expr"
+    "let_fun" "let_tmp" "letI" "local" "logNamedError" "logNamedErrorAt"
+    "logNamedWarning" "logNamedWarningAt" "macro" "macro_rules" "match" "match_expr"
+    "matches" "max_prec" "meta" "mod_cast" "monotonicity_by" "mut" "mutual" "namespace"
+    "nat_lit" "no_index" "nofun" "nomatch" "noncomputable" "nonrec" "norm_cast_add_elim"
+    "notation" "omit" "opaque" "open" "partial" "partial_fixpoint" "postfix" "prefix"
+    "prelude" "private" "Prop" "protected" "public" "rec" "recall"
+    "recommended_spelling" "register_builtin_option" "register_error_explanation"
+    "register_grind_attr" "register_label_attr" "register_linter_set" "register_option"
+    "register_parser_alias" "register_simp_attr" "register_sym_dsimp"
+    "register_sym_simp" "register_sym_simp_attr" "register_tactic_tag" "renaming"
+    "repeat" "reprove" "return" "run_cmd" "run_elab" "run_meta" "scoped" "seal"
+    "section" "set_library_suggestions" "set_option" "show" "show_panel_widgets"
+    "show_raw_term" "show_term" "show_term_elab" "simproc" "simproc_decl" "sorry" "Sort"
+    "StateRefT" "structure" "suffices" "syntax" "tactic_alt" "tactic_extension"
+    "tactic_name" "tactic_tag" "termination_by" "test_extern" "then" "theorem"
+    "throwError" "throwErrorAt" "throwNamedError" "throwNamedErrorAt" "trailing_parser"
+    "try" "Type" "unif_hint" "universe" "unless" "unlock_limits" "unsafe" "unseal"
+    "until" "using" "variable" "where" "while" "with" "with_annotate_term"
+    "with_weak_namespace" "without_expected_type"})
+
+(defn lean-ident [s]
+  (let [r (-> s
+              (str/replace "->" "_to_")
+              (str/replace "-" "_")
+              (str/replace "$" "_")
+              (str/replace "." "_")
+              (str/replace "/" "_")
+              (str/replace "#" "_h_")
+              (str/replace "?" "_q")
+              (str/replace "!" "_bang"))]
+    (if (contains? lean-keywords r) (str r "_") r)))
+
+(defn lean-name [key]
+  (lean-ident (name (symbol key))))
+
+(defn lean-qualified-name [key]
+  (let [s (symbol key)
+        ns (namespace s)
+        n (lean-ident (name s))]
+    (if ns
+      (str (lean-ident ns) "." n)
+      n)))
+
+;; Keep short names unless two namespaces define the same short name; then use
+;; the qualified Lean name for both, avoiding a duplicate declaration. A function whose name a
+;; defprop or a defspec has, too, gets its qualified name, and that one keeps the short one.
+(defn name-map [order]
+  (let [counts (reduce
+                 (fn [m entry]
+                   (let [n (lean-name (first entry))]
+                     (assoc m n (inc (get m n 0)))))
+                 {}
+                 order)]
+    (reduce
+      (fn [m entry]
+        (let [k (first entry)
+              base (lean-name k)
+              v (cond
+                  (get (deref lean-fns) k) (get (deref lean-fns) k)
+                  (or (> (get counts base 0) 1) (contains? (deref specs-of-a-name) base)) (lean-qualified-name k)
+                  :else base)]
+          (assoc m k v)))
+      {}
+      order)))
+
+(defn symbol-key [s ctx]
+  (if (namespace s)
+    (str s)
+    (str ctx "/" (name s))))
+
+(defn strict-names?
+  "In a statement or a proof every name is a binder or a var."
+  [env]
+  (or (:in-proof? env) (:strict-names? env)))
+
+;; Where the proof step being translated is in the .jank source, and where the
+;; first unsupported one was.
+(defonce current-step (atom nil))
+
+(defonce unsupported-step (atom nil))
+
+(defn unsupported! [what]
+  (when (nil? (deref unsupported-reason))
+    (reset! unsupported-step (deref current-step))
+    (reset! unsupported-reason what))
+  "0")
+
+(def effect-names
+  #{"println" "print" "prn" "printf" "spit" "slurp" "sleep" "require"
+    "eval" "load-string" "load-file" "shell" "system" "future" "thread"
+    "atom" "swap!" "reset!" "deref" "send" "receive" "random-uuid"
+    "current_time" "current-time"})
+
+(defn ir-sym-name [x]
+  (when (or (symbol? x) (keyword? x) (string? x)) (name x)))
+
+(defn ir-last-name [s]
+  (when-let [s (ir-sym-name s)]
+    (if (str/ends-with? s "/")
+      "/"
+      (let [dot (str/last-index-of s ".")
+            slash (str/last-index-of s "/")
+            dot (if (and dot slash (< dot slash)) slash (or dot slash -1))]
+        (if (>= dot 0) (subs s (inc dot)) s)))))
+
+(defonce ir-counter (atom 0))
+
+(defn ir-fresh
+  "A fresh Lean identifier with prefix `p`."
+  [p]
+  (str p "_" (swap! ir-counter inc)))
+
+;; ---------------------------------------------------------------------------
+;; Jank proof forms -> Lean tactic scripts
+;; ---------------------------------------------------------------------------
+(defn join-str [sep xs]
+  (if (empty? xs)
+    ""
+    (reduce (fn [acc x] (str acc sep x)) (first xs) (rest xs))))
+
+(defn spaces [n]
+  (reduce (fn [acc _] (str acc " ")) "" (range n)))
+
+(defn indent [s n]
+  (str/replace s "\n" (str "\n" (spaces n))))
+
+(defn indent-block [s n]
+  (str (spaces n) (indent s n)))
+
+(defn unresolved!
+  "A name in a statement or proof that is no hypothesis, jank var or Lean
+  fact declared with deflean. Refused: every name a proof uses is one you
+  can look up."
+  [s]
+  (unsupported! (str "unresolved name " s ": not a hypothesis, a jank var, or a Lean"
+                     " fact declared with jank2lean/deflean (require its lean.* namespace)")))
+
+(defonce lemma-registry (atom {}))
+
+(defonce last-model (atom nil))
+
+(defonce named-results (atom {}))
+
+(defonce source-files (atom {}))
+
+(defonce current-check-name (atom nil))
+
+(defonce named-sources (atom {}))
+
+(defonce named-checked-snapshots (atom {}))
+
+;; What shows the proof that someone works on, if anything does (the cards window): a function
+;; called with {:theorem t} when a check of `t` starts at the REPL, and with {:theorem t
+;; :proof p}, as proof-of has it, when it ends.
+(defonce follower (atom nil))
+
+(defonce lemma-order (atom []))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+(defonce check-counter (atom 0))
+
+(defonce check-cache (atom {}))
+
+(defonce theorem-index (atom {}))
+
+(defonce theorem-status (atom {}))
+
+(defonce watch? (atom false))
+
+(defn now-ns [] (cpp/jank.runtime.current_time))
+
+(defn elapsed-ms [start] (quot (- (now-ns) start) 1000000))

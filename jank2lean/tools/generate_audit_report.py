@@ -763,7 +763,7 @@ def write_audit_report(audit_by_name, prod_defs, proved_defs, cov_pct, min_gate,
         "### 3.1 Trusted Computing Base (TCB)",
         "",
         "1. **Lean 4 Kernel & Standard Axioms** (`propext`, `Classical.choice`, `Quot.sound`) — every Raft theorem is checked by the Lean 4 kernel with zero `sorry` and zero `native_decide`.",
-        "2. **jank Analyzer IR → Lean 4 Translator** (`src/jank2lean/runtime.jank`) — cross-checked by deep Analyzer IR certificates (`deep-semantics-test` in §6) and live differential execution.",
+        "2. **jank Analyzer IR → Lean 4 Translator** (`src/jank2lean/{prelude,lean_core,slicing,expr,ir_common,ir_pure,ir_state,runtime}.jank` — separated from kernel-checked Non-TCB proof automation `{posix_auto,tactics,audit}.jank`) — cross-checked by deep Analyzer IR certificates (`deep-semantics-test` in §6) and live differential execution.",
         f"3. **{len(raft_var_models)} Abstract-Layer `l/defmodel`s** — used ONLY at abstract I/O / protocol-dispatch boundaries (`raft.proof.world` 6 `raft.server` I/O models + `l/model-cprotocols!` handle dispatch models for `Disk`/`Links`/`PeerWire`/`Observer`). Cluster theorems are conditional on those boundary models; every real implementation behind `raft.proof.world` is verified directly without `defmodel` in `raft.proof.{{cut-off,limited-sends,disk,peer-links,full-coverage-cli-safety}}` (see `PROOFS.md` §3.1):",
     ])
     for v in raft_var_models:

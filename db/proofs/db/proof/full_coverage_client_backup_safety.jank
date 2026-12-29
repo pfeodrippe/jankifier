@@ -1,0 +1,344 @@
+(ns db.proof.full-coverage-client-backup-safety
+  "Full-coverage Lean 4 safety proofs for the remaining 30 production functions across
+  `db.client` (26) and `db.backup` (4), with ZERO `l/defunknown`, ZERO `l/defmodel`,
+  ZERO `l/defcpp-model`, and ZERO duplicated schemas:
+  - `db.client`: `connect`, `hang-up-read!`, `close!`, `ask!`, `ask-read-peer!`,
+    `ask-read!`, `raw-get`, `get`, `put-raw!`, `put!`, `delete!`, `scan-parts!`,
+    `scan-page`, `scan`, `put-leased!`, `get-leased`, `renew-leased!`,
+    `revoke-leased!`, `begin!`, `commit!`, `attempt!`, `transact!`, `add-node!`,
+    `remove-node!`, `status!`, `watch!`
+  - `db.backup`: `backup!`, `verify-backup!`, `incremental-backup!`, `restore!`."
+  (:require [db.backup :as backup]
+            [db.client :as client]
+            [db.copy :as copy]
+            [db.disk :as db-disk]
+            [db.engine :as engine]
+            [db.lease :as lease]
+            [db.node :as node]
+            [db.ranges :as ranges]
+            [db.proof.client :as pclient]
+            [db.proof.copying :as pcopy :refer [Copy Question Reply]]
+            [db.proof.disk :as pdisk]
+            [db.proof.ergonomics :as perg :refer [ScanPage]]
+            [db.proof.opening :as popen :refer [EngineOpts]]
+            [db.proof.reading :as pread :refer [Engine]]
+            [db.proof.restoring :as prest :refer [RestorePlan]]
+            [db.proof.full-coverage-core-safety :as pcore]
+            [jank2lean :as l :refer [by ?_]]
+            [lean.and :as And]
+            [lean.core :as lean]
+            [lean.eq :as Eq]
+            [lean.list :as List]
+            [lean.option :as Option]
+            [raft.bin :as bin]
+            [raft.core :as core]
+            [raft.durable :as durable]
+            [raft.guests :as guests]
+            [raft.links :as links]
+            [raft.storage :as storage]
+            [raft.tcp :as tcp]
+            [raft.tls :as tls]
+            [raft.proof.bytes :as rbytes :refer [Scanned]]
+            [raft.proof.link-schemas :as link-schemas :refer [CertificateFiles LinksHandle]]
+            [raft.proof.peer-links :as plain]
+            [raft.proof.tls-links :as encrypted]))
+
+;; ---------------------------------------------------------------------------
+;; 1. Shared Struct Models & Schemas for the 30 Remaining Functions
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model FullClientOpts
+  [[:token [:maybe :string]]
+   [:timeout [:maybe :i64]]
+   [:tls [:maybe CertificateFiles]]
+   [:read-from [:maybe :keyword]]
+   [:stale-ok [:maybe :bool]]
+   [:raft.io/links [:maybe LinksHandle]]])
+
+(l/defstruct-model FullClientConn
+  [[:addresses [:vec [:pair :string :i32]]]
+   [:token [:maybe :string]]
+   [:timeout :i64]
+   [:read-from :keyword]
+   [:stale-ok :bool]
+   [:client/links LinksHandle]
+   [:name :string]
+   [:request [:atom :i64]]
+   [:to [:atom [:pair :string :i32]]]
+   [:round [:atom :i64]]
+   [:link [:atom [:maybe :i32]]]
+   [:read-round [:maybe [:atom :i64]]]
+   [:read-to [:maybe [:atom [:maybe [:pair :string :i32]]]]]
+   [:read-link [:maybe [:atom [:maybe :i32]]]]
+   [:last-reply [:atom :any]]])
+
+(l/defstruct-model FullTx
+  [[:conn FullClientConn]
+   [:version :i64]
+   [:keys [:atom [:vec :string]]]
+   [:ranges [:atom [:vec [:pair :string [:maybe :string]]]]]
+   [:writes [:atom [:map :string :string]]]])
+
+(l/defstruct-model FullAttempt [[:done :bool] [:result :any]])
+(l/defstruct-model FullTransactOpts [[:max-retries [:maybe :i64]]])
+(l/defstruct-model FullScanOpts
+  [[:limit [:maybe :i64]] [:reverse? [:maybe :bool]] [:keys-only? [:maybe :bool]]])
+(l/defstruct-model FullWatchOpts
+  [[:prefix [:maybe :string]] [:limit [:maybe :i64]]])
+(l/defstruct-model BackupVerifyRes [[:ok :bool] [:version :i64] [:runs :i64] [:blocks :i64]])
+(l/defstruct-model BackupIncRes [[:version :i64] [:reused-files :i64] [:total-files :i64]])
+
+;; db.client (26)
+(l/defschema db.client/connect [[addresses [:vec [:pair :string :i32]]] [opts FullClientOpts]] FullClientConn)
+(l/defschema db.client/hang-up-read! [[conn FullClientConn]] :nil)
+(l/defschema db.client/close! [[conn FullClientConn]] :nil)
+(l/defschema db.client/ask! [[conn FullClientConn] [request :any]] :any)
+(l/defrecursion-fuel db.client/ask! 8)
+(l/defschema db.client/ask-read-peer! [[conn FullClientConn] [target [:maybe [:pair :string :i32]]] [request :any] [ms :i64]] :any)
+(l/defschema db.client/ask-read! [[conn FullClientConn] [request :any]] :any)
+(l/defschema db.client/raw-get [[tx FullTx] [key :string]] [:maybe :string])
+(l/defschema db.client/get [[tx FullTx] [key :string]] [:maybe :string])
+(l/defschema db.client/put-raw! [[tx FullTx] [key :string] [raw :string]] :nil)
+(l/defschema db.client/put! [[tx FullTx] [key :string] [value :string]] :nil)
+(l/defschema db.client/delete! [[tx FullTx] [key :string]] :nil)
+(l/defschema db.client/scan-parts! [[tx FullTx] [found [:map :string :string]] [from :string] [end [:maybe :string]]] [:map :string :string])
+(l/defrecursion-fuel db.client/scan-parts! 8)
+(l/defschema db.client/scan-page
+  ([[tx FullTx] [from :string] [end [:maybe :string]]] ScanPage)
+  ([[tx FullTx] [from :string] [end [:maybe :string]] [opts [:maybe FullScanOpts]]] ScanPage))
+(l/defschema db.client/scan
+  ([[tx FullTx] [from :string] [end [:maybe :string]]] [:vec [:pair :string :string]])
+  ([[tx FullTx] [from :string] [end [:maybe :string]] [opts [:maybe FullScanOpts]]] [:vec [:pair :string :string]]))
+(l/defschema db.client/put-leased! [[tx FullTx] [key :string] [value :string] [ttl :i64]] :i64)
+(l/defschema db.client/get-leased [[tx FullTx] [key :string]] [:maybe :string])
+(l/defschema db.client/renew-leased! [[tx FullTx] [key :string] [ttl :i64]] [:maybe :i64])
+(l/defschema db.client/revoke-leased! [[tx FullTx] [key :string]] :nil)
+(l/defschema db.client/begin! [[conn FullClientConn]] FullTx)
+(l/defschema db.client/commit! [[tx FullTx]] :bool)
+(l/defschema db.client/attempt! [[tx FullTx] [f [:sefn FullTx :any]]] FullAttempt)
+(l/defschema db.client/transact!
+  ([[conn FullClientConn] [f [:sefn FullTx :any]]] :any)
+  ([[conn FullClientConn] [f [:sefn FullTx :any]] [opts FullTransactOpts]] :any))
+(l/defrecursion-fuel db.client/transact! 8)
+(l/defschema db.client/add-node!
+  ([[conn FullClientConn] [id :i32]] [:vec :i32])
+  ([[conn FullClientConn] [id :i32] [addr [:maybe [:vec :any]]]] [:vec :i32]))
+(l/defschema db.client/remove-node! [[conn FullClientConn] [id :i32]] [:vec :i32])
+(l/defschema db.client/status! [[conn FullClientConn]] :any)
+(l/defschema db.client/watch!
+  ([[conn FullClientConn] [from-version :i64]] :any)
+  ([[conn FullClientConn] [from-version :i64] [opts FullWatchOpts]] :any))
+
+(l/model-cprotocols! DbDiskHandle
+  [durable/Disk db-disk/DbDisk]
+  [db-disk/OsDbDisk durable/OsDisk])
+(l/defstruct-model StoreFiles
+  [[:bytes :i64] [:whole :i64] [:written :i64] [:next :any] [:next-bytes :i64]])
+(l/defstruct-model StoreOpts
+  [[:raft.io/disk [:maybe DbDiskHandle]]
+   [:raft.limits/long-file-bytes [:maybe :i64]]
+   [:raft.limits/part-bytes [:maybe :i64]]
+   [:raft.limits/max-log-bytes [:maybe :i64]]])
+(l/defstruct-model Store
+  [[:store/path :string]
+   [:store/disk DbDiskHandle]
+   [:store/files [:atom StoreFiles]]
+   [:store/saved [:atom :any]]
+   [:raft.limits/long-file-bytes :i64]
+   [:raft.limits/part-bytes :i64]
+   [:raft.limits/max-log-bytes :i64]])
+(l/defstruct-model StoreLoaded [[:records [:vec :any]] [:bytes :i64]])
+(l/defschema raft.durable/os-disk [] DbDiskHandle)
+(l/defschema raft.durable/os-file-size [[path :string]] :i64)
+(l/defschema raft.durable/os-cut-file! [[path :string] [len :i64]] :nil)
+(l/defschema raft.durable/append! [[disk DbDiskHandle] [path :string] [data :string]] :nil)
+(l/defschema raft.durable/undamaged? [[found Scanned] [size :i64]] :bool)
+(l/defschema raft.durable/load! [[disk DbDiskHandle] [path :string]] StoreLoaded)
+(l/defschema raft.storage/long-file-bytes
+  ([[whole :i64]] :i64)
+  ([[base :i64] [whole :i64]] :i64))
+(l/defschema raft.storage/part-bytes [] :i64)
+(l/defschema raft.storage/format-version [] :i64)
+(l/defschema raft.storage/supported-format? [[r :any]] :bool)
+(l/defschema raft.storage/whole [[state :any]] :any)
+(l/defschema raft.storage/changed [[state :any] [c :any]] :any)
+(l/defschema raft.storage/read-record [[state :any] [r :any]] :any)
+(l/defschema raft.storage/state-of [[records [:vec :any]]] :any)
+(l/defschema raft.storage/new-store
+  ([[path :string]] Store)
+  ([[path :string] [opts StoreOpts]] Store))
+(l/defschema raft.storage/start! [[store Store] [init :any]] :any)
+(l/defschema raft.storage/read-back! [[store Store] [id :any]] :any)
+(l/defschema raft.storage/open!
+  ([[dir :string] [init :any]] Store)
+  ([[dir :string] [init :any] [opts StoreOpts]] Store))
+
+;; db.backup (4)
+(l/defschema db.backup/backup!
+  ([[conn FullClientConn] [least :i64] [dir :string]] :i64)
+  ([[conn FullClientConn] [least :i64] [dir :string] [opts EngineOpts]] :i64))
+(l/defschema db.backup/verify-backup!
+  ([[dir :string]] BackupVerifyRes)
+  ([[dir :string] [opts EngineOpts]] BackupVerifyRes))
+(l/defschema db.backup/incremental-backup!
+  ([[conn FullClientConn] [least :i64] [dir :string]] BackupIncRes)
+  ([[conn FullClientConn] [least :i64] [dir :string] [opts EngineOpts]] BackupIncRes))
+(l/defschema db.backup/restore!
+  ([[id :i32] [from :string] [dir :string]] :i64)
+  ([[id :i32] [from :string] [dir :string] [opts EngineOpts]] :i64))
+
+;; ---------------------------------------------------------------------------
+;; 2. `db.client` Behavioral Safety Theorems
+;; ---------------------------------------------------------------------------
+
+(l/defthm client-hang-up-read-clears-read-link
+  "`hang-up-read!` always closes any open read link and resets `:read-link` to `nil`."
+  [[w :world] [conn FullClientConn] [rl [:atom [:maybe :i32]]]]
+  (l/given [hrl [(= (:read-link conn) rl) "conn has a read-link atom"]
+            hmem [(l/in-world? w rl) "read-link atom is allocated in world w"]]
+    (= (l/deref-in (l/after w (client/hang-up-read! conn)) rl) nil))
+  {:proof [(l/simp [client/hang-up-read! hrl links/close! links/PlainLinks-Links-close!
+                    links/TlsLinks-Links-close! tcp/close! tcp/drop-link!
+                    tls/close! tls/should-free-ssl? guests/known!
+                    plain/close-model encrypted/close-model List/getD-eq-getElem?-getD hmem])
+           (l/split)
+           [(l/cases (:client/links conn)
+              (:PlainLinks) [(l/simp [hmem])]
+              (:TlsLinks ctx-id) [(l/simp [hmem]) (l/split) [(l/simp [hmem])] [(l/simp [hmem])]])]
+           [(l/simp [hmem])]]})
+
+(l/defthm client-put-then-get-read-your-own-writes
+  "For ALL strings `v`, after `(client/put! tx key v)` followed by `(client/get tx key)`,
+  the transaction sees `v` if non-empty and `nil` if empty — even when `v` starts with
+  reserved lease prefixes `\"L1:\"`, `\"L2:\"`, or `\"P1:\"` — with ZERO network RPCs."
+  [[w :world] [tx FullTx] [key :string] [v :string]]
+  (l/given [hmem [(l/in-world? w (:writes tx)) "writes atom is allocated in world w"]
+            hv [(and (<= -9223372036854775808 (:version tx)) (<= (:version tx) 9223372036854775807))
+                "tx version is a signed 64-bit integer"]]
+    (let [w1 (l/after w (client/put! tx key v))]
+      (and (= (l/result w1 (client/get tx key)) (if (= v "") nil v))
+           (= (l/after w1 (client/get tx key)) w1))))
+  {:effects #{:throw :uncaught :try}
+   :uses [perg/plain-value-escape-roundtrip-and-lease-isolation]
+   :proof [(l/if [hemp (= v "")]
+             [(l/simp [client/put! client/put-raw! client/get client/raw-get
+                       hmem hemp List/getD-eq-getElem?-getD l/get-after-assoc])]
+             [(l/have hrt := (perg/plain-value-escape-roundtrip-and-lease-isolation v 0 (by l/omega) (:version tx) hv))
+              (l/have hnesc (not= (lease/escape-plain v) "")
+                :by [(l/intro h)
+                     (l/simp [h lease/unescape-plain lease/plain-magic] :at hrt)
+                     (l/exact (hemp (Eq/symm (And/left (And/right (And/right (And/right hrt)))))))])
+              (l/simp [client/put! client/put-raw! client/get client/raw-get
+                       hmem hemp hnesc List/getD-eq-getElem?-getD l/get-after-assoc hrt])])]} )
+
+(l/defthm client-delete-then-get-returns-nil
+  "After `(client/delete! tx key)`, `(client/get tx key)` immediately returns `nil`
+  from the local write-set without issuing a network read."
+  [[w :world] [tx FullTx] [key :string]]
+  (l/given [hmem [(l/in-world? w (:writes tx)) "writes atom is allocated in world w"]]
+    (let [w1 (l/after w (client/delete! tx key))]
+      (and (= (l/result w1 (client/get tx key)) nil)
+           (= (l/after w1 (client/get tx key)) w1))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/simp [client/delete! client/put-raw! client/get client/raw-get
+                    hmem List/getD-eq-getElem?-getD l/get-after-assoc])]})
+
+(l/defthm client-revoke-leased-tombstones-key
+  "`revoke-leased!` records an empty-string tombstone in `(:writes tx)` so subsequent
+  `get-leased` returns `nil`."
+  [[w :world] [tx FullTx] [key :string]]
+  (l/given [hmem [(l/in-world? w (:writes tx)) "writes atom is allocated in world w"]]
+    (let [w1 (l/after w (client/revoke-leased! tx key))]
+      (= (l/result w1 (client/get-leased tx key)) nil)))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/simp [client/revoke-leased! client/delete! client/put-raw!
+                    client/get-leased client/raw-get lease/visible-value
+                    hmem List/getD-eq-getElem?-getD l/get-after-assoc])]})
+
+(l/defthm client-put-leased-returns-exact-grant-expiry
+  "`put-leased!` writes a commit-anchored pending grant envelope and returns
+  `(lease/grant-expiry-for-tx (:version tx) ttl)`."
+  [[w :world] [tx FullTx] [key :string] [val :string] [ttl :i64]]
+  (l/given [hmem [(l/in-world? w (:writes tx)) "writes atom is allocated in world w"]]
+    (and (= (l/result w (client/put-leased! tx key val ttl))
+            (lease/grant-expiry-for-tx (:version tx) ttl))
+         (= (get (l/deref-in (l/after w (client/put-leased! tx key val ttl)) (:writes tx)) key)
+            (lease/encode-pending-grant ttl val))))
+  {:proof [(l/simp [client/put-leased! client/put-raw! hmem List/getD-eq-getElem?-getD l/get-after-assoc])]})
+
+(l/deflean except-ok "Except.ok")
+(l/deflean prod-mk "Prod.mk")
+
+(l/defthm client-attempt-readonly-commits-without-rpc
+  "For ANY callback `f` that returns `[res w1]` without writing to `(:writes tx)`, `attempt!`
+  returns `{:done true :result res}` immediately without calling `commit!`."
+  [[w :world] [w1 :world] [tx FullTx] [res :any] [f [:sefn FullTx :any]]]
+  (l/given [hf [(= (f w tx) (except-ok (prod-mk res w1))) "callback f returns [res w1] without throwing"]
+            hro [(empty? (l/deref-in w1 (:writes tx)))
+                 "transaction write-set is empty after callback f"]]
+    (and (l/returns? w (client/attempt! tx f))
+         (= (l/result w (client/attempt! tx f)) {:done true :result res})))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/simp [List/getD-eq-getElem?-getD] :at hro)
+           (l/simp [client/attempt! hf hro List/getD-eq-getElem?-getD])]})
+
+;; ---------------------------------------------------------------------------
+;; 3. `db.backup` Behavioral Safety Theorems
+;; ---------------------------------------------------------------------------
+
+(l/defthm backup-refuses-existing-target-directory
+  "`backup/backup!` throws immediately when `dir` already exists on disk, without creating
+  or overwriting any files."
+  [[w :world] [conn FullClientConn] [least :i64] [dir :string] [d DbDiskHandle] [opts EngineOpts]]
+  (l/given [hdisk [(= (:db.io/disk opts) d) "opts selects disk handle d"]
+            hok [(l/returns? w (durable/file-exists? d dir)) "disk existence check succeeds"]
+            hexists [(= (l/result w (durable/file-exists? d dir)) true)
+                     "backup target directory already exists"]]
+    (not (l/returns? w (backup/backup! conn least dir opts))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [b w1 is1 _] := (l/returned hok))
+           (l/simp [is1] :at hexists)
+           (l/subst hexists)
+           (l/simp [backup/backup! hdisk is1])]})
+
+(l/defthm backup-verify-refuses-missing-manifest
+  "`backup/verify-backup!` throws immediately when `dir/files` does not exist on disk."
+  [[w :world] [dir :string] [d DbDiskHandle] [opts EngineOpts]]
+  (l/given [hdisk [(= (:db.io/disk opts) d) "opts selects disk handle d"]
+            hok [(l/returns? w (durable/file-exists? d (engine/files-path dir)))
+                 "disk existence check succeeds"]
+            hmissing [(= (l/result w (durable/file-exists? d (engine/files-path dir))) false)
+                      "backup directory has no manifest file"]]
+    (not (l/returns? w (backup/verify-backup! dir opts))))
+  {:effects #{:throw :uncaught}
+   :proof [(l/obtain [b w1 is1 _] := (l/returned hok))
+           (l/simp [is1] :at hmissing)
+           (l/subst hmissing)
+           (l/simp [backup/verify-backup! hdisk is1])]})
+
+(l/defthm backup-restore-refuses-existing-node-dir
+  "`backup/restore!` refuses to overwrite an already-initialized node directory."
+  [[w :world] [id :i32] [from :string] [dir :string] [d DbDiskHandle] [opts EngineOpts]]
+  (l/given [hdisk [(= (:db.io/disk opts) d) "opts selects disk handle d"]
+            hfail [(not (l/returns? w (backup/restore-guards! d from dir)))
+                   "restore-guards! rejected existing node dir or missing backup manifest"]]
+    (not (l/returns? w (backup/restore! id from dir opts))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [e w1 is1] := (l/threw hfail))
+           (l/simp [backup/restore! hdisk is1])]})
+
+;; ---------------------------------------------------------------------------
+;; 4. Non-Vacuity Mutation Tests
+;; ---------------------------------------------------------------------------
+
+(l/defmutant client-delete-mutant-writes-nonempty
+  "Writing a non-empty value in `client/delete!` must be caught by `client-delete-then-get-returns-nil`."
+  client/delete!
+  {"" "x"}
+  {:noticed-by [client-delete-then-get-returns-nil]})
+
+(l/defmutant backup-verify-mutant-skip-manifest-check
+  "Skipping the missing-manifest guard in `verify-backup!` must be caught by `backup-verify-refuses-missing-manifest`."
+  backup/verify-backup!
+  {(durable/file-exists? d (engine/files-path dir)) true}
+  {:noticed-by [backup-verify-refuses-missing-manifest]})

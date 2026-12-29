@@ -1,0 +1,1612 @@
+(ns jank2lean.slicing
+  "Source form analysis, transitive dependency slicing, collection-kind soundness,
+  and C++ struct method readers (`body_reader`). Part of the TCB."
+  (:require [clojure.string :as str]
+            [clojure.walk :as walk]
+            [jank2lean.schema :as schema]
+            [jank2lean.lean-core :refer [contains-sym? cpp-fn-models effect-names lean-fns lean-ident lean-name lean-qualified-name lemma-registry lookup-def model-key proof-var-kind raw-fns-fn register-macro-def! spec-registry specs-of-a-name strict-names? symbol-key unresolved! unsupported! var-key]]))
+
+(declare active-cpp-profile collect-free cpp->lean ensure-cpp-fn-synthesized! jank-var? lean-fact-of qualified-sym walk-ends)
+
+(defn resolve-in [sym ctx]
+  (let [n (or (when ctx (find-ns (symbol ctx))) *ns*)]
+    ;; jank's ns-resolve looks for an alias in *ns*, not in n.
+    (if (and (namespace sym) (not (identical? n *ns*)))
+      (binding [*ns* n] (resolve sym))
+      (ns-resolve n sym))))
+
+(defn head-name
+  "The name at the head of a call, \"\" if an expression is there: ((:apply m) x)."
+  [op]
+  (if (coll? op) "" (name op)))
+
+(defn theorem-op [sym ctx]
+  (if (symbol? sym)
+    (let [v (resolve-in (qualified-sym sym ctx) ctx)]
+      (if v (:theorem-op (meta v)) nil))
+    nil))
+
+(defn model-op [sym ctx]
+  (if (symbol? sym)
+    (let [v (resolve-in (qualified-sym sym ctx) ctx)]
+      (if v (:model-op (meta v)) nil))
+    nil))
+
+(defn expand-all [form]
+  (walk/prewalk (fn [x] (if (seq? x) (macroexpand x) x)) form))
+
+(defn expand-head-in-ns
+  "Expand `form` while its head is a macro (a statement written as a macro
+  call, e.g. (log-safety f)); its subforms are left as written, so `and`,
+  `or` and the theorem markers keep their meaning."
+  [form ns]
+  (if (and (seq? form) (symbol? (first form)))
+    (let [n (if ns (find-ns (symbol ns)) nil)
+          expand (fn []
+                   (let [v (resolve (first form))]
+                     (cond
+                       (and v (:jank2lean/theorem-fn (meta v)))
+                         (let [eval-arg (fn [a]
+                                          (if (symbol? a)
+                                            (let [av (resolve a)]
+                                              (if av av a))
+                                            a))
+                               e (apply (deref v) (map eval-arg (rest form)))]
+                           (if (= e form) form (expand-head-in-ns e ns)))
+                       ;; clojure.core macros (and, or, when, ->) are the
+                       ;; translator's to read; only user statement macros expand.
+                       (and v (not (str/starts-with? (str v) "#'clojure.core/")))
+                         (let [e (macroexpand-1 form)]
+                           (if (= e form) form (expand-head-in-ns e ns)))
+                       :else form)))]
+      (if n
+        (binding [*ns* n] (expand))
+        (expand)))
+    form))
+
+(defn expand-in-ns [form ns]
+  (let [n (if ns (find-ns (symbol ns)) nil)]
+    (if n
+      (binding [*ns* n] (expand-all form))
+      (expand-all form))))
+
+(defn qualified-sym [sym ctx]
+  (if (namespace sym)
+    sym
+    (symbol ctx (name sym))))
+
+(def builtin-posix-models
+  "Built-in lazy POSIX / OS fault primitive models in `jank2lean.posix`.
+  Loaded on demand only when translated jank or C++ code actually calls them."
+  {"open"               "jank2lean.posix/posix-open"
+   "posix_open"         "jank2lean.posix/posix-open"
+   "write"              "jank2lean.posix/posix-write"
+   "posix_write"        "jank2lean.posix/posix-write"
+   "posix_write_slice"  "jank2lean.posix/posix-write-slice"
+   "pwrite"             "jank2lean.posix/posix-pwrite"
+   "posix_pwrite"       "jank2lean.posix/posix-pwrite"
+   "posix_pwrite_slice" "jank2lean.posix/posix-pwrite-slice"
+   "read"               "jank2lean.posix/posix-read"
+   "posix_read"         "jank2lean.posix/posix-read"
+   "fsync"              "jank2lean.posix/posix-fsync"
+   "posix_fsync"        "jank2lean.posix/posix-fsync"
+   "fdatasync"          "jank2lean.posix/posix-fdatasync"
+   "posix_fdatasync"    "jank2lean.posix/posix-fdatasync"
+   "fcntl"              "jank2lean.posix/posix-fcntl"
+   "posix_fcntl"        "jank2lean.posix/posix-fcntl"
+   "ftruncate"          "jank2lean.posix/posix-ftruncate"
+   "posix_ftruncate"    "jank2lean.posix/posix-ftruncate"
+   "close"              "jank2lean.posix/posix-close"
+   "posix_close"        "jank2lean.posix/posix-close"
+   "rename"             "jank2lean.posix/posix-rename"
+   "posix_rename"       "jank2lean.posix/posix-rename"
+   "unlink"             "jank2lean.posix/posix-unlink"
+   "posix_unlink"       "jank2lean.posix/posix-unlink"
+   "mkdir"              "jank2lean.posix/posix-mkdir"
+   "posix_mkdir"        "jank2lean.posix/posix-mkdir"
+   "access"             "jank2lean.posix/posix-access"
+   "posix_access"       "jank2lean.posix/posix-access"
+   "socket"             "jank2lean.posix/posix-socket"
+   "posix_socket"       "jank2lean.posix/posix-socket"
+   "connect"            "jank2lean.posix/posix-connect"
+   "posix_connect"      "jank2lean.posix/posix-connect"
+   "setsockopt"         "jank2lean.posix/posix-setsockopt"
+   "posix_setsockopt"   "jank2lean.posix/posix-setsockopt"
+   "signal"             "jank2lean.posix/posix-signal"
+   "posix_signal"       "jank2lean.posix/posix-signal"
+   "send"               "jank2lean.posix/posix-send"
+   "posix_send"         "jank2lean.posix/posix-send"
+   "posix_send_slice"   "jank2lean.posix/posix-send-slice"
+   "sendto"             "jank2lean.posix/posix-sendto"
+   "posix_sendto"       "jank2lean.posix/posix-sendto"
+   "posix_sendto_slice" "jank2lean.posix/posix-sendto-slice"
+   "recv"               "jank2lean.posix/posix-recv"
+   "posix_recv"         "jank2lean.posix/posix-recv"
+   "posix_errno"        "jank2lean.posix/posix-errno"
+   "posix_strlen"       "jank2lean.posix/posix-strlen"
+   "posix_clock_gettime_ns" "jank2lean.posix/posix-clock-gettime-ns"
+   "posix_ns_to_sec"    "jank2lean.posix/posix-ns-to-sec"
+   "posix_ns_to_nsec"   "jank2lean.posix/posix-ns-to-nsec"})
+
+(def builtin-posix-arity-models
+  "Arity-specific POSIX variants when jank calls varargs POSIX directly."
+  {["open" 2]  "jank2lean.posix/posix-open2"
+   ["fcntl" 2] "jank2lean.posix/posix-fcntl2"
+   ["read" 3]  "jank2lean.posix/posix-read3"
+   ["setsockopt" 5]       "jank2lean.posix/posix-setsockopt5"
+   ["posix_setsockopt" 5] "jank2lean.posix/posix-setsockopt5"})
+
+(def macos-posix-send-models
+  "On :macos, MSG_NOSIGNAL does not exist; even passing 0x4000 (16384) does not suppress SIGPIPE."
+  {"send"               "jank2lean.posix/posix-send-macos"
+   "posix_send"         "jank2lean.posix/posix-send-macos"
+   "posix_send_slice"   "jank2lean.posix/posix-send-slice-macos"
+   "sendto"             "jank2lean.posix/posix-sendto-macos"
+   "posix_sendto"       "jank2lean.posix/posix-sendto-macos"
+   "posix_sendto_slice" "jank2lean.posix/posix-sendto-slice-macos"})
+
+(def cpp-profile-defines
+  "Preprocessor flags passed to libclang shadow parsing for cross-OS `#ifdef` verification."
+  {:posix ""
+   :linux "-D__JANK2LEAN_LINUX__=1"
+   :macos "-D__JANK2LEAN_MACOS__=1"})
+
+(defonce current-cpp-profile (atom :posix))
+
+(defonce posix-ns-loaded? (atom false))
+
+(defonce cpp-fn-synth-cache (atom {}))
+
+   ;; [profile cpp-name] -> synthesized var-key
+(defonce cpp-fn-unread-why (atom {}))
+
+    ;; cpp-name -> why string
+(defonce cpp-raw-fns-cache (atom {}))
+
+    ;; profile -> {:raw str :by-name map}
+(defn ensure-posix-loaded!
+  "Lazily load `jank2lean.posix` (capturing its definitions for proofs) on first OS syscall."
+  []
+  (when-not (deref posix-ns-loaded?)
+    (reset! posix-ns-loaded? true)
+    (when-not (find-ns 'jank2lean.posix)
+      (require 'jank2lean.posix)))
+  nil)
+
+(defn cpp-fn-schema-type [t]
+  (cond
+    (= t :string) :string
+    (= t :bool) :bool
+    (= t :nil) :nil
+    (= t :f32) :f32
+    (= t :f64) :f64
+    :else :i64))
+
+(defn cpp-wrap-sym-for [t]
+  (case t
+    :u8  'jank2lean.posix/cpp-wrap-u8
+    :i8  'jank2lean.posix/cpp-wrap-i8
+    :u16 'jank2lean.posix/cpp-wrap-u16
+    :i16 'jank2lean.posix/cpp-wrap-i16
+    :u32 'jank2lean.posix/cpp-wrap-u32
+    :i32 'jank2lean.posix/cpp-wrap-i32
+    :u64 'jank2lean.posix/cpp-wrap-u64
+    :i64 'jank2lean.posix/cpp-wrap-i64
+    nil))
+
+(defn wrap-cpp-const [t n]
+  (case t
+    :u8  (mod n 256)
+    :i8  (let [m (mod n 256)] (if (>= m 128) (-' m 256) m))
+    :u16 (mod n 65536)
+    :i16 (let [m (mod n 65536)] (if (>= m 32768) (-' m 65536) m))
+    :u32 (mod n 4294967296)
+    :i32 (let [m (mod n 4294967296)] (if (>= m 2147483648) (-' m 4294967296) m))
+    :u64 (if (< n 0) (list 'jank2lean.posix/cpp-wrap-u64 n) n)
+    n))
+
+(defn wrap-cpp-val [t form]
+  (cond
+    (integer? form) (wrap-cpp-const t form)
+    (contains? #{:u8 :i8 :u16 :i16 :u32 :i32 :u64} t)
+      (list (cpp-wrap-sym-for t) form)
+    :else form))
+
+(defn cpp-const-int [form]
+  (when (integer? form) form))
+
+(defonce cpp-synth-ignore-models (atom false))
+
+(defn cpp-fn-ast->jank
+  "Compile a libclang free-function AST node (`[:cpp ...]` payload) into a clean
+  jank form whose POSIX calls target `jank2lean.posix/*` and whose helper calls
+  target recursively synthesized C++ functions."
+  [node by-name]
+  (let [op (first node)]
+    (case op
+      :const
+      (let [t (second node)
+            v (nth node 2)]
+        (cond
+          (= t :bool) (= v "true")
+          (= t :f32) (read-string v)
+          (= t :f64) (read-string v)
+          :else (read-string v)))
+
+      :str (nth node 2)
+      :nil nil
+      :name (symbol (nth node 2))
+
+      :let
+      (let [nm (symbol (nth node 2))
+            init (cpp-fn-ast->jank (nth node 3) by-name)
+            body (cpp-fn-ast->jank (nth node 4) by-name)]
+        (list 'let [nm init] body))
+
+      :do
+      (let [a (cpp-fn-ast->jank (second node) by-name)
+            b (cpp-fn-ast->jank (nth node 2) by-name)]
+        (list 'do a b))
+
+      :if
+      (let [p (cpp-fn-ast->jank (second node) by-name)
+            a (cpp-fn-ast->jank (nth node 2) by-name)
+            b (cpp-fn-ast->jank (nth node 3) by-name)]
+        (list 'if p a b))
+
+      :not (list 'not (cpp-fn-ast->jank (nth node 2) by-name))
+      :and (list 'and (cpp-fn-ast->jank (nth node 2) by-name) (cpp-fn-ast->jank (nth node 3) by-name))
+      :or  (list 'or  (cpp-fn-ast->jank (nth node 2) by-name) (cpp-fn-ast->jank (nth node 3) by-name))
+      :eq  (list '=    (cpp-fn-ast->jank (nth node 2) by-name) (cpp-fn-ast->jank (nth node 3) by-name))
+      :ne  (list 'not= (cpp-fn-ast->jank (nth node 2) by-name) (cpp-fn-ast->jank (nth node 3) by-name))
+      :lt  (list '<    (cpp-fn-ast->jank (nth node 2) by-name) (cpp-fn-ast->jank (nth node 3) by-name))
+      :le  (list '<=   (cpp-fn-ast->jank (nth node 2) by-name) (cpp-fn-ast->jank (nth node 3) by-name))
+      :gt  (list '>    (cpp-fn-ast->jank (nth node 2) by-name) (cpp-fn-ast->jank (nth node 3) by-name))
+      :ge  (list '>=   (cpp-fn-ast->jank (nth node 2) by-name) (cpp-fn-ast->jank (nth node 3) by-name))
+
+      :neg
+      (let [t (second node)
+            a (cpp-fn-ast->jank (nth node 2) by-name)]
+        (if (integer? a) (wrap-cpp-const t (-' 0 a)) (wrap-cpp-val t (list '-' 0 a))))
+
+      :bnot
+      (let [t (second node)
+            a (cpp-fn-ast->jank (nth node 2) by-name)]
+        (wrap-cpp-val t (list 'bit-not a)))
+
+      :add
+      (let [t (second node)
+            a (cpp-fn-ast->jank (nth node 2) by-name)
+            b (cpp-fn-ast->jank (nth node 3) by-name)]
+        (wrap-cpp-val t (list '+' a b)))
+
+      :sub
+      (let [t (second node)
+            a (cpp-fn-ast->jank (nth node 2) by-name)
+            b (cpp-fn-ast->jank (nth node 3) by-name)]
+        (wrap-cpp-val t (list '-' a b)))
+
+      :mul
+      (let [t (second node)
+            a (cpp-fn-ast->jank (nth node 2) by-name)
+            b (cpp-fn-ast->jank (nth node 3) by-name)]
+        (wrap-cpp-val t (list '*' a b)))
+
+      :div
+      (let [t (second node)
+            a (cpp-fn-ast->jank (nth node 2) by-name)
+            b (cpp-fn-ast->jank (nth node 3) by-name)]
+        (wrap-cpp-val t (list 'quot a b)))
+
+      :rem
+      (let [t (second node)
+            a (cpp-fn-ast->jank (nth node 2) by-name)
+            b (cpp-fn-ast->jank (nth node 3) by-name)]
+        (wrap-cpp-val t (list 'rem a b)))
+
+      :bor
+      (let [t (second node)
+            a (cpp-fn-ast->jank (nth node 2) by-name)
+            b (cpp-fn-ast->jank (nth node 3) by-name)]
+        (cond
+          (and (integer? a) (integer? b)) (wrap-cpp-const t (bit-or a b))
+          ;; Distribute constant flag masks over pure if-constants (`O_CREAT | O_WRONLY | (flag ? O_APPEND : O_TRUNC)`)
+          (and (integer? a) (seq? b) (= 'if (first b)) (integer? (nth b 2)) (integer? (nth b 3)))
+            (list 'if (second b) (wrap-cpp-const t (bit-or a (nth b 2))) (wrap-cpp-const t (bit-or a (nth b 3))))
+          (and (integer? b) (seq? a) (= 'if (first a)) (integer? (nth a 2)) (integer? (nth a 3)))
+            (list 'if (second a) (wrap-cpp-const t (bit-or (nth a 2) b)) (wrap-cpp-const t (bit-or (nth a 3) b)))
+          :else (wrap-cpp-val t (list 'bit-or a b))))
+
+      :band
+      (let [t (second node)
+            a (cpp-fn-ast->jank (nth node 2) by-name)
+            b (cpp-fn-ast->jank (nth node 3) by-name)]
+        (if (and (integer? a) (integer? b))
+          (wrap-cpp-const t (bit-and a b))
+          (wrap-cpp-val t (list 'bit-and a b))))
+
+      :bxor
+      (let [t (second node)
+            a (cpp-fn-ast->jank (nth node 2) by-name)
+            b (cpp-fn-ast->jank (nth node 3) by-name)]
+        (if (and (integer? a) (integer? b))
+          (wrap-cpp-const t (bit-xor a b))
+          (wrap-cpp-val t (list 'bit-xor a b))))
+
+      :shl
+      (let [t (second node)
+            a (cpp-fn-ast->jank (nth node 2) by-name)
+            b (cpp-fn-ast->jank (nth node 3) by-name)]
+        (wrap-cpp-val t (list 'bit-shift-left a b)))
+
+      :shr
+      (let [t (second node)
+            a (cpp-fn-ast->jank (nth node 2) by-name)
+            b (cpp-fn-ast->jank (nth node 3) by-name)]
+        (wrap-cpp-val t (list 'bit-shift-right a b)))
+
+      :int
+      (let [to-t (second node)
+            from-t (nth node 2)
+            a (cpp-fn-ast->jank (nth node 3) by-name)]
+        (cond
+          (= to-t from-t) a
+          (and (= to-t :i64) (contains? #{:i8 :u8 :i16 :u16 :i32 :u32 :i64} from-t)) a
+          (and (= to-t :u64) (= from-t :i64)) (list 'jank2lean.posix/cpp-wrap-u64 a)
+          (and (= to-t :i64) (= from-t :u64)) a
+          :else (wrap-cpp-val to-t a)))
+
+      :call
+      (let [cname (nth node 2)
+            cargs (mapv (fn [x] (cpp-fn-ast->jank x by-name)) (drop 3 node))
+            argc (count cargs)
+            macos-send (when (= (active-cpp-profile) :macos)
+                         (get macos-posix-send-models cname))]
+        (cond
+          (and (not (deref cpp-synth-ignore-models)) (get (deref cpp-fn-models) cname))
+            (cons (symbol (get (deref cpp-fn-models) cname)) cargs)
+          macos-send
+            (cons (symbol macos-send) cargs)
+          (get builtin-posix-arity-models [cname argc])
+            (cons (symbol (get builtin-posix-arity-models [cname argc])) cargs)
+          (get builtin-posix-models cname)
+            (cons (symbol (get builtin-posix-models cname)) cargs)
+          (get by-name cname)
+            (let [ckey (ensure-cpp-fn-synthesized! cname by-name (deref cpp-synth-ignore-models))]
+              (if ckey
+                (cons (symbol ckey) cargs)
+                (throw (ex-info (str "cannot synthesize C++ callee " cname) {:callee cname}))))
+          :else
+            (throw (ex-info (str "unmodeled C++ call " cname) {:callee cname}))))
+
+      (throw (ex-info (str "unsupported C++ free-fn AST op " op) {:node node})))))
+
+(defn active-cpp-profile []
+  (or (deref current-cpp-profile) :posix))
+
+(defn refresh-cpp-raw-fns! []
+  (let [profile (active-cpp-profile)
+        defines (or (get cpp-profile-defines profile)
+                    (throw (ex-info (str "unknown :cpp-profile " (pr-str profile)
+                                         "; expected one of :posix, :linux, :macos")
+                                    {:cpp-profile profile})))
+        raw ((deref raw-fns-fn) defines)
+        prev (get (deref cpp-raw-fns-cache) profile)]
+    (if (and prev (= raw (:raw prev)))
+      (:by-name prev)
+      (let [parsed (if (and (string? raw) (> (count raw) 2)) (read-string raw) [])
+            by-name (reduce (fn [m f]
+                              (-> m
+                                  (assoc (:cpp-name f) f)
+                                  (assoc (:name f) f)))
+                            {} parsed)]
+        (swap! cpp-raw-fns-cache assoc profile {:raw raw :by-name by-name})
+        by-name))))
+
+(defn ensure-cpp-fn-synthesized!
+  ([cname by-name] (ensure-cpp-fn-synthesized! cname by-name false))
+  ([cname by-name raw-only?]
+   (let [profile (active-cpp-profile)
+         ckey-fn (fn [n] (if raw-only? [profile :raw n] [profile n]))]
+     (or (get (deref cpp-fn-synth-cache) (ckey-fn cname))
+         (when-let [f (get by-name cname)]
+           (let [canon (:cpp-name f)]
+             (or (get (deref cpp-fn-synth-cache) (ckey-fn canon))
+                 (if (nil? (:body f))
+                   (do
+                     (swap! cpp-fn-unread-why assoc cname (:why f) canon (:why f))
+                     nil)
+                   (let [prev-ignore (deref cpp-synth-ignore-models)]
+                     (reset! cpp-synth-ignore-models (boolean raw-only?))
+                     (try
+                       (ensure-posix-loaded!)
+                       (let [base-prefix (if (= profile :posix) "__cpp_fn_" (str "__cpp_fn_" (name profile) "_"))
+                             prefix (if raw-only? (str base-prefix "raw_") base-prefix)
+                             synth-name (str prefix (str/replace canon #"[^A-Za-z0-9_]" "_"))
+                             synth-sym (symbol synth-name)
+                             synth-key (str "jank2lean.posix/" synth-name)
+                             params (mapv (fn [[p _]] (symbol (name p))) (:args f))
+                             param-schema (mapv (fn [[p t]] [(symbol (name p)) (cpp-fn-schema-type t)]) (:args f))
+                             ret-schema (cpp-fn-schema-type (:ret f))]
+                         ;; Reserve key before recursing into body to prevent cycles.
+                         (swap! cpp-fn-synth-cache assoc (ckey-fn cname) synth-key (ckey-fn canon) synth-key)
+                         (let [raw-body (cpp-fn-ast->jank (second (:body f)) by-name)
+                               ;; Enforce C++ fixed-width parameter truncation at function entry (TCB D-3).
+                               wrap-bindings
+                               (vec (mapcat (fn [[p t]]
+                                              (when (contains? #{:u8 :i8 :u16 :i16 :u32 :i32 :u64} t)
+                                                (let [ps (symbol (name p))]
+                                                  [ps (list (cpp-wrap-sym-for t) ps)])))
+                                            (:args f)))
+                               body-form (if (seq wrap-bindings)
+                                           (list 'let wrap-bindings raw-body)
+                                           raw-body)
+                               defn-form (list 'defn synth-sym params body-form)
+                               defn-src (pr-str defn-form)]
+                           (binding [*ns* (find-ns 'jank2lean.posix)]
+                             (eval defn-form))
+                           (register-macro-def! synth-key defn-src)
+                           (schema/register! synth-sym "jank2lean.posix" param-schema ret-schema)
+                           synth-key))
+                       (catch jank.runtime.object_ref e
+                         (let [msg (or (ex-message e) (str e))]
+                           (swap! cpp-fn-synth-cache dissoc (ckey-fn cname) (ckey-fn canon))
+                           (swap! cpp-fn-unread-why assoc cname msg canon msg)
+                           nil))
+                       (finally
+                         (reset! cpp-synth-ignore-models prev-ignore))))))))))))
+
+(defn user-cpp-op? [s]
+  (and (string? s)
+       (not (empty? s))
+       (not (str/starts-with? s "jank."))
+       (not (str/starts-with? s "clojure."))
+       (not (str/starts-with? s "std."))
+       (not (str/starts-with? s "lean_kernel."))
+       (not (str/starts-with? s "jank2lean."))
+       (not (str/starts-with? s "__"))))
+
+(defn cpp-model-key
+  "The registered jank model var key for raw C++ call `op`, checking in order:
+  1. Explicit user `l/defcpp-model` overrides (highest priority),
+  2. Built-in lazy POSIX / OS fault primitives (`jank2lean.posix/*`),
+  3. Automatically libclang-translated free C/C++ functions (`cpp/raw`)."
+  ([op] (cpp-model-key op nil))
+  ([op argc]
+   (when op
+     (let [s (name op)
+           dot (str/last-index-of s ".")
+           slash (str/last-index-of s "/")
+           idx (if (and dot slash (< dot slash)) slash (or dot slash -1))
+           short (if (>= idx 0) (subs s (inc idx)) s)
+           cpp-q (str/replace s "." "::")]
+       (or (get (deref cpp-fn-models) s)
+           (get (deref cpp-fn-models) short)
+           (when-let [pm (or (when (= (active-cpp-profile) :macos)
+                               (or (get macos-posix-send-models s)
+                                   (get macos-posix-send-models short)))
+                             (when argc (get builtin-posix-arity-models [short argc]))
+                             (get builtin-posix-models s)
+                             (get builtin-posix-models short))]
+             (ensure-posix-loaded!)
+             pm)
+           (when (user-cpp-op? s)
+             (let [profile (active-cpp-profile)]
+               (or (get (deref cpp-fn-synth-cache) [profile cpp-q])
+                   (get (deref cpp-fn-synth-cache) [profile short])
+                   (let [by-name (refresh-cpp-raw-fns!)]
+                     (or (ensure-cpp-fn-synthesized! cpp-q by-name)
+                         (ensure-cpp-fn-synthesized! short by-name)))))))))))
+
+;; Layer 2 pure-jank derived clojure.core registry:
+;; `[core-qname arity]` -> `{:qname :arity :params :form :src :ns :ir :source}`
+(defonce core-stdlib-registry (atom {}))
+
+(defonce core-source-path-fn (atom nil))
+
+(defonce core-source-text-fn (atom nil))
+
+(defn register-core-stdlib!
+  "Register a pure-jank Layer-2 definition of a derived `clojure.core` function
+  for polymorphic call-site Analyzer-IR & statement expansion.
+  `source-kind` is `:clojure-core-live` (ingested verbatim from installed
+  `clojure/core.jank`) or `:refined-spec` (proved to refine `clojure/core.jank`)."
+  ([core-qname arity params fn-form src ns-name]
+   (register-core-stdlib! core-qname arity params fn-form src ns-name :refined-spec))
+  ([core-qname arity params fn-form src ns-name source-kind]
+   (swap! core-stdlib-registry assoc [core-qname arity]
+          {:qname core-qname :arity arity :params params :form fn-form
+           :src src :ns ns-name :source source-kind :ir (atom nil)})))
+
+(defn var-in
+  "The var the symbol s names in namespace ctx, resolved as jank resolves
+  it there: interned, referred, or through an alias. nil when none."
+  [s ctx]
+  (when (symbol? s)
+    (or (resolve-in s ctx)
+        (when ctx (resolve-in (qualified-sym s ctx) ctx)))))
+
+(defn proof-var-of [s ctx kind]
+  (when (symbol? s)
+    (let [v (var-in s ctx)]
+      (when (and v (= kind (proof-var-kind v)))
+        v))))
+
+(defn lemma-of-sym
+  "The lemma a symbol names in the environment's namespace, or nil."
+  [s env]
+  (when-let [v (proof-var-of s (:ns env) :lemma)]
+    (get (deref lemma-registry) (subs (str v) 2))))
+
+(defn spec-of-sym
+  "The defprop/defspec a symbol names in the environment's namespace, or nil."
+  [s env]
+  (when-let [v (proof-var-of s (:ns env) :spec)]
+    (get (deref spec-registry) (subs (str v) 2))))
+
+(defn spec-lean-name
+  "Lean's name of a defprop/defspec: the short one, unless another namespace has it, too."
+  [sp]
+  (let [short (lean-ident (name (symbol (:name sp))))]
+    (if (> (count (get (deref specs-of-a-name) short)) 1)
+      (lean-qualified-name (:name sp))
+      short)))
+
+(defn source-of [sym ctx]
+  (if (and (symbol? sym) (= (namespace sym) "cpp"))
+    (when-let [mk (cpp-model-key (name sym))]
+      (let [k (model-key mk)
+            src (lookup-def k)]
+        (if (empty? src) nil [k src])))
+    (let [v (resolve-in (qualified-sym sym ctx) ctx)]
+      (if v
+        (if (or (:theorem-op (meta v)) (proof-var-kind v)
+                (and (:jank2lean/lean (meta v)) (not (get (deref lean-fns) (var-key v)))))
+          nil
+          (let [k (model-key (var-key v))
+                src (lookup-def k)]
+            (cond
+              (not (empty? src)) [k src]
+              (contains? (deref schema/multimethods) k) [k "(l/defmulti)"]
+              :else nil)))
+        nil))))
+
+(defn collect-many [xs bound ctx]
+  (reduce (fn [acc x] (into acc (collect-free x bound ctx))) [] xs))
+
+(defn skip-doc-and-attrs [xs]
+  (cond
+    (empty? xs) xs
+    (string? (first xs)) (recur (rest xs))
+    (map? (first xs)) (recur (rest xs))
+    :else xs))
+
+(defn collect-bindings [bindings body bound ctx]
+  (loop [i 0 acc [] b bound]
+    (if (< i (count bindings))
+      (let [name (nth bindings i)
+            val (nth bindings (inc i))
+            acc (into acc (collect-free val b ctx))
+            b (if (symbol? name) (conj b name) b)]
+        (recur (+ i 2) acc b))
+      (into acc (collect-many body b ctx)))))
+
+(defn collect-fn-clauses [clauses bound ctx]
+  (reduce
+    (fn [acc clause]
+      (let [params (first clause)
+            body (rest clause)
+            names (map (fn [p] (if (vector? p) (first p) p))
+                       (filter (fn [p] (or (symbol? p) (vector? p))) params))
+            type-deps (reduce
+                        (fn [a p]
+                          (if (vector? p)
+                            (into a (collect-free (second p) bound ctx))
+                            a))
+                        [] params)
+            b (into bound names)]
+        (into (into acc type-deps) (collect-many body b ctx))))
+    []
+    clauses))
+
+(defn fn-clauses [args]
+  (let [args (if (symbol? (first args)) (rest args) args)]
+    (if (vector? (first args))
+      [args]
+      args)))
+
+;; `(forall [a Nat] [b Nat] body)` and `(forall [a Nat b Nat] body)` are
+;; both accepted; consecutive binder vectors are flattened.
+(defn split-binders [args]
+  (loop [bs [] as args]
+    (if (and (vector? (first as)) (rest as))
+      (recur (into bs (first as)) (rest as))
+      [bs (first as)])))
+
+(defn binder-triples
+  "A binder vector as [name kind type-or-collection] triples: `x T` binds x
+  of type T, `x :in xs` binds x over the elements of xs."
+  [bs]
+  (loop [bs (seq bs) acc []]
+    (if (empty? bs)
+      acc
+      (if (= (second bs) :in)
+        (recur (drop 3 bs) (conj acc [(first bs) :in (nth bs 2)]))
+        (recur (drop 2 bs) (conj acc [(first bs) :type (second bs)]))))))
+
+(defn collect-binders [bs body bound ctx]
+  (loop [ts (binder-triples bs) acc [] b bound]
+    (if (empty? ts)
+      (into acc (collect-free body b ctx))
+      (let [t (first ts)]
+        (recur (rest ts)
+               (into acc (collect-free (nth t 2) b ctx))
+               (conj b (first t)))))))
+
+(defn collect-free [form bound ctx]
+  (cond
+    (symbol? form)
+      (if (contains-sym? form bound) [] [form])
+
+    (seq? form)
+      (let [op (first form)
+            args (rest form)]
+        (if (contains-sym? op bound)
+          (collect-many form bound ctx)
+          (let [top (theorem-op op ctx)
+                model (model-op op ctx)]
+            (cond
+              (= op 'quote) []
+              (= op 'comment) []
+              model (collect-many args bound ctx)
+              (or (= op 'fn) (= op 'fn*))
+                (collect-fn-clauses (fn-clauses args) bound ctx)
+              (or (= op 'let) (= op 'let*) (= op 'loop) (= op 'loop*))
+                (collect-bindings (first args) (rest args) bound ctx)
+              (or (= op 'def) (= op 'defn) (= op 'defn-))
+                (let [args (skip-doc-and-attrs (rest args))]
+                  (if (= op 'def)
+                    (collect-many (rest args) bound ctx)
+                    (collect-fn-clauses (fn-clauses args) bound ctx)))
+              (or (= top :forall) (= top :exists))
+                (let [split (split-binders args)]
+                  (collect-binders (first split) (second split) bound ctx))
+              (= top :pairwise?)
+                (into (collect-free (nth args 2) bound ctx)
+                      (collect-free (second args) (reduce conj bound (first args)) ctx))
+              :else
+                (collect-many form bound ctx)))))
+
+    (vector? form) (collect-many form bound ctx)
+    (set? form) (collect-many form bound ctx)
+    (map? form) (into (collect-many (keys form) bound ctx)
+                      (collect-many (vals form) bound ctx))
+    :else []))
+
+(defn deps-of-form [form ctx]
+  (reduce
+    (fn [acc s]
+      (let [cpp-mk (when (and (symbol? s) (= (namespace s) "cpp"))
+                     (cpp-model-key (name s)))
+            r (or (when cpp-mk [cpp-mk nil])
+                  (source-of s ctx))]
+        (if r
+          (if (contains-sym? (first r) acc)
+            acc
+            (conj acc (first r)))
+          acc)))
+    []
+    (collect-free form [] ctx)))
+
+(def model-primitives
+  #{"jank2lean/heap-empty" "jank2lean/heap-alloc" "jank2lean/heap-ptr"
+"jank2lean/heap-read" "jank2lean/heap-write"
+"jank2lean/heap-alive" "jank2lean/heap-dead"
+    "jank2lean/ptr-dead" "jank2lean/ptr-new" "jank2lean/ptr-delete"
+    "jank2lean/ptr-value" "jank2lean/ptr-alive" "jank2lean/ptr-addr"
+    "jank2lean/cpp-variant" "jank2lean/error-is-string" "jank2lean/error-string" "jank2lean/error-int"
+    "jank2lean/exception-is-error" "jank2lean/exception-is-ok"
+    "jank2lean/exception-value" "jank2lean/exception-is-string"
+    "jank2lean/exception-string" "jank2lean/exception-int"
+    "jank2lean/state-exception-is-error" "jank2lean/state-exception-is-ok"
+    "jank2lean/state-exception-value" "jank2lean/state-exception-is-string"
+    "jank2lean/state-exception-string" "jank2lean/state-exception-int"})
+
+(defn visit! [key0 seen order]
+  (let [key (model-key key0)]
+  (if (or (contains? (deref seen) key)
+          (contains? model-primitives key))
+    nil
+    (do
+      (swap! seen conj key)
+      (let [src (lookup-def key)
+            form (read-string src)
+            ns (namespace (symbol key))]
+        (doseq [dep (deps-of-form form ns)]
+          (visit! dep seen order))
+        (swap! order conj [key src]))))))
+
+(defn reached-from
+  "The keys of var `key` and of every var with a recorded definition that it
+  uses, directly or not. A call can go no further than them."
+  [key]
+  (let [order (atom [])]
+    (visit! key (atom #{}) order)
+    (vec (sort (map first (deref order))))))
+
+(defn model-order
+  "Resolve the theorem's free vars, walk their captured dependencies, and return the definition-order slice as [key source] pairs."
+  [theorem ctx]
+  (let [seen (atom #{})
+        order (atom [])]
+    (doseq [s (collect-free theorem [] ctx)]
+      (let [r (source-of s ctx)]
+        (if r
+          (visit! (first r) seen order))))
+    (deref order)))
+
+;;   [:is T]       it is a struct of this type
+;;   :seqs         its items can be seqs, whatever their type says
+;;   0, 1 ..       it came in as this parameter
+;;   [:item 0]     it is an item of what came in as this parameter
+;;   [:result 0]   it is what the function that came in as this parameter gives
+;;   :gives-seq    it is a function, and what it gives can be a seq
+(def seqs-of-the-same-items
+  #{"filter" "remove" "rest" "next" "seq" "take" "drop" "take-while" "drop-while" "butlast"
+    "take-last" "drop-last" "concat" "reverse" "sort" "sort-by" "distinct" "dedupe" "take-nth"
+    "interleave" "interpose" "cycle"})
+
+(def seqs-of-new-items
+  #{"map" "map-indexed" "keep" "keep-indexed" "mapcat" "range" "repeat" "repeatedly" "iterate"
+    "keys" "vals" "flatten"})
+
+(def same-collection
+  #{"assoc" "dissoc" "disj" "assoc-in" "update" "update-in" "pop" "identity" "not-empty"
+    "with-meta" "empty" "deref" "atom"
+    "transient" "persistent!" "assoc!" "conj!" "dissoc!"})
+
+(def calls-with-items
+  #{"map" "mapv" "keep" "mapcat" "filter" "filterv" "remove" "some" "every?" "run!" "take-while"
+    "drop-while" "sort-by" "group-by" "partition-by"})
+
+(def of-any-set
+  "What means the same for a set in jank and for the List that it is in Lean."
+  #{"contains?" "count" "empty?" "conj" "deref" "atom" "reset!" "swap!" "nil?" "some?" "not"
+    "identity"})
+
+(defn can-be? [kinds k] (boolean (some (fn [kind] (contains? kind k)) kinds)))
+
+(defn from-parameter? [k]
+  (or (integer? k) (and (vector? k) (contains? #{:item :result} (first k)))))
+
+(defn declared-kind
+  "What a value of the declared type `t` can be."
+  [t]
+  (cond
+    (vector? t)
+      (case (first t)
+        :vec #{:vector [:of (second t)]}
+        :set #{:set [:of (second t)]}
+        :map #{:map [:of (last t)]}
+        :maybe (conj (declared-kind (second t)) :nil)
+        :atom (declared-kind (second t))
+        #{:unknown})
+    (= t :set) #{:set}
+    (contains? (deref schema/structs) (str t)) #{[:is (str t)]}
+    :else #{:unknown}))
+
+(defn items-of [kind]
+  (set (filter (fn [k] (or (= k :seqs) (and (vector? k) (= :of (first k))))) kind)))
+
+(defn item-kind [kind]
+  (let [declared (mapv (fn [k] (declared-kind (second k)))
+                       (filter (fn [k] (and (vector? k) (= :of (first k)))) kind))]
+    (reduce into
+            (cond (contains? kind :seqs) #{:seq :unknown}
+                  (empty? declared) #{:unknown}
+                  :else #{})
+            (conj declared (map (fn [i] [:item i]) (filter integer? kind))))))
+
+(defn holding
+  "The kind `k` of a collection with items of these kinds."
+  [k items]
+  (if (can-be? items :seq) #{k :seqs} #{k}))
+
+(defn kw-field-name
+  "Canonical string key for a struct field keyword/symbol/string, preserving
+  namespace on qualified keywords (`:store/disk` -> `\"store/disk\"`, `:disk` -> `\"disk\"`)."
+  [k]
+  (cond
+    (keyword? k) (if-let [ns (namespace k)] (str ns "/" (name k)) (name k))
+    (symbol? k)  (if-let [ns (namespace k)] (str ns "/" (name k)) (name k))
+    (string? k)  k
+    :else nil))
+
+(defn field-kind [kind field]
+  (let [types (keep (fn [k]
+                      (when (and (vector? k) (= :is (first k)))
+                        (some (fn [[f t]] (when (= (kw-field-name f) (kw-field-name field)) t))
+                              (:fields (get (deref schema/structs) (second k))))))
+                    kind)]
+    (if (empty? types) #{:unknown} (reduce into #{} (map declared-kind types)))))
+
+(defn core-kind
+  "What a function of clojure.core gives for arguments of these kinds."
+  [op kinds]
+  (let [kind (or (first kinds) #{})
+        items (reduce into #{} (map items-of kinds))]
+    (cond
+      (contains? #{"vec" "subvec" "filterv"} op) (conj items :vector)
+      (= op "vector") (holding :vector kinds)
+      (= op "list") (holding :seq kinds)
+      (= op "cons") (into (holding :seq [kind]) items)
+      (contains? #{"partition" "partition-all" "partition-by"} op) #{:seq :seqs}
+      (contains? #{"split-at" "split-with"} op) #{:vector :seqs}
+      (contains? #{"set" "hash-set"} op) #{:set}
+      (contains? #{"merge" "merge-with" "select-keys" "frequencies" "group-by"
+                   "zipmap" "update-vals" "update-keys"} op) #{:map}
+      (contains? seqs-of-the-same-items op) (conj items :seq)
+      (contains? seqs-of-new-items op) #{:seq}
+      (contains? #{"first" "second" "last" "peek" "nth" "get"} op)
+        (into (item-kind kind) (nth (vec kinds) 2 #{}))
+      (contains? same-collection op) kind
+      :else #{:unknown})))
+
+(defn refuse-seq! [what]
+  (unsupported! (str "soundness: " what " is or can be a list or a lazy seq: jank's conj adds at"
+                     " the front of those, and at the end of a vector. Make it a vector with vec")))
+
+(defn check-set!
+  "What walks a set, or compares it, has no translation: a List has an order."
+  [op kinds]
+  (when (and (can-be? kinds :set) (not (contains? of-any-set op)))
+    (unsupported! (str "soundness: " op " on a set: in Lean a set is the list of its items, so only"
+                       " count, empty?, contains? and conj mean the same as in jank"))))
+
+(defn added-to
+  "Something is added to a collection of this kind: at the :front, at the :end, or
+  in a :set."
+  [kind env]
+  (let [set? (contains? kind :set)
+        end? (some (fn [k] (or (contains? #{:vector :map :unknown} k) (from-parameter? k))) kind)]
+    (swap! (:adds env) into (filter from-parameter? kind))
+    (when (and (or end? set?) (contains? kind :seq))
+      (refuse-seq! "what is added to"))
+    (when (and set? (some (fn [k] (contains? #{:vector :map} k)) kind))
+      (unsupported! "soundness: what is added to can be a set or something else"))
+    (cond set? :set
+          (or end? (empty? kind)) :end
+          (or (contains? kind :seq) (contains? kind :nil)) :front
+          :else :end)))
+
+(defn kind-with
+  "What `kind` can be with items of these kinds added to it."
+  [kind items]
+  (into (if (contains? kind :nil) (conj (disj kind :nil) :seq) kind)
+        (if (can-be? items :seq) #{:seqs} #{})))
+
+(defn parameter-kind
+  "What the parameter `i` of `key`, with `n` of them, can be."
+  [key i n]
+  (let [arities (:arities (schema/schema-for key))
+        params (:params (or (get arities n) (first (vals arities))))
+        [_ t] (when (< i (count params)) (nth params i))
+        kind (if t (declared-kind t) #{:unknown})]
+    (if (contains? kind :set) kind (conj kind i))))
+
+(defn called-kind
+  "What the function `key` gives for arguments of these kinds. A seq must not
+  reach a parameter that it adds to, and a set only one that is declared as a set."
+  [key kinds env]
+  (let [kinds (vec kinds)
+        known (get (deref (:summaries env)) [key (count kinds)])
+        arg (fn [i] (nth kinds i #{:unknown}))
+        given (fn [k] (cond (integer? k) (arg k)
+                            (not (from-parameter? k)) #{k}
+                            (= :item (first k)) (item-kind (arg (second k)))
+                            (contains? (arg (second k)) :gives-seq) #{:seq}
+                            :else #{:unknown}))]
+    (doseq [i (range (count kinds))]
+      (when (and (contains? (arg i) :set)
+                 (not (contains? (parameter-kind key i (count kinds)) :set)))
+        (unsupported! (str "soundness: argument " (inc i) " of " key " is a set, and its schema"
+                           " doesn't say [:set ..]"))))
+    (doseq [k (:adds known)]
+      (swap! (:adds env) into (filter from-parameter? (given k)))
+      (when (contains? (given k) :seq)
+        (refuse-seq! (str "argument " (inc (if (integer? k) k (second k))) " of " key
+                          ", which adds to it,"))))
+    (if known
+      (reduce into #{} (map given (:result known)))
+      #{})))
+
+(defn until-same
+  "[what f made of the kinds, the kinds]: again with what f found that they can
+  also be, until there is nothing new."
+  [f kinds]
+  (loop [kinds (vec kinds)]
+    (let [[made also] (f kinds)
+          more (vec (map-indexed (fn [i k] (into k (nth also i #{}))) kinds))]
+      (if (= more kinds) [made kinds] (recur more)))))
+
+(defn walk-all [forms env] (mapv (fn [x] (walk-ends x env)) forms))
+
+(defn rebuilt
+  "`form` with these parts: itself where they are the ones it has."
+  [form parts]
+  (cond
+    (every? true? (map identical? form parts)) form
+    (vector? form) (with-meta (vec parts) (meta form))
+    :else (with-meta (apply list parts) (meta form))))
+
+(defn walk-body
+  "[forms, what the last one can be]"
+  [forms env]
+  (let [done (walk-all forms env)]
+    [(mapv first done) (if (empty? done) #{:nil} (second (last done)))]))
+
+(defn bound-kinds
+  "What the names in a binding of something of this kind can be."
+  [pattern kind]
+  (cond
+    (symbol? pattern) {pattern kind}
+    ;; [x T], as a statement binds.
+    (and (vector? pattern) (= 2 (count pattern)) (symbol? (first pattern))
+         (not= #{:unknown} (declared-kind (second pattern))))
+      {(first pattern) (declared-kind (second pattern))}
+    (vector? pattern)
+      (loop [xs (seq pattern), locals {}]
+        (cond (empty? xs) locals
+              (= '& (first xs)) (recur (drop 2 xs)
+                                       (merge locals (bound-kinds (second xs) (holding :seq [(item-kind kind)]))))
+              (= :as (first xs)) (recur (drop 2 xs) (merge locals (bound-kinds (second xs) kind)))
+              :else (recur (rest xs) (merge locals (bound-kinds (first xs) (item-kind kind))))))
+    (map? pattern)
+      (into {} (map (fn [s] [s #{:unknown}])
+                    (filter symbol? (tree-seq coll? seq pattern))))
+    :else {}))
+
+(defn with-local [env pattern kind]
+  (assoc env :locals (merge (:locals env) (bound-kinds pattern kind))))
+
+(defn walk-bindings
+  "[the bindings, the environment after them]"
+  [bindings env]
+  (let [[parts env] (reduce (fn [[parts env] [pattern value]]
+                              (let [[value kind] (walk-ends value env)]
+                                [(into parts [pattern value]) (with-local env pattern kind)]))
+                            [[] env]
+                            (partition 2 bindings))]
+    [(rebuilt bindings parts) env]))
+
+(defn walk-arity
+  "[the body, what it gives] of a function with parameters of these kinds."
+  [params body kinds env]
+  (let [plain (vec (remove (fn [p] (= '& p)) params))
+        rest-at (when (some (fn [p] (= '& p)) params) (dec (count plain)))
+        kind-at (fn [kinds i] (if (= i rest-at) #{:seq} (nth (vec kinds) i #{:unknown})))]
+    (first
+      (until-same
+        (fn [kinds]
+          (let [again (atom (vec (repeat (count plain) #{})))
+                env (reduce (fn [env i] (with-local env (nth plain i) (nth kinds i)))
+                            (assoc env :again again)
+                            (range (count plain)))]
+            [(walk-body body env) (deref again)]))
+        (map (fn [i] (kind-at kinds i)) (range (count plain)))))))
+
+(defn walk-function
+  "[(fn ..) or (defn ..), what each arity gives]: `kinds-of` gives the kinds of the
+  arguments for the parameters of an arity."
+  [form kinds-of env]
+  (let [[head more] (split-with (fn [x] (not (or (vector? x) (and (seq? x) (vector? (first x)))))) form)
+        one? (vector? (first more))
+        arity (fn [xs]
+                (let [[body gives] (walk-arity (first xs) (rest xs) (kinds-of (first xs)) env)]
+                  [(cons (first xs) body) [(count (first xs)) gives]]))]
+    (if one?
+      (let [[parts gives] (arity more)]
+        [(rebuilt form (concat head parts)) [gives]])
+      (let [done (mapv (fn [xs] (if (seq? xs) (arity xs) [xs nil])) more)]
+        [(rebuilt form (concat head (map (fn [xs [parts _]] (if (seq? xs) (rebuilt xs parts) xs)) more done)))
+         (vec (remove nil? (map second done)))]))))
+
+(defn head-of
+  "[:core name], [:var key] or nil for what `op` names here."
+  [op env]
+  (when (and (symbol? op) (not (contains? (:locals env) op)))
+    (let [v (var-in op (:ns env))
+          key (when v (var-key v))]
+      (cond (nil? v) [:core (name op)]
+            (str/starts-with? key "clojure.core/") [:core (subs key (count "clojure.core/"))]
+            :else [:var (model-key key) v]))))
+
+(defn function-form? [f env]
+  (and (seq? f) (contains? #{[:core "fn"] [:core "fn*"]} (head-of (first f) env))))
+
+(defn results-of
+  "What the function that the local `f` holds can give."
+  [f env]
+  (into #{:unknown} (map (fn [i] [:result i]) (filter integer? (get (:locals env) f)))))
+
+(defn applied
+  "[f, what it gives] for the function `f` on arguments of these kinds."
+  [f kinds env]
+  (let [[where what] (head-of f env)]
+    (cond
+      (function-form? f env)
+        (let [[f gives] (walk-function f (fn [_] kinds) env)]
+          [f (reduce into #{} (map second gives))])
+      (and (= where :core) (contains? #{"conj" "into"} what))
+        (let [at (added-to (first kinds) env)]
+          (when (= :front at) (refuse-seq! (str "what " what " is given to add to")))
+          [(if (and (= :set at) (= what "conj")) '(fn* [s x] (if (clojure.core/contains? s x) s (clojure.core/conj s x))) f)
+           (kind-with (first kinds) (rest kinds))])
+      (= where :core) (do (check-set! what kinds) [f (core-kind what kinds)])
+      (and (= where :var) (contains? (deref (:keys env)) what)) [f (called-kind what kinds env)]
+      (= where :var) [f #{:unknown}]
+      (symbol? f) [f (results-of f env)]
+      (keyword? f) [f (field-kind (first kinds) f)]
+      :else [(first (walk-ends f env)) #{:unknown}])))
+
+(defn walk-argument
+  "An argument of a function that isn't one of clojure.core's: also whether it is a
+  function that gives a seq."
+  [x env]
+  (if (or (function-form? x env) (and (symbol? x) (head-of x env)))
+    (let [[f gives] (applied x [] env)]
+      [f (if (contains? gives :seq) #{:gives-seq :unknown} #{:unknown})])
+    (walk-ends x env)))
+
+(defn stored! [where kind env]
+  (when (contains? kind :seq)
+    (swap! (:stored env) conj where)))
+
+(defn walk-core
+  "A call of a function of clojure.core."
+  [op form env]
+  (let [f (first form)
+        args (rest form)
+        n (count args)
+        call (fn [name & xs] (apply list (symbol "clojure.core" name) xs))]
+    (cond
+      (and (= op "conj") (pos? n))
+        (let [[[coll kind] & items] (walk-all args env)
+              at (if (seq items) (added-to kind env) :end)
+              gives (kind-with kind (map second items))
+              with (fn [coll x]
+                     (case at
+                       :front (call "cons" x coll)
+                       :end (call "conj" coll x)
+                       :set (list 'let* ['a-set__ coll 'an-item__ x]
+                                  (list 'if (call "contains?" 'a-set__ 'an-item__)
+                                        'a-set__
+                                        (call "conj" 'a-set__ 'an-item__)))))]
+          [(if (and (= at :end) (<= n 2))
+             (rebuilt form (into [f coll] (map first items)))
+             (reduce with coll (map first items)))
+           gives])
+
+      ;; peek looks at the end of a vector, where conj adds, and at the front of a list;
+      ;; a lazy seq has none.
+      (and (= op "peek") (= n 1))
+        (let [[coll kind] (first (walk-all args env))]
+          (when (or (contains? kind :seq) (= :set (added-to kind env)))
+            (unsupported! "soundness: peek of what isn't surely a vector"))
+          [(call "last" coll) (core-kind op [kind])])
+
+      (and (= op "into") (= n 2))
+        (let [[[coll kind] [xs from]] (walk-all args env)
+              at (added-to kind env)
+              gives (kind-with kind [(item-kind from)])]
+          (check-set! op [kind from])
+          [(if (= at :front)
+             (call "concat" (call "reverse" xs) coll)
+             (rebuilt form [f coll xs]))
+           gives])
+
+      (and (= op "reduce") (or (= n 2) (= n 3)))
+        (let [[g & colls] args
+              colls (walk-all colls env)
+              item (item-kind (second (last colls)))
+              start (if (= n 3) (second (first colls)) item)
+              _ (check-set! op [(second (last colls))])
+              [g [gives]] (until-same (fn [[kind]]
+                                        (let [[g gives] (applied g [kind item] env)] [g [gives]]))
+                                      [start])]
+          [(rebuilt form (into [f g] (map first colls))) gives])
+
+      (and (contains? #{"swap!" "update"} op) (>= n 2))
+        (let [before (if (= op "swap!") 1 2)
+              firsts (walk-all (take before args) env)
+              more (walk-all (drop (inc before) args) env)
+              held (second (first firsts))
+              held (cond (= op "swap!") held
+                         (keyword? (second args)) (field-kind held (second args))
+                         :else (item-kind held))
+              [g gives] (applied (nth args before) (into [held] (map second more)) env)]
+          (stored! (if (= op "swap!") "an atom" (str "the field " (pr-str (second args)))) gives env)
+          [(rebuilt form (concat [f] (map first firsts) [g] (map first more)))
+           (if (= op "swap!") gives (second (first firsts)))])
+
+      (and (= op "apply") (>= n 2))
+        (let [more (walk-all (rest args) env)
+              [g gives] (applied (first args)
+                                 (conj (mapv second (butlast more)) (item-kind (second (last more)))) env)]
+          [(rebuilt form (into [f g] (map first more))) gives])
+
+      (and (contains? calls-with-items op) (>= n 2))
+        (let [colls (walk-all (rest args) env)
+              _ (check-set! op (map second colls))
+              [g gives] (applied (first args) (mapv (fn [c] (item-kind (second c))) colls) env)]
+          [(rebuilt form (into [f g] (map first colls)))
+           (cond (contains? #{"map" "keep"} op) (holding :seq [gives])
+                 (= op "mapv") (holding :vector [gives])
+                 (= op "mapcat") (holding :seq [(item-kind gives)])
+                 (= op "some") gives
+                 :else (core-kind op (map second colls)))])
+
+      :else
+        (let [done (walk-all args env)]
+          (when (= op "reset!") (stored! "an atom" (second (last done)) env))
+          (when (= op "assoc")
+            (doseq [[k v] (partition 2 (rest done))]
+              (stored! (str "the field " (pr-str (first k))) (second v) env)))
+          (when (and (some (fn [x] (contains? #{[:core "conj"] [:core "into"]} (head-of x env))) args)
+                     (can-be? (map second done) :seq))
+            (refuse-seq! (str "what " op " gives conj to add to")))
+          (check-set! op (map second done))
+          (when (and (= op "contains?") (some #{:vector :seq} (second (first done))))
+            (unsupported! (str "soundness: contains? asks a vector for an index, not for an item:"
+                               " ask (some (fn [y] (= x y)) xs)")))
+          (when (and (= op "vector?") (contains? (second (first done)) :seq))
+            (unsupported! "soundness: vector? of what is or can be a list or a lazy seq"))
+          [(rebuilt form (cons f (map first done)))
+           (if (and (= op "get") (keyword? (second args))
+                    (not= #{:unknown} (field-kind (second (first done)) (second args))))
+             (field-kind (second (first done)) (second args))
+             (core-kind op (map second done)))]))))
+
+(defn walk-branches
+  "`form` with its parts walked, and what those of them can be that are its value:
+  the ones at the positions that `value?` accepts."
+  [form value? env]
+  (let [done (vec (map-indexed (fn [i x] (if (zero? i) [x #{}] (walk-ends x env))) form))]
+    [(rebuilt form (map first done))
+     (reduce into #{} (map second (keep-indexed (fn [i x] (when (value? i) x)) done)))]))
+
+(defn walk-form
+  "A form of the language, or a macro of clojure.core with its own meaning here."
+  [op form env]
+  (let [n (count form)
+        [f a & more] form]
+    (cond
+      (= op "quote") [form (cond (seq? a) #{:seq} (vector? a) #{:vector} :else #{:unknown})]
+      (= op "do") (let [[parts gives] (walk-body (rest form) env)] [(rebuilt form (cons f parts)) gives])
+      (contains? #{"let" "let*"} op)
+        (let [[bindings env] (walk-bindings a env)
+              [body gives] (walk-body more env)]
+          [(rebuilt form (concat [f bindings] body)) gives])
+      (contains? #{"loop" "loop*"} op)
+        (let [[bindings inner] (walk-bindings a env)
+              names (mapv first (partition 2 a))
+              starts (mapv (fn [p] (if (symbol? p) (get (:locals inner) p) #{:unknown})) names)
+              [body gives] (walk-arity names more starts env)]
+          [(rebuilt form (concat [f bindings] body)) gives])
+      (= op "recur")
+        (let [done (walk-all (rest form) env)]
+          (when-let [again (:again env)]
+            (swap! again (fn [kinds] (vec (map-indexed (fn [i k] (into k (second (nth done i [nil #{}])))) kinds)))))
+          [(rebuilt form (cons f (map first done))) #{}])
+      (contains? #{"fn" "fn*"} op)
+        (let [[form gives] (walk-function form (fn [_] []) env)]
+          [form (if (can-be? (map second gives) :seq) #{:gives-seq :unknown} #{:unknown})])
+      (contains? #{"if" "if-not"} op)
+        (let [[form kind] (walk-branches form (fn [i] (> i 1)) env)]
+          [form (if (< n 4) (conj kind :nil) kind)])
+      (contains? #{"when" "when-not"} op)
+        (let [[form kind] (walk-branches form (fn [i] (= i (dec n))) env)] [form (conj kind :nil)])
+      (contains? #{"and" "or"} op) (walk-branches form pos? env)
+      (= op "cond") (walk-branches form (fn [i] (and (pos? i) (even? i))) env)
+      (= op "case")
+        (let [tests (fn [i] (and (> i 1) (even? i) (< i (dec n))))
+              done (vec (map-indexed (fn [i x] (if (or (zero? i) (tests i)) [x #{}] (walk-ends x env))) form))]
+          [(rebuilt form (map first done)) (reduce into #{} (map second (drop 2 done)))])
+      (= op "try") (walk-branches form pos? env)
+      (= op "catch")
+        (let [[parts gives] (walk-body (drop 3 form) (with-local env (nth form 2) #{:unknown}))]
+          [(rebuilt form (concat (take 3 form) parts)) gives])
+      (= op "finally") (let [[parts _] (walk-body (rest form) env)] [(rebuilt form (cons f parts)) #{}])
+      (contains? #{"for" "doseq"} op)
+        (let [[parts inner]
+                (reduce (fn [[parts env] [pattern value]]
+                          (if (= :let pattern)
+                            (let [[value env] (walk-bindings value env)] [(into parts [pattern value]) env])
+                            (let [[value kind] (walk-ends value env)]
+                              [(into parts [pattern value])
+                               (if (keyword? pattern) env (with-local env pattern (item-kind kind)))])))
+                        [[] env] (partition 2 a))
+              [body gives] (walk-body more inner)]
+          [(rebuilt form (concat [f (rebuilt a parts)] body)) (holding :seq [gives])])
+      (contains? #{"letfn" "letfn*"} op)
+        (let [inner (reduce (fn [env g] (with-local env (first g) #{:unknown})) env (filter seq? a))
+              fns (mapv (fn [g] (first (walk-function g (fn [_] []) inner))) a)
+              [body gives] (walk-body more inner)]
+          [(rebuilt form (concat [f (rebuilt a fns)] body)) gives])
+      :else nil)))
+
+;; The other macros of clojure.core are read as they are, or are no expressions. In a
+;; proof, a hypothesis can have the name of any of them.
+(def macros-to-expand
+  #{"->" "->>" "as->" "cond->" "cond->>" "some->" "some->>" "if-let" "when-let" "if-some"
+    "when-some" "when-first" "condp" "doto" "dotimes" "while" "delay" "lazy-seq" "with-redefs"
+    "binding" "time" "assert"})
+
+(defn expanded-here [form env]
+  (binding [*ns* (or (find-ns (symbol (:ns env))) *ns*)] (macroexpand-1 form)))
+
+(defn walk-ends
+  "[form, what it can be], with `form` rewritten to say cons where jank's conj adds
+  at the front."
+  [form env]
+  (cond
+    (nil? form) [form #{:nil}]
+    (symbol? form)
+      [form (or (get (:locals env) form)
+                (when-let [[where key] (head-of form env)]
+                  (when (= where :var)
+                    (or (:value (get (deref (:summaries env)) key))
+                        (when-let [t (schema/ret-hint key 0)] (declared-kind t)))))
+                #{:unknown})]
+    (vector? form) (let [done (walk-all form env)]
+                     [(rebuilt form (map first done)) (holding :vector (map second done))])
+    (map? form)
+      (let [done (mapv (fn [[k v]] [k v (walk-ends v env)]) form)]
+        (doseq [[k _ [_ kind]] done] (stored! (str "the field " (pr-str k)) kind env))
+        [(if (every? (fn [[_ v [v2 _]]] (identical? v v2)) done)
+           form
+           (with-meta (into {} (map (fn [[k _ [v _]]] [k v]) done)) (meta form)))
+         #{:map}])
+    (set? form) [form #{:set}]
+    (not (seq? form)) [form #{:unknown}]
+    (empty? form) [form #{:seq}]
+    :else
+      (let [f (first form)
+            [where what v] (head-of f env)
+            others (fn [walk]
+                     (let [done (mapv (fn [x] (walk x env)) (rest form))]
+                       [(rebuilt form (cons f (map first done))) (map second done)]))]
+        (cond
+          (= where :core)
+            (or (walk-form what form env)
+                (if (contains? macros-to-expand what)
+                  (let [whole (expanded-here form env)
+                        [done gives] (walk-ends whole env)]
+                    [(if (identical? done whole) form done) gives])
+                  (walk-core what form env)))
+          (and (= where :var) (contains? (deref (:keys env)) what))
+            (let [[done kinds] (others walk-argument)]
+              [done (called-kind what kinds env)])
+          ;; What the statement language says about a call is what the call gives.
+          (contains? #{"jank2lean/result" "jank2lean/to-depth"} what)
+            (let [[done kinds] (others walk-ends)] [done (last kinds)])
+          (and (contains? #{"jank2lean/forall" "jank2lean/exists"} what) (vector? (second form)))
+            (let [inner (reduce (fn [env [x in t]]
+                                  (with-local env x (if (= in :in) #{:unknown} (declared-kind t))))
+                                env (binder-triples (second form)))
+                  body (walk-all (drop 2 form) inner)]
+              [(rebuilt form (concat [f (second form)] (map first body))) #{:unknown}])
+          (and (= where :var) (:macro (meta v)) (not (:theorem-op (meta v)))
+               (not (str/starts-with? what "jank2lean/")))
+            (let [whole (expanded-here form env)
+                  [done gives] (walk-ends whole env)]
+              [(if (identical? done whole) form done) gives])
+          (symbol? f) [(first (others walk-ends)) (results-of f env)]
+          (keyword? f) (let [[done kinds] (others walk-ends)]
+                         [done (into (field-kind (first kinds) f) (nth (vec kinds) 1 #{}))])
+          :else (let [done (walk-all form env)] [(rebuilt form (map first done)) #{:unknown}])))))
+
+(defn ends-env [ns keys summaries]
+  {:ns (str ns) :locals {} :keys keys :summaries summaries :adds (atom #{}) :stored (atom #{})})
+
+(defn definition-ends
+  "The source of the definition `key`, rewritten; what it is goes to the summaries."
+  [key src env]
+  (let [form (read-string src)
+        summaries (:summaries env)]
+    (cond
+      (not (seq? form)) src
+      (= 'def (first form))
+        (let [[value kind] (walk-ends (last form) env)]
+          (swap! summaries assoc key {:value kind})
+          (if (identical? value (last form)) src (pr-str (concat (butlast form) [value]))))
+      :else
+        (let [[done gives] (walk-function form
+                                         (fn [params]
+                                           (let [n (count params)] (mapv (fn [i] (parameter-kind key i n)) (range n))))
+                                         env)]
+          (doseq [[n result] gives]
+            (swap! summaries assoc [key n] {:result (disj result :gives-seq) :adds (deref (:adds env))}))
+          (if (identical? done form) src (pr-str done))))))
+
+(defn with-ends
+  "[the definitions with their source rewritten, what the summaries say]. Callees
+  come first; where functions call each other, again until nothing new is found."
+  [order analyzed]
+  (let [keys (atom (set (map first order)))
+        summaries (atom {})]
+    (loop []
+      (let [before (deref summaries)
+            done (mapv (fn [[key src & more :as entry]]
+                         (let [ns (namespace (symbol key))
+                               new-src (if (= :multimethod (first more))
+                                         src
+                                         (definition-ends key src (ends-env ns keys summaries)))]
+                           (cond (identical? new-src src) entry
+                                 (empty? more) [key new-src]
+                                 :else [key new-src (analyzed new-src ns)])))
+                       order)]
+        (if (= before (deref summaries))
+          [done summaries]
+          (recur))))))
+
+(defn form-ends
+  "A form of a statement or a proof, rewritten; `binders` is [name type ..]."
+  ([form ns summaries] (form-ends form ns summaries []))
+  ([form ns summaries binders]
+   (let [keys (set (map (fn [k] (if (vector? k) (first k) k)) (keys (deref summaries))))
+         env (reduce (fn [env [x t]] (with-local env x (declared-kind t)))
+                     (ends-env ns (atom keys) summaries)
+                     (partition 2 binders))]
+     (first (walk-ends form env)))))
+
+(defn resolved-key [s ctx]
+  (let [v (var-in s ctx)]
+    (model-key
+      (if v
+        (var-key v)
+        (symbol-key s ctx)))))
+
+(defn library-fn
+  "The key of the function that `op` names, if Lean has it from a library (deflean's
+  :takes)."
+  [op env]
+  (when (and (symbol? op) (seq (deref lean-fns)))
+    (if (:jank2lean/generated (meta op))
+      ;; A statement has Lean's name already (lower-lean-names).
+      (some (fn [[key lean-name]] (when (= lean-name (str op)) key)) (deref lean-fns))
+      (let [key (when-not (contains-sym? op (:bound env)) (resolved-key op (:ns env)))]
+        (when (get (deref lean-fns) key) key)))))
+
+(defn unmodeled-var?
+  "s names a function or value of a user namespace whose source was never
+  recorded (evaluated outside load!/reload-forms!), so it has no model: not
+  a clojure.core name, a proof var, a Lean fact or a type."
+  [s env]
+  (let [v (var-in s (:ns env))
+        m (when v (meta v))]
+    (boolean
+      (and v
+           (not= "clojure.core" (namespace (symbol (subs (str v) 2))))
+           (not (proof-var-kind v))
+           (not (:theorem-op m)) (not (:jank2lean/lean m))
+           (not (:jank2lean/type m)) (not (:jankifier/struct m))
+           (let [vk (subs (str v) 2)]
+             (and (not (contains? (deref schema/adt-ctors) vk))
+                  (not (contains? (deref schema/record-ctors) vk))
+                  (not (contains? (deref schema/multimethods) vk))
+                  (not (contains? #{"jank2lean/f64-nan?" "jank2lean/f64-inf?"
+                                    "jank2lean/f64-finite?" "jank2lean/f64-abs"
+                                    "clojure.string/index-of" "clojure.string/last-index-of"
+                                    "clojure.string/starts-with?" "clojure.string/ends-with?"
+                                    "clojure.string/blank?" "clojure.string/includes?"
+                                    "clojure.string/join" "clojure.string/split"} vk))))
+           (nil? (source-of (symbol (subs (str v) 2)) (:ns env)))))))
+
+;; ---------------------------------------------------------------------------
+;; The methods of C++ structs, as their reader (kernel.cpp, body_reader) gives them.
+;; ---------------------------------------------------------------------------
+(def cpp-sums
+  "On an int32_t, an Int32 here, and on a double."
+  {:add "+" :sub "-" :mul "*" :div "/" :rem "%"
+   :band "&&&" :bor "|||" :bxor "^^^" :shl "<<<" :shr ">>>"})
+
+(def cpp-sums-of-ints
+  "On the other whole numbers, which are Ints here."
+  {:div "jank_quot" :rem "jank_rem"
+   :band "jank_band" :bor "jank_bor" :bxor "jank_bxor" :shl "jank_shl" :shr "jank_shr"})
+
+(def cpp-sizes
+  "How many values a whole number of each type has."
+  {:i8 "256" :i16 "65536" :u8 "256" :u16 "65536" :u32 "4294967296" :u64 "18446744073709551616"})
+
+(def cpp-halves {:i8 "128" :i16 "32768"})
+
+(defn cpp-number
+  "The number of type `t` that C++ makes of `x`, an Int."
+  [t x]
+  (cond
+    (= t :i32) (str "(Int32.ofInt " x ")")
+    (= t :i64) (str "(jank_wrap64 " x ")")
+    (contains? cpp-halves t) (str "((" x " + " (cpp-halves t) ") % " (cpp-sizes t) " - " (cpp-halves t) ")")
+    :else (str "(" x " % " (cpp-sizes t) ")")))
+
+(defn cpp-bits [t] (get {:i8 8 :u8 8 :i16 16 :u16 16 :i32 32 :u32 32 :i64 64 :u64 64} t))
+
+(defn cpp-unsigned? [t] (contains? #{:u8 :u16 :u32 :u64} t))
+
+(defn cpp-converted
+  "`x`, a whole number of type `from`, as one of type `to`."
+  [to from x]
+  (let [n (if (= from :i32) (str "(Int32.toInt " x ")") x)
+        fits? (if (= (cpp-unsigned? from) (cpp-unsigned? to))
+                (<= (cpp-bits from) (cpp-bits to))
+                (and (cpp-unsigned? from) (< (cpp-bits from) (cpp-bits to))))]
+    (cond
+      (= from to) x
+      (and fits? (not= to :i32)) n
+      :else (cpp-number to n))))
+
+(defn cpp-argument
+  "`x`, of Lean's type `type`, as jank hands it to a C++ parameter of type `t`: a number that
+  is too large is cut, without an error."
+  [t type x]
+  (let [n (get {"Int" x "Nat" (str "(" x " : Int)") "Int32" (str "(Int32.toInt " x ")")} type)]
+    (cond
+      (or (nil? n) (nil? (cpp-bits t)) (and (= t :i32) (= type "Int32"))) x
+      (= t :i64) n
+      :else (cpp-number t n))))
+
+(def cpp-comparisons
+  {:lt "<" :le "≤" :gt ">" :ge "≥" :eq "=" :ne "≠"})
+
+(defn cpp-truth->lean
+  "A C++ condition as a proposition."
+  [e field]
+  (let [[op t a b] e]
+    (cond
+      (= op :and) (str "(" (cpp-truth->lean a field) " ∧ " (cpp-truth->lean b field) ")")
+      (= op :or) (str "(" (cpp-truth->lean a field) " ∨ " (cpp-truth->lean b field) ")")
+      (= op :not) (str "(¬ " (cpp-truth->lean a field) ")")
+      ;; A NaN isn't equal to itself.
+      (and (contains? #{:eq :ne} op) (contains? #{:f32 :f64} t))
+        (str "((" (cpp->lean a field) " == " (cpp->lean b field) ") = " (= op :eq) ")")
+      (contains? cpp-comparisons op)
+        (str "(" (cpp->lean a field) " " (cpp-comparisons op) " " (cpp->lean b field) ")")
+      :else (str "(" (cpp->lean e field) " = true)"))))
+
+(defn cpp->lean
+  "Lean's text for a value of a C++ method: [:add :i32 a b], [:if question a b], ...
+  `field` gives the text of one of the object's own fields."
+  [e field]
+  (let [[op t a b c] e
+        value (fn [x] (cpp->lean x field))
+        ;; Every whole number but an int32_t is an Int, which doesn't end by itself.
+        int? (and (some? (cpp-bits t)) (not= t :i32))]
+    (cond
+      (= op :if) (str "(if " (cpp-truth->lean t field) " then " (value a) " else " (value b) ")")
+      (= op :const) (if (= t :bool) a (str "(" a " : " (schema/lean-type-name t) ")"))
+      (= op :name) (lean-ident a)
+      (= op :field) (field a)
+      (= op :let) (str "(let " (lean-ident a) " : " (schema/lean-type-name t) " := " (value b) "; " (value c) ")")
+      (= op :int) (cpp-converted t a (value b))
+      (= op :neg) (cond
+                    int? (cpp-number t (str "(- " (value a) ")"))
+                    (= t :i32) (str "(0 - " (value a) ")")
+                    :else (str "(- " (value a) ")"))
+      (= op :bnot) (cond
+                     (= t :i32) (str "(~~~ " (value a) ")")
+                     (cpp-unsigned? t) (cpp-number t (str "(jank_bnot " (value a) ")"))
+                     :else (str "(jank_bnot " (value a) ")"))
+      (and int? (contains? cpp-sums-of-ints op))
+        (let [unsigned? (cpp-unsigned? t)
+              sum (str "(" (if (and unsigned? (= op :shr)) "jank_ushr" (cpp-sums-of-ints op))
+                       " " (value a) " " (value b) ")")]
+          ;; These work on 64 bits with a sign.
+          (if (or (and unsigned? (= op :shl))
+                  (and (= t :u64) (contains? #{:band :bor :bxor} op)))
+            (cpp-number t sum)
+            sum))
+      (contains? cpp-sums op)
+        (let [sum (str "(" (value a) " " (cpp-sums op) " " (value b) ")")]
+          (if int? (cpp-number t sum) sum))
+      :else (str "(if " (cpp-truth->lean e field) " then true else false)"))))
+
+(defn cpp-result
+  "What jank gets of `x`, which a method returns: a uint64_t is an int64_t for it."
+  [ret x]
+  (if (= ret :u64) (str "(jank_wrap64 " x ")") x))
+
+(defn cstruct-result
+  "`x`, which the body of a defcstruct method gives, as the method returns it."
+  [ret x]
+  (if (contains? #{:i8 :i16 :u8 :u16 :u32} ret) (cpp-number ret x) x))
+
+(defn cpp-body
+  "What the reader made of the body of C++ method `m`, or nil."
+  [m]
+  (let [b (last (:body m))]
+    (when (and (vector? b) (= :cpp (first b))) (second b))))
+
+(defn method-named
+  "one-more in a defcstruct is one_more in C++."
+  [methods mname]
+  (some (fn [m] (when (= (lean-ident (name (:name m))) (lean-ident mname)) m)) methods))
+
+(defn cpp-method [type mname]
+  (method-named (:methods (or (get (deref schema/variants) (str type)) (get (deref schema/structs) (str type))))
+                mname))
+
+(defn cpp-arguments
+  "The arguments `xs`, of Lean's types `types`, for method `mname` of `type`."
+  [type mname types xs]
+  (let [m (cpp-method type mname)]
+    (if (and m (= (count xs) (count (:args m))))
+      (map (fn [[_ t] type x] (cpp-argument t type x)) (:args m) types xs)
+      xs)))
+
+(defn method-not-read
+  "Why method `mname` of the C++ type `type` has no model, or nil if it has one."
+  [type mname]
+  (let [variant (get (deref schema/variants) (str type))
+        m (cpp-method type mname)
+        unread (if variant
+                 (some (fn [v] (let [own (method-named (:methods v) mname)]
+                                 (when (nil? (last (:body own))) (or own m))))
+                       (:variants variant))
+                 (when (and m (nil? (last (:body m)))) m))]
+    (when unread
+      (str "soundness: the C++ method " mname " isn't read, because of "
+           (or (:why unread) "its missing body")))))
+
+(defn no-translation
+  "What is said of a function of Clojure's that the model doesn't know."
+  [nm]
+  (str nm ", which has no translation: write what you need of it with functions that have one (SUPPORT.md"
+       " lists them), or say what it does with l/defmodel"))
+
+(defn symbol->lean [s env]
+  (if (contains-sym? s (:bound env))
+    (lean-ident (name s))
+    (if-let [sp (spec-of-sym s env)]
+      (spec-lean-name sp)
+    (let [key (resolved-key s (:ns env))
+          names (:names env)]
+      (cond
+        (contains? names key) (get names key)
+        (lean-fact-of s env) (lean-fact-of s env)
+        (and (strict-names? env) (not (:jank2lean/generated (meta s)))
+             (not (jank-var? s env)))
+          (unresolved! s)
+        (and (:in-proof? env) (:arglists (meta (var-in s (:ns env)))) (str/starts-with? (str key) "jank2lean/"))
+          (unsupported! (str s " is a step, and here goes a term, the name of a fact with its arguments:"
+                             " write (l/have name := (fact x y)), or (l/have name statement :by [" s " …])"))
+        (and (strict-names? env) (not (:jank2lean/generated (meta s)))
+             (unmodeled-var? s env))
+          (unsupported! (str "no model for " s ": its source was not recorded, so"
+                             " proofs cannot translate it (load its file with"
+                             " jank2lean/load!, or re-evaluate it with"
+                             " jank2lean/reload-forms!)"))
+        (and (:strict-names? env) (not (:jank2lean/generated (meta s))) (str/starts-with? (str key) "clojure.core/"))
+          (unsupported! (str (name s) " here in a statement: write a function that uses it, and call that"))
+        (and (not (:in-proof? env)) (str/starts-with? (str key) "clojure.") (not (contains? effect-names (name s)))
+             (:arglists (meta (var-in s (:ns env)))))
+          (unsupported! (no-translation key))
+        :else (name s))))))
+
+;; like a function, a local hypothesis, (fn [x hx] …), [a b] for an anonymous
+;; constructor (and, exists, iff), (by step …), (rw h t) for t rewritten
+;; with h, _ and ?_. A Lean library fact is a var declared with deflean
+;; (List/mem-cons, And/left, Iff/mp); a name that is none of these is
+;; refused. Anything else is a jank expression, translated as data.
+;; ---------------------------------------------------------------------------
+(defn jank-var? [s env]
+  (some? (var-in s (:ns env))))
+
+(defn lean-fact-of
+  "The Lean name of a Lean fact var (marked :jank2lean/lean: a deflean, or
+  a jank2lean proof fact like l/doseq-preserves), or nil. The symbol
+  resolves as jank resolves it: interned, referred or through an alias."
+  [s env]
+  (when-let [v (var-in s (:ns env))]
+    (:jank2lean/lean (meta v))))

@@ -1,0 +1,396 @@
+(ns raft.proof.zig-full-test
+  "Full-program Zig 0.17 lowering & verification for 100% of `raft`:
+  1. Standalone zero-GC `-O ReleaseFast` `raft_node` binary (`raft.cli/run-node!`,
+     all 543 reachable functions + 5 verbatim `cpp/raw` units + OpenSSL) verified
+     via a live 3-node cluster test (election, replication, HTTP `/healthz`,
+     `/readyz`, `/metrics`, `SIGKILL` leader failover, and on-disk WAL recovery).
+  2. Standalone zero-GC `-O ReleaseFast` `raft_dst` binary (`raft.simulate/simulate!`
+     + `raft.sim` custom deterministic simulation testing with `SimDisk`,
+     `SimLinks`, `SimObserver`, and `SimWire` static union dispatch) running
+     multi-seed fault-injected linearizability chaos sweeps natively."
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is]]
+            [jank2lean :as l]
+            [jank2lean.host :as host]
+            [jank2lean.zig :as zig]
+            [raft.durable :as durable]
+            [raft.links :as links]
+            [raft.metrics :as metrics]
+            [raft.transport :as transport]
+            [raft.rpc :as rpc]
+            [raft.sm :as sm]
+            [raft.cli :as cli]
+            [raft.sim :as sim]
+            [raft.simulate :as simulate]
+            [raft.proof.full-coverage-cli-safety
+             :refer [CliNode CliSettings FccMsg FccNet FccNetOpts FccRpcReply FccRpcReq
+                     FccServer FccState]]))
+
+;; Extend the 4 `defcprotocol` union ADTs to include both production OS/TCP/TLS
+;; implementations and deterministic `raft.sim` implementations (zero-vtable switch).
+(l/model-cprotocols! DiskHandle [durable/Disk] [durable/OsDisk sim/SimDisk])
+(l/model-cprotocols! LinksHandle [links/Links] [links/PlainLinks links/TlsLinks sim/SimLinks])
+(l/model-cprotocols! ObserverHandle [metrics/Observer] [metrics/StdoutObserver sim/SimObserver])
+(l/model-cprotocols! PeerWireHandle [transport/PeerWire])
+
+;; ---------------------------------------------------------------------------
+;; Typed schemas for `raft.sim` and `raft.simulate` (custom Raft DST)
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model SimFaults
+  [[:lost :i64] [:twice :i64] [:late :i64]
+   [:disk-fails :i64] [:dies-writing :i64]
+   [:killed :i64] [:power-loss :i64] [:frozen :i64] [:cut :i64]
+   [:delay :i64] [:down :i64] [:frozen-for :i64] [:cut-for :i64] [:late-by :i64]
+   [:clocks :i64]])
+
+(l/defstruct-model SimMsg
+  [[:at :i64] [:number :i64] [:to :i32] [:msg FccMsg]])
+
+(l/defstruct-model SimPipe
+  [[:node :i32] [:new? :bool] [:open? :bool]
+   [:in [:vec :string]] [:out [:vec :string]]])
+
+(l/defstruct-model SimWatch
+  [[:leaders [:map :i32 :i32]]
+   [:committed [:map :i32 [:vec :any]]]
+   [:seen [:map :i32 :i32]]])
+
+(l/defstruct-model SimNodeSpec
+  [[:start! [:fn FccNet [:fn :nil :i64] CliNode]]
+   [:step! [:fn CliNode :nil]]
+   [:server [:fn CliNode FccServer]]
+   [:next-wake [:maybe [:fn CliNode :i64 :i64]]]])
+
+(l/defstruct-model SimNodeEntry
+  [[:is :keyword]
+   [:again :i64]
+   [:start! [:fn FccNet [:fn :nil :i64] CliNode]]
+   [:step! [:fn CliNode :nil]]
+   [:server [:fn CliNode FccServer]]
+   [:next-wake [:maybe [:fn CliNode :i64 :i64]]]
+   [:it [:maybe CliNode]]
+   [:net [:maybe FccNet]]
+   [:frozen-until :i64]
+   [:wakes :i64]])
+
+(l/defstruct-model SimWorld
+  [[:id :i64]
+   [:seed :i64]
+   [:dir :string]
+   [:luck [:atom :i64]]
+   [:faults [:atom SimFaults]]
+   [:next-fault [:atom [:maybe :i64]]]
+   [:now [:atom :i64]]
+   [:under-way [:atom [:vec SimMsg]]]
+   [:next-msg [:atom [:maybe :i64]]]
+   [:sent [:atom :i64]]
+   [:cuts [:atom [:map [:vec :i32] :i64]]]
+   [:pipes [:atom [:map :i32 SimPipe]]]
+   [:next-pipe [:atom :i32]]
+   [:nodes [:atom [:map :i32 SimNodeEntry]]]
+   [:acting [:atom [:maybe :i32]]]
+   [:unsynced [:atom [:map :string [:maybe :string]]]]
+   [:counts [:atom [:map :keyword :i64]]]
+   [:log [:atom [:vec [:vec :any]]]]
+   [:watch [:atom SimWatch]]
+   [:idle! [:atom [:fn :nil :nil]]]
+   [:disk DiskHandle]
+   [:links LinksHandle]
+   [:observer ObserverHandle]
+   [:wire PeerWireHandle]])
+
+(l/defstruct-model SimLimits
+  [[:threshold :i32]
+   [:room :i64]
+   [:log :i64]
+   [:log-part :i64]
+   [:log-bytes :i64]])
+
+(l/defstruct-model SimTold
+  [[:is :keyword]
+   [:client :i32]
+   [:request :i32]
+   [:command :i32]
+   [:index [:maybe :i32]]
+   [:key :i32]
+   [:value :i32]
+   [:read-index :i32]
+   [:began :i64]
+   [:ended :i64]])
+
+(l/defstruct-model SimSession
+  [[:world SimWorld]
+   [:limits SimLimits]
+   [:end :i64]
+   [:told [:atom [:vec SimTold]]]
+   [:names [:atom :i32]]
+   [:values [:atom :i32]]
+   [:busy [:atom :i32]]
+   [:last-node [:atom :i32]]])
+
+(l/defstruct-model SimHistAcc
+  [[:out [:vec [:vec :i32]]]
+   [:done [:map :i32 :i32]]])
+
+(l/defstruct-model SimResult
+  [[:seed :i64]
+   [:limits SimLimits]
+   [:faults SimFaults]
+   [:counts [:map :keyword :i64]]])
+
+;; Extra raft.rpc / raft.sm / raft.transport schemas needed by raft.simulate
+(l/defschema raft.sm/encode-put [[k :i32] [v :i32]] :i32)
+(l/defschema raft.sm/kv-get [[kv [:maybe [:map :i32 :i32]]] [k :i32]] :i32)
+(l/defschema raft.transport/wire-network [[wire PeerWireHandle] [opts FccNetOpts]] FccNet)
+(l/defschema raft.transport/enqueue! [[net FccNet] [to :i32] [msg FccMsg]] :nil)
+(l/defschema raft.tcp/sleep! [[ms :i64]] :i64)
+(l/defschema raft.rpc/reply-on [[l LinksHandle] [link :i32] [deadline :i64] [polls :i32]] FccRpcReply)
+(l/defschema raft.rpc/rpc-call!
+  ([[host :string] [port :i32] [req FccRpcReq] [timeout-ms :i64]] FccRpcReply)
+  ([[l LinksHandle] [host :string] [port :i32] [req FccRpcReq] [timeout-ms :i64]] FccRpcReply))
+
+;; `raft.sim` global atoms & functions
+(l/defschema raft.sim/worlds [] [:map :i64 SimWorld])
+(l/defschema raft.sim/next-world-id [] :i64)
+(l/defschema raft.sim/aloud? [] :bool)
+(l/defschema raft.sim/no-faults [] SimFaults)
+(l/defschema raft.sim/world-of [[wid :i64]] SimWorld)
+(l/defschema raft.sim/delete-dir! [[dir :string]] :nil)
+(l/defschema raft.sim/luck [[seed :i64]] [:atom :i64])
+(l/defschema raft.sim/below! [[luck [:atom :i64]] [n :i64]] :i64)
+(l/defschema raft.sim/chance! [[luck [:atom :i64]] [n :i64]] :bool)
+(l/defschema raft.sim/pick! [[luck [:atom :i64]] [xs [:vec :any]]] :any)
+(l/defschema raft.sim/between! [[luck [:atom :i64]] [low :i64] [high :i64]] :i64)
+(l/defschema raft.sim/some-faults [[luck [:atom :i64]]] SimFaults)
+(l/defschema raft.sim/now! [[world SimWorld]] :i64)
+(l/defschema raft.sim/count! [[world SimWorld] [what :keyword]] :nil)
+(l/defschema raft.sim/sometimes! [[world SimWorld] [what :keyword]] :nil)
+(l/defschema raft.sim/remember! [[world SimWorld] [what [:vec :any]]] :nil)
+(l/defschema raft.sim/note! [[world SimWorld] [what [:vec :any]]] :nil)
+(l/defschema raft.sim/fault? [[world SimWorld] [what :keyword]] :bool)
+(l/defschema raft.sim/until! [[world SimWorld] [what :keyword]] :i64)
+(l/defschema raft.sim/total-fault-rate [[faults SimFaults]] :i64)
+(l/defschema raft.sim/schedule-next-fault! [[world SimWorld]] :nil)
+(l/defschema raft.sim/set-faults! [[world SimWorld] [faults SimFaults]] :nil)
+(l/defschema raft.sim/cut? [[world SimWorld] [from :i32] [to :i32]] :bool)
+(l/defschema raft.sim/post-frame-peer! [[world SimWorld] [from :i32] [to :i32] [frame :string]] :bool)
+(l/defschema raft.sim/deliver! [[world SimWorld]] :nil)
+(l/defschema raft.sim/pipe-of [[world SimWorld] [link :i32]] [:maybe SimPipe])
+(l/defschema raft.sim/change-pipe! [[world SimWorld] [link :i32] [f [:fn SimPipe SimPipe]]] :nil)
+(l/defschema raft.sim/dial! [[world SimWorld] [host :string]] :i32)
+(l/defschema raft.sim/accept-one! [[world SimWorld] [id :i32]] :i32)
+(l/defschema raft.sim/next-frame! [[world SimWorld] [link :i32]] :string)
+(l/defschema raft.sim/post-frame! [[world SimWorld] [link :i32] [frame :string]] :i32)
+(l/defschema raft.sim/closed? [[world SimWorld] [link :i32]] :bool)
+(l/defschema raft.sim/close! [[world SimWorld] [link :i32]] :nil)
+(l/defschema raft.sim/close-all-of! [[world SimWorld] [id :i32]] :nil)
+(l/defschema raft.sim/dies! [[world SimWorld] [how :keyword]] :nil)
+(l/defschema raft.sim/fs-exists? [[world SimWorld] [path :string]] :bool)
+(l/defschema raft.sim/fs-make-dir! [[world SimWorld] [path :string]] :string)
+(l/defschema raft.sim/fs-read [[world SimWorld] [path :string]] :string)
+(l/defschema raft.sim/fs-read-part [[world SimWorld] [path :string] [at :i64] [n :i64]] :string)
+(l/defschema raft.sim/fs-file-size [[world SimWorld] [path :string]] :i64)
+(l/defschema raft.sim/fs-cut-file! [[world SimWorld] [path :string] [len :i64]] :nil)
+(l/defschema raft.sim/fs-names-in [[world SimWorld] [dir :string]] :string)
+(l/defschema raft.sim/fs-delete-file! [[world SimWorld] [path :string]] :i64)
+(l/defschema raft.sim/fs-delete-dir! [[world SimWorld] [dir :string]] :i64)
+(l/defschema raft.sim/write-some! [[world SimWorld] [path :string] [add? :bool] [data :string] [n :i64]] :nil)
+(l/defschema raft.sim/write! [[world SimWorld] [path :string] [add? :bool] [data :string]] :nil)
+(l/defschema raft.sim/sync-dir! [[world SimWorld] [dir :string]] :nil)
+(l/defschema raft.sim/rename-file! [[world SimWorld] [src :string] [dst :string]] :nil)
+(l/defschema raft.sim/lose-names! [[world SimWorld] [dir :string]] :nil)
+(l/defschema raft.sim/node-dir [[world SimWorld] [id :i32]] :string)
+(l/defschema raft.sim/running [[world SimWorld]] [:vec [:entry :i32 SimNodeEntry]])
+(l/defschema raft.sim/wrong! [[world SimWorld] [what :string] [data :any]] :nil)
+(l/defschema raft.sim/watch-node! [[world SimWorld] [id :i32] [state FccState]] :nil)
+(l/defschema raft.sim/watch! [[world SimWorld]] :nil)
+(l/defschema raft.sim/watch-before-compact! [[world SimWorld] [id :i32]] :nil)
+(l/defschema raft.sim/goes-down! [[world SimWorld] [id :i32] [how :keyword]] :nil)
+(l/defschema raft.sim/act! [[world SimWorld] [id :i32] [f [:fn :nil :any]]] :nil)
+(l/defschema raft.sim/clock-of [[world SimWorld]] [:fn :nil :i64])
+(l/defschema raft.sim/starts! [[world SimWorld] [id :i32]] :nil)
+(l/defschema raft.sim/add! [[world SimWorld] [id :i32] [spec SimNodeSpec]] :nil)
+(l/defschema raft.sim/remove-node! [[world SimWorld] [id :i32]] :nil)
+(l/defschema raft.sim/fire-fault! [[world SimWorld]] :nil)
+(l/defschema raft.sim/next-event [[world SimWorld] [now :i64] [until :i64]] :i64)
+(l/defschema raft.sim/step-at! [[world SimWorld] [now :i64]] :nil)
+(l/defschema raft.sim/tick! [[world SimWorld]] :nil)
+(l/defschema raft.sim/pass! [[world SimWorld] [ms :i64] [enough? [:fn :nil :bool]]] :nil)
+(l/defschema raft.sim/wait-until! [[world SimWorld] [ms :i64] [enough? [:fn :nil :bool]]] :nil)
+(l/defschema raft.sim/heal! [[world SimWorld]] :nil)
+(l/defschema raft.sim/new-world [[seed :i64] [dir :string]] SimWorld)
+(l/defschema raft.sim/destroy-world! [[world SimWorld]] :nil)
+(l/defschema raft.sim/in-world [[world SimWorld] [idle! [:fn :nil :nil]] [f [:fn :nil SimResult]]] SimResult)
+
+;; `raft.simulate` functions
+(l/defschema raft.simulate/settings-of
+  [[world SimWorld] [limits SimLimits] [id :i32] [peers [:vec :i32]] [net FccNet] [clock [:fn :nil :i64]]]
+  CliSettings)
+(l/defschema raft.simulate/next-server-wake [[srv FccServer] [now :i64]] :i64)
+(l/defschema raft.simulate/add-node! [[world SimWorld] [limits SimLimits] [id :i32] [peers [:vec :i32]]] :nil)
+(l/defschema raft.simulate/new-session [[world SimWorld] [limits SimLimits] [end :i64]] SimSession)
+(l/defschema raft.simulate/ids-of [[world SimWorld]] [:vec :i32])
+(l/defschema raft.simulate/ask!
+  ([[session SimSession] [request FccRpcReq] [ms :i64]] [:maybe FccRpcReply])
+  ([[session SimSession] [request FccRpcReq] [ms :i64] [bound-to-end? :bool]] [:maybe FccRpcReply]))
+(l/defschema raft.simulate/tell! [[session SimSession] [began :i64] [what SimTold]] :nil)
+(l/defschema raft.simulate/write!
+  ([[session SimSession] [client :i32] [request :i32] [ms :i64]] :bool)
+  ([[session SimSession] [client :i32] [request :i32] [ms :i64] [bound-to-end? :bool]] :bool))
+(l/defschema raft.simulate/read-from [[session SimSession] [key :i32] [index :i32] [ms :i64]] [:maybe FccRpcReply])
+(l/defschema raft.simulate/read! [[session SimSession] [ms :i64]] :nil)
+(l/defschema raft.simulate/committed-peers [[world SimWorld]] [:maybe [:vec :i32]])
+(l/defschema raft.simulate/add-one! [[session SimSession] [ms :i64]] [:maybe :bool])
+(l/defschema raft.simulate/remove-one! [[session SimSession] [id :i32] [peers [:vec :i32]] [ms :i64]] [:maybe :bool])
+(l/defschema raft.simulate/change-nodes! [[session SimSession] [ms :i64]] :nil)
+(l/defschema raft.simulate/client! [[session SimSession]] :nil)
+(l/defschema raft.simulate/history [[world SimWorld]] [:vec [:vec :i32]])
+(l/defschema raft.simulate/check-order! [[world SimWorld] [at [:map [:vec :i32] [:vec :i32]]] [told [:vec SimTold]]] :nil)
+(l/defschema raft.simulate/check-reads! [[world SimWorld] [commands [:vec [:vec :i32]]] [told [:vec SimTold]]] :nil)
+(l/defschema raft.simulate/check! [[world SimWorld] [told [:vec SimTold]]] :nil)
+(l/defschema raft.simulate/some-limits [[luck [:atom :i64]]] SimLimits)
+(l/defschema raft.simulate/all-is-done? [[world SimWorld]] :bool)
+(l/defschema raft.simulate/simulate! [[seed :i64] [dir :string] [ms :i64]] SimResult)
+
+(defn raft-dst-cli-main
+  "CLI entrypoint for the standalone Zig Raft custom DST binary:
+  `raft_dst <start-seed> <count> <duration-ms>`."
+  [args]
+  (let [start-seed (if (> (count args) 0) (or (parse-long (nth args 0)) 1) 1)
+        n-seeds (if (> (count args) 1) (or (parse-long (nth args 1)) 3) 3)
+        dur-ms (if (> (count args) 2) (or (parse-long (nth args 2)) 1500) 1500)]
+    (loop [i 0]
+      (when (< i n-seeds)
+        (let [seed (+ start-seed i)
+              res (simulate/simulate! seed (str "/sim-raft-" seed) dur-ms)]
+          (println (str "SEED_OK seed=" (:seed res) " ms=" (get (:counts res) :ms 0)
+                        " written=" (get (:counts res) :written 0)
+                        " read=" (get (:counts res) :read 0)))
+          (recur (inc i)))))
+    0))
+(l/defschema raft-dst-cli-main [[args [:vec :string]]] :i64)
+
+;; ---------------------------------------------------------------------------
+;; Full-program Zig 0.17 integration & DST tests
+;; ---------------------------------------------------------------------------
+
+(defn- check-no-jank-runtime-linkage!
+  "Verify native binary `bin-path` links neither libjank nor Boehm GC."
+  [bin-path]
+  (let [r (host/exec-command
+            (str "if command -v otool >/dev/null 2>&1; then otool -L '" bin-path
+                 "'; elif command -v ldd >/dev/null 2>&1; then ldd '" bin-path
+                 "'; fi 2>&1"))
+        out (or (:out r) "")]
+    (is (= 0 (:exit r)) (str "linkage inspection failed: " out))
+    (is (not (str/includes? out "libjank")) (str "binary must not link libjank: " out))
+    (is (not (str/includes? out "libgc")) (str "binary must not link Boehm GC: " out))))
+
+(deftest raft-full-node-zig-cluster-test
+  (let [out-dir (host/make-temp-dir "jank2lean-raft-node-test-")]
+    (try
+      (let [res (zig/build-cli-exe! 'raft.cli/run-node!
+                                    {:out-dir out-dir
+                                     :name "raft_node"
+                                     :optimize "ReleaseFast"
+                                     :run? false
+                                     :pool-bytes (* 256 1024 1024)})]
+        (is (:ok? res) (str "raft_node build failed: " (subs (or (:out res) "") 0 (min 2000 (count (or (:out res) ""))))))
+        (is (> (or (:bin-bytes res) 0) 100000))
+        (when (:ok? res)
+          (check-no-jank-runtime-linkage! (:bin-path res))
+          (let [py-script (str
+                            "import os, signal, socket, subprocess, tempfile, time, urllib.request\n"
+                            "def free_ports(n):\n"
+                            "  socks = []\n"
+                            "  ports = []\n"
+                            "  for _ in range(n):\n"
+                            "    s = socket.socket(); s.bind(('127.0.0.1', 0)); ports.append(s.getsockname()[1]); socks.append(s)\n"
+                            "  for s in socks: s.close()\n"
+                            "  return ports\n"
+                            "p = free_ports(9)\n"
+                            "peers_str = f'1:127.0.0.1:{p[0]},2:127.0.0.1:{p[1]},3:127.0.0.1:{p[2]}'\n"
+                            "bin_path = '" (:bin-path res) "'\n"
+                            "d = tempfile.mkdtemp(prefix='zig-raft-3n-')\n"
+                            "procs = {}\n"
+                            "def start_node(i):\n"
+                            "  nd = os.path.join(d, f'n{i}'); os.makedirs(nd, exist_ok=True)\n"
+                            "  env = dict(os.environ, RAFT_NODE_ID=str(i), RAFT_PEERS=peers_str, RAFT_DATA_DIR=nd,\n"
+                            "             RAFT_CLIENT_PORT=str(p[2+i]), RAFT_HTTP_PORT=str(p[5+i]),\n"
+                            "             RAFT_ELECTION_TIMEOUT_MS='180',\n"
+                            "             RAFT_STATUS_FILE=os.path.join(nd, 'status.edn'),\n"
+                            "             RAFT_CMD_FILE=os.path.join(nd, 'cmds.txt'))\n"
+                            "  procs[i] = subprocess.Popen([bin_path], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                            "def read_status(i):\n"
+                            "  sp = os.path.join(d, f'n{i}', 'status.edn')\n"
+                            "  return open(sp).read() if os.path.exists(sp) else ''\n"
+                            "try:\n"
+                            "  for i in (1, 2, 3): start_node(i)\n"
+                            "  leader = None\n"
+                            "  for _ in range(200):\n"
+                            "    for i in (1, 2, 3):\n"
+                            "      if ':role :leader' in read_status(i): leader = i; break\n"
+                            "    if leader: break\n"
+                            "    time.sleep(0.1)\n"
+                            "  assert leader is not None, 'no leader elected'\n"
+                            "  with open(os.path.join(d, f'n{leader}', 'cmds.txt'), 'w') as f:\n"
+                            "    f.write('100001\\n200002\\n300003\\n')\n"
+                            "  ok_rep = False\n"
+                            "  for _ in range(200):\n"
+                            "    if all('300003' in read_status(i) for i in (1, 2, 3)): ok_rep = True; break\n"
+                            "    time.sleep(0.1)\n"
+                            "  assert ok_rep, 'commands not replicated to all 3 nodes'\n"
+                            "  hp = p[5+leader]\n"
+                            "  hz = urllib.request.urlopen(f'http://127.0.0.1:{hp}/healthz', timeout=3).read().decode()\n"
+                            "  rz = urllib.request.urlopen(f'http://127.0.0.1:{hp}/readyz', timeout=3).read().decode()\n"
+                            "  mt = urllib.request.urlopen(f'http://127.0.0.1:{hp}/metrics', timeout=3).read().decode()\n"
+                            "  assert 'ok' in hz and 'true' in rz and 'raft_term' in mt, (hz, rz, mt)\n"
+                            "  os.kill(procs[leader].pid, signal.SIGKILL); procs[leader].wait()\n"
+                            "  new_leader = None\n"
+                            "  for _ in range(200):\n"
+                            "    for i in (1, 2, 3):\n"
+                            "      if i != leader and ':role :leader' in read_status(i): new_leader = i; break\n"
+                            "    if new_leader: break\n"
+                            "    time.sleep(0.1)\n"
+                            "  assert new_leader is not None and new_leader != leader, 'no failover leader'\n"
+                            "  start_node(leader)\n"
+                            "  rejoined = False\n"
+                            "  for _ in range(80):\n"
+                            "    st = read_status(leader)\n"
+                            "    if ':role :follower' in st and '300003' in st: rejoined = True; break\n"
+                            "    time.sleep(0.1)\n"
+                            "  assert rejoined, 'restarted leader did not recover WAL and rejoin'\n"
+                            "  print('ZIG_RAFT_CLUSTER_OK leader=' + str(leader) + ' new_leader=' + str(new_leader))\n"
+                            "finally:\n"
+                            "  for pr in procs.values():\n"
+                            "    try: pr.kill(); pr.wait()\n"
+                            "    except Exception: pass\n")
+                script-path (str out-dir "/cluster_test.py")
+                _ (host/write-text-file script-path py-script)
+                r (host/exec-command (str "python3 '" script-path "' 2>&1"))]
+            (is (= 0 (:exit r)) (str "live 3-node Zig raft cluster test failed: " (:out r)))
+            (is (str/includes? (or (:out r) "") "ZIG_RAFT_CLUSTER_OK")))))
+      (finally
+        (host/remove-path-all out-dir)))))
+
+(deftest raft-custom-dst-zig-binary-test
+  (let [out-dir (host/make-temp-dir "jank2lean-raft-dst-test-")]
+    (try
+      (let [res (zig/build-cli-exe! 'raft.proof.zig-full-test/raft-dst-cli-main
+                                    {:out-dir out-dir
+                                     :name "raft_dst"
+                                     :optimize "ReleaseFast"
+                                     :run? false
+                                     :pool-bytes (* 512 1024 1024)})]
+        (is (:ok? res) (str "raft_dst build failed: " (subs (or (:out res) "") 0 (min 2000 (count (or (:out res) ""))))))
+        (is (> (or (:bin-bytes res) 0) 100000))
+        (when (:ok? res)
+          (check-no-jank-runtime-linkage! (:bin-path res))
+          (doseq [seed [1 2 3 4 5]]
+            (let [r (host/exec-command (str "'" (:bin-path res) "' " seed " 1 2000 2>&1"))]
+              (is (= 0 (:exit r)) (str "raft_dst seed " seed " failed: " (:out r)))
+              (is (str/includes? (or (:out r) "") (str "SEED_OK seed=" seed))
+                  (str "unexpected raft_dst output for seed " seed ": " (:out r)))))))
+      (finally
+        (host/remove-path-all out-dir)))))

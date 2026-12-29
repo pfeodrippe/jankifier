@@ -171,6 +171,11 @@ Compile the same statically-typed, effect-tracked Analyzer IR that `jank2lean` p
   - Built `jank2lean/src/jank2lean/zig_verify.jank`: independent Zig-subset lexer (`tokenize-zig`), recursive-descent parser (`parse-zig-source`), Zig-AST → pure-jank/Lean translator, and `zv/defzig-equiv` macro reading raw emitted `.zig` text, proving `∀ x, zig_fn(x) = jank_fn(x)` in Lean 4 (standard Lean axioms only), rejecting prelude-only mutations, and transporting existing `raft`/`db` theorems directly onto parsed Zig functions.
   - Verified 48 Lean 4 checks across `jank2lean/test/zig_verify_test.jank` (16/16 checks including 3 raw `.zig` source mutants and 2 universal `∀ crc : u32` compiled-binary ISA proofs), `raft/proofs/raft/proof/zig_core_test.jank` (16/16 checks: 10 `defzig-equiv`, 3 transported `raft` theorems — quorum intersection, 64-bit `next-index`, LZ4 anti-expansion — and 3 raw `.zig` source mutants), and `db/proofs/db/proof/zig_db_test.jank` (16/16 checks: 10 `defzig-equiv` including `db.bloom/hash2` overflow freedom, 4 transported `db` theorems — Bloom zero false negatives, row irreflexivity, watch tombstone GC boundary, HTTP KV router soundness — and 2 raw `.zig` source mutants).
   - Certified live `zig build-obj -O ReleaseFast -fomit-frame-pointer` compiled object bytes for BOTH `aarch64-macos` (Mach-O64, 28 bytes) and `x86_64-linux-musl` (ELF64, 17 bytes) via `bin_verify` slicing + `bin_ingest` Lean-proved decoders (`zig-crc-arm64-binary-universal-equiv` and `zig-crc-x86-64-binary-universal-equiv`, `∀ crc : u32`, standard Lean axioms only).
+- [ ] **L.6 — Full-Program Lowering (100% of `raft` & 100% of `db` → Standalone Zero-GC Zig Node & DST Binaries):**
+  - Extend `jank2lean.zig` with generic lowering for atoms (`[:atom T]`, `atom`/`deref`/`reset!`/`swap!`), `doseq`/`dotimes`, `defcprotocol`/`defcstruct` static tagged-union dispatch, full nested `JankVal` (`:any` vec/map), first-class function values, `def` globals, `println`/CLI `argv`, and verbatim `cpp/raw` compilation via `zig build-exe` with a zero-GC `TigerPool`-backed C ABI string shim (linking OpenSSL, POSIX sockets/disk, `liblz4` with zero jank runtime / zero GC).
+  - Mechanically lower 100% of `raft` (`raft.cli/run-node!` + `raft.sim` custom DST) and 100% of `db` (`db.cli/-main` + `db.simulate` custom DST) into standalone native Zig binaries and verify live multi-node TCP/HTTP/disk cluster runs, full Zig DST runs, and extended `jank2lean.zig-verify` Lean 4 proofs for stateful/protocol lowering.
+- [ ] **L.7 — Idiomatic In-Place Zig Maps & Full Unique-Owner FBIP (`AutoHashMapUnmanaged` / `StringHashMapUnmanaged`):**
+  - Upgrade `[:map K V]` lowering in `jank2lean.zig` from flat copy-on-write `[]const JankEntry(K, V)` slices to idiomatic pre-allocated Zig hash maps (`std.AutoHashMapUnmanaged` / `std.StringHashMapUnmanaged`, with small-map inline fast path) using static linearity / unique-owner FBIP analysis so single-owner `assoc`/`dissoc`/`into`/`swap!` loops mutate in place with `O(1)` lookup/update and zero slice copying, cloning into the upfront `TigerPool` only when a map is genuinely shared across live bindings.
 
 ---
 
@@ -204,3 +209,23 @@ Make every single precondition in every proof file self-documenting, auditable, 
 - [x] **N.5 — Repo-wide migration, `{:transparent true}` `l/defprop` abstractions & docs:**
   - Added `{:transparent true}` trailing option on `l/defprop` (statement-level capture-avoiding expansion + Lean `abbrev` emission, preserving readable `[h (prop args) "docstring"]` in `l/explain` / `:givens` while keeping `l/omega`, `l/rw`, `l/simp`, and `l/grind` friction-free), and abstracted repeated preconditions across `jank2lean.posix` (POSIX flags/sync/liveness), `raft`, and `db` into documented `l/defprop`s.
   - Migrated all remaining bare `l/given` and top-level `l/=>` sites across `jank2lean` (8/8 shards, 581 theorems, 84/84 test-suites), `hitchhikers-guide` (4/4 shards, 92/92 proved), `raft` (36/36 shards, 691 theorems, 584/584 coverage, 13/13 proof test-suites, 38/38 `lein test`), `db` (28/28 shards, 319 theorems, 2/2 proof test-suites, 8/8 `lein test`), `examples/misc`, and `tools/verify-consumer-smoke.sh`, and updated `jank2lean/CONVENTIONS.md` & `PROOFS.md`.
+
+---
+
+## Phase O — 100% Full-Coverage `db` Proofs & TCB Shrinking
+
+Close the remaining proof-coverage gap in `db` without adding a single `l/defunknown`, `l/defmodel`, or `l/defcpp-model`, and actively shrink the real TCB across `jank2lean`, `raft`, and `db`:
+
+- [x] **O.1 — 100% `db` Full-Coverage Lean 4 Proofs (435 / 435 production `defn`s, zero TCB growth):**
+  - Proved the remaining 140 unproved `db` production functions across 4 dedicated suites (zero new `l/defunknown`, zero `l/defmodel`, zero `l/defcpp-model`, zero duplicated `l/defschema`, standard Lean axioms only, mandatory `l/given` rationales, `l/defmutant` non-vacuity checks — 416 `db` theorems + 3 test suites green):
+    - `db.proof.full-coverage-core-safety`: `db.tuple` (11), `db.file` (3), `db.lease` (1), `db.ranges` (1), `db.engine` (7), `db.copy` (13).
+    - `db.proof.full-coverage-requests-http-safety`: `db.requests` (27), `db.http-kv` (17).
+    - `db.proof.full-coverage-client-backup-safety`: `db.client` (26), `db.backup` (4).
+    - `db.proof.full-coverage-node-cli-safety`: `db.node` (16), `db.cli` (14).
+  - Reused directly for `db` Zig lowering (`db_node` + `db_dst`) in Phase L.6 with zero duplicated schemas.
+- [x] **O.2 — Modularize `runtime.jank`, Isolate the Minimal TCB Core, & Consolidate IR Lowering:**
+  - Split the monolithic 22,027-line `jank2lean/src/jank2lean/runtime.jank` into 11 acyclic modules (zero circular dependencies): TCB core (`prelude.jank`, `lean_core.jank`, `slicing.jank`, `expr.jank`, `ir_common.jank`, `ir_pure.jank`, `ir_state.jank`, thin `runtime.jank` facade) cleanly separated from ~3,100 lines of kernel-checked Non-TCB proof automation/reporting (`posix_auto.jank`, `tactics.jank`, `audit.jank`).
+  - Consolidated shared IR lowering helpers (`ir-case-arm-key`, `ir-cpp-call-ret-type`, `ir-clean-fn-env`, `ir-recur-arg-types`) into single sources of truth across pure, pure-except, stateful, and stateful-except passes.
+  - Preserved full API compatibility across `jank2lean` (597 theorems, 85/85 tests), `hitchhikers-guide` (92/92), `raft` (707 theorems, 584/584 coverage, 22/22 `raft_node` + `raft_dst`), and `db` (416 theorems, 435/435 coverage, 17/17 `zig-db-test`).
+- [ ] **O.3 — Shrink Legacy Axiomatic Models (`raft` 254 + `db` 16 `l/defcpp-model`s → `jank2lean.posix` auto-translation):**
+  - Migrate legacy hand-written `l/defcpp-model` stubs in `raft/proofs/` and `db/proofs/` onto Phase K's automatic `libclang` + `jank2lean.posix` translation so the axiomatic model surface shrinks steadily toward zero, and expand `jank2lean.zig-verify` coverage beyond pure kernels to stateful/protocol Zig lowering.

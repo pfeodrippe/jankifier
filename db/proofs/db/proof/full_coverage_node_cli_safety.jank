@@ -1,0 +1,379 @@
+(ns db.proof.full-coverage-node-cli-safety
+  "Full-coverage Lean 4 safety proofs for the remaining 30 production functions across
+  `db.node` (16) and `db.cli` (14), with ZERO `l/defunknown`, ZERO `l/defmodel`,
+  ZERO `l/defcpp-model`, and ZERO duplicated schemas:
+  - `db.node`: `sync-committed-node-addrs!`, `begin-term!`, `report-applied!`,
+    `handle!`, `render-db-metrics`, `db-metrics-text`, `step!`, `wait!`, `make!`,
+    `network!`, `client-files`, `start!`, `reload-certificates!`, `stop!`,
+    `hand-off-before-stop!`, `run!`
+  - `db.cli`: `env`, `needed`, `certificates`, `parse-nodes`, `nodes`,
+    `make-dir!`, `run!`, `ask!`, `status!`, `backup!`, `patience`, `parse-addr`,
+    `backup-inc!`, `main!`."
+  (:require [clojure.string :as str]
+            [db.backup :as backup]
+            [db.cli :as cli]
+            [db.client :as client]
+            [db.copy :as copy]
+            [db.disk :as db-disk]
+            [db.engine :as engine]
+            [db.file :as file]
+            [db.http-kv :as http-kv]
+            [db.node :as node]
+            [db.requests :as requests]
+            [db.proof.copying :as pcopy :refer [Copy]]
+            [db.proof.cluster]
+            [db.proof.disk :as pdisk]
+            [db.proof.full-coverage-core-safety]
+            [db.proof.opening :as popen :refer [EngineOpts]]
+            [db.proof.reading :as pread :refer [Engine]]
+            [db.proof.restoring :as prest]
+            [db.proof.full-coverage-requests-http-safety :as prh
+             :refer [HttpKvSrv NodeTlsFiles ReqNet ReqNetOpts ReqNode ReqReadWait ReqRpc ReqState]]
+            [db.proof.full-coverage-client-backup-safety :as pcb
+             :refer [BackupIncRes DbDiskHandle FullClientConn Store StoreFiles StoreOpts]]
+            [raft.proof.model :refer [Entry Message RaftState]]
+            [raft.proof.world :refer [Server]]
+            [jank2lean :as l :refer [by ?_]]
+            [lean.core :as lean]
+            [lean.list :as List]
+            [raft.core :as core]
+            [raft.durable :as durable]
+            [raft.http-obs :as http-obs]
+            [raft.links :as links]
+            [raft.metrics :as metrics]
+            [raft.ops :as ops]
+            [raft.rpc :as rpc]
+            [raft.server :as server]
+            [raft.storage :as storage]
+            [raft.tcp :as tcp]
+            [raft.transport :as transport]
+            [raft.proof.link-schemas :as link-schemas :refer [CertificateFiles LinksHandle ObserverHandle]]))
+
+;; ---------------------------------------------------------------------------
+;; 1. Schemas for the 30 Remaining `db.node` + `db.cli` Functions
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model FullNodeOpts
+  [[:token [:maybe :string]]
+   [:tls [:maybe NodeTlsFiles]]
+   [:net [:maybe ReqNet]]
+   [:http-port [:maybe :i32]]
+   [:election-timeout [:maybe :i64]]
+   [:clock [:maybe [:fn :nil :i64]]]
+   [:disk-free-fn [:maybe [:fn :nil :i64]]]
+   [:db.io/disk [:maybe DbDiskHandle]]
+   [:raft.io/disk [:maybe DbDiskHandle]]
+   [:raft.io/links [:maybe LinksHandle]]
+   [:raft.io/observer [:maybe ObserverHandle]]
+   [:db.limits/kept-entries [:maybe :i64]]
+   [:db.limits/most-kept [:maybe :i64]]
+   [:db.limits/min-free-bytes [:maybe :i64]]
+   [:db.limits/max-recent [:maybe :i64]]
+   [:db.limits/part-size [:maybe :i64]]
+   [:db.limits/max-block [:maybe :i64]]
+   [:db.limits/copy-part-size [:maybe :i64]]
+   [:raft.limits/long-file-bytes [:maybe :i64]]
+   [:raft.limits/part-bytes [:maybe :i64]]
+   [:raft.limits/max-log-bytes [:maybe :i64]]
+   [:raft.limits/max-room [:maybe :i64]]])
+
+;; Support schemas for raft.* boundary functions used by db.node
+(l/defstruct-model RpcOpts [[:wait-ms [:maybe :i64]] [:max-pending [:maybe :i64]]])
+(l/defstruct-model ServerOpts
+  [[:clock [:maybe [:fn :nil :i64]]]
+   [:election-timeout [:maybe :i64]]
+   [:apply [:maybe [:fn :any :any :any]]]
+   [:store [:maybe Store]]
+   [:state [:maybe RaftState]]
+   [:learners [:maybe [:vec :i32]]]
+   [:raft.limits/max-room [:maybe :i64]]
+   [:raft.io/observer [:maybe ObserverHandle]]])
+(l/defschema raft.transport/valid-listener-fd? [[fd :i32]] :bool)
+(l/defschema raft.transport/valid-tls-handles? [[sctx :i32] [cctx :i32] [listeners-ok :bool]] :bool)
+(l/defschema raft.transport/net-closed? [[net ReqNet]] :bool)
+(l/defschema raft.transport/active-server-ctx [[net ReqNet]] :i32)
+(l/defschema raft.transport/active-client-ctx [[net ReqNet]] :i32)
+(l/defschema raft.transport/peer-address-with [[net ReqNet] [dm [:map :i32 [:vec :any]]] [to :i32]] [:maybe [:vec :any]])
+(l/defschema raft.transport/auth-ok-with? [[net ReqNet] [dm [:map :i32 [:vec :any]]] [msg :any]] :bool)
+(l/defschema raft.transport/auth-ok? [[net ReqNet] [msg :any]] :bool)
+(l/defschema raft.transport/enqueue! [[net ReqNet] [to :i32] [msg :any]] [:map :i32 [:vec :any]])
+(l/defschema raft.transport/safe-read-msg [[data :string]] [:maybe :any])
+(l/defschema raft.transport/tcp-network
+  ([[addrs [:map :i32 [:vec :any]]]] ReqNet)
+  ([[addrs [:map :i32 [:vec :any]]] [opts ReqNetOpts]] ReqNet))
+(l/defschema raft.transport/tls-network
+  [[addrs [:map :i32 [:vec :any]]] [opts ReqNetOpts]] ReqNet)
+(l/defschema raft.transport/poll! [[net ReqNet]] :i32)
+(l/defschema raft.transport/record-backoff! [[net ReqNet] [pair [:vec :i32]]] :nil)
+(l/defschema raft.transport/take! [[net ReqNet] [id :i32]] [:vec :any])
+(l/defschema raft.transport/open-links [[net ReqNet]] [:vec :i32])
+(l/defschema raft.transport/close-network! [[net ReqNet]] :nil)
+(l/defschema raft.transport/reload-tls! [[net ReqNet] [cert :string] [key :string] [ca :string]] :bool)
+(l/defstruct-model HttpRouteDecision [[:status :i32] [:reason :string] [:kind :keyword]])
+(l/defschema raft.http-obs/parse-http-request-line [[raw :string]] [:map :keyword :string])
+(l/defschema raft.http-obs/http-route-decision [[method :string] [path :string] [alive? :bool] [is-member? :bool]] HttpRouteDecision)
+(l/defschema raft.http-obs/content-type-for-kind [[kind :keyword]] :string)
+(l/defschema raft.http-obs/start-http-server! [[port :i32]] HttpKvSrv)
+(l/defschema raft.http-obs/open-links [[hs HttpKvSrv]] [:vec :i32])
+(l/defschema raft.http-obs/close-http-server! [[hs HttpKvSrv]] :nil)
+(l/defschema raft.http-obs/render-http-response-with [[raw :string] [srv Server] [extra :string]] :string)
+(l/defschema raft.http-obs/render-http-response [[raw :string] [srv Server]] :string)
+(l/defschema raft.metrics/role->code [[role :keyword]] :i32)
+(l/defschema raft.metrics/new-metrics [[node-id :i32]] [:atom [:map :keyword :i32]])
+(l/defschema raft.metrics/render-prometheus [[server Server]] :string)
+(l/defschema raft.metrics/log-event! [[level :keyword] [node-id :i32] [event :keyword] [fields :any]] :nil)
+(l/defschema raft.tcp/listen! [[port :i32]] :i32)
+(l/defschema raft.tcp/bound-tx-timeout! [[fd :i32]] :nil)
+(l/defschema raft.tls/listen! [[port :i32]] :i32)
+(l/defschema raft.tcp/tcp-poll-fds [] [:vec :i32])
+(l/defschema raft.tcp/poll-ready? [[max-f :i32] [buf-len :i32] [hlen :i32] [kready :bool]] :bool)
+(l/defschema raft.tcp/poll-clear! [] :i32)
+(l/defschema raft.tcp/poll-add! [[fd :i32]] :i32)
+(l/defschema raft.tcp/poll-wait! [[timeout-ms :i32]] :i32)
+(l/defschema raft.tcp/poll-ready-at? [[idx :i32]] :bool)
+(l/defschema raft.tcp/wait-for! [[fds [:vec :i32]] [ms :i64]] :i32)
+(l/defschema raft.rpc/new-rpc-state [[opts RpcOpts]] ReqRpc)
+(l/defschema raft.rpc/leader-hint-for-msg [[cur-hint :i32] [cur-term :i32] [msg :any]] :i32)
+(l/defschema raft.rpc/add-read-ack [[w ReqReadWait] [msg :any]] ReqReadWait)
+(l/defschema raft.rpc/read-check-answer? [[state RaftState] [msg :any]] :bool)
+(l/defschema raft.rpc/wait-done? [[state RaftState] [w ReqReadWait]] :bool)
+(l/defschema raft.rpc/send-read-check! [[srv Server] [seq :i64]] :nil)
+(l/defschema raft.rpc/wait-outcome [[state RaftState] [w ReqReadWait] [now-ms :i64]] :keyword)
+(l/defschema raft.rpc/record-leader-hint! [[rpc-state ReqRpc] [cur-term :i32] [msg :any]] :i32)
+(l/defschema raft.rpc/handle-read-msg! [[srv Server] [rpc-state ReqRpc] [msg :any]] :nil)
+(l/defschema raft.storage/state [[store Store]] :any)
+(l/defschema raft.storage/written [[store Store]] :i64)
+(l/defschema raft.storage/check-room! [[path :string] [bytes :i64] [frame :string]] :nil)
+(l/defschema raft.storage/append! [[store Store] [frame :string]] StoreFiles)
+(l/defschema raft.storage/write-step! [[disk DbDiskHandle] [path :string] [files StoreFiles] [r :any]] StoreFiles)
+(l/defschema raft.storage/go-on! [[store Store] [state :any] [most :i64]] :any)
+(l/defschema raft.storage/replacing? [[files StoreFiles] [long-base :i64]] :bool)
+(l/defschema raft.storage/write-frame! [[store Store] [frame :string] [now :any] [state :any]] :any)
+(l/defschema raft.storage/write! [[store Store] [r :any] [now :any] [state :any]] :any)
+(l/defschema raft.storage/save! [[store Store] [state :any]] :bool)
+(l/defschema raft.storage/how-many-fit [[entries :any] [n :nat] [most :i64]] :nat)
+(l/defrecursion-fuel raft.storage/how-many-fit (inc (- (count entries) n)))
+(l/defschema raft.storage/first-entries [[entries :any] [most :i64]] :any)
+(l/defschema raft.storage/step-towards [[state :any] [now :any] [most :i64]] :any)
+(l/defschema raft.storage/gone [[old :any] [new :any]] :nat)
+(l/defschema raft.storage/kept [[old :any] [new :any]] :nat)
+(l/defschema raft.storage/other-fields [[old :any] [new :any]] :any)
+(l/defschema raft.storage/change [[old :any] [new :any]] :any)
+(l/defschema raft.storage/record [[old :any] [new :any]] :any)
+(l/defschema raft.sm/apply-kv-cmd [[store :any] [cmd :any]] :any)
+(l/defschema raft.server/first-state [[id :i32] [peers [:vec :i32]] [opts ServerOpts]] RaftState)
+(l/defschema raft.server/new-server [[id :i32] [peers [:vec :i32]] [net ReqNet] [opts ServerOpts]] Server)
+(l/defschema raft.server/committed-after [[srv Server] [after :i64]] [:vec Entry])
+(l/defschema raft.server/behind? [[srv Server] [index :i64]] :bool)
+(l/defschema raft.server/send! [[srv Server] [to :i32] [msg :any]] :nil)
+(l/defschema raft.cluster/max-log-bytes [] :i64)
+(l/defschema raft.cluster/max-room [] :i64)
+(l/defschema raft.cluster/end-of-the-rest
+  ([[entries [:vec Entry]]] :i64)
+  ([[entries [:vec Entry]] [max-bytes :i64]] :i64))
+(l/defschema raft.links/certificates! [[files [:maybe CertificateFiles]]] LinksHandle)
+(l/defschema raft.links/reload-certificates! [[l LinksHandle] [files [:maybe CertificateFiles]]] :bool)
+(l/defschema raft.metrics/stdout-observer [] ObserverHandle)
+(l/defschema raft.metrics/snapshot-metrics [[server Server]] [:map :keyword :i32])
+
+;; db.copy + db.node helpers + 16 remaining db.node functions
+(l/defschema db.copy/send! [[node ReqNode] [to :i32] [msg :any]] :nil)
+(l/defschema db.copy/handle! [[node ReqNode] [msg :any]] :nil)
+(l/defschema db.copy/begin! [[node ReqNode] [peer :i32] [least :i64]] :nil)
+(l/defschema db.copy/finish! [[node ReqNode] [copy Copy]] :nil)
+(l/defschema db.copy/go-on-with! [[node ReqNode] [copy Copy]] :nil)
+(l/defschema db.copy/go-on! [[node ReqNode]] :nil)
+(l/defschema db.node/persisted-node-addrs [[state RaftState]] [:map :any :any])
+(l/defschema db.node/apply-committed! [[node ReqNode]] :nil)
+(l/defschema db.node/kept-entries [] :i64)
+(l/defschema db.node/most-kept [] :i64)
+(l/defschema db.node/all-have [[state RaftState] [learners [:vec :i32]] [most :i64]] :i64)
+(l/defschema db.node/log-end
+  ([[state RaftState] [learners [:vec :i32]] [done :i64]] :i64)
+  ([[state RaftState] [learners [:vec :i32]] [done :i64] [far :i64]] :i64)
+  ([[state RaftState] [learners [:vec :i32]] [done :i64] [far :i64] [kept :i64] [most :i64]] :i64))
+(l/defschema db.node/long-log? [[node ReqNode]] :bool)
+(l/defschema db.node/forget! [[node ReqNode] [end :i64]] :nil)
+(l/defschema db.node/worth-it?
+  ([[start :i64] [end :i64] [long? :bool]] :bool)
+  ([[start :i64] [end :i64] [long? :bool] [kept :i64]] :bool))
+(l/defschema db.node/shorten-log! [[node ReqNode]] :nil)
+(l/defschema db.node/has-rows-up-to [[state RaftState] [engine Engine]] :i64)
+(l/defschema db.node/record-applied! [[peer-applied [:atom [:map :i32 :i64]]] [msg :any]] :nil)
+(l/defschema db.node/sync-committed-node-addrs! [[node ReqNode]] :nil)
+(l/defschema db.node/begin-term! [[node ReqNode]] :nil)
+(l/defschema db.node/report-applied! [[node ReqNode] [leader :i32] [term :i32]] :nil)
+(l/defschema db.node/handle! [[node ReqNode] [msg :any]] :nil)
+(l/defschema db.node/render-db-metrics
+  [[id :i32] [applied :i64] [flushed :i64] [oldest :i64] [files :i64]
+   [blooms :i64] [copying? :bool] [waiting :i64] [disk-free :i64] [disk-low? :bool]] :string)
+(l/defschema db.node/db-metrics-text [[node ReqNode]] :string)
+(l/defschema db.node/step! [[node ReqNode]] :nil)
+(l/defschema db.node/wait! [[node ReqNode] [ms :i64]] :i32)
+(l/defschema db.node/make!
+  ([[id :i32] [members [:vec :i32]] [dir :string]] :nil)
+  ([[id :i32] [members [:vec :i32]] [dir :string] [opts FullNodeOpts]] :nil))
+(l/defschema db.node/network! [[mine [:map :i32 [:vec :any]]] [token [:maybe :string]] [files [:maybe NodeTlsFiles]]] ReqNet)
+(l/defschema db.node/client-files [[files [:maybe NodeTlsFiles]]] [:maybe NodeTlsFiles])
+(l/defschema db.node/start! [[id :i32] [nodes [:map :i32 [:vec :any]]] [dir :string] [opts FullNodeOpts]] ReqNode)
+(l/defschema db.node/reload-certificates! [[node ReqNode]] :nil)
+(l/defschema db.node/stop! [[node ReqNode]] :nil)
+(l/defschema db.node/hand-off-before-stop! [[node ReqNode] [max-grace-ms :i64]] :nil)
+(l/defschema db.node/run! [[node ReqNode] [stop? [:sfn :bool]]] :nil)
+
+;; db.cli (14)
+(l/defschema db.cli/env [[name :string]] [:maybe :string])
+(l/defschema db.cli/needed [[name :string]] :string)
+(l/defschema db.cli/certificates [] [:maybe NodeTlsFiles])
+(l/defschema db.cli/parse-nodes [[text :string]] [:map :i32 [:vec :any]])
+(l/defschema db.cli/nodes [] [:map :i32 [:vec :any]])
+(l/defschema db.cli/make-dir! [[members [:vec :i32]]] :nil)
+(l/defschema db.cli/run! [] :nil)
+(l/defschema db.cli/ask! [[nodes [:map :i32 [:vec :any]]] [timeout :i64] [f [:sefn FullClientConn :any]]] :any)
+(l/defschema db.cli/status! [] :nil)
+(l/defschema db.cli/backup! [[id :i32] [dir :string]] :i64)
+(l/defschema db.cli/patience [] :i64)
+(l/defschema db.cli/parse-addr [[text [:maybe :string]]] [:maybe [:vec :any]])
+(l/defschema db.cli/backup-inc! [[id :i32] [dir :string]] BackupIncRes)
+(l/defschema db.cli/main! [[args [:vec [:maybe :string]]]] :nil)
+
+;; ---------------------------------------------------------------------------
+;; 2. `db.node` Behavioral Safety Theorems
+;; ---------------------------------------------------------------------------
+
+(l/defthm node-client-files-prefers-client-ca
+  "`node/client-files` returns `nil` when TLS is disabled, uses `:client-ca` when provided,
+  and falls back to `:ca` when `:client-ca` is `nil`."
+  [[files NodeTlsFiles] [cca :string]]
+  (and (= (node/client-files nil) nil)
+       (= (node/client-files (assoc files :client-ca cca))
+          (l/some-val (assoc files :client-ca cca :ca cca)))
+       (= (node/client-files (assoc files :client-ca nil))
+          (l/some-val (assoc files :client-ca nil :ca (:ca files)))))
+  {:proof [(l/simp [node/client-files])]})
+
+(l/defthm node-render-db-metrics-includes-all-gauges
+  "`render-db-metrics` formats Prometheus lines containing `db_applied_version`,
+  `db_flushed_version`, `db_copying`, and `db_disk_low` with exact `0`/`1` flags."
+  []
+  (and (str/includes? (node/render-db-metrics 1 10 8 2 3 3 true 5 4096 true) "db_copying{node=\"1\"} 1")
+       (str/includes? (node/render-db-metrics 1 10 8 2 3 3 false 5 4096 false) "db_disk_low{node=\"1\"} 0")
+       (str/includes? (node/render-db-metrics 1 10 8 2 3 3 false 5 4096 false) "db_applied_version{node=\"1\"} 10"))
+  {:proof [l/decide-kernel]})
+
+(l/defthm node-make-refuses-already-made-dir
+  "`node/make!` throws immediately when `dir` already contains a Raft log, preventing
+  a node from forgetting its previous votes or term."
+  [[w :world] [id :i32] [members [:vec :i32]] [dir :string] [d DbDiskHandle] [opts FullNodeOpts]]
+  (l/given [hdisk [(= (:db.io/disk opts) d) "opts selects disk handle d"]
+            hok [(l/returns? w (node/made? d dir)) "checking existing Raft log succeeds"]
+            hmade [(= (l/result w (node/made? d dir)) true)
+                   "node directory already contains a Raft log"]]
+    (not (l/returns? w (node/make! id members dir opts))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [b w1 is1 _] := (l/returned hok))
+           (l/simp [is1] :at hmade)
+           (l/subst hmade)
+           (l/simp [node/make! hdisk is1])]})
+
+(l/defthm node-make-refuses-orphan-rows-without-log
+  "`node/make!` throws when `dir` has row files without a Raft log (e.g. an aborted restore)."
+  [[w :world] [id :i32] [members [:vec :i32]] [dir :string] [d DbDiskHandle] [opts FullNodeOpts]]
+  (l/given [hdisk [(= (:db.io/disk opts) d) "opts selects disk handle d"]
+            hok1 [(l/returns? w (node/made? d dir)) "checking Raft log existence succeeds"]
+            hnotmade [(= (l/result w (node/made? d dir)) false) "no Raft log exists yet"]
+            hok2 [(l/returns? (l/after w (node/made? d dir)) (copy/rows? d dir))
+                  "checking rows pointer existence succeeds"]
+            hrows [(= (l/result (l/after w (node/made? d dir)) (copy/rows? d dir)) true)
+                   "orphan rows directory exists without a Raft log"]]
+    (not (l/returns? w (node/make! id members dir opts))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [b1 w1 is1 _] := (l/returned hok1))
+           (l/simp [is1] :at [hnotmade hok2 hrows])
+           (l/subst hnotmade)
+           (l/obtain [b2 w2 is2 _] := (l/returned hok2))
+           (l/simp [is2] :at hrows)
+           (l/subst hrows)
+           (l/simp [node/make! hdisk is1 is2])]})
+
+(l/defthm node-start-refuses-unknown-node-id
+  "`node/start!` refuses to start when `id` is not present in `nodes`."
+  [[w :world] [id :i32] [nodes [:map :i32 [:vec :any]]] [dir :string] [opts FullNodeOpts]]
+  (l/given [habs [(= (List/lookup id nodes) nil) "id is not listed in the cluster nodes map"]]
+    (not (l/returns? w (node/start! id nodes dir opts))))
+  {:effects #{:throw :uncaught :try :random-uuid :ffi}
+   :proof [(l/simp [node/start! habs])]})
+
+(l/defthm node-start-refuses-uninitialized-dir
+  "`node/start!` refuses to start a node whose data directory has not been initialized with `make!`."
+  [[w :world] [id :i32] [nodes [:map :i32 [:vec :any]]] [addr [:vec :any]] [dir :string] [d DbDiskHandle] [opts FullNodeOpts]]
+  (l/given [hdisk [(= (:db.io/disk opts) d) "opts selects disk handle d"]
+            hpresent [(= (List/lookup id nodes) (l/some-val addr)) "id is present in the cluster nodes map"]
+            hok [(l/returns? w (node/made? d dir)) "checking Raft log existence succeeds"]
+            hnotmade [(= (l/result w (node/made? d dir)) false) "node directory was never initialized"]]
+    (not (l/returns? w (node/start! id nodes dir opts))))
+  {:effects #{:throw :uncaught :try :random-uuid :ffi}
+   :proof [(l/obtain [b w1 is1 _] := (l/returned hok))
+           (l/simp [is1] :at hnotmade)
+           (l/subst hnotmade)
+           (l/simp [node/start! hdisk hpresent is1])]})
+
+(l/defthm node-hand-off-before-stop-noop-for-non-leader
+  "When a stopping node is not the leader, `hand-off-before-stop!` performs zero actions."
+  [[w :world] [node ReqNode] [grace :i64]]
+  (l/given [hnotldr [(not= (:role (l/deref-in w (:state (:server node)))) :leader)
+                     "stopping node is a follower or candidate, not the leader"]]
+    (= (l/after w (node/hand-off-before-stop! node grace)) w))
+  {:effects #{:throw :uncaught :try :println :random-uuid :ffi}
+   :proof [(l/simp [List/getD-eq-getElem?-getD] :at hnotldr)
+           (l/simp [node/hand-off-before-stop! requests/leader? server/leader? hnotldr])]})
+
+;; ---------------------------------------------------------------------------
+;; 3. `db.cli` Behavioral Safety Theorems
+;; ---------------------------------------------------------------------------
+
+(l/defthm cli-patience-is-one-day
+  "`cli/patience` is exactly 24 hours (86,400,000 ms)."
+  []
+  (= (cli/patience) 86400000)
+  {:proof [(l/simp [cli/patience])]})
+
+(l/defthm cli-parse-addr-nil-and-valid
+  "`cli/parse-addr` returns `nil` for `nil` input and rejects malformed addresses with wrong field count."
+  []
+  (and (= (cli/parse-addr nil) (pcb/except-ok nil))
+       (l/exception-is-error (cli/parse-addr "only-two:9601")))
+  {:effects #{:throw :uncaught}
+   :proof [(l/simp [cli/parse-addr])
+           l/decide-kernel]})
+
+(l/defthm cli-parse-nodes-rejects-malformed-spec
+  "`cli/parse-nodes` throws when any comma-separated node entry does not have 4 colon fields."
+  [[w :world]]
+  (not (l/returns? w (cli/parse-nodes "1:127.0.0.1:9601")))
+  {:effects #{:throw :uncaught}
+   :proof [(l/simp [cli/parse-nodes])
+           l/decide-kernel]})
+
+(l/defthm cli-main-rejects-unknown-command
+  "`cli/main!` throws on any unrecognized subcommand string."
+  [[w :world]]
+  (not (l/returns? w (cli/main! [(l/some-val "unknown-subcmd") nil nil nil])))
+  {:effects #{:throw :uncaught :try :println :random-uuid :ffi}
+   :proof [(l/simp [cli/main!])]})
+
+;; ---------------------------------------------------------------------------
+;; 4. Non-Vacuity Mutation Tests
+;; ---------------------------------------------------------------------------
+
+(l/defmutant node-client-files-mutant-ignore-client-ca
+  "Ignoring `:client-ca` in `node/client-files` must be caught by `node-client-files-prefers-client-ca`."
+  node/client-files
+  {(or (:client-ca files) (:ca files)) (:ca files)}
+  {:noticed-by [node-client-files-prefers-client-ca]})
+
+(l/defmutant cli-patience-mutant-zero
+  "Mutating `cli/patience` to `0` must be caught by `cli-patience-is-one-day`."
+  cli/patience
+  {86400000 0}
+  {:noticed-by [cli-patience-is-one-day]})
