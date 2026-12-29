@@ -84,13 +84,22 @@
   (or (:db.io/disk opts) db-disk/os-disk))
 (l/defschema opts-disk [[opts EngineOpts]] DbDiskHandle)
 (l/defschema db.engine/no-rows [] State)
+(l/defschema db.engine/valid-manifest? [[told :any]] :bool)
 (l/defschema db.engine/read-run! [[d DbDiskHandle] [dir :string] [entry :any]] Run)
 (l/defschema db.engine/read-runs! [[d DbDiskHandle] [dir :string] [entries [:vec :any]]] [:vec Run])
 (l/defschema db.engine/read-files! [[d DbDiskHandle] [dir :string]] State)
 (l/defschema db.engine/delete-others! [[d DbDiskHandle] [dir :string] [runs [:vec Run]]] :nil)
+(l/defschema db.engine/open-read-only!
+  ([[dir :string]] Engine)
+  ([[dir :string] [opts EngineOpts]] Engine))
 (l/defschema db.engine/open!
   ([[dir :string]] Engine)
   ([[dir :string] [opts EngineOpts]] Engine))
+
+(l/defprop engine-reopens?
+  "Reopening the engine's directory in world `v` succeeds without throwing."
+  [[v :world] [engine Engine]]
+  (l/returns? v (engine/open! (:engine/dir engine))))
 
 (l/deflemma looking-for-a-file
   "To look for a file changes nothing on the disk, and can fail."
@@ -113,7 +122,7 @@
 
 (l/deflemma the-directory-is-there
   [[w :world] [dh DbDiskHandle] [dir :string]]
-  (l/given [its-dir (= dir (:dir (l/deref-in w disk/disk)))]
+  (l/given [its-dir [(= dir (:dir (l/deref-in w disk/disk))) "dir equals disk/disk in w.dir"]]
     (l/exists [fates [:vec Fate]]
       (= (l/after w (durable/make-dir! dh dir)) (l/reset-in w disk/disk (pg/with-fates (l/deref-in w disk/disk) fates)))))
   {:effects #{:throw :uncaught :try}
@@ -264,8 +273,8 @@
 
 (l/deflemma its-runs-are-still-there
   [[d Disk] [e Disk] [dir :string] [state State] [written [:fn :i64 [:vec [:vec Row]]]]]
-  (l/given [stay (l/forall [name :string options [:vec [:maybe [:vec :char]]]]
-                   (l/=> (disk/on-disk? d name options) (disk/on-disk? e name options)))
+  (l/given [stay [(l/forall [name :string options [:vec [:maybe [:vec :char]]]]
+                   (l/=> (disk/on-disk? d name options) (disk/on-disk? e name options))) "universally quantified invariant holds for all name"]
             there (flushing/runs-on-disk? d dir (:runs state) written (:next-id state))]
     (flushing/runs-on-disk? e dir (:runs state) written (:next-id state)))
   {:proof [(l/obtain [files order some-rows] := there)
@@ -307,8 +316,8 @@
 (l/deflemma deleting-one-more
   [[w :world] [v :world] [dir :string] [runs [:vec Run]] [name :string]]
   (l/given [so-far (only-others-are-deleted? w v dir runs)
-            rows (str/ends-with? name ".rows")
-            other (l/forall [run :in runs] (not= (str (:id run) ".rows") name))]
+            rows [(str/ends-with? name ".rows") "condition (str/ends-with? name \".rows\") holds"]
+            other [(l/forall [run :in runs] (not= (str (:id run) ".rows") name)) "every run in runs satisfies (not= (str (:id run) \".rows\") name)"]]
     (only-others-are-deleted? w (l/after v (disk/delete-file (str dir "/" name))) dir runs))
   {:proof [(l/obtain [e but is stay none-counts] := so-far)
            (l/obtain [f then-is then-stay] := (disk/deleting v (str dir "/" name)))
@@ -366,8 +375,8 @@
 (l/deflemma reading-the-runs
   "The runs that `files` tells of are read as they were, or reading them throws."
   [[w :world] [dh DbDiskHandle] [dir :string] [runs [:vec Run]]]
-  (l/given [whole (l/forall [run :in runs]
-                    (l/exists [blocks [:vec [:vec Row]]] (flushing/whole-file? (l/deref-in w disk/disk) dir run blocks)))]
+  (l/given [whole [(l/forall [run :in runs]
+                    (l/exists [blocks [:vec [:vec Row]]] (flushing/whole-file? (l/deref-in w disk/disk) dir run blocks))) "every run in runs satisfies (l/exists [blocks [:vec [:vec Row]]] (flushing/whole-file..."]]
     (and (l/exists [fates [:vec Fate]]
            (= (l/after w (engine/read-runs! dh dir (mapv (fn [run] (entry-of run)) runs)))
               (l/reset-in w disk/disk (pg/with-fates (l/deref-in w disk/disk) fates))))
@@ -388,7 +397,7 @@
 (l/deflemma the-text-of-a-file
   "To read a file gives its text, or a start of it when the disk fails."
   [[w :world] [path :string] [text :string]]
-  (l/given [has (= (disk/contents (:files (l/deref-in w disk/disk)) path) (l/some-val (vec text)))]
+  (l/given [has [(= (disk/contents (:files (l/deref-in w disk/disk)) path) (l/some-val (vec text))) "(disk/contents (:files (l/deref-in w disk/disk)) path) resolves to (vec text)"]]
     (and (= (l/after w (bin/read-file path)) (l/reset-in w disk/disk (disk/later (l/deref-in w disk/disk))))
          (l/exists [n :nat] (= (l/result w (bin/read-file path)) (subs text 0 n)))))
   {:proof [(l/if [works (= (:works (disk/next-fate (l/deref-in w disk/disk))) true)]
@@ -432,19 +441,31 @@
   (= [(:id run) (:at run) (:size run) (:newest run)] (entry-of run))
   {:proof [l/rfl]})
 
+(l/deflemma told-is-valid-manifest
+  "Any encodable `(engine/told state)` satisfies `engine/valid-manifest?`."
+  [[state State]]
+  (l/given [saved (bytes/saved? (engine/told state))]
+    (= (engine/valid-manifest? (engine/told state)) true))
+  {:proof [(l/obtain [enc _ _] := saved)
+           (l/simp [engine/told engine/format-version bin/encodable? bin/max-levels bin/least-number] :at enc)
+           (l/simp [engine/valid-manifest? engine/supported-format? engine/told engine/format-version get])
+           l/grind]})
+
 (l/deflemma reading-the-files
   "Reading what `files` says gives the state that was saved, or throws. Nothing changes."
   [[w :world] [dh DbDiskHandle] [dir :string] [state State]]
   (l/given [kept (disk/here? (l/deref-in w disk/disk) (engine/files-path dir) [(l/some-val (vec (flushing/files-text state)))])
             saved (bytes/saved? (engine/told state))
-            whole (l/forall [run :in (:runs state)]
-                    (l/exists [blocks [:vec [:vec Row]]] (flushing/whole-file? (l/deref-in w disk/disk) dir run blocks)))]
+            whole [(l/forall [run :in (:runs state)]
+                    (l/exists [blocks [:vec [:vec Row]]] (flushing/whole-file? (l/deref-in w disk/disk) dir run blocks))) "every run in state.runs satisfies (l/exists [blocks [:vec [:vec Row]]] (flushing/whole-file..."]]
     (and (l/exists [fates [:vec Fate]]
            (= (l/after w (engine/read-files! dh dir)) (l/reset-in w disk/disk (pg/with-fates (l/deref-in w disk/disk) fates))))
          (l/=> (l/returns? w (engine/read-files! dh dir))
                (= (l/result w (engine/read-files! dh dir)) (reopened state)))))
   {:effects #{:throw :uncaught :try}
-   :proof [(l/obtain [after-is said] := (what-files-says w dir state kept saved))
+   :proof [(l/have valid-told := (told-is-valid-manifest state saved))
+           (l/simp [engine/told Function/comp-def an-entry] :at valid-told)
+           (l/obtain [after-is said] := (what-files-says w dir state kept saved))
            (l/obtain [[fates then-is] gives] := (reading-the-runs (l/reset-in w disk/disk (disk/later (l/deref-in w disk/disk))) dh dir (:runs state) whole))
            (l/rcases said [all part])
            [(l/if [back (l/returns? (l/reset-in w disk/disk (disk/later (l/deref-in w disk/disk))) (engine/read-runs! dh dir (mapv (fn [run] (entry-of run)) (:runs state))))]
@@ -453,20 +474,20 @@
                (l/simp :at read)
                (l/simp [read] :at [then-is runs-are])
                (l/refine [[fates ?_] ?_])
-               [(l/simp [engine/read-files! engine/supported-format? engine/format-version durable/read-file db-disk/OsDbDisk-Disk-read-file after-is all engine/told Function/comp-def get])
-                (l/simp [an-entry read then-is])
+               [(l/simp [engine/read-files! valid-told durable/read-file db-disk/OsDbDisk-Disk-read-file after-is all engine/told Function/comp-def get])
+                (l/simp [an-entry valid-told read then-is])
                 l/rfl]
-               [(l/simp [engine/read-files! engine/supported-format? engine/format-version durable/read-file db-disk/OsDbDisk-Disk-read-file after-is all engine/told Function/comp-def get])
-                (l/simp [an-entry read then-is runs-are reopened engine/no-rows])]]
+               [(l/simp [engine/read-files! valid-told durable/read-file db-disk/OsDbDisk-Disk-read-file after-is all engine/told Function/comp-def get])
+                (l/simp [an-entry valid-told read then-is runs-are reopened engine/no-rows])]]
               [(l/obtain [thrown v read] := (l/threw back))
                (l/simp :at read)
                (l/simp [read] :at then-is)
                (l/refine [[fates ?_] ?_])
-               [(l/simp [engine/read-files! engine/supported-format? engine/format-version durable/read-file db-disk/OsDbDisk-Disk-read-file after-is all engine/told Function/comp-def get])
-                (l/simp [an-entry read then-is])
+               [(l/simp [engine/read-files! valid-told durable/read-file db-disk/OsDbDisk-Disk-read-file after-is all engine/told Function/comp-def get])
+                (l/simp [an-entry valid-told read then-is])
                 l/rfl]
-               [(l/simp [engine/read-files! engine/supported-format? engine/format-version durable/read-file db-disk/OsDbDisk-Disk-read-file after-is all engine/told Function/comp-def get])
-                (l/simp [an-entry read then-is])]])]
+               [(l/simp [engine/read-files! valid-told durable/read-file db-disk/OsDbDisk-Disk-read-file after-is all engine/told Function/comp-def get])
+                (l/simp [an-entry valid-told read then-is])]])]
            [(l/refine [[(rest (:fates (l/deref-in w disk/disk))) ?_] ?_])
             [(l/simp [engine/read-files! durable/read-file db-disk/OsDbDisk-Disk-read-file after-is part])
              l/rfl]
@@ -479,7 +500,7 @@
 (l/deflemma of-more-options
   [[d Disk] [name :string] [options [:vec [:maybe [:vec :char]]]] [more [:vec [:maybe [:vec :char]]]]]
   (l/given [kept (disk/on-disk? d name options)
-            among (l/forall [option :in options] (l/in? option more))]
+            among [(l/forall [option :in options] (l/in? option more)) "every option in options satisfies (l/in? option more)"]]
     (disk/on-disk? d name more))
   {:proof [(l/intro dir can)
            (l/rcases (kept dir can) [[none allowed] [i [means [only [small [f [there [same [clean one]]]]]]]]])
@@ -504,7 +525,7 @@
   "A file that is there now says one of the states that it may say after a crash."
   [[d Disk] [dir :string] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]]
   (l/given [left (left-behind? d dir written saved)
-            there (not= (disk/contents (:files d) (engine/files-path dir)) l/none-val)]
+            there [(not= (disk/contents (:files d) (engine/files-path dir)) l/none-val) "(disk/contents (:files d) (engine/files-path dir)) is distinct from l/none-val"]]
     (l/exists [state :in saved]
       (and (disk/here? d (engine/files-path dir) [(l/some-val (vec (flushing/files-text state)))])
            (bytes/saved? (engine/told state))
@@ -605,8 +626,8 @@
   [[d Disk] [e Disk] [but [:vec :string]] [dir :string] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]]
   (l/given [left (left-behind? d dir written saved)
             stay (disk/others-stay? d e but)
-            not-files (not (l/in? (engine/files-path dir) but))
-            no-run (l/forall [state :in saved run :in (:runs state)] (not (l/in? (engine/run-path dir (:id run)) but)))]
+            not-files [(not (l/in? (engine/files-path dir) but)) "(engine/files-path dir) is not in but"]
+            no-run [(l/forall [state :in saved run :in (:runs state)] (not (l/in? (engine/run-path dir (:id run)) but))) "every state in saved satisfies (not (l/in? (engine/run-path dir (:id run)) but))"]]
     (left-behind? e dir written saved))
   {:proof [(l/obtain [sound its-dir its-parent says each] := left)
            (l/refine [((And/left (And/right stay)) sound) (by (l/rw [(And/left stay)]) (l/exact its-dir)) (by (l/rw [(And/left stay)]) (l/exact its-parent)) ?_
@@ -623,7 +644,7 @@
   "After `sync-dir!`, the file says one state whatever happens."
   [[w :world] [dh DbDiskHandle] [dir :string] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]]
   (l/given [left (left-behind? (l/deref-in w disk/disk) dir written saved)
-            there (not= (disk/contents (:files (l/deref-in w disk/disk)) (engine/files-path dir)) l/none-val)]
+            there [(not= (disk/contents (:files (l/deref-in w disk/disk)) (engine/files-path dir)) l/none-val) "(disk/contents (:files (l/deref-in w disk/disk)) (engine/... is distinct from l/none-val"]]
     (l/exists [e Disk]
       (and (= (l/after w (durable/sync-dir! dh dir)) (l/reset-in w disk/disk e))
            (left-behind? e dir written saved)
@@ -685,11 +706,11 @@
   (l/given [left (left-behind? (l/deref-in w disk/disk) (:engine/dir engine) written [state])
             says (flushing/says-one-of? (l/deref-in w disk/disk) (:engine/dir engine) [state])
             is (has-what-was-in-files? (l/deref-in w (:state engine)) state)
-            state-in (l/in-world? w (:state engine))
-            blocks-in (l/in-world? w (:blocks engine))
-            empty (and (empty? (:new (l/deref-in w (:blocks engine))))
+            state-in (pg/state-in-world? w engine)
+            blocks-in [(l/in-world? w (:blocks engine)) "atom engine.blocks is allocated in world w"]
+            empty [(and (empty? (:new (l/deref-in w (:blocks engine))))
                        (empty? (:old (l/deref-in w (:blocks engine))))
-                       (empty? (:blooms (l/deref-in w (:blocks engine)))))]
+                       (empty? (:blooms (l/deref-in w (:blocks engine))))) "combined bounds/conditions: (empty? (:new (l/deref-in w (:blocks engine)))) and (empty? (:old (l/deref-in w (:blocks engine))))"]]
     (flushing/right? w engine (files-below written (:next-id state)) [state]))
   {:proof [(l/obtain [sound its-dir its-parent _ each] := left)
            (l/obtain [_ [from-0 at-most] flushed-0 behind applied-most oldest-ok numbers order _] := ((And/right says) state List/first-is-in))
@@ -872,3 +893,55 @@
   engine/supported-format?
   {(or (nil? v) (= v (format-version))) true}
   {:noticed-by [sst-manifest-format-guard-sound]})
+
+(l/defthm valid-manifest-rejects-corrupt-or-non-map
+  "Specular DB D-12: `engine/valid-manifest?` rejects non-map decoded frames (such as
+  arbitrary integers, strings, or vectors) and maps missing integer metadata or vector `:runs`."
+  [[n :i64] [s :string]]
+  (and (= (engine/supported-format? n) false)
+       (= (engine/supported-format? s) false)
+       (= (engine/valid-manifest? n) false)
+       (= (engine/valid-manifest? s) false)
+       (= (engine/valid-manifest? []) false)
+       (= (engine/valid-manifest? {:format 1 :flushed "bad" :oldest 0 :next-id 1 :runs []}) false)
+       (= (engine/valid-manifest? {:format 1 :flushed 0 :oldest 0 :next-id 1 :runs "bad"}) false)
+       (= (engine/valid-manifest? {:format 1 :flushed 0 :oldest 0 :next-id 1 :runs []}) true))
+  {:proof [(l/simp [engine/valid-manifest? engine/supported-format? engine/format-version get])]})
+
+(l/defmutant valid-manifest-accepts-non-map
+  "Specular DB D-12 mutant: dropping `(map? told)` lets corrupt non-map frames slip past format checks."
+  engine/supported-format?
+  {(and (map? told)
+        (let [v (:format told)]
+          (or (nil? v) (= v (format-version)))))
+   (let [v (:format told)]
+     (or (nil? v) (= v (format-version))))}
+  {:noticed-by [valid-manifest-rejects-corrupt-or-non-map]})
+
+(l/defthm open-read-only-never-mutates-disk
+  "Specular DB D-11: `engine/open-read-only!` never creates, syncs, or deletes any file on disk
+  — `(:files (deref disk))` is identically preserved whether `open-read-only!` returns or throws."
+  [[w :world] [dir :string] [state State]]
+  (l/given [kept [(disk/here? (l/deref-in w disk/disk) (engine/files-path dir) [(l/some-val (vec (flushing/files-text state)))])
+                  "manifest file in dir holds a saved engine state"]
+            saved (bytes/saved? (engine/told state))
+            whole [(l/forall [run :in (:runs state)]
+                     (l/exists [blocks [:vec [:vec Row]]] (flushing/whole-file? (l/deref-in w disk/disk) dir run blocks)))
+                   "every SST run referenced by the manifest is intact on disk"]]
+    (= (:files (l/deref-in (l/after w (engine/open-read-only! dir)) disk/disk))
+       (:files (l/deref-in w disk/disk))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [[fates after-is] _] := (reading-the-files w db-disk/os-disk dir state kept saved whole))
+           (l/if [back (l/returns? w (engine/read-files! db-disk/os-disk dir))]
+             [(l/obtain [st v is _] := (l/returned back))
+              (l/simp [is] :at after-is)
+              (l/simp [engine/open-read-only! is after-is pg/with-fates])]
+             [(l/obtain [thrown v is] := (l/threw back))
+              (l/simp [is] :at after-is)
+              (l/simp [engine/open-read-only! is after-is pg/with-fates])])]})
+
+(l/defmutant open-read-only-deletes-others
+  "Specular DB D-11 mutant: calling `delete-others!` inside `open-read-only!` mutates/deletes files during verify/restore."
+  engine/open-read-only!
+  {(read-files! d dir) (let [s (read-files! d dir)] (delete-others! d dir (:runs s)) s)}
+  {:noticed-by [open-read-only-never-mutates-disk]})

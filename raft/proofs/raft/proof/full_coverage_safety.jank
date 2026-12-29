@@ -51,15 +51,21 @@
   [[spec :string]] [:map :i32 [:pair :string :i32]])
 
 (l/defthm fc-cli-parse-peers-safety
-  "Real raft.cli/parse-peers parses multi-peer host:port specs cleanly and
-  ignores blank segments."
+  "Real raft.cli/parse-peers parses multi-peer host:port specs cleanly, preserves
+  exact `[host port]` values (Proofs D-9), and ignores blank segments."
   []
   (let [m (cli/parse-peers "1:a:80,,2:b:81")]
     (and (= (count m) 2)
-         (= (contains? m 1) true)
-         (= (contains? m 2) true)))
+         (= (get m 1) ["a" 80])
+         (= (get m 2) ["b" 81])))
   {:proof
    [l/decide]})
+
+(l/defmutant parse-peers-discards-host-and-port
+  "Proofs D-9 mutant: discarding parsed host/port values in `cli/parse-peers` is caught."
+  cli/parse-peers
+  {[host (read-string port-s)] ["" 0]}
+  {:noticed-by [fc-cli-parse-peers-safety]})
 
 ;; ===========================================================================
 ;; PART 2: Real Transport Backoff, Memory Transport & Destructured close-network!
@@ -174,7 +180,8 @@
   2. Non-partitioned pairs with duplicate-every=1 deliver twice with :auth token attached.
   3. backoff-ready? returns true for unbacked-off pairs and iff monotonic tcp/now-ms >= next-try otherwise."
   [[t-ms :i64] [next-try :i64]]
-  (l/given [_ (<= 0 t-ms) _ (<= t-ms 2000)]
+  (l/given [_ [(<= 0 t-ms) "monotonic clock timestamp is non-negative"]
+            _ [(<= t-ms 2000) "bounded timestamp keeps concrete scenario decidable"]]
     (= (run-fc-memory-send-and-backoff! t-ms next-try) true)
     {:proof
      [(l/simp* [run-fc-memory-send-and-backoff! transport/memory-send!
@@ -187,6 +194,7 @@
 ;; Real raft.transport/close-network! (uses destructured doseq [[_ lfd] ...] + distinct)
 (l/defstruct-model FcTcpNet
   [[:kind :keyword]
+   [:closed? [:maybe [:atom :bool]]]
    [:connections [:atom [:map :i32 :i32]]]
    [:clients [:atom [:map [:vec :i32] :i32]]]
    [:listeners [:atom [:map :i32 :i32]]]
@@ -203,6 +211,7 @@
 (l/defstruct-model FcTlsCtxPair
   [[:server-ctx :i64] [:client-ctx :i64]])
 (l/defschema raft.transport/tls-live-ctxs [] [:map :i64 [:maybe FcTlsCtxPair]])
+(l/defschema raft.transport/net-closed? [[net FcTcpNet]] :bool)
 (l/defschema raft.transport/active-server-ctx [[net FcTcpNet]] :i64)
 (l/defschema raft.transport/active-client-ctx [[net FcTcpNet]] :i64)
 (l/defschema raft.transport/close-network! [[net FcTcpNet]] :nil)
@@ -212,7 +221,7 @@
   (let [conns (atom {10 1})
         clients (atom {[1 2] 20 [1 3] 10})
         listeners (atom {1 30})
-        net {:kind :tcp :connections conns :clients clients :listeners listeners
+        net {:kind :tcp :closed? nil :connections conns :clients clients :listeners listeners
              :server-ctx 0 :client-ctx 0}]
     (transport/close-network! net)
     (and (= (count (deref conns)) 0)
@@ -228,7 +237,7 @@
   []
   (= (run-fc-close-tcp-network!) true)
   {:proof
-   [(l/simp [run-fc-close-tcp-network! transport/close-network!
+   [(l/simp [run-fc-close-tcp-network! transport/close-network! transport/net-closed?
              tcp/close! tcp/tcp-buffers tcp/tcp-dead fc-tcp-raw-close
              assoc dissoc])
     l/decide]})

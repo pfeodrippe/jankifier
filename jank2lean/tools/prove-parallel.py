@@ -137,7 +137,6 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--jobs", type=int, default=6)
     ap.add_argument("--no-cache", action="store_true")
-    ap.add_argument("--only", help="run only these shards (comma separated), and check nothing")
     ap.add_argument("--min-coverage", type=float, default=100.0)
     args = ap.parse_args()
 
@@ -171,8 +170,6 @@ def main():
     if args.no_cache:
         env["JANK2LEAN_NO_DISK_CACHE"] = "1"
 
-    if args.only:
-        shards = [s for s in shards if s[0] in args.only.split(",")]
     command = jank_command()
 
     t0 = time.time()
@@ -221,10 +218,6 @@ def main():
             out_f.write(owned_out)
             out_f.write("\n")
 
-    if args.only:
-        print(f"[log] {os.path.relpath(log_path, ROOT)}")
-        sys.exit(1 if any_fail else 0)
-
     print(f"[disk-cache-sum] hits={total_hits} misses={total_misses}")
     cov_fail = False
     if coverage:
@@ -232,9 +225,14 @@ def main():
         proved_defs = proved_vars & defs
         program_defs = {tok for m in re.finditer(r"\[program\]\s+\[(.*?)\]", results["program"][2])
                         for tok in re.findall(r'"([^"]+)"', m.group(1))} & defs if program else set()
+        proved_program_defs = proved_defs & program_defs
+        proved_not_program = sorted(proved_defs - program_defs) if program else []
         cov_pct = (100.0 * len(proved_defs) / len(defs)) if defs else 0.0
-        cov_fail = cov_pct < args.min_coverage
+        prog_cov_pct = (100.0 * len(proved_program_defs) / len(program_defs)) if program_defs else 100.0
+        cov_fail = (cov_pct < args.min_coverage) or (bool(program) and prog_cov_pct < args.min_coverage)
         print(f"[lean-coverage] fns={len(proved_defs)}/{len(defs)} ({cov_pct:.1f}%) min_gate={args.min_coverage:.1f}% status={'FAIL' if cov_fail else 'PASS'}")
+        if program:
+            print(f"[program-coverage] runtime-reachable={len(proved_program_defs)}/{len(program_defs)} ({prog_cov_pct:.1f}%) of {len(defs)} total (proved-not-program={len(proved_not_program)})")
         for d in sorted(defs - proved_defs):
             print(f"  in no proof: {d}")
         with open(os.path.join(ROOT, "target", "audit-data.json"), "w") as adf:
@@ -245,6 +243,9 @@ def main():
                 "cov_pct": cov_pct,
                 "min_gate": args.min_coverage,
                 "program_defs": sorted(program_defs),
+                "proved_program_defs": sorted(proved_program_defs),
+                "proved_not_program": proved_not_program,
+                "program_cov_pct": prog_cov_pct,
             }, adf, indent=2)
         report_path, n_ok_audit, n_err_audit = write_audit_report(
             audit_by_name, defs, proved_defs, cov_pct, args.min_coverage, program_defs=program_defs

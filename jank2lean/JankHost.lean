@@ -22,10 +22,30 @@ particular `sorryAx`, user `axiom`s and `Lean.ofReduceBool` (from
 def allowedAxioms : List Name := [``propext, ``Classical.choice, ``Quot.sound]
 def nativeTrustAxioms : List Name := [`Lean.ofReduceBool, `Lean.trustCompiler]
 
-def isAllowedAxiom (trustNative : Bool) (a : Name) : Bool :=
+def isNativeDecideAxiom (env : Environment) (thm : Name) (a : Name) : Bool :=
+  let s := toString a
+  let parts := s.splitOn "._native.native_decide.ax_"
+  if parts.length != 2 then false
+  else
+    let pfx := parts[0]!
+    let suffix := parts[1]!
+    let thmStr := toString thm
+    if suffix.isEmpty || !(suffix.all Char.isDigit) then false
+    else if pfx != thmStr && !(pfx.startsWith (thmStr ++ ".")) && !(pfx.startsWith "JankModel.") then false
+    else
+      match env.find? a with
+      | some (.axiomInfo info) =>
+        match info.type.getAppFnArgs with
+        | (``Eq, #[ty, _, rhs]) =>
+          (ty.isConstOf ``Bool || ty.isConstOf `Bool) &&
+          (rhs.isConstOf ``Bool.true || rhs.isConstOf `Bool.true)
+        | _ => false
+      | _ => false
+
+def isAllowedAxiom (env : Environment) (thm : Name) (trustNative : Bool) (a : Name) : Bool :=
   allowedAxioms.contains a ||
     (trustNative &&
-      (nativeTrustAxioms.contains a || ((toString a).splitOn "._native.native_decide.ax_").length > 1))
+      (nativeTrustAxioms.contains a || isNativeDecideAxiom env thm a))
 
 instance : MonadEnv (StateM Environment) where
   getEnv := get
@@ -46,19 +66,42 @@ def checkTheoremName (source : String) : Option Name :=
     | _ => none
   | [] => none
 
-/-- Raw Lean in proofs/contexts must not switch off kernel checking. -/
+/-- Raw Lean in proofs/contexts must not switch off kernel checking or spoof
+Lean's internal `native_decide` axiom naming. -/
 def usesKernelSkip (source : String) : Bool :=
   (source.splitOn "skipKernelTC").length > 1
 
+def usesNativeSpoof (source : String) : Bool :=
+  (source.splitOn "_native.native_decide.ax_").length > 1
+
 initialize baseEnvCache : IO.Ref (Std.HashMap String Environment) ← IO.mkRef {}
-/-- Environments with a shared prelude elaborated once, keyed by imports and
-the prelude's hash. Checks elaborate on top of these and are never added
-back, so every check sees the same environment, whatever ran before it. -/
-initialize sharedEnvCache : IO.Ref (Std.HashMap String Environment) ← IO.mkRef {}
+/-- Root `JankCheck*` namespaces declared in imported user modules, keyed by `importsKey`. -/
+initialize baseCheckPrefixesCache : IO.Ref (Std.HashMap String (Std.HashSet String)) ← IO.mkRef {}
+/-- Environments with a shared prelude elaborated once, keyed by exact (imports, prelude text).
+Checks elaborate on top of these and are never added back, so every check sees the same
+environment, whatever ran before it. -/
+initialize sharedEnvCache : IO.Ref (Std.HashMap (String × String) Environment) ← IO.mkRef {}
 initialize hostLock : Std.Mutex Unit ← Std.Mutex.new ()
 
 def importsKey (imports : Array String) : String :=
   String.intercalate "," imports.toList
+
+def isStdlibModule (n : Name) : Bool :=
+  let root := n.getRoot.toString
+  root == "Init" || root == "Std" || root == "Lean"
+
+def collectCheckPrefixes (env : Environment) : Std.HashSet String := Id.run do
+  let mut out : Std.HashSet String := {}
+  let modNames := env.header.moduleNames
+  let modData := env.header.moduleData
+  for h : i in [0:modData.size] do
+    let isStd := if h2 : i < modNames.size then isStdlibModule modNames[i] else false
+    if !isStd then
+      for c in modData[i].constNames do
+        let root := c.getRoot.toString
+        if root.startsWith "JankCheck" then
+          out := out.insert root
+  return out
 
 unsafe def baseEnvFor (imports : Array String) : IO Environment := do
   hostLock.atomically do
@@ -75,7 +118,18 @@ unsafe def baseEnvFor (imports : Array String) : IO Environment := do
       let opts : Options := Elab.async.set {} false
       let env ← Lean.importModules mods opts 0 #[] false true
       baseEnvCache.modify (·.insert key env)
+      if !imports.isEmpty then
+        baseCheckPrefixesCache.modify (·.insert key (collectCheckPrefixes env))
       return env
+
+unsafe def checkPrefixesFor (imports : Array String) : IO (Std.HashSet String) := do
+  if imports.isEmpty then return {}
+  let key := importsKey imports
+  match (← baseCheckPrefixesCache.get).get? key with
+  | some s => return s
+  | none =>
+    let _ ← baseEnvFor imports
+    return (← baseCheckPrefixesCache.get).getD key {}
 
 /-- A request source may start with a shared block that is the same for every
 check (the jank2lean prelude):
@@ -97,7 +151,7 @@ def splitShared (source : String) : Option (String × String) :=
 (imports, block). -/
 unsafe def sharedEnvFor (importsK : String) (base : Environment) (shared : String) :
     IO (Except String Environment) := do
-  let key := importsK ++ "|" ++ toString (hash shared)
+  let key : String × String := (importsK, shared)
   match (← sharedEnvCache.get).get? key with
   | some env => return .ok env
   | none =>
@@ -136,8 +190,12 @@ on the outer `namespace`/`end` wrapper; if the check body itself mentions
 exact equality (`storedKey == canonicalKey`) so hash collisions are impossible.
 Set `JANK2LEAN_NO_DISK_CACHE=1` to bypass disk caching completely. -/
 
-def diskCacheVersion : String := "jankhost-disk-cache-v1"
+def diskCacheVersion : String := "jankhost-disk-cache-v2"
 def nsPlaceholder : String := "__JANK_CHECK_NS__"
+
+def encodeCacheKey (parts : List String) : String :=
+  s!"count={parts.length}\n" ++
+    String.join (parts.map fun s => s!"{s.utf8ByteSize}:{s}\n")
 
 initialize diskCacheHits : IO.Ref Nat ← IO.mkRef 0
 initialize diskCacheMisses : IO.Ref Nat ← IO.mkRef 0
@@ -194,15 +252,26 @@ def canonicalizeCheck (check : String) : Option (String × String) :=
 
 def importFingerprints (imports : Array String) : IO (Option String) := do
   if imports.isEmpty then return some ""
+  let mut visited : Std.HashSet Name := {}
+  let mut queue : Array Name := imports.map (·.toName)
   let mut parts : Array String := #[]
-  for imp in imports do
+  while !queue.isEmpty do
+    let modName := queue.back!
+    queue := queue.pop
+    if visited.contains modName then continue
+    visited := visited.insert modName
     try
-      let p ← Lean.findOLean imp.toName
+      let p ← Lean.findOLean modName
       let md ← p.metadata
-      parts := parts.push s!"{imp}={p}:{md.byteSize}:{md.modified.sec}.{md.modified.nsec}"
+      parts := parts.push s!"{modName}={p}:{md.byteSize}:{md.modified.sec}.{md.modified.nsec}"
+      let (modData, _) ← Lean.readModuleData p
+      for imp in modData.imports do
+        if !visited.contains imp.module && !isStdlibModule imp.module then
+          queue := queue.push imp.module
     catch _ =>
       return none
-  return some ("\n".intercalate parts.toList)
+  let sorted := parts.qsort (· < ·)
+  return some ("\n".intercalate sorted.toList)
 
 def diskCachePaths (dir : System.FilePath) (key : String) : System.FilePath × System.FilePath :=
   let h1 := hash key
@@ -413,15 +482,21 @@ unsafe def jankElabHost (request : String) : IO String := do
   let mut diskEntry : Option (String × String) := none
   if diskEnabled then
     if let some (nsName, canonCheck) := canonicalizeCheck check then
-      if let some impFp ← importFingerprints imports then
-        let preBlocks := blocks.pop.map (·.2)
-        let key := String.intercalate "\n-- jank-cache-sep\n"
-          ([diskCacheVersion, Lean.versionString, trustTag, impFp, sharedOpt.getD ""]
-            ++ preBlocks.toList ++ [canonCheck])
-        if let some hit ← diskCacheLookup key nsName then
-          hostLock.atomically (diskCacheHits.modify (· + 1))
-          return hit
-        diskEntry := some (key, nsName)
+      let collidingNs ←
+        if nsName.isEmpty || imports.isEmpty then pure false
+        else do
+          let pfxs ← checkPrefixesFor imports
+          pure (pfxs.contains nsName)
+      if !collidingNs then
+        if let some impFp ← importFingerprints imports then
+          let preBlocks := blocks.pop.map (·.2)
+          let key := encodeCacheKey
+            ([diskCacheVersion, Lean.versionString, trustTag, impFp, sharedOpt.getD ""]
+              ++ preBlocks.toList ++ [canonCheck])
+          if let some hit ← diskCacheLookup key nsName then
+            hostLock.atomically (diskCacheHits.modify (· + 1))
+            return hit
+          diskEntry := some (key, nsName)
   if diskEnabled then
     hostLock.atomically (diskCacheMisses.modify (· + 1))
   let (env, blockDiags) ← match ← envBeforeCheck imports sharedOpt blocks.pop with
@@ -448,15 +523,19 @@ unsafe def jankElabHost (request : String) : IO String := do
              message := s!"soundness audit: {thm} was not added to the environment" }], #[])
       else
         let axioms := axiomsOf newEnv thm
-        let bad := axioms.filter fun a => !isAllowedAxiom trustNative a
-        let skip := if usesKernelSkip checkSource then
+        let bad := axioms.filter fun a => !isAllowedAxiom newEnv thm trustNative a
+        let skip := if usesKernelSkip rawSource then
             #[{ severity := "error",
                 message := "soundness audit: kernel type checking must not be disabled" }]
+          else #[]
+        let spoof := if usesNativeSpoof rawSource then
+            #[{ severity := "error",
+                message := "soundness audit: source must not declare or reference internal native_decide axioms" }]
           else #[]
         let badDiag := if bad.isEmpty then #[] else
             #[{ severity := "error",
                 message := s!"soundness audit: {thm} depends on disallowed axioms {bad.toList}" }]
-        (skip ++ badDiag, axioms)
+        (skip ++ spoof ++ badDiag, axioms)
   let (auditDiags, axioms) := audit
   let diagnostics := diagnostics ++ auditDiags
   let failed := hasError || !auditDiags.isEmpty
@@ -606,12 +685,39 @@ def jankBridgeCacheStats : IO String := do
   let (hits, misses) ← diskCacheStats
   return s!"hits={hits} misses={misses}"
 
+partial def collectKernelAxioms (kenv : Kernel.Environment) (n : Name)
+    (visited : Std.HashSet Name) (axs : Array Name) : Std.HashSet Name × Array Name :=
+  if visited.contains n then (visited, axs)
+  else
+    let visited := visited.insert n
+    match kenv.find? n with
+    | none => (visited, axs)
+    | some (.axiomInfo _) => (visited, axs.push n)
+    | some (.thmInfo v) =>
+      let deps := v.type.getUsedConstants ++ v.value.getUsedConstants
+      deps.foldl (fun (vis, a) d => collectKernelAxioms kenv d vis a) (visited, axs)
+    | some (.defnInfo v) =>
+      let deps := v.type.getUsedConstants ++ v.value.getUsedConstants
+      deps.foldl (fun (vis, a) d => collectKernelAxioms kenv d vis a) (visited, axs)
+    | some (.opaqueInfo v) =>
+      let deps := v.type.getUsedConstants ++ v.value.getUsedConstants
+      deps.foldl (fun (vis, a) d => collectKernelAxioms kenv d vis a) (visited, axs)
+    | some info =>
+      info.type.getUsedConstants.foldl (fun (vis, a) d => collectKernelAxioms kenv d vis a) (visited, axs)
+
 /-- Kernel-check a hand-built term `proof : type` (see `proofs.jank`) against
-`Init`. The checked declaration is not kept. -/
+`Init`, auditing all transitive axioms (rejecting `sorryAx` and non-standard axioms).
+The checked declaration is not kept. -/
 @[export jank2lean_add_theorem]
 unsafe def jankBridgeAddTheorem (name : String) (type proof : Expr) : IO String := do
   let env ← baseEnvFor #[]
-  let decl := Declaration.thmDecl { name := .mkSimple name, levelParams := [], type, value := proof }
+  let thmName := Name.mkSimple name
+  let decl := Declaration.thmDecl { name := thmName, levelParams := [], type, value := proof }
   match env.toKernelEnv.addDecl {} decl with
-  | .ok _ => return "ok"
+  | .ok kenv =>
+    let (_, axioms) := collectKernelAxioms kenv thmName {} #[]
+    let bad := axioms.filter fun a => !allowedAxioms.contains a
+    if !bad.isEmpty then
+      return s!"error: soundness audit: {name} depends on disallowed axioms {bad.toList}"
+    return "ok"
   | .error e => return "error: " ++ (← (e.toMessageData {}).toString)

@@ -12,12 +12,17 @@
   (:require [db.engine :as engine]
             [db.node :as node]
             [db.proof.reading :as pg :refer [Engine State]]
+            [db.proof.ranges]
+            [db.proof.ergonomics]
+            [db.proof.rows :refer [Row]]
             [db.requests :as requests]
             [db.txn :as txn]
+            [db.watch :as watch]
             [jank2lean :as l :refer [<- by ?_]]
             [lean.and :as And]
             [lean.core :as lean :refer [Int]]
             [lean.eq :as Eq]
+            [lean.iff :as Iff]
             [lean.int32 :as Int32]
             [lean.list :as List]
             [lean.or :as Or]
@@ -65,7 +70,7 @@
 ;; Read-confirmation sequence pairing: begin! and add-read-ack
 ;; ---------------------------------------------------------------------------
 
-(l/defstruct-model ReadWait
+(l/defstruct-model DbReadWait
   [[:fd :i32]
    [:op :keyword]
    [:term :i32]
@@ -92,7 +97,7 @@
    [:clock [:fn :nil :i64]]])
 
 (l/defstruct-model BeginRpc
-  [[:waits [:atom [:vec ReadWait]]]
+  [[:waits [:atom [:vec DbReadWait]]]
    [:read-seq [:atom :i64]]
    [:leader-hint [:atom :i32]]])
 
@@ -111,8 +116,8 @@
 (l/defschema core/add-vote [[votes [:vec :i32]] [voter :i32]] [:vec :i32])
 (l/defschema rpc/make-wait
   [[fd :i32] [op :keyword] [term :i32] [index :i32] [cid :i32] [rid :i32] [seq :i64] [deadline :i64]]
-  ReadWait)
-(l/defschema rpc/add-read-ack [[w ReadWait] [msg ReadAckMsg]] ReadWait)
+  DbReadWait)
+(l/defschema rpc/add-read-ack [[w DbReadWait] [msg ReadAckMsg]] DbReadWait)
 (l/defschema requests/patience [] :i64)
 (l/defschema requests/failed [[error :keyword]] BeginReply)
 (l/defschema server/leader? [[srv BeginServer]] :bool)
@@ -123,10 +128,11 @@
 (l/defthm earlier-read-ack-never-counts
   "An answer to an earlier read-check (`(:seq msg) < (:seq w)` or any different `:seq` /
   `:term`) never adds a vote to `w`."
-  [[w ReadWait] [msg ReadAckMsg]]
-  (l/given [stale (or (not= (:op w) :read-index)
-                      (not= (:term w) (:term msg))
-                      (not= (:seq w) (:seq msg)))]
+  [[w DbReadWait] [msg ReadAckMsg]]
+  (l/given [stale [(or (not= (:op w) :read-index)
+                       (not= (:term w) (:term msg))
+                       (not= (:seq w) (:seq msg)))
+                   "wait is not a read-index wait or ack carries mismatched term/seq"]]
     (= (rpc/add-read-ack w msg) w))
   {:proof [(l/unfold rpc/add-read-ack) l/grind]})
 
@@ -135,7 +141,7 @@
   and appends a `:read-index` wait whose `:seq` is `(inc (deref (:read-seq rpc)))` — strictly
   newer than every read-check already sent. A non-leader leaves `:waits` untouched."
   [[w :world] [node BeginNode] [fd :i32]]
-  (l/given [waits-live (l/in-world? w (:waits (:rpc node)))]
+  (l/given [waits-live [(l/in-world? w (:waits (:rpc node))) "RPC wait queue atom is allocated in world w"]]
     (and (l/=> (= (:role (l/deref-in w (:state (:server node)))) :leader)
                (and (= (l/result w (requests/begin! node fd)) nil)
                     (= (l/deref-in (l/after w (requests/begin! node fd)) (:read-seq (:rpc node)))
@@ -221,11 +227,11 @@
   reported durable `version` instead of latching `(max old new)`, so a restarted peer
   reporting a lower post-crash version immediately clears its stale pre-crash high-water mark."
   [[w :world] [peer-applied [:atom [:map :i32 :i64]]] [msg RecordAppliedMsg]]
-  (l/given [live (l/in-world? w peer-applied)
-            is-app (= (:type msg) :app)
-            is-applied (= (:say msg) :applied)
-            nonneg (<= 0 (:version msg))
-            in-i64 (<= (:version msg) 9223372036854775807)]
+  (l/given [live [(l/in-world? w peer-applied) "peer-applied map atom is allocated in world w"]
+            is-app [(= (:type msg) :app) "message is a db application-level peer message"]
+            is-applied [(= (:say msg) :applied) "application message reports peer durable applied version"]
+            nonneg [(<= 0 (:version msg)) "reported durable version is non-negative"]
+            in-i64 [(<= (:version msg) 9223372036854775807) "reported durable version fits in signed 64-bit integer"]]
     (= (get (l/deref-in (l/after w (node/record-applied! peer-applied msg)) peer-applied)
             (:from msg) -1)
        (:version msg)))
@@ -298,6 +304,7 @@
 (l/defstruct-model CheckNet
   [[:kind :keyword]
    [:wire PeerWireHandle]
+   [:closed? [:maybe [:atom :bool]]]
    [:addresses [:map :i32 [:pair :string :i32]]]
    [:dyn-addrs [:maybe [:atom [:map :i32 [:pair :string :i32]]]]]
    [:verify-hostname :bool]
@@ -331,6 +338,8 @@
 (l/defschema metrics/inc-counter! [[m [:atom [:map :keyword :i32]]] [k :keyword]] [:map :keyword :i32])
 (l/defschema wire/frame-size-ok? [[n :i32]] :bool)
 (l/defschema transport/tls-live-ctxs [] [:map :i32 [:maybe TlsCtxPair]])
+(l/defschema transport/net-closed? [[net CheckNet]] :bool)
+(l/defschema transport/peer-address-with [[net CheckNet] [dm [:map :i32 [:pair :string :i32]]] [to :i32]] [:maybe [:pair :string :i32]])
 (l/defschema transport/peer-address [[net CheckNet] [to :i32]] [:maybe [:pair :string :i32]])
 (l/defschema transport/active-client-ctx [[net CheckNet]] :i32)
 (l/defschema transport/backoff-delay-ms [[fails :i32]] :i32)
@@ -364,8 +373,9 @@
   "When no waiting `:begin` request has `:seq = (inc (deref (:read-seq rpc)))`,
   `check-leader!` leaves `:read-seq` and the entire world unchanged (sends zero messages)."
   [[w :world] [node CheckNode]]
-  (l/given [no-waiter (l/forall [wait :in (l/deref-in w (:waits (:rpc node)))]
-                        (not= (:seq wait) (inc (l/deref-in w (:read-seq (:rpc node))))))]
+  (l/given [no-waiter [(l/forall [wait :in (l/deref-in w (:waits (:rpc node)))]
+                         (not= (:seq wait) (inc (l/deref-in w (:read-seq (:rpc node))))))
+                       "no waiting :begin request matches the next read-check sequence number"]]
     (and (l/returns? w (requests/check-leader! node))
          (= (l/after w (requests/check-leader! node)) w)))
   {:effects #{:throw :uncaught :try}
@@ -382,7 +392,7 @@
   and `:partition`."
   [[w :world] [srv CheckServer] [to :i32] [term :i32] [seq Int] [rseq [:atom :i64]]]
   (l/given [clean (clean-memory-net? w (:net srv))
-            q-live (l/in-world? w (:queues (:net srv)))]
+            q-live [(l/in-world? w (:queues (:net srv))) "atom srv.net.queues is allocated in world w"]]
     (l/let [msg (mk-read-check (:id srv) to nil term seq)
             sent (mk-read-check (:id srv) to (:token (:net srv)) term seq)]
       (and (l/returns? w (server/send! srv to msg))
@@ -418,7 +428,7 @@
   `q ≠ (:id srv)`, never touches `(:id srv)`'s own queue or non-members, and preserves `rseq`."
   [[w :world] [srv CheckServer] [term :i32] [seq Int] [peers [:vec :i32]] [rseq [:atom :i64]]]
   (l/given [clean (clean-memory-net? w (:net srv))
-            q-live (l/in-world? w (:queues (:net srv)))]
+            q-live [(l/in-world? w (:queues (:net srv))) "atom srv.net.queues is allocated in world w"]]
     (l/let [net (:net srv)
             after (l/after w (broadcast-loop! srv term seq peers))]
       (and (l/returns? w (broadcast-loop! srv term seq peers))
@@ -471,11 +481,11 @@
   when at least one waiting `:begin` has `:seq = (inc (deref (:read-seq rpc)))`, `check-leader!`
   advances `:read-seq` to `next`, broadcasts `{:type :read-check :from (:id srv) :to p :term term :seq next}`
   to every peer `p ∈ (:peers state)` with `p ≠ (:id srv)`, and never sends to itself."
-  [[w :world] [node CheckNode] [wait ReadWait]]
-  (l/given [has-wait (l/in? wait (l/deref-in w (:waits (:rpc node))))
-            matches (= (:seq wait) (inc (l/deref-in w (:read-seq (:rpc node)))))
-            rseq-live (l/in-world? w (:read-seq (:rpc node)))
-            q-live (l/in-world? w (:queues (:net (:server node))))
+  [[w :world] [node CheckNode] [wait DbReadWait]]
+  (l/given [has-wait [(l/in? wait (l/deref-in w (:waits (:rpc node)))) "wait is queued in (:waits (:rpc node))"]
+            matches [(= (:seq wait) (inc (l/deref-in w (:read-seq (:rpc node))))) "wait targets the next read-check sequence number"]
+            rseq-live [(l/in-world? w (:read-seq (:rpc node))) "RPC :read-seq atom is allocated in world w"]
+            q-live [(l/in-world? w (:queues (:net (:server node)))) "network :queues atom is allocated in world w"]
             clean (clean-memory-net? w (:net (:server node)))]
     (l/let [srv (:server node)
             net (:net srv)
@@ -550,47 +560,61 @@
 (l/defschema requests/valid-node-addr? [[addr :any]] :bool)
 
 (l/defthm disk-full-guardrail-sound
-  "When `:db.limits/min-free-bytes` is positive and `(:disk-free-fn node)` reports fewer free
-  bytes than the configured floor (or a negative statvfs error), `requests/disk-full?` returns
-  `true`; when disabled (`<= 0` or `nil`) or above the floor, it returns `false`."
-  [[min-free :i64] [free :i64]]
-  (let [n {:db.limits/min-free-bytes (l/some-val min-free)
+  "Proofs D-6 strengthened: for ANY `min-free : [:maybe :i64]` (explicitly including `nil`!),
+  when `:db.limits/min-free-bytes` is `nil` or `<= 0`, `requests/disk-full?` returns `false`;
+  when positive, it returns `true` iff `free < min-free`."
+  [[min-free [:maybe :i64]] [free :i64]]
+  (let [n {:db.limits/min-free-bytes min-free
            :disk-free-fn (l/some-val (fn [[_ :nil]] free))}]
-    (and (l/=> (<= min-free 0)
+    (and (l/=> (= min-free nil)
                (= (requests/disk-full? n) false))
-         (l/=> (and (< 0 min-free) (< free min-free))
-               (= (requests/disk-full? n) true))
-         (l/=> (and (< 0 min-free) (<= min-free free))
-               (= (requests/disk-full? n) false))))
+         (l/forall [mf :i64]
+           (l/=> (= min-free (l/some-val mf))
+                 (and (l/=> (<= mf 0)
+                            (= (requests/disk-full? n) false))
+                      (l/=> (and (< 0 mf) (< free mf))
+                            (= (requests/disk-full? n) true))
+                      (l/=> (and (< 0 mf) (<= mf free))
+                            (= (requests/disk-full? n) false)))))))
   {:proof [(l/refine
-             [(by (l/intro h) (l/simp [requests/disk-full? durable/has-disk-room?]) l/omega)
-              (by (l/intro h) (l/simp [requests/disk-full? durable/has-disk-room?]) l/omega)
-              (by (l/intro h) (l/simp [requests/disk-full? durable/has-disk-room?]) l/omega)])]} )
+             [(by (l/intro hnil) (l/simp [requests/disk-full? durable/has-disk-room? hnil]))
+              (by (l/intro mf _hmf_i64 hmf)
+                  (l/refine
+                    [(by (l/intro h) (l/simp [requests/disk-full? durable/has-disk-room? hmf]) l/omega)
+                     (by (l/intro h) (l/simp [requests/disk-full? durable/has-disk-room? hmf]) l/omega)
+                     (by (l/intro h) (l/simp [requests/disk-full? durable/has-disk-room? hmf]) l/omega)]))])]} )
+
+(l/defprop valid-addr-tuple?
+  "Host string is non-empty and both peer/client TCP ports lie in valid range `[1, 65535]`."
+  [[host :string] [pport :i64] [cport :i64]]
+  (and (not= host "") (<= 1 pport) (<= pport 65535) (<= 1 cport) (<= cport 65535)))
 
 (l/defthm valid-node-addr-checks-host-and-ports
-  "Dynamic node address validation requires a non-empty host string and both peer/client ports
-  in `[1, 65535]`, rejecting empty hosts and out-of-range ports."
+  "Proofs D-5 strengthened full iff: `requests/valid-node-addr?` accepts `[host pport cport]`
+  IFF `host` is non-empty and BOTH `pport` and `cport` lie in `[1, 65535]`."
   [[host :string] [pport :i64] [cport :i64]]
-  (and (l/=> (and (not (empty? host)) (<= 1 pport) (<= pport 65535) (<= 1 cport) (<= cport 65535))
-             (= (requests/valid-node-addr? [host pport cport]) true))
-       (= (requests/valid-node-addr? ["" 9604 9704]) false)
-       (= (requests/valid-node-addr? ["127.0.0.1" 0 9704]) false)
-       (= (requests/valid-node-addr? ["127.0.0.1" 9604 70000]) false))
-  {:proof [(l/refine
-             [(by (l/intro h)
-                  (l/obtain [hne hp1 hp2 hc1 hc2] := h)
-                  (l/simp [requests/valid-node-addr? hp1 hp2 hc1 hc2])
-                  (l/refine [(by (l/intro heq) (l/subst heq) (l/exact (hne l/rfl)))
-                             (by l/omega)
-                             (by l/omega)]))
-              (by (l/simp [requests/valid-node-addr?]))
-              (by (l/simp [requests/valid-node-addr?]))
-              (by (l/simp [requests/valid-node-addr?]))])]} )
+  (l/iff (= (requests/valid-node-addr? [host pport cport]) true)
+         (valid-addr-tuple? host pport cport))
+  {:proof [(l/unfold valid-addr-tuple?)
+           (l/constructor)
+           [(l/intro h)
+            (l/simp [requests/valid-node-addr?] :at h)
+            (l/refine [(by (l/intro heq) (l/simp [heq] :at h))
+                       (by l/omega) (by l/omega) (by l/omega) (by l/omega)])]
+           [(l/intro [hne hp1 hp2 hc1 hc2])
+            (l/simp [requests/valid-node-addr? hne hp1 hp2 hc1 hc2])
+            (l/refine [(by l/omega) (by l/omega)])]]})
 
 (l/defmutant disk-full-guardrail-always-false
   "Ignoring free disk space lets commits proceed until ENOSPC."
   requests/disk-full?
   {(not (durable/has-disk-room? free min-free)) false}
+  {:noticed-by [disk-full-guardrail-sound]})
+
+(l/defmutant disk-full-nil-min-free-rejects
+  "Proofs D-6 mutant: defaulting `nil` min-free to 1 instead of 0 falsely rejects writes when guardrail is disabled."
+  requests/disk-full?
+  {(or (:db.limits/min-free-bytes node) 0) (or (:db.limits/min-free-bytes node) 1)}
   {:noticed-by [disk-full-guardrail-sound]})
 
 (l/defmutant valid-node-addr-allows-zero-port
@@ -599,32 +623,38 @@
   {(>= (nth addr 1) 1) true}
   {:noticed-by [valid-node-addr-checks-host-and-ports]})
 
+(l/defmutant valid-node-addr-allows-pport-over-65535
+  "Proofs D-5 mutant: skipping the upper peer-port bound allows out-of-range ports (> 65535)."
+  requests/valid-node-addr?
+  {(<= (nth addr 1) 65535) true}
+  {:noticed-by [valid-node-addr-checks-host-and-ports]})
+
 ;; ---------------------------------------------------------------------------
-;; Specular D-2: Durable persisted dynamic node addresses in Raft snapshot-store
+;; Specular D-2 & DB D-1: Durable persisted dynamic node addresses across restart
 ;; ---------------------------------------------------------------------------
 
 (l/defschema requests/apply-node-addr-cmd [[contents [:maybe [:map :any :any]]] [command :any]] [:map :any :any])
 (l/defschema requests/node-addr-committed? [[committed-addrs [:maybe [:map :any :any]]] [id :any] [addr :any]] :bool)
 
 (l/defthm apply-node-addr-cmd-persists-valid-and-preserves-others
-  "Specular D-2a: `requests/apply-node-addr-cmd` records a valid `{:sys :node-addr}` command
-  into Raft's replicated `:snapshot-store` (surviving log compaction, restart, and
-  `InstallSnapshot`), preserves every unrelated node's address, and ignores non-sys commands."
+  "Specular D-2a & Proofs D-5: `requests/apply-node-addr-cmd` records a valid `{:sys :node-addr}`
+  command into Raft's replicated store, preserves every unrelated node's address, ignores non-sys
+  commands, AND rejects invalid addresses (leaving `contents` unchanged)."
   [[contents [:map :any :any]] [id :i64] [other :i64]
    [host :string] [pport :i64] [cport :i64]]
-  (l/given [pos-id (<= 1 id)
-            ne-host (not (empty? host))
-            hp1 (<= 1 pport) hp2 (<= pport 65535)
-            hc1 (<= 1 cport) hc2 (<= cport 65535)
-            ne-other (not= other id)]
+  (l/given [pos-id [(<= 1 id) "dynamic Raft node ID is positive"]
+            addr-ok (valid-addr-tuple? host pport cport)
+            ne-other [(not= other id) "other is a distinct node ID to verify map isolation"]]
     (let [res (requests/apply-node-addr-cmd (l/some-val contents) {:sys :node-addr :id id :addr [host pport cport]})]
       (and (= (get res id) [host pport cport])
            (= (get res other) (get contents other))
            (= (requests/apply-node-addr-cmd (l/some-val res) 0) res)
+           (= (requests/apply-node-addr-cmd (l/some-val contents) {:sys :node-addr :id id :addr ["" 9604 9704]}) contents)
            (= (get (requests/apply-node-addr-cmd nil {:sys :node-addr :id id :addr [host pport cport]}) id) [host pport cport]))))
   {:proof [(l/have hvalid (= (requests/valid-node-addr? [host pport cport]) true)
-             :by [(l/exact (And/left (valid-node-addr-checks-host-and-ports host pport (by l/omega) cport (by l/omega))
-                                     [ne-host hp1 hp2 hc1 hc2]))])
+             :by [(l/exact (Iff/mpr (valid-node-addr-checks-host-and-ports host pport (by l/omega) cport (by l/omega)) addr-ok))])
+           (l/have hbad (= (requests/valid-node-addr? ["" 9604 9704]) false)
+             :by [(l/simp [requests/valid-node-addr?])])
            (l/have hne (not= id other) :by [(l/intro h) (l/exact (ne-other (Eq/symm h)))])
            (l/refine
              [(by (l/simp [requests/apply-node-addr-cmd get pos-id hvalid])
@@ -632,20 +662,20 @@
               (by (l/simp [requests/apply-node-addr-cmd get pos-id hvalid])
                   (l/split) [(l/simp [l/get-after-assoc ne-other hne])] [l/omega])
               (by (l/simp [requests/apply-node-addr-cmd]))
+              (by (l/simp [requests/apply-node-addr-cmd get pos-id hbad]) l/omega)
               (by (l/simp [requests/apply-node-addr-cmd get pos-id hvalid])
                   (l/split) [(l/simp [l/get-after-assoc])] [l/omega])])]} )
 
 (l/defthm node-addr-committed-rejects-nil-or-mismatch
-  "Specular D-2b: `requests/node-addr-committed?` is false when Raft's committed address store
-  is nil or does not match `addr`, so unauthenticated gossip into volatile `:live-nodes` can
-  never suppress Raft replication of `{:sys :node-addr}`."
+  "Specular D-2b & Proofs D-5 full iff: `requests/node-addr-committed?` is false when Raft's
+  committed address store is nil or does not match `addr`, and true iff it matches `addr`."
   [[committed [:map :any :any]] [id :any] [addr :any]]
   (and (= (requests/node-addr-committed? nil id addr) false)
-       (l/=> (= (l/any-equal (get committed id) addr) false)
-             (= (requests/node-addr-committed? (l/some-val committed) id addr) false)))
+       (l/iff (= (requests/node-addr-committed? (l/some-val committed) id addr) true)
+              (= (l/any-equal (get committed id) addr) true)))
   {:proof [(l/refine
              [(by (l/simp [requests/node-addr-committed?]))
-              (by (l/intro hne) (l/simp [requests/node-addr-committed? hne]))])]})
+              (by (l/simp [requests/node-addr-committed?]))])]})
 
 (l/defmutant apply-node-addr-cmd-ignores-sys-entry
   "Ignoring `{:sys :node-addr}` in the Raft reducer loses dynamic addresses after compaction (D-2a)."
@@ -653,8 +683,130 @@
   {(assoc m (:id command) (:addr command)) m}
   {:noticed-by [apply-node-addr-cmd-persists-valid-and-preserves-others]})
 
+(l/defmutant apply-node-addr-cmd-accepts-invalid-addr
+  "Proofs D-5 mutant: skipping `valid-node-addr?` persists malformed addresses into Raft state."
+  requests/apply-node-addr-cmd
+  {(valid-node-addr? (:addr command)) true}
+  {:noticed-by [apply-node-addr-cmd-persists-valid-and-preserves-others]})
+
 (l/defmutant node-addr-committed-always-true
   "Returning `true` without checking committed addresses lets stale gossip suppress replication (D-2b)."
   requests/node-addr-committed?
   {(= (get committed-addrs id) addr) true}
   {:noticed-by [node-addr-committed-rejects-nil-or-mismatch]})
+
+(l/defmutant node-addr-committed-always-false
+  "Proofs D-5 mutant: always returning `false` causes endless duplicate `{:sys :node-addr}` commits."
+  requests/node-addr-committed?
+  {(= (get committed-addrs id) addr) false}
+  {:noticed-by [node-addr-committed-rejects-nil-or-mismatch]})
+
+;; Specular DB D-1: `node/persisted-node-addrs` recovers pre-compaction dynamic peer addresses across restart
+(l/defstruct-model AddrSnapStore
+  [[:contents [:maybe [:map :any :any]]]])
+
+(l/defstruct-model AddrEntry
+  [[:term :i64]
+   [:index :i64]
+   [:command :any]
+   [:kind :keyword]
+   [:config [:vec :i32]]])
+
+(l/defstruct-model AddrRaftState
+  [[:snapshot-index :i64]
+   [:commit-index :i64]
+   [:snapshot-store AddrSnapStore]
+   [:log [:vec AddrEntry]]])
+
+(l/defschema core/config-entry? [[e AddrEntry]] :bool)
+(l/defschema node/persisted-node-addrs [[state AddrRaftState]] [:map :any :any])
+
+(l/defthm persisted-node-addrs-survives-restart-before-compaction
+  "Specular DB D-1: `node/persisted-node-addrs` folds BOTH `:snapshot-store` and post-snapshot
+  persisted `:log` entries independently of volatile `:commit-index`. Thus a restarted node
+  (whose `:commit-index` resets to `:snapshot-index` before log compaction) still recovers every
+  persisted `{:sys :node-addr}` entry!"
+  [[snap-idx :i64] [commit-idx :i64] [entry-idx :i64] [id :i64]
+   [host :string] [pport :i64] [cport :i64]]
+  (l/given [after-snap [(< snap-idx entry-idx) "dynamic node-addr entry lies in persisted post-snapshot log"]
+            pos-id [(<= 1 id) "dynamic Raft node ID is positive"]
+            addr-ok (valid-addr-tuple? host pport cport)]
+    (let [entry {:term 1 :index entry-idx :command {:sys :node-addr :id id :addr [host pport cport]} :kind :client :config []}
+          live-st {:snapshot-index snap-idx :commit-index commit-idx :snapshot-store {:contents nil} :log [entry]}
+          restarted-st {:snapshot-index snap-idx :commit-index snap-idx :snapshot-store {:contents nil} :log [entry]}]
+      (and (= (node/persisted-node-addrs restarted-st) (node/persisted-node-addrs live-st))
+           (= (get (node/persisted-node-addrs restarted-st) id) [host pport cport]))))
+  {:proof [(l/have hvalid (= (requests/valid-node-addr? [host pport cport]) true)
+             :by [(l/exact (Iff/mpr (valid-node-addr-checks-host-and-ports host pport (by l/omega) cport (by l/omega)) addr-ok))])
+           (l/refine
+             [(by (l/simp [node/persisted-node-addrs]))
+              (by (l/simp [node/persisted-node-addrs core/config-entry? requests/apply-node-addr-cmd
+                           after-snap pos-id hvalid get])
+                  (l/split) [(l/simp [l/get-after-assoc])] [l/omega])])]} )
+
+(l/defmutant persisted-node-addrs-ignores-log
+  "Specular DB D-1 mutant: reading only `:snapshot-store` loses dynamic peer addresses on pre-compaction restart."
+  node/persisted-node-addrs
+  {(reduce (fn [acc e] (requests/apply-node-addr-cmd acc (:command e)))
+           (or base {})
+           post)
+   (or base {})}
+  {:noticed-by [persisted-node-addrs-survives-restart-before-compaction]})
+
+;; Proofs D-10: Wrapper theorem over `requests/watch!` validating bad params & `:too-old` without throwing
+(l/defstruct-model WatchReq
+  [[:from-version :i64]
+   [:prefix [:maybe :string]]
+   [:limit [:maybe :i64]]])
+
+(l/defstruct-model WatchWrapNode
+  [[:engine [:atom Engine]]])
+
+(l/defschema txn/user-key [[key :string]] :string)
+(l/defschema txn/end-key [[end [:maybe :string]]] :string)
+(l/defschema watch/default-limit [] :i64)
+(l/defschema watch/prefix-end-key [[prefix :string]] [:maybe :string])
+(l/defschema watch/rows-for-watch! [[engine Engine] [from-version :i64] [prefix :string]] [:vec Row])
+(l/defschema watch/watch! [[engine Engine] [from-version :i64] [prefix :string] [limit [:maybe :i64]]] :any)
+(l/defschema requests/watch! [[node WatchWrapNode] [req WatchReq]] :any)
+
+(l/defthm watch-wrapper-rejects-too-old-and-bad-params-cleanly
+  "Proofs D-10 wrapper proof over `requests/watch!`:
+  1. When `from-version < oldest` (with `oldest > 0`), `requests/watch!` returns `{:ok false :error :too-old}`
+     cleanly without throwing or invoking `watch/watch!`.
+  2. When `limit <= 0`, `requests/watch!` returns `{:ok false :error :bad-request}`."
+  [[w :world] [node WatchWrapNode] [from-v :i64] [bad-lim :i64]]
+  (l/given [pos-old [(< 0 (:oldest (l/deref-in w (:state (l/deref-in w (:engine node))))))
+                     "engine has already compacted versions up to a positive oldest watermark"]
+            too-old [(< from-v (:oldest (l/deref-in w (:state (l/deref-in w (:engine node))))))
+                     "requested watch cursor precedes the engine's oldest retained version"]
+            nonpos-lim [(<= bad-lim 0) "invalid non-positive watch limit"]]
+    (l/let [r1 (l/result w (requests/watch! node {:from-version from-v :prefix nil :limit nil}))
+            r2 (l/result w (requests/watch! node {:from-version from-v :prefix nil :limit (l/some-val bad-lim)}))]
+      (and (= r1 (requests/failed :too-old))
+           (= (:ok (requests/failed :too-old)) false)
+           (= (:error (requests/failed :too-old)) :too-old)
+           (= r2 (requests/failed :bad-request))
+           (= (:ok (requests/failed :bad-request)) false)
+           (= (:error (requests/failed :bad-request)) :bad-request))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/intro r1 r2)
+           (l/simp :only [List/getD-eq-getElem?-getD] :at [pos-old too-old])
+           (l/have hnf (not (l/=> (<= -9223372036854775808 from-v) (< 9223372036854775807 from-v)))
+             :by [(l/intro h) (l/have hbad := (h (by l/omega))) l/omega])
+           (l/have hnl (not (l/=> (<= -9223372036854775808 bad-lim) (< 9223372036854775807 bad-lim)))
+             :by [(l/intro h) (l/have hbad := (h (by l/omega))) l/omega])
+           (l/simp :at [hnf hnl])
+           (l/refine
+             [(by (l/simp [r1 requests/watch! requests/failed engine/oldest watch/version-too-old? pos-old too-old hnf]))
+              (by (l/simp [requests/failed]))
+              (by (l/simp [requests/failed]))
+              (by (l/simp [r2 requests/watch! requests/failed engine/oldest nonpos-lim hnf hnl]))
+              (by (l/simp [requests/failed]))
+              (by (l/simp [requests/failed]))])]})
+
+(l/defmutant watch-wrapper-skips-too-old-check
+  "Proofs D-10 mutant: removing `version-too-old?` from `requests/watch!` lets stale watches escape to throwing `watch/watch!`."
+  requests/watch!
+  {(watch/version-too-old? from-version oldest) false}
+  {:noticed-by [watch-wrapper-rejects-too-old-and-bad-params-cleanly]})

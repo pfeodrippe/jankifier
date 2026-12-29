@@ -1078,12 +1078,43 @@ namespace lean_kernel {
     // are clang's own. Anything else (a loop, an assignment, a call) is refused, and `why` says
     // what it was.
     struct body_reader {
+      struct loop_const_entry {
+        CXCursor decl;
+        __int128 val;
+      };
       CXTranslationUnit tu;
       subst_map const &subst;
       std::string why;
-      std::unordered_map<std::string, __int128> loop_consts{};
+      std::vector<loop_const_entry> loop_consts{};
       bool allow_calls{ false };
       std::unordered_set<std::string> timespec_vars{};
+
+      std::optional<__int128> find_loop_const(CXCursor ref) const {
+        if(clang_Cursor_isNull(ref)) { return std::nullopt; }
+        for(auto it = loop_consts.rbegin(); it != loop_consts.rend(); ++it) {
+          if(clang_equalCursors(it->decl, ref)) { return it->val; }
+        }
+        return std::nullopt;
+      }
+
+      void set_loop_const(CXCursor decl, __int128 val) {
+        for(auto &e : loop_consts) {
+          if(clang_equalCursors(e.decl, decl)) {
+            e.val = val;
+            return;
+          }
+        }
+        loop_consts.push_back({ decl, val });
+      }
+
+      void erase_loop_const(CXCursor decl) {
+        for(auto it = loop_consts.begin(); it != loop_consts.end(); ++it) {
+          if(clang_equalCursors(it->decl, decl)) {
+            loop_consts.erase(it);
+            return;
+          }
+        }
+      }
 
       std::string no(std::string const &what) {
         if(why.empty()) { why = what; }
@@ -1247,9 +1278,8 @@ namespace lean_kernel {
         if(!is_int(t) && t != ":bool") { return std::nullopt; }
         auto const inner{ strip_casts(c) };
         if(clang_getCursorKind(inner) == CXCursor_DeclRefExpr && !loop_consts.empty()) {
-          auto const it{ loop_consts.find(cxstr(clang_getCursorSpelling(inner))) };
-          if(it != loop_consts.end()) {
-            if(fits(it->second, t)) { return it->second; }
+          if(auto const v{ find_loop_const(clang_getCursorReferenced(inner)) }) {
+            if(fits(*v, t)) { return *v; }
             return std::nullopt;
           }
         }
@@ -1434,10 +1464,10 @@ namespace lean_kernel {
               auto const bname{ cxstr(clang_getCursorSpelling(base)) };
               if(timespec_vars.find(bname) != timespec_vars.end()) {
                 if(name == "tv_sec") {
-                  return "[:div :i64 [:name :i64 \"" + bname + "__ns\"] [:const :i64 \"1000000000\"]]";
+                  return "[:call :i64 \"posix_ns_to_sec\" [:name :i64 \"" + bname + "__ns\"]]";
                 }
                 if(name == "tv_nsec") {
-                  return "[:rem :i64 [:name :i64 \"" + bname + "__ns\"] [:const :i64 \"1000000000\"]]";
+                  return "[:call :i64 \"posix_ns_to_nsec\" [:name :i64 \"" + bname + "__ns\"]]";
                 }
               }
             }
@@ -1691,10 +1721,11 @@ namespace lean_kernel {
           auto const lvl{ as_int_arg(arg(1), ":i64") };
           auto const opt{ as_int_arg(arg(2), ":i64") };
           auto const val{ as_optval_int_arg(arg(3)) };
-          if(fd.empty() || lvl.empty() || opt.empty() || val.empty()) {
+          auto const optlen{ as_int_arg(arg(4), ":i64") };
+          if(fd.empty() || lvl.empty() || opt.empty() || val.empty() || optlen.empty()) {
             return no("arguments to setsockopt");
           }
-          return "[:call :i32 \"posix_setsockopt\" " + fd + " " + lvl + " " + opt + " " + val + "]";
+          return "[:call :i32 \"posix_setsockopt\" " + fd + " " + lvl + " " + opt + " " + val + " " + optlen + "]";
         }
         if((cname == "signal" || cname == "std::signal") && nargs == 2) {
           auto const sig{ as_int_arg(arg(0), ":i64") };
@@ -1771,20 +1802,20 @@ namespace lean_kernel {
         }
       }
 
-      // Helper: does cursor subtree `c` assign or increment/decrement variable `nm`?
-      static bool assigns_var(CXCursor c, std::string const &nm) {
+      // Helper: does cursor subtree `c` assign or increment/decrement variable decl `vd`?
+      static bool assigns_var(CXCursor c, CXCursor vd) {
         auto const k{ clang_getCursorKind(c) };
         auto const ps{ parts(c) };
         if(k == CXCursor_BinaryOperator && ps.size() == 2 &&
            clang_getCursorBinaryOperatorKind(c) == CXBinaryOperator_Assign) {
           auto const lhs{ strip_casts(ps[0]) };
           if(clang_getCursorKind(lhs) == CXCursor_DeclRefExpr &&
-             cxstr(clang_getCursorSpelling(lhs)) == nm) { return true; }
+             clang_equalCursors(clang_getCursorReferenced(lhs), vd)) { return true; }
         }
         if(k == CXCursor_CompoundAssignOperator && ps.size() == 2) {
           auto const lhs{ strip_casts(ps[0]) };
           if(clang_getCursorKind(lhs) == CXCursor_DeclRefExpr &&
-             cxstr(clang_getCursorSpelling(lhs)) == nm) { return true; }
+             clang_equalCursors(clang_getCursorReferenced(lhs), vd)) { return true; }
         }
         if(k == CXCursor_UnaryOperator && ps.size() == 1) {
           auto const op{ clang_getCursorUnaryOperatorKind(c) };
@@ -1792,11 +1823,11 @@ namespace lean_kernel {
              op == CXUnaryOperator_PreDec || op == CXUnaryOperator_PostDec) {
             auto const lhs{ strip_casts(ps[0]) };
             if(clang_getCursorKind(lhs) == CXCursor_DeclRefExpr &&
-               cxstr(clang_getCursorSpelling(lhs)) == nm) { return true; }
+               clang_equalCursors(clang_getCursorReferenced(lhs), vd)) { return true; }
           }
         }
         for(auto const &ch : cursor_children(c)) {
-          if(assigns_var(ch, nm)) { return true; }
+          if(assigns_var(ch, vd)) { return true; }
         }
         return false;
       }
@@ -1822,8 +1853,8 @@ namespace lean_kernel {
         auto const rk{ clang_getCursorKind(ref) };
         if((rk != CXCursor_ParmDecl && rk != CXCursor_VarDecl) ||
            clang_getCursorLinkage(ref) != CXLinkage_NoLinkage) { return false; }
+        if(find_loop_const(ref)) { return false; }
         lhs_name = cxstr(clang_getCursorSpelling(lhs));
-        if(loop_consts.find(lhs_name) != loop_consts.end()) { return false; }
         lhs_t = type(lhs);
         if(lhs_t.empty()) { return false; }
         if(is_plain) {
@@ -1850,8 +1881,8 @@ namespace lean_kernel {
       }
 
       // Helper: parse a compile-time bounded `for (T i = start; i < end; ++i / i += step)` loop
-      // with 0 <= trips <= 64 and immutable loop index `i`.
-      bool parse_const_for(CXCursor c, std::string &ivar, __int128 &start,
+      // with 0 <= trips <= 64 and immutable loop index `i` (verifying no post-loop wrap).
+      bool parse_const_for(CXCursor c, CXCursor &ivar_decl, __int128 &start,
                            __int128 &step, size_t &trips, CXCursor &body_out) {
         auto const ch{ cursor_children(c) };
         if(ch.size() != 4) { return false; }
@@ -1862,8 +1893,9 @@ namespace lean_kernel {
         auto const vd{ decls[0] };
         if(clang_getCursorKind(vd) != CXCursor_VarDecl ||
            clang_Cursor_getStorageClass(vd) == CX_SC_Static) { return false; }
-        ivar = cxstr(clang_getCursorSpelling(vd));
-        if(ivar.empty() || loop_consts.find(ivar) != loop_consts.end()) { return false; }
+        auto const ivar{ cxstr(clang_getCursorSpelling(vd)) };
+        if(ivar.empty() || find_loop_const(vd)) { return false; }
+        ivar_decl = vd;
         auto const ivar_t{ cpp_type_of_cursor_type(clang_getCursorType(vd), subst) };
         if(!is_int(ivar_t)) { return false; }
         auto const vps{ parts(vd) };
@@ -1879,7 +1911,7 @@ namespace lean_kernel {
         if(cps.size() != 2) { return false; }
         auto const clhs{ strip_casts(cps[0]) };
         if(clang_getCursorKind(clhs) != CXCursor_DeclRefExpr ||
-           cxstr(clang_getCursorSpelling(clhs)) != ivar) { return false; }
+           !clang_equalCursors(clang_getCursorReferenced(clhs), vd)) { return false; }
         auto const e_opt{ constant(cps[1]) };
         if(!e_opt) { return false; }
         __int128 const end_v{ *e_opt };
@@ -1891,13 +1923,13 @@ namespace lean_kernel {
           if(uop != CXUnaryOperator_PreInc && uop != CXUnaryOperator_PostInc) { return false; }
           auto const ilhs{ strip_casts(ips[0]) };
           if(clang_getCursorKind(ilhs) != CXCursor_DeclRefExpr ||
-             cxstr(clang_getCursorSpelling(ilhs)) != ivar) { return false; }
+             !clang_equalCursors(clang_getCursorReferenced(ilhs), vd)) { return false; }
           step = 1;
         } else if(ik == CXCursor_CompoundAssignOperator && ips.size() == 2 &&
                   clang_getCursorBinaryOperatorKind(ch[2]) == CXBinaryOperator_AddAssign) {
           auto const ilhs{ strip_casts(ips[0]) };
           if(clang_getCursorKind(ilhs) != CXCursor_DeclRefExpr ||
-             cxstr(clang_getCursorSpelling(ilhs)) != ivar) { return false; }
+             !clang_equalCursors(clang_getCursorReferenced(ilhs), vd)) { return false; }
           auto const st_opt{ constant(ips[1]) };
           if(!st_opt || *st_opt <= 0) { return false; }
           step = *st_opt;
@@ -1912,11 +1944,12 @@ namespace lean_kernel {
           if(span < 0 || (span / step) >= 64) { return false; }
           trips = static_cast<size_t>(span / step) + 1;
         }
-        // Check `ivar` stays in type range and is never mutated inside body.
-        for(size_t k{}; k < trips; ++k) {
+        // Check `ivar` stays in type range on every trip AND after the final increment (no wrap!).
+        if(!fits(start, ivar_t)) { return false; }
+        for(size_t k{}; k <= trips; ++k) {
           if(!fits(start + static_cast<__int128>(k) * step, ivar_t)) { return false; }
         }
-        if(assigns_var(ch[3], ivar)) { return false; }
+        if(assigns_var(ch[3], vd)) { return false; }
         body_out = ch[3];
         return true;
       }
@@ -1942,6 +1975,24 @@ namespace lean_kernel {
         if(allow_calls &&
            (k == CXCursor_CStyleCastExpr || k == CXCursor_CXXStaticCastExpr) &&
            clang_getCanonicalType(clang_getCursorType(c)).kind == CXType_Void) {
+          if(ch.size() == 1) {
+            auto const inner{ strip_casts(ch[0]) };
+            if(only_a_value(inner)) {
+              return rest_cont();
+            }
+            if(clang_getCursorKind(inner) == CXCursor_CallExpr) {
+              std::string ts_var, clk_edn;
+              if(parse_clock_gettime_stmt(inner, ts_var, clk_edn)) {
+                auto const rest{ rest_cont() };
+                return rest.empty() ? "" : "[:let :i64 \"" + ts_var + "__ns\" [:call :i64 \"posix_clock_gettime_ns\" " + clk_edn + "] " + rest + "]";
+              }
+              auto const ce{ call_expr(inner) };
+              if(ce.empty()) { return ""; }
+              auto const rest{ rest_cont() };
+              return rest.empty() ? "" : "[:do " + ce + " " + rest + "]";
+            }
+            return no("a side-effecting void cast");
+          }
           return rest_cont();
         }
         if(allow_calls && k == CXCursor_CallExpr) {
@@ -2019,23 +2070,23 @@ namespace lean_kernel {
           why = saved_why;
         }
         if(k == CXCursor_ForStmt) {
-          std::string ivar;
+          CXCursor ivar_decl{};
           __int128 start{}, step{};
           size_t trips{};
           CXCursor body_c{};
           auto const saved_why{ why };
-          if(parse_const_for(c, ivar, start, step, trips, body_c)) {
+          if(parse_const_for(c, ivar_decl, start, step, trips, body_c)) {
             std::function<std::string(size_t)> run_iter = [&](size_t idx) -> std::string {
               if(idx >= trips) {
                 auto const saved_lc{ loop_consts };
-                loop_consts.erase(ivar);
+                erase_loop_const(ivar_decl);
                 auto const r{ rest_cont() };
                 loop_consts = saved_lc;
                 return r;
               }
-              loop_consts[ivar] = start + static_cast<__int128>(idx) * step;
+              set_loop_const(ivar_decl, start + static_cast<__int128>(idx) * step);
               auto const res{ stmts_cont({ body_c }, 0, ret, [&]() { return run_iter(idx + 1); }, true) };
-              loop_consts.erase(ivar);
+              erase_loop_const(ivar_decl);
               return res;
             };
             return run_iter(0);

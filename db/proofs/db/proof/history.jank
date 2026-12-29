@@ -228,12 +228,12 @@
   "A read gives what a plain map has after the transactions up to `version`, or it throws."
   [[w :world] [engine Engine] [key :string] [version :i64]
    [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [history [:vec Transaction]]]
-  (l/given [ok (has-the-history? w engine written saved history)]
-    (l/=> (l/returns? w (engine/read! engine key version))
-          (= (l/result w (engine/read! engine key version)) (get (map-at history version) key))))
+  (l/given [ok (has-the-history? w engine written saved history)
+            back [(l/returns? w (engine/read! engine key version))
+                  "read completes without throwing (e.g., version not yet compacted and I/O succeeded)"]]
+    (= (l/result w (engine/read! engine key version)) (get (map-at history version) key)))
   {:effects #{:throw :uncaught :try}
    :proof [(l/obtain [[right _] _ _ ordered _ reads _] := ok)
-           (l/intro back)
            (l/obtain [from says] := ((And/right (pg/a-read-gives-what-the-rows-say w engine key version (by l/omega) written right)) back))
            (l/apply Option/same-if-same-some)
            (l/intro value)
@@ -264,7 +264,7 @@
 
 (l/deflemma all-up-to
   [[history [:vec Transaction]] [version :i64]]
-  (l/given [all (l/forall [t :in history] (<= (:version t) version))]
+  (l/given [all [(l/forall [t :in history] (<= (:version t) version)) "every t in history satisfies (<= (:version t) version)"]]
     (= (up-to history version) history))
   {:proof [(l/simp [up-to])
            (l/exact all)]})
@@ -272,7 +272,7 @@
 
 (l/deflemma same-files-same-rows
   [[runs [:vec Run]] [written [:fn :i64 [:vec [:vec Row]]]] [has [:fn :i64 [:vec [:vec Row]]]]]
-  (l/given [each (l/forall [run :in runs] (= (has (:id run)) (written (:id run))))]
+  (l/given [each [(l/forall [run :in runs] (= (has (:id run)) (written (:id run)))) "every run in runs satisfies (= (has (:id run)) (written (:id run)))"]]
     (= (pg/rows-of-runs runs has) (pg/rows-of-runs runs written)))
   {:proof [(l/have rows (l/forall [run :in runs] (= (pg/rows-of (has (:id run))) (pg/rows-of (written (:id run)))))
              :by [(l/intro run in) (l/rw [(each run in)])])
@@ -317,7 +317,7 @@
   [[state State] [other State] [written [:fn :i64 [:vec [:vec Row]]]] [has [:fn :i64 [:vec [:vec Row]]]] [history [:vec Transaction]]]
   (l/given [as-flushed (flushing/as-if-flushed? other has state written)
             numbers (flushing/numbers-in-order? state)
-            applied (l/forall [t :in history] (<= (:version t) (:applied state)))
+            applied [(l/forall [t :in history] (<= (:version t) (:applied state))) "every t in history satisfies (<= (:version t) (:applied state))"]
             reads (merging/reads-the-same? (pg/rows-of-state state written) (rows-of-history history) (:oldest state))]
     (files-say? other has history))
   {:proof [(l/obtain [flushed oldest _ same] := as-flushed)
@@ -339,7 +339,7 @@
 (l/deflemma one-with-rows-has-a-number
   [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [id :i64]]
   (l/given [right (flushing/right? w engine written saved)
-            some (not= (written id) [])]
+            some [(not= (written id) []) "(written id) is non-empty"]]
     (< id (:next-id (l/deref-in w (:state engine)))))
   {:proof [(l/obtain [_ _ _ _ _ _ _ _ free] := right)
            (l/if [small (< id (:next-id (l/deref-in w (:state engine))))]
@@ -477,7 +477,7 @@
   "Wherever `flush!` stops, the engine still has the history, and its files never have less."
   [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [history [:vec Transaction]]]
   (l/given [ok (has-the-history? w engine written saved history)
-            room (< (:next-id (l/deref-in w (:state engine))) 9223372036854775807)]
+            room (pg/next-id-fits? w engine)]
     (l/exists [has [:fn :i64 [:vec [:vec Row]]] now [:vec State]]
       (and (has-the-history? (l/after w (engine/flush! engine)) engine has now history)
            (= (:applied (l/deref-in (l/after w (engine/flush! engine)) (:state engine))) (:applied (l/deref-in w (:state engine))))
@@ -493,7 +493,7 @@
   "Wherever `tidy!` stops, the engine still has the history, and its files never have less."
   [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [history [:vec Transaction]]]
   (l/given [ok (has-the-history? w engine written saved history)
-            room (< (:next-id (l/deref-in w (:state engine))) 9223372036854775807)]
+            room (pg/next-id-fits? w engine)]
     (l/exists [has [:fn :i64 [:vec [:vec Row]]] now [:vec State]]
       (and (has-the-history? (l/after w (engine/tidy! engine)) engine has now history)
            (= (:applied (l/deref-in (l/after w (engine/tidy! engine)) (:state engine))) (:applied (l/deref-in w (:state engine))))
@@ -523,7 +523,7 @@
 (l/deflemma up-to-an-older-one
   "What came later isn't up to `version`."
   [[history [:vec Transaction]] [t Transaction] [version :i64]]
-  (l/given [later (< version (:version t))]
+  (l/given [later [(< version (:version t)) "version is strictly less than t.version"]]
     (= (up-to (conj history t) version) (up-to history version)))
   {:proof [(l/have no (not (<= (:version t) version)) :by [l/omega])
            (l/simp [up-to no])]})
@@ -532,7 +532,7 @@
   "All rows of a right engine are at most as new as its last transaction."
   [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [row Row]]
   (l/given [ok (flushing/right? w engine written saved)
-            in (l/in? row (pg/rows-of-state (l/deref-in w (:state engine)) written))]
+            in [(l/in? row (pg/rows-of-state (l/deref-in w (:state engine)) written)) "row is present in (pg/rows-of-state (l/deref-in w (:state engine)) written)"]]
     (<= (:version row) (:applied (l/deref-in w (:state engine)))))
   {:proof [(l/obtain [_ _ _ _ _ _ on-disk [_ _ behind _ _ runs _ memory] _] := ok)
            (l/simp :only [pg/rows-of-state List/mem-append] :at in)
@@ -552,7 +552,7 @@
    [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]]
   (l/given [ok (flushing/right? w engine written saved)
             once (writing/each-key-once? writes)
-            newer (< (:applied (l/deref-in w (:state engine))) version)]
+            newer [(< (:applied (l/deref-in w (:state engine))) version) "engine.state in w.applied is strictly less than version"]]
     (and (flushing/right? (l/after w (engine/add! engine version writes)) engine written saved)
          (l/forall [row Row]
            (l/iff (l/in? row (pg/rows-of-state (l/deref-in (l/after w (engine/add! engine version writes)) (:state engine)) written))
@@ -628,7 +628,7 @@
 (l/deflemma ordered-with-one-more
   [[history [:vec Transaction]] [t Transaction]]
   (l/given [ordered (one-after-another? history)
-            newest (l/forall [other :in history] (< (:version other) (:version t)))
+            newest [(l/forall [other :in history] (< (:version other) (:version t))) "every other in history satisfies (< (:version other) (:version t))"]
             once (writing/each-key-once? (:writes t))]
     (one-after-another? (conj history t)))
   {:proof [(l/obtain [apart all-once] := ordered)
@@ -640,8 +640,8 @@
 
 (l/deflemma older-than-what-is-written
   [[rows [:vec Row]] [last-one :i64] [version :i64] [writes [:map :string :string]]]
-  (l/given [at-most (l/forall [row :in rows] (<= (:version row) last-one))
-            newer (< last-one version)]
+  (l/given [at-most [(l/forall [row :in rows] (<= (:version row) last-one)) "every row in rows satisfies (<= (:version row) last-one)"]
+            newer [(< last-one version) "last-one is strictly less than version"]]
     (pv/older-than? rows (writing/rows-written version writes)))
   {:proof [(l/intro a a-in b b-in _)
            (l/have old := (at-most a a-in))
@@ -652,7 +652,7 @@
 
 (l/deflemma rows-of-a-history-are-as-old
   [[history [:vec Transaction]] [last-one :i64]]
-  (l/given [at-most (l/forall [t :in history] (<= (:version t) last-one))]
+  (l/given [at-most [(l/forall [t :in history] (<= (:version t) last-one)) "every t in history satisfies (<= (:version t) last-one)"]]
     (l/forall [row :in (rows-of-history history)] (<= (:version row) last-one)))
   {:proof [(l/intro row in)
            (l/simp [rows-of-history writing/rows-written] :at in)
@@ -666,7 +666,7 @@
    [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [history [:vec Transaction]]]
   (l/given [ok (has-the-history? w engine written saved history)
             once (writing/each-key-once? writes)
-            newer (< (:applied (l/deref-in w (:state engine))) version)]
+            newer (pg/newer-version? w engine version)]
     (has-the-history? (l/after w (engine/add! engine version writes)) engine written saved (conj history {:version version :writes writes})))
   {:proof [(l/obtain [right merge-in goes-on ordered applied reads files each known] := ok)
            (l/obtain [right-now rows-are] := (right-with-one-more w engine version (by l/omega) writes written saved right once newer))
@@ -836,7 +836,7 @@
   [[w :world] [v :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [history [:vec Transaction]]]
   (l/given [ok (has-the-history? w engine written saved history)
             crash (opening/after-a-crash? (l/deref-in w disk/disk) (l/deref-in v disk/disk))
-            opened (l/returns? v (engine/open! (:engine/dir engine)))]
+            opened (opening/engine-reopens? v engine)]
     (l/exists [another Engine has [:fn :i64 [:vec [:vec Row]]] now [:vec State]]
       (and (= (l/result v (engine/open! (:engine/dir engine))) another)
            (<= (:flushed (l/deref-in w (:state engine))) (:applied (l/deref-in (l/after v (engine/open! (:engine/dir engine))) (:state another))))
@@ -855,9 +855,11 @@
 (l/defthm a-new-directory
   "It begins with an empty directory: that has all transactions of no history."
   [[d Disk] [dir :string] [written [:fn :i64 [:vec [:vec Row]]]]]
-  (l/given [no-files (and (= (disk/names (:files d)) []) (= (disk/synced-names (:files d)) []) (= (:seen d) []))
-            its-dir (= (:dir d) dir)
-            its-parent (= (durable/parent-dir (engine/files-path dir)) dir)]
+  (l/given [no-files [(and (= (disk/names (:files d)) []) (= (disk/synced-names (:files d)) []) (= (:seen d) []))
+                      "fresh directory has no existing files, synced names, or prior crash snapshots"]
+            its-dir [(= (:dir d) dir) "simulated disk root equals the target directory"]
+            its-parent [(= (durable/parent-dir (engine/files-path dir)) dir)
+                        "manifest path lives directly inside the target directory"]]
     (has-it-on-disk? d dir written [(engine/no-rows)] [] 0 0))
   {:proof [(l/obtain [no-names none-synced none-seen] := no-files)
            (l/refine [[?_ (Eq/symm its-dir) (by (l/rw [its-dir]) (l/exact its-parent)) (Or/inr [l/rfl ?_]) (fn [state in] ?_)] ?_ (fn [state in] ?_)])

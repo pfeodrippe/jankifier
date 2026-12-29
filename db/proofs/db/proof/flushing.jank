@@ -34,11 +34,29 @@
 (l/defschema db.engine/before-key? [[key :string] [end [:maybe :string]]] :bool)
 (l/defschema db.engine/recent-rows [[recent [:map :string [:vec Row]]] [from :string] [end [:maybe :string]]] [:vec Row])
 
+(l/defprop nonempty-blocks?
+  "Flushed SST run contains at least one non-empty block."
+  [[blocks [:vec [:vec Row]]]]
+  (pos? (count blocks))
+  {:transparent true})
+
+(l/defprop next-run-id?
+  "Flushed run's `:id` matches the engine state's `:next-id`."
+  [[run Run] [state State]]
+  (= (:id run) (:next-id state))
+  {:transparent true})
+
+(l/defprop has-recent-rows?
+  "Engine's in-memory `:recent` map is non-empty so flushing writes a new SST run."
+  [[w :world] [engine Engine]]
+  (not (= (engine/recent-rows (:recent (l/deref-in w (:state engine))) "" nil) []))
+  {:transparent true})
+
 
 (l/deflemma sorted-keys
   "Keys that are there once each are, sorted, each before all those behind it."
   [[ks [:vec :string]]]
-  (l/given [once (l/pairwise? [a b] (not= a b) ks)]
+  (l/given [once [(l/pairwise? [a b] (not= a b) ks) "condition (l/pairwise? [a b] (not= a b) ks) holds"]]
     (l/pairwise? [a b] (neg? (compare a b)) (sort ks)))
   {:proof [(l/simp)
            (l/refine (List/pairwise-implied ?_ (List/pairwise-both (List/pairwise-of-sorted ?_ ?_ ks)
@@ -68,7 +86,7 @@
 
 (l/deflemma it-has-the-key
   [[recent [:map :string [:vec Row]]] [key :string] [row Row]]
-  (l/given [there (l/in? row (get recent key []))]
+  (l/given [there [(l/in? row (get recent key [])) "row is present in recent[key]"]]
     (l/in? key (keys recent)))
   {:proof [(l/induction recent :ih ih
              [] [(l/simp [get] :at there)]
@@ -128,7 +146,7 @@
 (l/deflean same-text-same-number "Int.repr_inj" :imports ["Std.Data.String.ToInt"])
 
 (l/deflemma another-number-another-name [[dir :string] [a :i64] [b :i64]]
-  (l/given [same (= (engine/run-path dir a) (engine/run-path dir b))]
+  (l/given [same [(= (engine/run-path dir a) (engine/run-path dir b)) "(engine/run-path dir a) equals (engine/run-path dir b)"]]
     (= a b))
   {:proof [(l/simp [engine/run-path same-text-same-number] :at same)
            (l/exact same)]})
@@ -191,13 +209,13 @@
        (l/forall [state :in states] (and (bytes/saved? (engine/told state)) (numbers-in-order? state)))))
 
 (l/deflemma a-number-is-real [[n :any] [i :i64] [levels :nat]]
-  (l/given [is (= n i)]
+  (l/given [is [(= n i) "n equals i"]]
     (bytes/real? n levels))
   {:proof [(l/rw [is])
            (l/cases levels 0 [(l/simp [bytes/real?])] (inc k) [(l/simp [bytes/real?])])]})
 
 (l/deflemma a-list-is-real [[xs [:vec :any]] [levels :nat]]
-  (l/given [each (l/forall [x :in xs] (bytes/real? x levels))]
+  (l/given [each [(l/forall [x :in xs] (bytes/real? x levels)) "every x in xs satisfies (bytes/real? x levels)"]]
     (bytes/real? xs (inc levels)))
   {:proof [(l/rw [(l/unfold-eq bytes/real? xs (inc levels))])
            (l/simp :only [])
@@ -229,7 +247,7 @@
 (l/deflemma what-can-be-told
   "`encode-frame` throws, or it gives what can be read as `state`."
   [[state State]]
-  (l/given [taken (l/exception-is-ok (bin/encode-frame (engine/told state)))]
+  (l/given [taken [(l/exception-is-ok (bin/encode-frame (engine/told state))) "condition (l/exception-is-ok (bin/encode-frame (engine/told state))) holds"]]
     (and (bytes/saved? (engine/told state))
          (= (l/exception-value (bin/encode-frame (engine/told state)) "") (files-text state))))
   {:effects #{:throw :uncaught}
@@ -243,8 +261,8 @@
 (l/deflemma says-more
   "The file that says one of `states` or `state` says one of all these."
   [[d Disk] [dir :string] [states [:vec State]] [state State]]
-  (l/given [can-be-read (l/forall [other :in states] (and (bytes/saved? (engine/told other)) (numbers-in-order? other)))
-            saved (and (bytes/saved? (engine/told state)) (numbers-in-order? state))
+  (l/given [can-be-read [(l/forall [other :in states] (and (bytes/saved? (engine/told other)) (numbers-in-order? other))) "every other in states satisfies (and (bytes/saved? (engine/told other)) (numbers-in-order..."]
+            saved [(and (bytes/saved? (engine/told state)) (numbers-in-order? state)) "combined bounds/conditions: (bytes/saved? (engine/told state)) and (numbers-in-order? state)"]
             kept (disk/on-disk? d (engine/files-path dir)
                                 (conj (mapv (fn [other] (l/some-val (vec (files-text other)))) states)
                                       (l/some-val (vec (files-text state)))))]
@@ -260,7 +278,7 @@
   the call returned. What it says can be read."
   [[w :world] [dh DbDiskHandle] [dir :string] [state State] [states [:vec State]]]
   (l/given [sound (disk/sound-disk? (l/deref-in w disk/disk))
-            its-dir (= (durable/parent-dir (engine/files-path dir)) (:dir (l/deref-in w disk/disk)))
+            its-dir (disk/in-dir? (durable/parent-dir (engine/files-path dir)) (l/deref-in w disk/disk))
             says (says-one-of? (l/deref-in w disk/disk) dir states)
             numbers (numbers-in-order? state)]
     (l/exists [e Disk now [:vec State]]
@@ -344,8 +362,8 @@
   (l/given [right (new-file/right-file? file data blocks)
             ordered (pr/in-order? (pg/rows-of blocks))
             versions (new-file/i64-versions? (pg/rows-of blocks))
-            not-newer (l/forall [row :in (pg/rows-of blocks)] (<= (:version row) newest))
-            small (<= (l/int (count (file/block-bytes (:file/index file)))) (file/max-write))
+            not-newer [(l/forall [row :in (pg/rows-of blocks)] (<= (:version row) newest)) "every row in (pg/rows-of blocks) satisfies (<= (:version row) newest)"]
+            small [(<= (l/int (count (file/block-bytes (:file/index file)))) (file/max-write)) "length of (file/block-bytes (:file/index file)) is at most (file/max-write)"]
             kept (disk/on-disk? d (engine/run-path dir id)
                                 [(l/some-val (into data (vec (file/block-bytes (:file/index file)))))])]
     (whole-file? d dir {:id id :at (:file/size file) :size (l/int (count (file/block-bytes (:file/index file))))
@@ -365,9 +383,10 @@
   "When `write-run!` returns, the file is whole and has the rows. No other file changes."
   [[w :world] [dh DbDiskHandle] [dir :string] [max-blk Int] [id :i64] [rows [:vec Row]] [newest :i64]]
   (l/given [sound (disk/sound-disk? (l/deref-in w disk/disk))
-            its-dir (= dir (:dir (l/deref-in w disk/disk)))
+            its-dir (disk/in-dir? dir (l/deref-in w disk/disk))
             versions (new-file/i64-versions? rows)
-            not-newer (l/forall [row :in rows] (<= (:version row) newest))
+            not-newer [(l/forall [row :in rows] (<= (:version row) newest))
+                       "metadata field `newest` upper-bounds every row version written into this run"]
             ordered (pr/in-order? rows)]
     (l/exists [e Disk]
       (and (= (l/after w (engine/write-run! dh dir max-blk id rows newest)) (l/reset-in w disk/disk e))
@@ -454,9 +473,9 @@
   "After `use-files!` the file `files` says one of `saved`, or `state`. When it returned, it
   says `state`, and the engine has it."
   [[w :world] [engine Engine] [state State] [saved [:vec State]]]
-  (l/given [in-it (l/in-world? w (:state engine))
+  (l/given [in-it (pg/state-in-world? w engine)
             sound (disk/sound-disk? (l/deref-in w disk/disk))
-            its-dir (= (durable/parent-dir (engine/files-path (:engine/dir engine))) (:dir (l/deref-in w disk/disk)))
+            its-dir [(= (durable/parent-dir (engine/files-path (:engine/dir engine))) (:dir (l/deref-in w disk/disk))) "(durable/parent-dir (engine/files-path (:engine/dir engin... equals disk/disk in w.dir"]
             says (says-one-of? (l/deref-in w disk/disk) (:engine/dir engine) saved)
             numbers (numbers-in-order? state)]
     (l/exists [e Disk now [:vec State]]
@@ -487,7 +506,7 @@
   "A file whose name isn't among those that changed is still whole."
   [[d Disk] [e Disk] [but [:vec :string]] [dir :string] [run Run] [blocks [:vec [:vec Row]]]]
   (l/given [stay (disk/others-stay? d e but)
-            other (not (l/in? (engine/run-path dir (:id run)) but))
+            other [(not (l/in? (engine/run-path dir (:id run)) but)) "(engine/run-path dir (:id run)) is not in but"]
             whole (whole-file? d dir run blocks)]
     (whole-file? e dir run blocks))
   {:proof [(l/obtain [data kept more] := whole)
@@ -502,7 +521,7 @@
   "The blocks and Bloom filters in memory are still right when there is one more file."
   [[kept KeptBlocks] [written [:fn :i64 [:vec [:vec Row]]]] [new :i64] [blocks [:vec [:vec Row]]]]
   (l/given [right (pg/kept-right? kept written)
-            free (= (written new) [])]
+            free (pg/unused-run-id? written new)]
     (pg/kept-right? kept (with-file written new blocks)))
   {:proof [(l/obtain [blocks-ok blooms-ok] := right)
            (l/refine [?_ ?_])
@@ -519,7 +538,7 @@
 
 (l/deflemma rows-stay-with-a-new-file
   [[runs [:vec Run]] [written [:fn :i64 [:vec [:vec Row]]]] [new :i64] [blocks [:vec [:vec Row]]]]
-  (l/given [others (l/forall [run :in runs] (< (:id run) new))]
+  (l/given [others [(l/forall [run :in runs] (< (:id run) new)) "every run in runs satisfies (< (:id run) new)"]]
     (= (pg/rows-of-runs runs (with-file written new blocks)) (pg/rows-of-runs runs written)))
   {:proof [(l/induction runs :ih ih
              [] [(l/simp [pg/rows-of-runs])]
@@ -535,7 +554,7 @@
   [[d Disk] [dir :string] [runs [:vec Run]] [written [:fn :i64 [:vec [:vec Row]]]] [run Run] [blocks [:vec [:vec Row]]]]
   (l/given [right (pg/right-runs? d dir runs written)
             whole (whole-file? d dir run blocks)
-            others (l/forall [other :in runs] (< (:id other) (:id run)))
+            others [(l/forall [other :in runs] (< (:id other) (:id run))) "every other in runs satisfies (< (:id other) (:id run))"]
             older (pv/older-than? (pg/rows-of-runs runs written) (pg/rows-of blocks))]
     (pg/right-runs? d dir (into [run] runs) (with-file written (:id run) blocks)))
   {:proof [(l/obtain [each one-by-one] := right)
@@ -569,7 +588,7 @@
   [(engine/run-path dir id) (str (engine/files-path dir) ".new") (engine/files-path dir)])
 
 (l/deflemma another-file [[dir :string] [id :i64] [other :i64]]
-  (l/given [below (< other id)]
+  (l/given [below [(< other id) "other is strictly less than id"]]
     (not (l/in? (engine/run-path dir other) (names-of-a-flush dir id))))
   {:proof [(l/intro in)
            (l/simp [names-of-a-flush] :at in)
@@ -583,7 +602,7 @@
   [[d Disk] [e Disk] [dir :string] [runs [:vec Run]] [written [:fn :i64 [:vec [:vec Row]]]] [id :i64] [blocks [:vec [:vec Row]]]]
   (l/given [stay (disk/others-stay? d e (names-of-a-flush dir id))
             before (runs-on-disk? d dir runs written id)
-            room (< id 9223372036854775807)]
+            room [(< id 9223372036854775807) "id stays within signed 64-bit bounds"]]
     (and (runs-on-disk? e dir runs (with-file written id blocks) (inc id))
          (l/forall [run :in runs] (= (with-file written id blocks (:id run)) (written (:id run))))))
   {:proof [(l/have same (l/forall [run :in runs] (= (with-file written id blocks (:id run)) (written (:id run))))
@@ -608,8 +627,8 @@
    [e Disk] [next State] [now [:vec State]] [blocks [:vec [:vec Row]]]]
   (l/given [ok (right? w engine written saved)
             stay (disk/others-stay? (l/deref-in w disk/disk) e (names-of-a-flush (:engine/dir engine) (:next-id (l/deref-in w (:state engine)))))
-            room (< (:next-id (l/deref-in w (:state engine))) 9223372036854775807)
-            counted (= (:next-id next) (inc (:next-id (l/deref-in w (:state engine)))))
+            room (pg/next-id-fits? w engine)
+            counted [(= (:next-id next) (inc (:next-id (l/deref-in w (:state engine))))) "next.next-id equals (inc (:next-id (l/deref-in w (:state engine))))"]
             numbers (numbers-in-order? next)
             says (says-one-of? e (:engine/dir engine) now)
             memory-right (pg/right-memory? (:recent next))
@@ -617,9 +636,9 @@
             runs-right (pg/right-runs? e (:engine/dir engine) (:runs next) (with-file written (:next-id (l/deref-in w (:state engine))) blocks))
             older (pv/older-than? (pg/rows-of-runs (:runs next) (with-file written (:next-id (l/deref-in w (:state engine))) blocks))
                                   (pg/memory-rows (:recent next)))
-            each (l/forall [state :in (conj now next)]
+            each [(l/forall [state :in (conj now next)]
                    (runs-on-disk? e (:engine/dir engine) (:runs state) (with-file written (:next-id (l/deref-in w (:state engine))) blocks)
-                                  (:next-id next)))]
+                                  (:next-id next))) "every state in (conj now next) satisfies (runs-on-disk? e (:engine/dir engine) (:runs state) (with..."]]
     (right? (l/reset-in (l/reset-in w disk/disk e) (:state engine) next) engine
             (with-file written (:next-id (l/deref-in w (:state engine))) blocks) now))
   {:proof [(l/obtain [[[blocks-in kept] state-in _] sound its-dir its-parent _ _ _ [from-0 _] free] := ok)
@@ -641,7 +660,7 @@
   (l/given [stay (disk/others-stay? d e (names-of-a-flush dir id))
             before (runs-on-disk? d dir runs written id)
             right (pg/right-runs? d dir runs written)
-            room (< id 9223372036854775807)]
+            room [(< id 9223372036854775807) "id stays within signed 64-bit bounds"]]
     (and (pg/right-runs? e dir runs written)
          (pg/right-runs? e dir runs (with-file written id blocks))))
   {:proof [(l/obtain [now same] := (runs-stay-on-disk d e dir runs written id (by l/omega) blocks stay before room))
@@ -662,9 +681,9 @@
 
 (l/deflemma numbers-with-the-next-id [[state State] [flushed :i64]]
   (l/given [ok (numbers-in-order? state)
-            room (< (:next-id state) 9223372036854775807)
-            enough (<= (:flushed state) flushed)
-            not-more (<= flushed (:applied state))]
+            room (pg/state-next-id-fits? state)
+            enough [(<= (:flushed state) flushed) "state.flushed is at most flushed"]
+            not-more [(<= flushed (:applied state)) "flushed is at most state.applied"]]
     (numbers-in-order? (with-next-id state flushed)))
   {:proof [(l/simp [numbers-in-order? with-next-id] :at [ok ⊢])
            (l/obtain [a b c d e each newer-first in-memory] := ok)
@@ -678,12 +697,12 @@
    [e Disk] [flushed :i64] [now [:vec State]] [blocks [:vec [:vec Row]]]]
   (l/given [ok (right? w engine written saved)
             stay (disk/others-stay? (l/deref-in w disk/disk) e (names-of-a-flush (:engine/dir engine) (:next-id (l/deref-in w (:state engine)))))
-            room (< (:next-id (l/deref-in w (:state engine))) 9223372036854775807)
-            enough (<= (:flushed (l/deref-in w (:state engine))) flushed)
-            not-more (<= flushed (:applied (l/deref-in w (:state engine))))
+            room (pg/next-id-fits? w engine)
+            enough [(<= (:flushed (l/deref-in w (:state engine))) flushed) "engine.state in w.flushed is at most flushed"]
+            not-more [(<= flushed (:applied (l/deref-in w (:state engine)))) "flushed is at most engine.state in w.applied"]
             says (says-one-of? e (:engine/dir engine) now)
-            each (l/forall [state :in now]
-                   (runs-on-disk? e (:engine/dir engine) (:runs state) (with-file written (:next-id (l/deref-in w (:state engine))) blocks) (inc (:next-id (l/deref-in w (:state engine))))))]
+            each [(l/forall [state :in now]
+                   (runs-on-disk? e (:engine/dir engine) (:runs state) (with-file written (:next-id (l/deref-in w (:state engine))) blocks) (inc (:next-id (l/deref-in w (:state engine)))))) "every state in now satisfies (runs-on-disk? e (:engine/dir engine) (:runs state) (with..."]]
     (and (right? (l/reset-in (l/reset-in w disk/disk e) (:state engine) (with-next-id (l/deref-in w (:state engine)) flushed)) engine
                  (with-file written (:next-id (l/deref-in w (:state engine))) blocks) now)
          (= (pg/rows-of-state (with-next-id (l/deref-in w (:state engine)) flushed) (with-file written (:next-id (l/deref-in w (:state engine))) blocks))
@@ -710,12 +729,12 @@
 
 (l/deflemma on-disk-with-one-in-front
   [[e Disk] [dir :string] [runs [:vec Run]] [written [:fn :i64 [:vec [:vec Row]]]] [run Run] [blocks [:vec [:vec Row]]]]
-  (l/given [from-0 (<= 0 (:id run))
+  (l/given [from-0 [(<= 0 (:id run)) "run.id is non-negative"]
             whole (whole-file? e dir run blocks)
             others (runs-on-disk? e dir runs (with-file written (:id run) blocks) (inc (:id run)))
-            below (l/forall [other :in runs] (< (:id other) (:id run)))
+            below [(l/forall [other :in runs] (< (:id other) (:id run))) "every other in runs satisfies (< (:id other) (:id run))"]
             older (pv/older-than? (pg/rows-of-runs runs written) (pg/rows-of blocks))
-            some (pos? (count blocks))]
+            some (nonempty-blocks? blocks)]
     (runs-on-disk? e dir (into [run] runs) (with-file written (:id run) blocks) (inc (:id run))))
   {:proof [(l/have of-another (l/forall [other :in runs] (= (with-file written (:id run) blocks (:id other)) (written (:id other))))
              :by [(l/intro other in)
@@ -754,7 +773,9 @@
            (l/simp :at first)
            (l/simp [between? engine/before-key? first])]})
 
-(l/defprop same-rows? [[a [:vec Row]] [b [:vec Row]]]
+(l/defprop same-rows?
+  "Two row sequences contain the exact same set of rows."
+  [[a [:vec Row]] [b [:vec Row]]]
   (l/forall [row Row] (l/iff (l/in? row a) (l/in? row b))))
 
 (l/defschema db.engine/all-flushed [[state State]] State)
@@ -775,10 +796,10 @@
 (l/deflemma the-same-rows-in-a-file
   [[state State] [run Run] [written [:fn :i64 [:vec [:vec Row]]]] [blocks [:vec [:vec Row]]]]
   (l/given [right (pg/right-memory? (:recent state))
-            its-id (= (:id run) (:next-id state))
-            rows-are (= (pg/rows-of blocks) (engine/recent-rows (:recent state) "" nil))
-            others (= (pg/rows-of-runs (:runs state) (with-file written (:next-id state) blocks))
-                      (pg/rows-of-runs (:runs state) written))]
+            its-id (next-run-id? run state)
+            rows-are [(= (pg/rows-of blocks) (engine/recent-rows (:recent state) "" nil)) "(pg/rows-of blocks) equals (engine/recent-rows (:recent state) \"\" nil)"]
+            others [(= (pg/rows-of-runs (:runs state) (with-file written (:next-id state) blocks))
+                      (pg/rows-of-runs (:runs state) written)) "(pg/rows-of-runs (:runs state) (with-file written (:next-... equals (pg/rows-of-runs (:runs state) written)"]]
     (same-rows? (pg/rows-of-state (engine/with-memory-in-a-run (one-number-less state) run) (with-file written (:next-id state) blocks))
                 (pg/rows-of-state state written)))
   {:proof [(l/intro row)
@@ -794,9 +815,9 @@
 
 (l/deflemma numbers-with-a-new-file [[state State] [run Run]]
   (l/given [ok (numbers-in-order? state)
-            room (< (:next-id state) 9223372036854775807)
-            its-id (= (:id run) (:next-id state))
-            its-newest (= (:newest run) (:applied state))]
+            room (pg/state-next-id-fits? state)
+            its-id (next-run-id? run state)
+            its-newest [(= (:newest run) (:applied state)) "run.newest equals state.applied"]]
     (numbers-in-order? (engine/with-memory-in-a-run (one-number-less state) run)))
   {:proof [(l/obtain [a b c d e each newer-first _] := ok)
            (l/simp [numbers-in-order? engine/with-memory-in-a-run engine/all-flushed one-number-less pg/memory-rows])
@@ -809,7 +830,7 @@
 
 (l/deflemma numbers-when-all-is-flushed [[state State]]
   (l/given [ok (numbers-in-order? state)
-            room (< (:next-id state) 9223372036854775807)]
+            room (pg/state-next-id-fits? state)]
     (numbers-in-order? (engine/all-flushed (one-number-less state))))
   {:proof [(l/obtain [a b c d e each newer-first in-memory] := ok)
            (l/simp [numbers-in-order? engine/all-flushed one-number-less])
@@ -823,15 +844,15 @@
    [e Disk] [run Run] [now [:vec State]] [blocks [:vec [:vec Row]]]]
   (l/given [ok (right? w engine written saved)
             stay (disk/others-stay? (l/deref-in w disk/disk) e (names-of-a-flush (:engine/dir engine) (:next-id (l/deref-in w (:state engine)))))
-            room (< (:next-id (l/deref-in w (:state engine))) 9223372036854775807)
+            room (pg/next-id-fits? w engine)
             says (says-one-of? e (:engine/dir engine) now)
-            its-id (= (:id run) (:next-id (l/deref-in w (:state engine))))
-            its-newest (= (:newest run) (:applied (l/deref-in w (:state engine))))
+            its-id [(= (:id run) (:next-id (l/deref-in w (:state engine)))) "run has server id engine.state in w.next-id"]
+            its-newest [(= (:newest run) (:applied (l/deref-in w (:state engine)))) "run.newest equals engine.state in w.applied"]
             whole (whole-file? e (:engine/dir engine) run blocks)
-            some-blocks (pos? (count blocks))
-            rows-are (= (pg/rows-of blocks) (engine/recent-rows (:recent (l/deref-in w (:state engine))) "" nil))
-            each (l/forall [state :in now]
-                   (runs-on-disk? e (:engine/dir engine) (:runs state) (with-file written (:next-id (l/deref-in w (:state engine))) blocks) (inc (:next-id (l/deref-in w (:state engine))))))]
+            some-blocks (nonempty-blocks? blocks)
+            rows-are [(= (pg/rows-of blocks) (engine/recent-rows (:recent (l/deref-in w (:state engine))) "" nil)) "(pg/rows-of blocks) equals (engine/recent-rows (:recent (l/deref-in w (:state engine..."]
+            each [(l/forall [state :in now]
+                   (runs-on-disk? e (:engine/dir engine) (:runs state) (with-file written (:next-id (l/deref-in w (:state engine))) blocks) (inc (:next-id (l/deref-in w (:state engine)))))) "every state in now satisfies (runs-on-disk? e (:engine/dir engine) (:runs state) (with..."]]
     (and (right? (l/reset-in (l/reset-in w disk/disk e) (:state engine) (engine/with-memory-in-a-run (one-number-less (l/deref-in w (:state engine))) run)) engine
                  (with-file written (:next-id (l/deref-in w (:state engine))) blocks) now)
          (same-rows? (pg/rows-of-state (engine/with-memory-in-a-run (one-number-less (l/deref-in w (:state engine))) run) (with-file written (:next-id (l/deref-in w (:state engine))) blocks))
@@ -898,7 +919,7 @@
   [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]
    [e Disk] [next State] [blocks [:vec [:vec Row]]]]
   (l/given [ok (right? w engine written saved)
-            room (< (:next-id (l/deref-in w (:state engine))) 9223372036854775807)
+            room (pg/next-id-fits? w engine)
             stay (disk/others-stay? (l/deref-in w disk/disk) e [(engine/run-path (:engine/dir engine) (:next-id (l/deref-in w (:state engine))))])
             numbers (numbers-in-order? next)
             next-too (runs-on-disk? e (:engine/dir engine) (:runs next) (with-file written (:next-id (l/deref-in w (:state engine))) blocks)
@@ -989,15 +1010,15 @@
   [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]
    [f Disk] [now [:vec State]] [blocks [:vec [:vec Row]]]]
   (l/given [ok (right? w engine written saved)
-            room (< (:next-id (l/deref-in w (:state engine))) 9223372036854775807)
+            room (pg/next-id-fits? w engine)
             stay (disk/others-stay? (l/deref-in w disk/disk) f (names-of-a-flush (:engine/dir engine) (:next-id (l/deref-in w (:state engine)))))
             says (says-one-of? f (:engine/dir engine) now)
-            one-of (l/forall [other :in now]
+            one-of [(l/forall [other :in now]
                      (or (l/in? other saved)
-                         (as-if-flushed? other (with-file written (:next-id (l/deref-in w (:state engine))) blocks) (l/deref-in w (:state engine)) written)))
-            each (l/forall [other :in now]
+                         (as-if-flushed? other (with-file written (:next-id (l/deref-in w (:state engine))) blocks) (l/deref-in w (:state engine)) written))) "every other in now satisfies (or (l/in? other saved) (as-if-flushed? other (with-file ..."]
+            each [(l/forall [other :in now]
                    (runs-on-disk? f (:engine/dir engine) (:runs other) (with-file written (:next-id (l/deref-in w (:state engine))) blocks)
-                                  (inc (:next-id (l/deref-in w (:state engine))))))]
+                                  (inc (:next-id (l/deref-in w (:state engine)))))) "every other in now satisfies (runs-on-disk? f (:engine/dir engine) (:runs other) (with..."]]
     (flushed-from? w (l/reset-in (l/reset-in w disk/disk f) (:state engine) (one-number-less (l/deref-in w (:state engine)))) engine written saved false))
   {:proof [(l/have all-ok := ok)
            (l/obtain [[_ state-in _] _ _ _ _ _ _ [_ from-0 in-order room-too] _] := ok)
@@ -1019,8 +1040,8 @@
 (l/deflemma nothing-in-memory
   [[state State] [has [:fn :i64 [:vec [:vec Row]]]] [written [:fn :i64 [:vec [:vec Row]]]]]
   (l/given [right (pg/right-memory? (:recent state))
-            no-rows (= (engine/recent-rows (:recent state) "" nil) [])
-            others (= (pg/rows-of-runs (:runs state) has) (pg/rows-of-runs (:runs state) written))]
+            no-rows [(= (engine/recent-rows (:recent state) "" nil) []) "(engine/recent-rows (:recent state) \"\" nil) is empty"]
+            others [(= (pg/rows-of-runs (:runs state) has) (pg/rows-of-runs (:runs state) written)) "(pg/rows-of-runs (:runs state) has) equals (pg/rows-of-runs (:runs state) written)"]]
     (as-if-flushed? (engine/all-flushed (one-number-less state)) has state written))
   {:proof [(l/refine [l/rfl l/rfl l/rfl ?_])
            (l/intro row)
@@ -1033,10 +1054,10 @@
 (l/deflemma memory-in-a-new-file
   [[state State] [run Run] [written [:fn :i64 [:vec [:vec Row]]]] [blocks [:vec [:vec Row]]]]
   (l/given [right (pg/right-memory? (:recent state))
-            its-id (= (:id run) (:next-id state))
-            rows-are (= (pg/rows-of blocks) (engine/recent-rows (:recent state) "" nil))
-            others (= (pg/rows-of-runs (:runs state) (with-file written (:next-id state) blocks))
-                      (pg/rows-of-runs (:runs state) written))]
+            its-id (next-run-id? run state)
+            rows-are [(= (pg/rows-of blocks) (engine/recent-rows (:recent state) "" nil)) "(pg/rows-of blocks) equals (engine/recent-rows (:recent state) \"\" nil)"]
+            others [(= (pg/rows-of-runs (:runs state) (with-file written (:next-id state) blocks))
+                      (pg/rows-of-runs (:runs state) written)) "(pg/rows-of-runs (:runs state) (with-file written (:next-... equals (pg/rows-of-runs (:runs state) written)"]]
     (as-if-flushed? (engine/with-memory-in-a-run (one-number-less state) run) (with-file written (:next-id state) blocks) state written))
   {:proof [(l/refine [l/rfl l/rfl l/rfl ?_])
            (l/exact (the-same-rows-in-a-file state run written blocks right its-id rows-are others))]})
@@ -1045,7 +1066,7 @@
   "The end of a flush with nothing in memory."
   [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [f Disk]]
   (l/given [ok (right? w engine written saved)
-            room (< (:next-id (l/deref-in w (:state engine))) 9223372036854775807)
+            room (pg/next-id-fits? w engine)
             stay (disk/others-stay? (l/deref-in w disk/disk) f (names-of-a-flush (:engine/dir engine) (:next-id (l/deref-in w (:state engine)))))
             says (says-one-of? f (:engine/dir engine) [(engine/all-flushed (one-number-less (l/deref-in w (:state engine))))])
             as-flushed (as-if-flushed? (engine/all-flushed (one-number-less (l/deref-in w (:state engine))))
@@ -1079,13 +1100,13 @@
   [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [f Disk]
    [run Run] [blocks [:vec [:vec Row]]]]
   (l/given [ok (right? w engine written saved)
-            room (< (:next-id (l/deref-in w (:state engine))) 9223372036854775807)
+            room (pg/next-id-fits? w engine)
             stay (disk/others-stay? (l/deref-in w disk/disk) f (names-of-a-flush (:engine/dir engine) (:next-id (l/deref-in w (:state engine)))))
-            its-id (= (:id run) (:next-id (l/deref-in w (:state engine))))
-            its-newest (= (:newest run) (:applied (l/deref-in w (:state engine))))
+            its-id [(= (:id run) (:next-id (l/deref-in w (:state engine)))) "run has server id engine.state in w.next-id"]
+            its-newest [(= (:newest run) (:applied (l/deref-in w (:state engine)))) "run.newest equals engine.state in w.applied"]
             whole (whole-file? f (:engine/dir engine) run blocks)
-            some-blocks (pos? (count blocks))
-            rows-are (= (pg/rows-of blocks) (engine/recent-rows (:recent (l/deref-in w (:state engine))) "" nil))
+            some-blocks (nonempty-blocks? blocks)
+            rows-are [(= (pg/rows-of blocks) (engine/recent-rows (:recent (l/deref-in w (:state engine))) "" nil)) "(pg/rows-of blocks) equals (engine/recent-rows (:recent (l/deref-in w (:state engine..."]
             says (says-one-of? f (:engine/dir engine) [(engine/with-memory-in-a-run (one-number-less (l/deref-in w (:state engine))) run)])
             as-flushed (as-if-flushed? (engine/with-memory-in-a-run (one-number-less (l/deref-in w (:state engine))) run)
                                        (with-file written (:next-id (l/deref-in w (:state engine))) blocks) (l/deref-in w (:state engine)) written)
@@ -1115,8 +1136,8 @@
 (l/deflemma a-flush-of-nothing
   "With nothing in memory, a flush only saves the state."
   [[w :world] [engine Engine]]
-  (l/given [state-in (l/in-world? w (:state engine))
-            nothing (= (engine/recent-rows (:recent (l/deref-in w (:state engine))) "" nil) [])]
+  (l/given [state-in (pg/state-in-world? w engine)
+            nothing [(= (engine/recent-rows (:recent (l/deref-in w (:state engine))) "" nil) []) "(engine/recent-rows (:recent (l/deref-in w (:state engine... is empty"]]
     (and (l/iff (l/returns? w (engine/flush! engine))
                 (l/returns? (l/reset-in w (:state engine) (one-number-less (l/deref-in w (:state engine))))
                             (engine/use-files! engine (engine/all-flushed (one-number-less (l/deref-in w (:state engine)))))))
@@ -1130,10 +1151,10 @@
 (l/deflemma a-flush-that-cannot-write
   "A flush stops when the file of the rows can't be written."
   [[w :world] [engine Engine]]
-  (l/given [state-in (l/in-world? w (:state engine))
-            some (not (= (engine/recent-rows (:recent (l/deref-in w (:state engine))) "" nil) []))
-            failed (not (l/returns? (l/reset-in w (:state engine) (one-number-less (l/deref-in w (:state engine))))
-                                    (engine/write-run! (:engine/disk engine) (:engine/dir engine) (:db.limits/max-block engine) (:next-id (l/deref-in w (:state engine))) (engine/recent-rows (:recent (l/deref-in w (:state engine))) "" nil) (:applied (l/deref-in w (:state engine))))))]
+  (l/given [state-in (pg/state-in-world? w engine)
+            some (has-recent-rows? w engine)
+            failed [(not (l/returns? (l/reset-in w (:state engine) (one-number-less (l/deref-in w (:state engine))))
+                                    (engine/write-run! (:engine/disk engine) (:engine/dir engine) (:db.limits/max-block engine) (:next-id (l/deref-in w (:state engine))) (engine/recent-rows (:recent (l/deref-in w (:state engine))) "" nil) (:applied (l/deref-in w (:state engine)))))) "negated condition (l/returns? (l/reset-in w (:state engine) (one-number-les... does not hold"]]
     (and (not (l/returns? w (engine/flush! engine)))
          (= (l/after w (engine/flush! engine))
             (l/after (l/reset-in w (:state engine) (one-number-less (l/deref-in w (:state engine))))
@@ -1147,10 +1168,10 @@
 (l/deflemma a-flush-that-writes
   "When the file of the rows is there, a flush saves the state with it."
   [[w :world] [engine Engine]]
-  (l/given [state-in (l/in-world? w (:state engine))
-            some (not (= (engine/recent-rows (:recent (l/deref-in w (:state engine))) "" nil) []))
-            wrote (l/returns? (l/reset-in w (:state engine) (one-number-less (l/deref-in w (:state engine))))
-                              (engine/write-run! (:engine/disk engine) (:engine/dir engine) (:db.limits/max-block engine) (:next-id (l/deref-in w (:state engine))) (engine/recent-rows (:recent (l/deref-in w (:state engine))) "" nil) (:applied (l/deref-in w (:state engine)))))]
+  (l/given [state-in (pg/state-in-world? w engine)
+            some (has-recent-rows? w engine)
+            wrote [(l/returns? (l/reset-in w (:state engine) (one-number-less (l/deref-in w (:state engine))))
+                              (engine/write-run! (:engine/disk engine) (:engine/dir engine) (:db.limits/max-block engine) (:next-id (l/deref-in w (:state engine))) (engine/recent-rows (:recent (l/deref-in w (:state engine))) "" nil) (:applied (l/deref-in w (:state engine))))) "call (engine/write-run! (:engine/disk engine) (:engine/dir eng... completes without throwing in (l/reset-in w (:state engine) (one-number-less (l/deref-i..."]]
     (and (l/iff (l/returns? w (engine/flush! engine))
                 (l/returns? (l/after (l/reset-in w (:state engine) (one-number-less (l/deref-in w (:state engine))))
                                      (engine/write-run! (:engine/disk engine) (:engine/dir engine) (:db.limits/max-block engine) (:next-id (l/deref-in w (:state engine))) (engine/recent-rows (:recent (l/deref-in w (:state engine))) "" nil) (:applied (l/deref-in w (:state engine)))))
@@ -1173,7 +1194,7 @@
   "What `files` may say is on the disk while a flush writes other files."
   [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [e Disk] [blocks [:vec [:vec Row]]]]
   (l/given [ok (right? w engine written saved)
-            room (< (:next-id (l/deref-in w (:state engine))) 9223372036854775807)
+            room (pg/next-id-fits? w engine)
             stay (disk/others-stay? (l/deref-in w disk/disk) e (names-of-a-flush (:engine/dir engine) (:next-id (l/deref-in w (:state engine)))))]
     (and (l/forall [other :in saved]
            (runs-on-disk? e (:engine/dir engine) (:runs other) (with-file written (:next-id (l/deref-in w (:state engine))) blocks) (inc (:next-id (l/deref-in w (:state engine))))))
@@ -1190,8 +1211,8 @@
 (l/deflemma flushing-nothing
   [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]]
   (l/given [ok (right? w engine written saved)
-            room (< (:next-id (l/deref-in w (:state engine))) 9223372036854775807)
-            nothing (= (engine/recent-rows (:recent (l/deref-in w (:state engine))) "" nil) [])]
+            room (pg/next-id-fits? w engine)
+            nothing [(= (engine/recent-rows (:recent (l/deref-in w (:state engine))) "" nil) []) "(engine/recent-rows (:recent (l/deref-in w (:state engine... is empty"]]
     (and (l/=> (l/returns? w (engine/flush! engine))
                (flushed-from? w (l/after w (engine/flush! engine)) engine written saved true))
          (l/=> (not (l/returns? w (engine/flush! engine)))
@@ -1242,8 +1263,8 @@
 (l/deflemma flushing-rows
   [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]]
   (l/given [ok (right? w engine written saved)
-            room (< (:next-id (l/deref-in w (:state engine))) 9223372036854775807)
-            some (not (= (engine/recent-rows (:recent (l/deref-in w (:state engine))) "" nil) []))]
+            room (pg/next-id-fits? w engine)
+            some (has-recent-rows? w engine)]
     (and (l/=> (l/returns? w (engine/flush! engine))
                (flushed-from? w (l/after w (engine/flush! engine)) engine written saved true))
          (l/=> (not (l/returns? w (engine/flush! engine)))
@@ -1314,7 +1335,7 @@
   has the same rows, or those of before the flush. When it returns, all rows are in files."
   [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]]
   (l/given [ok (right? w engine written saved)
-            room (< (:next-id (l/deref-in w (:state engine))) 9223372036854775807)]
+            room (pg/next-id-fits? w engine)]
     (and (l/=> (l/returns? w (engine/flush! engine))
                (flushed-from? w (l/after w (engine/flush! engine)) engine written saved true))
          (l/=> (not (l/returns? w (engine/flush! engine)))

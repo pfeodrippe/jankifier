@@ -38,17 +38,26 @@
 ;; What a node takes from the network: raft.transport's own check of the token.
 ;; ---------------------------------------------------------------------------
 
-(l/defstruct-model GateNet [[:token [:maybe :string]]])
+(l/defstruct-model GateNet
+  [[:token [:maybe :string]]
+   [:addresses [:map :i32 [:pair :string :i32]]]
+   [:dyn-addrs [:maybe [:atom [:map :i32 [:pair :string :i32]]]]]])
 (l/defstruct-model GateMsg
   [[:type :keyword]
+   [:from :i32]
+   [:to :i32]
    [:auth [:maybe :string]]])
 (l/defschema raft.wire/valid-msg-type? [[msg GateMsg]] :bool)
+(l/defschema raft.transport/peer-address-with [[net GateNet] [dm [:map :i32 [:pair :string :i32]]] [to :i32]] [:maybe [:pair :string :i32]])
+(l/defschema raft.transport/peer-address [[net GateNet] [to :i32]] [:maybe [:pair :string :i32]])
+(l/defschema raft.transport/auth-ok-with? [[net GateNet] [dm [:map :i32 [:pair :string :i32]]] [msg GateMsg]] :bool)
 (l/defschema raft.transport/auth-ok? [[net GateNet] [msg GateMsg]] :bool)
 
 (defn taken?
   "Whether a node with `token` takes message `msg` that came with `auth`."
   [token auth msg]
-  (transport/auth-ok? {:token token} {:type (:type msg) :auth auth}))
+  (transport/auth-ok? {:token token :addresses {} :dyn-addrs nil}
+                      {:type (:type msg) :from (:from msg) :to (:to msg) :auth auth}))
 (l/defschema taken? [[token [:maybe :string]] [auth [:maybe :string]] [msg Message]] :bool)
 
 ;; ---------------------------------------------------------------------------
@@ -95,6 +104,11 @@
   (n/work (mapv (fn [a] (:action a)) actions)))
 (l/defschema work [[actions [:vec SysAction]]] :nat)
 
+(l/defprop short-sys-work?
+  "Total log entries added by `actions` stay below `i64` max (`2^63 - 1`), preventing log-index overflow."
+  [[actions [:vec SysAction]]]
+  (< (work actions) 9223372036854775807))
+
 (defn commands-in
   "The commands that somebody gave to some node."
   [actions]
@@ -125,12 +139,18 @@
 ;; The promises
 ;; ---------------------------------------------------------------------------
 
+(l/deflemma taken-from-keeps-world
+  "Checking message authentication with static `:dyn-addrs nil` does not mutate the world."
+  [[w :world] [token [:maybe :string]] [auth [:maybe :string]] [nodes [:vec Node]] [pick :nat]]
+  (= (l/after w (taken-from? token auth nodes pick)) w)
+  {:proof [(l/simp [taken-from? taken? transport/auth-ok?])]})
+
 (l/deflemma sys-step-inv
   "Every step keeps it, and what was committed."
   [[w :world] [token [:maybe :string]] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat]
    [nodes [:vec Node]] [history [:vec Entry]] [least [:fn :nat :nat]] [a SysAction]]
-  (l/given [distinct (l/nodup? universe) valid (ms/valid-cfg? init)
-            small (< (+ cap (n/size-of (:action a))) 9223372036854775807)
+  (l/given [distinct [(l/nodup? universe) "universe has no duplicate elements"] valid (ms/valid-cfg? init)
+            small [(< (+ cap (n/size-of (:action a))) 9223372036854775807) "cap + (n/size-of (:action a)) stays within signed 64-bit bounds"]
             inv (ns/run-inv? universe init cap nodes history least)]
     (ns/run-inv? universe init (+ cap (n/size-of (:action a))) (l/result w (sys-step token nodes a)) history least)
     {:proof
@@ -141,8 +161,8 @@
         := (fn [after [sent kept]] [sent (ns/inv-much-later universe init cap _ _ history least kept)]))
       (l/unfold sys-step)
       (l/when [deliver (= (:kind (:action a)) :deliver)]
-        (l/if [takes (= (taken-from? token (:auth a) nodes (:pick (:action a))) true)]
-          [(l/simp [deliver takes]) (l/exact acts)]
+        (l/if [takes (= (l/result w (taken-from? token (:auth a) nodes (:pick (:action a)))) true)]
+          [(l/simp [deliver takes taken-from-keeps-world]) (l/exact acts)]
           [(l/simp [deliver takes]) (l/exact (later _ inv))]))
       (l/if [again (= (:kind (:action a)) :start-again)]
         [(l/simp [deliver again])
@@ -153,7 +173,7 @@
   "Every step tells the nodes only the commands of its action."
   [[w :world] [token [:maybe :string]] [commands [:vec :any]] [top :nat] [nodes [:vec Node]] [a SysAction]]
   (l/given [before (known/nothing-invented? commands top nodes)
-            committed (l/forall [n :in nodes] (<= (l/int (:commit-index (:mem n))) top))
+            committed [(l/forall [n :in nodes] (<= (l/int (:commit-index (:mem n))) top)) "every n in nodes satisfies (<= (l/int (:commit-index (:mem n))) top)"]
             sent (ns/only-node-msgs? nodes)]
     (known/nothing-invented? (concat commands (commands-in [a])) top (l/result w (sys-step token nodes a)))
     {:proof
@@ -164,8 +184,8 @@
                         committed sent))
       (l/unfold sys-step)
       (l/when [deliver (= (:kind (:action a)) :deliver)]
-        (l/if [takes (= (taken-from? token (:auth a) nodes (:pick (:action a))) true)]
-          [(l/simp [deliver takes]) (l/exact acts)]
+        (l/if [takes (= (l/result w (taken-from? token (:auth a) nodes (:pick (:action a)))) true)]
+          [(l/simp [deliver takes taken-from-keeps-world]) (l/exact acts)]
           [(l/simp [deliver takes]) (l/exact all-the-same)]))
       (l/if [again (= (:kind (:action a)) :start-again)]
         [(l/simp [deliver again])
@@ -204,7 +224,7 @@
 
 (l/deflemma the-history-begins
   [[w :world] [token [:maybe :string]] [universe [:vec :i32]] [init [:vec :i32]]]
-  (l/given [ok (= (m/dyn-ids-ok? universe init) true)]
+  (l/given [ok [(= (m/dyn-ids-ok? universe init) true) "(m/dyn-ids-ok? universe init) holds"]]
     (l/exists [history [:vec Entry]] (the-history-of? w token universe init [] history))
     {:proof
      [(l/have start := (ns/boot-inv universe init ok))
@@ -238,12 +258,12 @@
   "The nodes kept to `history`. After one more action they keep to a longer one."
   [[w :world] [token [:maybe :string]] [universe [:vec :i32]] [init [:vec :i32]] [did :nat]
    [commands [:vec :any]] [nodes [:vec Node]] [history [:vec Entry]] [a SysAction]]
-  (l/given [distinct (l/nodup? universe) valid (ms/valid-cfg? init)
-            small (< (+ did (n/size-of (:action a))) 9223372036854775807)
+  (l/given [distinct [(l/nodup? universe) "universe has no duplicate elements"] valid (ms/valid-cfg? init)
+            small [(< (+ did (n/size-of (:action a))) 9223372036854775807) "did + (n/size-of (:action a)) stays within signed 64-bit bounds"]
             inv (ns/run-inv? universe init did nodes history ns/from-nothing)
-            kept (l/forall [n :in nodes] (ns/keeps? (:mem n) history))
+            kept [(l/forall [n :in nodes] (ns/keeps? (:mem n) history)) "every n in nodes satisfies (ns/keeps? (:mem n) history)"]
             clean (known/nothing-invented? commands (l/len history) nodes)
-            all (l/forall [e :in history] (known/known? commands e))]
+            all [(l/forall [e :in history] (known/known? commands e)) "every e in history satisfies (known/known? commands e)"]]
     (l/exists [more [:vec Entry]]
       (and (ns/run-inv? universe init (+ did (n/size-of (:action a))) (l/result w (sys-step token nodes a)) (concat history more) ns/from-nothing)
            (l/forall [n :in (l/result w (sys-step token nodes a))] (ns/keeps? (:mem n) (concat history more)))
@@ -269,8 +289,8 @@
 (l/deflemma the-history-goes-on
   [[w :world] [token [:maybe :string]] [universe [:vec :i32]] [init [:vec :i32]] [before [:vec SysAction]] [a SysAction]
    [history [:vec Entry]]]
-  (l/given [ok (= (m/dyn-ids-ok? universe init) true)
-            small (< (work (concat before [a])) 9223372036854775807)
+  (l/given [ok [(= (m/dyn-ids-ok? universe init) true) "(m/dyn-ids-ok? universe init) holds"]
+            small [(< (work (concat before [a])) 9223372036854775807) "(work (concat before [a])) stays within signed 64-bit bounds"]
             its (the-history-of? w token universe init before history)]
     (l/exists [longer [:vec Entry]] (the-history-of? w token universe init (concat before [a]) longer))
     {:proof
@@ -308,7 +328,7 @@
   "After any actions there is a history that the nodes kept to all along, and what comes
   goes on from there. All that is in it was given to some node before it was committed."
   [[w :world] [token [:maybe :string]] [universe [:vec :i32]] [init [:vec :i32]] [size :nat]]
-  (l/given [ok (= (m/dyn-ids-ok? universe init) true)]
+  (l/given [ok [(= (m/dyn-ids-ok? universe init) true) "(m/dyn-ids-ok? universe init) holds"]]
     (l/forall [actions [:vec SysAction]]
       (l/implies (= (l/len actions) size) (< (work actions) 9223372036854775807)
         (l/exists [history [:vec Entry]] (the-history-of? w token universe init actions history))))
@@ -332,7 +352,7 @@
 (l/deflemma sys-run-inv
   "It holds after any actions."
   [[w :world] [token [:maybe :string]] [universe [:vec :i32]] [init [:vec :i32]] [actions [:vec SysAction]]]
-  (l/given [ok (= (m/dyn-ids-ok? universe init) true) short (< (work actions) 9223372036854775807)]
+  (l/given [ok [(= (m/dyn-ids-ok? universe init) true) "(m/dyn-ids-ok? universe init) holds"] short [(< (work actions) 9223372036854775807) "(work actions) stays within signed 64-bit bounds"]]
     (l/exists [history [:vec Entry]]
       (ns/inv? universe init (work actions) (l/result w (sys-run-cluster universe init token actions)) history ns/from-nothing))
     {:proof
@@ -358,19 +378,23 @@
   whoever times out, crashes, starts again, joins, leaves or hands its leadership over: no
   two nodes lead in the same term, and none commits an entry that another one has different."
   [[universe [:vec :i32]] [init [:vec :i32]] [token [:maybe :string]] [actions [:vec SysAction]]]
-  (l/given [ok (= (m/dyn-ids-ok? universe init) true) short (< (work actions) 9223372036854775807)]
+  (l/given [ok (m/valid-dyn-cluster? universe init) short (short-sys-work? actions)]
     (= (safe? (sys-run-cluster universe init token actions)) true)
     {:proof
-     [(l/obtain [history inv] := (sys-run-inv _ token universe init actions ok short))
+     [(l/unfold m/valid-dyn-cluster? :at ok)
+      (l/unfold short-sys-work? :at short)
+      (l/obtain [history inv] := (sys-run-inv _ token universe init actions ok short))
       (l/exact (safe-of universe init _ _ history ns/from-nothing inv))]}))
 
 (l/defthm raft-whole-system-same-store
   "Two nodes that committed as much have the same store, whatever `apply-command` does."
   [[universe [:vec :i32]] [init [:vec :i32]] [token [:maybe :string]] [actions [:vec SysAction]]]
-  (l/given [ok (= (m/dyn-ids-ok? universe init) true) short (< (work actions) 9223372036854775807)]
+  (l/given [ok (m/valid-dyn-cluster? universe init) short (short-sys-work? actions)]
     (= (s/same-stores? (sys-run-cluster universe init token actions) w/apply-command) true)
     {:proof
-     [(l/obtain [history inv] := (sys-run-inv _ token universe init actions ok short))
+     [(l/unfold m/valid-dyn-cluster? :at ok)
+      (l/unfold short-sys-work? :at short)
+      (l/obtain [history inv] := (sys-run-inv _ token universe init actions ok short))
       (l/exact (ns/same-stores-of universe init _ _ history ns/from-nothing inv))]}))
 
 (l/defthm one-history
@@ -382,7 +406,7 @@
   the first `k` actions, but for raft's own (nil in the first entry of a log, 0 where the
   members change). So a command given later than that comes behind them."
   [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [token [:maybe :string]] [actions [:vec SysAction]]]
-  (l/given [ok (= (m/dyn-ids-ok? universe init) true) short (< (work actions) 9223372036854775807)]
+  (l/given [ok (m/valid-dyn-cluster? universe init) short (short-sys-work? actions)]
     (l/exists [history [:vec Entry]]
       (and (ns/numbered? history)
            (<= (l/len history) (work actions))
@@ -394,7 +418,9 @@
                       e :in (List/take (l/nat (l/int (:commit-index (:mem n)))) history)]
              (l/in? (:command e) (cons nil (cons 0 (commands-in (List/take k actions))))))))
     {:proof
-     [(l/obtain [history [_ inv] keep _] := (one-history-for-a-run w token universe init _ ok actions rfl short))
+     [(l/unfold m/valid-dyn-cluster? :at ok)
+      (l/unfold short-sys-work? :at short)
+      (l/obtain [history [_ inv] keep _] := (one-history-for-a-run w token universe init _ ok actions rfl short))
       (l/exact [history (ns/history-is-numbered universe init _ _ history ns/from-nothing inv)
                 (ns/history-is-short universe init _ _ history ns/from-nothing inv)
                 (fn [k] (ns/all-seen-to-keep _ history (fn [n n-in] (And/left (keep k n n-in)))))
@@ -419,7 +445,10 @@
   stale-term `:append-entries` or `:install-snapshot` (`msg.term < st.current-term`)
   to `raft.server/handle!` NEVER modifies `(:election-deadline server)`."
   [[st RaftState] [msg Message]]
-  (l/given [htype (or (= (:type msg) :append-entries) (= (:type msg) :install-snapshot)) hstale (< (:term msg) (:current-term st))]
+  (l/given [htype [(or (= (:type msg) :append-entries) (= (:type msg) :install-snapshot))
+                   "only leader AppendEntries/InstallSnapshot messages can reset the election timer"]
+            hstale [(< (:term msg) (:current-term st))
+                    "message carries a strictly older term than the receiver"]]
     (= (handle-keeps-deadline? st msg) true)
     {:proof
    [(l/obtain (or hae his) := htype)
@@ -452,7 +481,8 @@
   "Mutant (Bug #22): unconditional `reset-deadline!` in `handle!` FAILS the
   direct whole-server stale-term timer theorem."
   [[st RaftState] [msg Message]]
-  (l/given [hae (= (:type msg) :append-entries) hstale (< (:term msg) (:current-term st))]
+  (l/given [hae [(= (:type msg) :append-entries) "stale AppendEntries tests unconditional timer reset"]
+            hstale [(< (:term msg) (:current-term st)) "message carries a strictly older term"]]
     (= (handle-stale-timer-mutant-keeps-deadline? st msg) true)
     {:expect :error}))
 
@@ -460,15 +490,15 @@
   "In a cluster with a token, a message that comes with another one, or with none,
   is dropped: no server changes, and nothing is sent."
   [[token :string] [nodes [:vec Node]] [a SysAction]]
-  (l/given [delivery (= (:kind (:action a)) :deliver)
-            wrong (not= (:auth a) token)]
+  (l/given [delivery [(= (:kind (:action a)) :deliver) "only message delivery actions carry a cluster auth token"]
+            wrong [(not= (:auth a) token) "incoming message token does not match the cluster secret"]]
     (= (sys-step token nodes a) nodes)
-    {:proof [(l/simp [sys-step delivery taken-from? taken? transport/auth-ok?])
+    {:proof [(l/simp [sys-step delivery taken-from? taken? transport/auth-ok? transport/auth-ok-with?])
              l/grind]}))
 
 (l/defmutant any-token-is-taken
   "The transport doesn't compare the token."
-  transport/auth-ok?
+  transport/auth-ok-with?
   {(= (:token net) (:auth msg)) true}
   {:noticed-by [a-wrong-token-changes-nothing]})
 

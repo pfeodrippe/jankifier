@@ -540,74 +540,92 @@
   `(and (= (:a s) v1) (= (:b s) v2))`."
   nil)
 
+(declare parse-given-bindings resolve-defprop-info qualify-names substitute-transparent-prop)
+
 (defn expand-statement-sugar
-  "Expand pure-Clojure statement combinators (`same-fields`, `fields=`) inside
-  a theorem/lemma/claim/prop statement before translation."
-  [form]
-  (cond
-    (and (seq? form) (symbol? (first form))
-         (= (name (first form)) "same-fields")
-         (= 4 (count form)))
-    (let [a (expand-statement-sugar (nth form 1))
-          b (expand-statement-sugar (nth form 2))
-          ks (nth form 3)
-          mk-eqs (fn [target]
-                   (let [eqs (map (fn [k] `(~'= ~(list k target) ~(list k b))) ks)]
-                     (cond
-                       (empty? eqs) true
-                       (= 1 (count eqs)) (first eqs)
-                       :else (cons 'and eqs))))]
-      (if (symbol? a)
-        (mk-eqs a)
-        (let [tmp (gensym "sf_")]
-          `(let [~tmp ~a] ~(mk-eqs tmp)))))
+  "Expand pure-Clojure statement combinators (`same-fields`, `fields=`, `given`, `forall`)
+  inside a theorem/lemma/claim/prop statement before translation."
+  ([form] (expand-statement-sugar form true))
+  ([form require-reason?]
+   (cond
+     (and (seq? form) (symbol? (first form))
+          (= (name (first form)) "same-fields")
+          (= 4 (count form)))
+     (let [a (expand-statement-sugar (nth form 1) require-reason?)
+           b (expand-statement-sugar (nth form 2) require-reason?)
+           ks (nth form 3)
+           mk-eqs (fn [target]
+                    (let [eqs (map (fn [k] `(~'= ~(list k target) ~(list k b))) ks)]
+                      (cond
+                        (empty? eqs) true
+                        (= 1 (count eqs)) (first eqs)
+                        :else (cons 'and eqs))))]
+       (if (symbol? a)
+         (mk-eqs a)
+         (let [tmp (gensym "sf_")]
+           `(let [~tmp ~a] ~(mk-eqs tmp)))))
 
-    (and (seq? form) (symbol? (first form))
-         (= (name (first form)) "fields=")
-         (= 3 (count form))
-         (map? (nth form 2)))
-    (let [s (expand-statement-sugar (nth form 1))
-          m (nth form 2)
-          mk-eqs (fn [target]
-                   (let [eqs (map (fn [[k v]]
-                                    `(~'= ~(list k target) ~(expand-statement-sugar v)))
-                                  m)]
-                     (cond
-                       (empty? eqs) true
-                       (= 1 (count eqs)) (first eqs)
-                       :else (cons 'and eqs))))]
-      (if (symbol? s)
-        (mk-eqs s)
-        (let [tmp (gensym "sf_")]
-          `(let [~tmp ~s] ~(mk-eqs tmp)))))
+     (and (seq? form) (symbol? (first form))
+          (= (name (first form)) "fields=")
+          (= 3 (count form))
+          (map? (nth form 2)))
+     (let [s (expand-statement-sugar (nth form 1) require-reason?)
+           m (nth form 2)
+           mk-eqs (fn [target]
+                    (let [eqs (map (fn [[k v]]
+                                     `(~'= ~(list k target) ~(expand-statement-sugar v require-reason?)))
+                                   m)]
+                      (cond
+                        (empty? eqs) true
+                        (= 1 (count eqs)) (first eqs)
+                        :else (cons 'and eqs))))]
+       (if (symbol? s)
+         (mk-eqs s)
+         (let [tmp (gensym "sf_")]
+           `(let [~tmp ~s] ~(mk-eqs tmp)))))
 
-    (and (seq? form) (symbol? (first form))
-         (= (name (first form)) "given")
-         (= 3 (count form))
-         (vector? (second form)))
-    (let [pairs (partition 2 (second form))
-          body (expand-statement-sugar (nth form 2))]
-      (reduce (fn [acc [_ pred]]
-                `(jank2lean/implies ~(expand-statement-sugar pred) ~acc))
-              body
-              (reverse pairs)))
+     (and (seq? form) (symbol? (first form))
+          (= (name (first form)) "given")
+          (= 3 (count form))
+          (vector? (second form)))
+     (let [parsed (parse-given-bindings (if require-reason? "statement" "statement")
+                                        (second form) 0 true)
+           body (expand-statement-sugar (nth form 2) true)]
+       (reduce (fn [acc {:keys [pred]}]
+                 `(jank2lean/implies ~pred ~acc))
+               body
+               (reverse parsed)))
 
-    (and (seq? form) (symbol? (first form))
-         (= (name (first form)) "forall")
-         (= 3 (count form))
-         (vector? (second form))
-         (seq (second form))
-         (every? vector? (second form)))
-    (reduce (fn [acc [n t]] `(jank2lean/forall [~n ~t] ~acc))
-            (expand-statement-sugar (nth form 2))
-            (reverse (second form)))
+     (and (seq? form) (symbol? (first form))
+          (= (name (first form)) "forall")
+          (= 3 (count form))
+          (vector? (second form))
+          (seq (second form))
+          (every? vector? (second form)))
+     (reduce (fn [acc [n t]] `(jank2lean/forall [~n ~t] ~acc))
+             (expand-statement-sugar (nth form 2) require-reason?)
+             (reverse (second form)))
 
-    (seq? form) (clojure.core/apply list (map expand-statement-sugar form))
-    (vector? form) (mapv expand-statement-sugar form)
-    (map? form) (into {} (map (fn [[k v]]
-                                [k (if (= k :exists) v (expand-statement-sugar v))])
-                              form))
-    :else form))
+     (and (seq? form) (symbol? (first form))
+          (let [dp (resolve-defprop-info form)]
+            (and dp (:transparent-template dp))))
+     (let [dp (resolve-defprop-info form)
+           tpl (:transparent-template dp)
+           args (mapv (fn [x] (expand-statement-sugar x require-reason?)) (rest form))
+           ps (cond
+                (= (count args) (count (:params tpl))) (:params tpl)
+                (= (count args) (count (:all-params tpl))) (:all-params tpl)
+                :else nil)]
+       (if ps
+         (substitute-transparent-prop (:body tpl) (zipmap ps args))
+         (clojure.core/apply list (first form) args)))
+
+     (seq? form) (clojure.core/apply list (map (fn [x] (expand-statement-sugar x require-reason?)) form))
+     (vector? form) (mapv (fn [x] (expand-statement-sugar x require-reason?)) form)
+     (map? form) (into {} (map (fn [[k v]]
+                                 [k (if (= k :exists) v (expand-statement-sugar v require-reason?))])
+                               form))
+     :else form)))
 
 (defn validate-sig
   "Validate jankifier's canonical inputs-only vector-pair binder signature
@@ -660,21 +678,80 @@
           concl
           (reverse (validate-sig "signature" sig))))
 
+(defn resolve-defprop-info
+  "If `spec` is a call `(prop-sym arg ...)` whose head resolves in `*ns*` to a
+  registered `l/defprop`, return `{:sym prop-sym :doc <non-blank-string-or-nil>}`;
+  otherwise return `nil`."
+  [spec]
+  (clojure.core/when (and (seq? spec) (symbol? (first spec)))
+    (let [sym (first spec)
+          v (resolve sym)
+          m (clojure.core/when v (meta v))
+          val (clojure.core/when v (deref v))]
+      (clojure.core/when (and (= :spec (:jank2lean/proof m))
+                              (map? val)
+                              (= "Prop" (:ret val)))
+        (let [d (or (:doc m) (:doc val))]
+          {:sym sym
+           :doc (clojure.core/when (and (string? d) (not (str/blank? d))) d)
+           :transparent-template (:transparent-template val)})))))
+
 (defn parse-given-bindings
-  "Parse `(l/given [h1 (pred1 x) _ (pred2 x)] concl opts?)` bindings.
-  Flat `[name pred ...]` pairs just like Clojure `let`; `_` is auto-named."
-  ([what bs] (parse-given-bindings what bs 0))
-  ([what bs offset]
+  "Parse `(l/given [h1 [pred1 \"why\"] h2 (doc-prop x) ...] concl opts?)` bindings.
+  Flat `[name spec ...]` pairs just like Clojure `let`; `_` is auto-named.
+  EVERY precondition in EVERY form (`defthm`, `deflemma`, `defsearch`, `defclaim`,
+  nested `l/given`, `prove!`) MUST explain why it is needed — either inline as
+  `[pred \"brief reason\"]` or by calling a documented `l/defprop` whose docstring
+  states the invariant."
+  ([what bs] (parse-given-bindings what bs 0 true))
+  ([what bs offset] (parse-given-bindings what bs offset true))
+  ([what bs offset _require-reason?]
    (when-not (and (vector? bs) (even? (count bs)))
      (throw (ex-info (str what ": l/given bindings must be a vector of [name pred ...] pairs, not " (pr-str bs))
                      {:bindings bs})))
    (vec (map-indexed
-          (fn [i [n pred]]
+          (fn [i [n spec]]
             (when-not (symbol? n)
               (throw (ex-info (str what ": l/given binding name must be a symbol (or _), not " (pr-str n))
                               {:name n})))
-            [(if (= n '_) (symbol (str "__given_" (+ offset i))) n)
-             (expand-statement-sugar pred)])
+            (let [bname (if (= n '_) (symbol (str "__given_" (+ offset i))) n)]
+              (cond
+                (vector? spec)
+                  (if (and (= 2 (count spec))
+                           (string? (second spec))
+                           (not (str/blank? (second spec))))
+                    (let [raw-pred (first spec)
+                          reason (second spec)]
+                      {:name bname
+                       :raw-name n
+                       :raw-pred raw-pred
+                       :reason reason
+                       :pred (expand-statement-sugar raw-pred true)})
+                    (throw (ex-info (str what ": l/given precondition " n
+                                         " vector form must be [pred \"brief reason\"], not " (pr-str spec))
+                                    {:name n :spec spec})))
+
+                :else
+                  (let [dp (resolve-defprop-info spec)]
+                    (cond
+                      (and dp (:doc dp))
+                        {:name bname
+                         :raw-name n
+                         :raw-pred spec
+                         :reason (:doc dp)
+                         :pred (expand-statement-sugar spec true)}
+
+                      dp
+                        (throw (ex-info (str what ": l/given precondition " n " calls l/defprop " (:sym dp)
+                                             " which has no docstring; add a docstring to " (:sym dp)
+                                             " or write [" (pr-str spec) " \"brief reason\"]")
+                                        {:name n :defprop (:sym dp) :spec spec}))
+
+                      :else
+                        (throw (ex-info (str what ": l/given precondition " n
+                                             " must explain why it is needed — write [" (pr-str spec)
+                                             " \"brief reason\"] or abstract it into a documented l/defprop")
+                                        {:name n :spec spec})))))))
           (partition 2 bs)))))
 
 (defn given-form?
@@ -704,6 +781,29 @@
                    [n]))
                sig)))
 
+(defn check-no-top-level-implies!
+  "Reject bare top-level `(l/=> ...)` or `(l/implies ...)` as the outer body of a
+  `defthm`/`deflemma`/`defsearch`/`defclaim` (peeling off outer `let`/`l/let`).
+  Domain preconditions must use `(l/given [h [pred \"brief reason\"]] ...)` or a
+  documented `l/defprop`. Inner `l/=>` inside `(and ...)` for case splits is fine."
+  [what form]
+  (let [unwrapped (loop [f form]
+                    (if (and (seq? f)
+                             (symbol? (first f))
+                             (= (name (first f)) "let")
+                             (= (count f) 3)
+                             (vector? (second f)))
+                      (recur (nth f 2))
+                      f))]
+    (clojure.core/when (and (seq? unwrapped)
+                            (symbol? (first unwrapped))
+                            (contains? #{"=>" "implies"} (name (first unwrapped))))
+      (throw (ex-info (str what ": top-level " (first unwrapped)
+                           " is not allowed as a precondition — move preconditions into "
+                           "(l/given [h [pred \"brief reason\"]] ...) or a documented l/defprop "
+                           "(inner l/=> inside (and ...) for case splits is fine)")
+                      {:form form})))))
+
 (defn unwrap-body-prefix
   "Recursively unwrap alternating `(l/given [h P ...] inner opts?)` and
   `(l/forall [[y U] ...] inner)` at the top of a theorem/lemma body, returning
@@ -712,17 +812,19 @@
   (cond
     (given-form? form)
       (let [raw-bs (second form)
-            pairs (parse-given-bindings what raw-bs offset)
-            raw-pairs (vec (map vec (partition 2 raw-bs)))
-            inner (unwrap-body-prefix what (nth form 2) (+ offset (count pairs)))
+            parsed (parse-given-bindings what raw-bs offset true)
+            raw-meta (mapv (fn [{:keys [raw-name raw-pred reason]}]
+                             (if reason [raw-name raw-pred reason] [raw-name raw-pred]))
+                           parsed)
+            inner (unwrap-body-prefix what (nth form 2) (+ offset (count parsed)))
             extra (drop 3 form)]
         {:wrap (fn [c]
-                 (reduce (fn [acc [_ pred]] `(jank2lean/implies ~pred ~acc))
+                 (reduce (fn [acc {:keys [pred]}] `(jank2lean/implies ~pred ~acc))
                          ((:wrap inner) c)
-                         (reverse pairs)))
-         :names (into (mapv first pairs) (:names inner))
+                         (reverse parsed)))
+         :names (into (mapv :name parsed) (:names inner))
          :inputs (:inputs inner)
-         :givens (into raw-pairs (:givens inner))
+         :givens (into raw-meta (:givens inner))
          :concl (:concl inner)
          :extra-opts (concat extra (:extra-opts inner))})
     (forall-sig-form? form)
@@ -752,7 +854,7 @@
   "deflemma/defthm arguments after the name, as {:doc :stmt :opts :names}:
   an optional docstring, then either:
     - a canonical inputs-only vector-pair signature `[[x :nat] [y :nat]]` and a
-      conclusion (or `(l/given [h (pred x) _ (pred2 x)] concl opts?)`); or
+      conclusion (or `(l/given [h [pred \"why\"] h2 (doc-prop x)] concl opts?)`); or
     - a whole statement (or `defclaim` call);
   followed by an optional options map `{:proof [...] :by ... :uses [...]}`."
   [what args]
@@ -762,17 +864,18 @@
         body0 (if sig? (second args) (first args))
         unwrapped (unwrap-body-prefix what body0 0)
         concl-raw (:concl unwrapped)
+        _ (check-no-top-level-implies! what concl-raw)
         more (concat (:extra-opts unwrapped) (if sig? (drop 2 args) (rest args)))
         opts (parse-trailing-opts what more)
         [stmt names inputs-meta givens-meta]
         (if sig?
           (let [sig (validate-sig what (first args))
-                body-stmt ((:wrap unwrapped) (expand-statement-sugar concl-raw))]
+                body-stmt ((:wrap unwrapped) (expand-statement-sugar concl-raw true))]
             [(signature->statement sig body-stmt)
              (into (sig-intro-names sig) (:names unwrapped))
              (into sig (:inputs unwrapped))
              (:givens unwrapped)])
-          [((:wrap unwrapped) (expand-statement-sugar concl-raw))
+          [((:wrap unwrapped) (expand-statement-sugar concl-raw true))
            (:names unwrapped)
            (:inputs unwrapped)
            (:givens unwrapped)])]
@@ -825,13 +928,24 @@
 
 (defn spec-def
   "Code defining the proposition or specification function var `name`."
-  [name doc sig type body]
-  `(def ~(with-meta name (merge (meta name)
-                                {:jank2lean/proof :spec}
-                                (args-meta sig)
-                                (clojure.core/when doc {:doc doc})))
-     (runtime/register-spec! ~(str *ns* "/" name) '~(vec (mapcat identity sig)) ~type
-                             '~(expand-statement-sugar body) ~(str *ns*) ~doc)))
+  ([name doc sig type body]
+   (spec-def name doc sig type body nil))
+  ([name doc sig type body opts]
+   (let [expanded-body (expand-statement-sugar body)
+         opts2 (if (:transparent opts)
+                 (let [all-params (mapv first sig)
+                       value-params (vec (for [[p t] sig :when (not= t :type)] p))
+                       qbody (qualify-names expanded-body (set all-params))]
+                   (assoc opts :transparent-template {:params value-params
+                                                      :all-params all-params
+                                                      :body qbody}))
+                 opts)]
+     `(def ~(with-meta name (merge (meta name)
+                                   {:jank2lean/proof :spec}
+                                   (args-meta sig)
+                                   (clojure.core/when doc {:doc doc})))
+        (runtime/register-spec! ~(str *ns* "/" name) '~(vec (mapcat identity sig)) ~type
+                                '~expanded-body ~(str *ns*) ~doc '~opts2)))))
 
 (defmacro defprop
   "Define a named proposition using canonical vector-pair binders:
@@ -841,15 +955,21 @@
       [[a :world] [b :world]]
       (and ...))
 
+  Pass `{:transparent true}` after the body for lightweight precondition
+  abstractions (emits Lean `abbrev` so `l/omega`, `l/simp`, and `l/rw` see
+  through the predicate automatically without manual `l/unfold`).
+
   Or define an ergonomic named-field proposition structure (Lean `structure ... : Prop`,
   or `Nonempty` over a witness-bearing structure when `:exists` is present):
 
     (defprop server-inv
+      \"Server invariants preserved by every step.\"
       [[s Server]]
       {:term-nonneg  (<= 0 (:term s))
        :commit-bound (<= (:commit-index s) (count (:log s)))})
 
     (defprop stepped-down-fields
+      \"Stepped-down disk matches term and log witness.\"
       [[disk RaftState] [t :nat]]
       {:exists [[fid :nat] [flog [:vec Entry]]]
        :term-eq (= (:term disk) t)
@@ -860,10 +980,28 @@
   or destructure by name with `(l/obtain {:keys [flog log-eq]} := h)`."
   [name & args]
   (let [doc (clojure.core/when (string? (first args)) (first args))
-        [sig body] (if doc (rest args) args)]
+        rest-args (if doc (rest args) args)
+        [sig body opts & extra] rest-args]
+    (when-not (and (string? doc) (not (str/blank? doc)))
+      (throw (ex-info (str "defprop " name ": docstring is required — explain what this proposition guarantees")
+                      {:name name})))
+    (clojure.core/when (seq extra)
+      (throw (ex-info (str "defprop " name ": unexpected extra arguments after options map")
+                      {:name name :extra extra})))
+    (clojure.core/when (some? opts)
+      (when-not (map? opts)
+        (throw (ex-info (str "defprop " name ": trailing options must be a map like {:transparent true}")
+                        {:name name :opts opts})))
+      (let [bad (remove #{:transparent} (keys opts))]
+        (clojure.core/when (seq bad)
+          (throw (ex-info (str "defprop " name ": unknown option(s) " (vec bad) " (expected #{:transparent})")
+                          {:name name :opts opts}))))
+      (clojure.core/when (and (:transparent opts) (map? body))
+        (throw (ex-info (str "defprop " name ": {:transparent true} is for formula defprops, not map-body struct defprops")
+                        {:name name}))))
     (clojure.core/when (and (map? body) (contains? body :exists))
       (validate-sig "defprop :exists" (:exists body)))
-    (spec-def name doc (validate-sig "defprop" sig) "Prop" body)))
+    (spec-def name doc (validate-sig "defprop" sig) "Prop" body opts)))
 
 (defmacro defspec
   "Define a function used only by statements and proofs (a ghost value, a
@@ -1211,11 +1349,68 @@
         x))
     form))
 
+(defn- walk-quant-binders
+  "Transform quantifier binder vector supporting both `[x T ...]` and `[x :in xs ...]`."
+  [bs xform-expr]
+  (let [v (vec bs)
+        n (count v)]
+    (loop [i 0 out [] bound #{}]
+      (cond
+        (>= i n) [out bound]
+        (and (< (+ i 2) n) (= :in (nth v (+ i 1))))
+          (let [b (nth v i)
+                coll (nth v (+ i 2))]
+            (recur (+ i 3) (conj out b :in (xform-expr coll bound)) (conj bound b)))
+        (< (+ i 1) n)
+          (let [b (nth v i)
+                ty (nth v (+ i 1))]
+            (recur (+ i 2) (conj out b (xform-expr ty bound)) (conj bound b)))
+        :else
+          (recur (inc i) (conj out (nth v i)) bound)))))
+
+(defn substitute-transparent-prop
+  "Capture-avoiding substitution of parameter symbols in a transparent defprop
+  body template."
+  [form repl]
+  (cond
+    (empty? repl) form
+    (symbol? form) (if (contains? repl form) (get repl form) form)
+    (and (seq? form) (symbol? (first form))
+         (or (= (name (first form)) "forall") (= (name (first form)) "exists"))
+         (vector? (second form)))
+      (let [[bs2 bound] (walk-quant-binders (second form)
+                          (fn [expr bset]
+                            (substitute-transparent-prop expr (reduce dissoc repl bset))))
+            repl2 (reduce dissoc repl bound)]
+        (clojure.core/apply list (first form) bs2
+                            (map (fn [x] (substitute-transparent-prop x repl2)) (drop 2 form))))
+    (and (seq? form) (symbol? (first form))
+         (or (= (name (first form)) "let") (= (name (first form)) "let*"))
+         (vector? (second form)))
+      (let [pairs (partition 2 (second form))
+            [bs2 repl2] (reduce (fn [[acc r] [b rhs]]
+                                  [(conj acc b (substitute-transparent-prop rhs r)) (dissoc r b)])
+                                [[] repl] pairs)]
+        (clojure.core/apply list (first form) bs2
+                            (map (fn [x] (substitute-transparent-prop x repl2)) (drop 2 form))))
+    (and (seq? form) (symbol? (first form))
+         (or (= (name (first form)) "fn") (= (name (first form)) "fn*"))
+         (vector? (second form)))
+      (let [params (second form)
+            repl2 (reduce dissoc repl (filter symbol? params))]
+        (clojure.core/apply list (first form) params
+                            (map (fn [x] (substitute-transparent-prop x repl2)) (drop 2 form))))
+    (seq? form) (clojure.core/apply list (map (fn [x] (substitute-transparent-prop x repl)) form))
+    (vector? form) (mapv (fn [x] (substitute-transparent-prop x repl)) form)
+    (map? form) (into {} (map (fn [[k v]] [(substitute-transparent-prop k repl)
+                                           (substitute-transparent-prop v repl)]) form))
+    :else form))
+
 (defn qualify-names
   "Statement data that means the same in whatever namespace proves it: a
   symbol through an alias (List/Mem) is qualified with its var's namespace
   (lean.list/Mem), and so is any non-core var (RaftState, ids-ok?, etc.).
-  Binder names introduced by forall/exists, clojure.core ops, and symbols
+  Binder names introduced by forall/exists/let/fn, clojure.core ops, and symbols
   in `keep`, stay as written."
   [form keep]
   (cond
@@ -1228,10 +1423,9 @@
     (and (seq? form) (symbol? (first form))
          (or (= (name (first form)) "forall") (= (name (first form)) "exists"))
          (vector? (second form)))
-      (let [bs (second form)
-            pairs (partition 2 bs)
-            keep2 (into keep (map first pairs))
-            bs2 (vec (mapcat (fn [[b t]] [b (qualify-names t keep)]) pairs))]
+      (let [[bs2 bound] (walk-quant-binders (second form)
+                          (fn [expr bset] (qualify-names expr (into keep bset))))
+            keep2 (into keep bound)]
         (clojure.core/apply list
           (qualify-names (first form) keep)
           bs2
@@ -1250,8 +1444,18 @@
           (first form)
           bs2
           (map (fn [x] (qualify-names x keep2)) (drop 2 form))))
+    (and (seq? form) (symbol? (first form))
+         (or (= (name (first form)) "fn") (= (name (first form)) "fn*"))
+         (vector? (second form)))
+      (let [params (second form)
+            keep2 (into keep (filter symbol? params))]
+        (clojure.core/apply list
+          (first form)
+          params
+          (map (fn [x] (qualify-names x keep2)) (drop 2 form))))
     (seq? form) (clojure.core/apply list (map (fn [x] (qualify-names x keep)) form))
     (vector? form) (mapv (fn [x] (qualify-names x keep)) form)
+    (map? form) (into {} (map (fn [[k v]] [(qualify-names k keep) (qualify-names v keep)]) form))
     :else form))
 
 (defn vector-pair-sig?
@@ -1265,14 +1469,15 @@
 
     ;; Universal claim with vector-pair binders directly (no l/forall needed):
     (l/defclaim bad-magic [[m0 :nat]]
-      (l/=> (not= m0 82)
-            (= (:ok (decode m0)) false)))
+      (l/given [h [(not= m0 82) \"magic byte differs from expected 'R' (82)\"]]
+        (= (:ok (decode m0)) false)))
 
     ;; Parameterized + universal claim (meta-params first, vector-pair binders second):
     (l/defclaim state-machine-safety [old?]
       [[ids [:vec :i32]] [actions [:vec Action]]]
-      (l/=> (ids-ok? ids) (< (count actions) 2147483647)
-            (commits-agree? (run-cluster ids actions old?))))
+      (l/given [hids (ids-ok? ids)
+                hact [(< (count actions) 2147483647) \"action trace length fits in int32\"]]
+        (commits-agree? (run-cluster ids actions old?))))
 
     ;; Classic form:
     (l/defclaim foo [old?] (l/forall [...] ...))"
@@ -1285,21 +1490,27 @@
         (cond
           ;; [meta-params] [[x T] ...] concl
           (and (vector? a0) (vector-pair-sig? a1))
-          (let [sig (mapv (fn [[n t]] [n (if (seq? t) (expand-statement-sugar t) t)])
+          (let [sig (mapv (fn [[n t]] [n (if (seq? t) (expand-statement-sugar t true) t)])
                           (validate-sig "defclaim" a1))
-                concl (expand-statement-sugar (nth args 2))]
+                unwrapped (unwrap-body-prefix "defclaim" (nth args 2) 0)
+                _ (check-no-top-level-implies! "defclaim" (:concl unwrapped))
+                concl ((:wrap unwrapped) (expand-statement-sugar (:concl unwrapped) true))]
             [a0 (signature->statement sig concl)])
 
           ;; [[x T] ...] concl  (0 meta-params)
           (vector-pair-sig? a0)
-          (let [sig (mapv (fn [[n t]] [n (if (seq? t) (expand-statement-sugar t) t)])
+          (let [sig (mapv (fn [[n t]] [n (if (seq? t) (expand-statement-sugar t true) t)])
                           (validate-sig "defclaim" a0))
-                concl (expand-statement-sugar a1)]
+                unwrapped (unwrap-body-prefix "defclaim" a1 0)
+                _ (check-no-top-level-implies! "defclaim" (:concl unwrapped))
+                concl ((:wrap unwrapped) (expand-statement-sugar (:concl unwrapped) true))]
             [[] (signature->statement sig concl)])
 
           ;; Classic [meta-params] form
           :else
-          [a0 (expand-statement-sugar a1)])
+          (let [unwrapped (unwrap-body-prefix "defclaim" a1 0)
+                _ (check-no-top-level-implies! "defclaim" (:concl unwrapped))]
+            [a0 ((:wrap unwrapped) (expand-statement-sugar (:concl unwrapped) true))]))
         template (qualify-names raw-body (set params))
         pairs (mapcat (fn [p] [`'~p p]) params)]
     `(defn ~(with-meta name (assoc (meta name) :jank2lean/theorem-fn true))
@@ -1320,8 +1531,8 @@
 (defmacro deflemma
   "Define a named lemma, proved once per check and referred to by name.
   Uses canonical vector-pair binders `[[x Node] [y :i32]]`, optional lexical
-  `(l/given [h (pred x)] concl {:proof [...]})`, and optional trailing map
-  `{:proof [...] :by ... :uses [...]}` (default `l/auto`)."
+  `(l/given [h [pred \"brief reason\"] h2 (doc-prop x)] concl {:proof [...]})`,
+  and optional trailing map `{:proof [...] :by ... :uses [...]}` (default `l/auto`)."
   [name & args]
   (lemma-def name :lemma (lemma-parts "deflemma" args)))
 
@@ -1518,6 +1729,54 @@
       (seq passes) {:status :missed :reason (str (names passes) " still as before")}
       :else {:status :caught})))
 
+(defn auto-proof-for
+  "Build an `l/auto` fallback proof for theorem `t`, keeping any `:use-lemma`
+  declarations from `(:proof t)`."
+  [t]
+  (let [p (:proof t)
+        steps (clojure.core/when (and (seq? p) (= :tactics (first p))) (rest p))
+        uses (filter (fn [s] (and (seq? s) (= :use-lemma (first s)))) steps)]
+    (clojure.core/apply list :tactics (concat uses [auto]))))
+
+(defn already-auto-proof?
+  "True when proof `p` is already just `:use-lemma` / `:intro` followed by `l/auto`."
+  [p]
+  (and (seq? p)
+       (= :tactics (first p))
+       (let [steps (vec (rest p))]
+         (and (seq steps)
+              (= auto (peek steps))
+              (every? (fn [s] (and (seq? s) (contains? #{:use-lemma :intro} (first s))))
+                      (pop steps))))))
+
+(defn check-mutant-target!
+  "Check theorem/search `t` against the active mutation.
+  Specular Proofs D-1 fix:
+  - `:proof-overproved` (every diagnostic is `No goals to be solved`) means earlier
+    steps ALREADY closed every goal of the mutated theorem statement (`:missed`).
+  - When a `:thm` with a custom `:proof` fails with `steps-dont-fit?`, `:proof-failed`,
+    or `:unsolved-goals`, re-check the mutated theorem statement with `l/auto`; if
+    `l/auto` proves it, the mutation preserved the theorem (`:missed`)."
+  [t]
+  (let [r (check-one! t)]
+    (cond
+      (and (= :thm (:kind t)) (= :ok (:expect t)) (= :proof-overproved (:reason r)))
+        (assoc r :status :ok :reason :proof-overproved)
+
+      (and (= :thm (:kind t))
+           (= :ok (:expect t))
+           (some? (:proof t))
+           (not (already-auto-proof? (:proof t)))
+           (or (steps-dont-fit? r)
+               (= :proof-failed (:reason r))
+               (= :unsolved-goals (:reason r))))
+        (let [r-auto (check-one! (assoc t :proof (auto-proof-for t)))]
+          (if (= :ok (:status r-auto))
+            (assoc r-auto :reason :proved-by-auto)
+            r))
+
+      :else r)))
+
 (defn check-mutant-alone! [{:keys [name of change noticed-by]}]
   (let [ts (noticed-by)
         problem (runtime/change-problem of change)
@@ -1529,7 +1788,7 @@
                             :reason (str "not as expected without the mistake either: "
                                          (str/join ", " (map :name already)))}
              :else
-             (let [results (runtime/call-with-change of change (fn [] (mapv check-one! ts)))]
+             (let [results (runtime/call-with-change of change (fn [] (mapv check-mutant-target! ts)))]
                (assoc (mutant-verdict ts results)
                       :checks (mapv (fn [r] (select-keys r [:name :status :reason :values])) results)))))))
 

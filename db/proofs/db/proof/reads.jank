@@ -40,7 +40,8 @@
   (db.proof.cluster/a-node-does-what-is-committed), gives its commit index as the version, or none."
   [[w :world] [node DbNode] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [history [:vec Entry]] [n :nat]]
   (l/given [did (cluster/did-the-first? w (l/deref-in w (:engine node)) written saved history n)
-            known (<= n (:commit-index (l/deref-in w (:state (:server node)))))]
+            known [(<= n (:commit-index (l/deref-in w (:state (:server node)))))
+                   "node has applied no entries beyond its Raft commit index"]]
     (or (= (l/result w (requests/newest-version node)) nil)
         (= (l/result w (requests/newest-version node))
            (l/some-val (:commit-index (l/deref-in w (:state (:server node))))))))
@@ -165,6 +166,7 @@
   (if (= (mod x 2) 0) 0 x))
 
 (l/defprop goes-before?
+  "Strict serialization order over read and write transactions by version and turn."
   [[reads [:vec ReadTxn]] [x :nat] [y :nat]]
   (or (< (version-of reads x) (version-of reads y))
       (and (= (version-of reads x) (version-of reads y)) (< (turn-of x) (turn-of y)))))
@@ -200,7 +202,7 @@
 
 (l/deflemma between-writes-in-order
   [[reads [:vec ReadTxn]] [arrow Arrows] [x :nat] [y :nat]]
-  (l/given [up (l/forall [a :nat b :nat] (l/=> (arrow a b) (< a b)))
+  (l/given [up [(l/forall [a :nat b :nat] (l/=> (arrow a b) (< a b))) "universally quantified invariant holds for all a"]
             its (between-writes? arrow x y)]
     (goes-before? reads x y))
   {:proof [(l/obtain [a b is-a is-b goes] := its)
@@ -215,7 +217,7 @@
 
 (l/deflemma the-first-of-the-first
   [[actions [:vec SysAction]] [j :nat] [k :nat]]
-  (l/given [le (<= j k)]
+  (l/given [le [(<= j k) "j is at most k"]]
     (= (concat (List/take j actions) (List/drop j (List/take k actions))) (List/take k actions)))
   {:proof [(l/have first-ones (= (List/take j actions) (List/take j (List/take k actions)))
              :by [(l/rw [List/take-take])
@@ -226,11 +228,11 @@
 (l/deflemma a-read-knows-what-was-known
   "What a node knew to be committed before a read was asked isn't newer than what it reads."
   [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [token [:maybe :string]] [actions [:vec SysAction]] [r ReadTxn] [k :nat] [node Node]]
-  (l/given [ok (= (m/dyn-ids-ok? universe init) true)
-            short (< (raft/work actions) 9223372036854775807)
+  (l/given [ok [(= (m/dyn-ids-ok? universe init) true) "(m/dyn-ids-ok? universe init) holds"]
+            short [(< (raft/work actions) 9223372036854775807) "(raft/work actions) stays within signed 64-bit bounds"]
             right (right-read? w universe init token actions r)
-            before (<= k (:asked r))
-            node-in (l/in? node (l/result w (raft/sys-run-cluster universe init token (List/take k actions))))]
+            before [(<= k (:asked r)) "k is at most r.asked"]
+            node-in [(l/in? node (l/result w (raft/sys-run-cluster universe init token (List/take k actions)))) "node is present in (l/result w (raft/sys-run-cluster universe init token (Li..."]]
     (<= (:commit-index (:mem node)) (:seen (:txn r))))
   {:proof [(l/obtain [later [acks [leader [leader-in [confirmed [reads told]]]]]] := right)
            (l/have so-far := (the-first-of-the-first actions k (:asked r) before))
@@ -258,7 +260,7 @@
                   [(l/rw [one])
                    (l/exact v-in)]])
            (l/have knows := (confirmed/a-confirmed-read-misses-nothing w token universe init (List/take k actions) (List/drop k (List/take (:asked r) actions))
-                              (List/drop (:asked r) (List/take (:answered r) actions)) acks ok (by (l/rw [all]) l/omega) leader (by (l/rw [all]) (l/exact leader-in)) confirmed
+                              (List/drop (:asked r) (List/take (:answered r) actions)) acks ok (by (l/unfold raft/short-sys-work?) (l/rw [all]) l/omega) leader (by (l/rw [all]) (l/exact leader-in)) confirmed
                               in-its-term node node-in))
            (l/obtain [_ _ _ is _ _] := (confirmed/what-is-confirmed _ acks confirmed))
            (l/rw [is (<- reads)] :at knows)
@@ -270,8 +272,8 @@
 
 (l/deflemma a-commit-index-is-a-number
   [[nodes [:vec Node]] [history [:vec Entry]] [node Node]]
-  (l/given [keep (= (n/all-keep-to? nodes history) true)
-            node-in (l/in? node nodes)]
+  (l/given [keep [(= (n/all-keep-to? nodes history) true) "(n/all-keep-to? nodes history) holds"]
+            node-in [(l/in? node nodes) "node is present in nodes"]]
     (<= 0 (:commit-index (:mem node))))
   {:proof [(l/simp :only [n/all-keep-to? List/every-iff-each] :at keep)
            (l/have keeps := (keep node node-in))
@@ -281,9 +283,9 @@
 (l/deflemma a-version-is-a-number
   [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [token [:maybe :string]] [actions [:vec SysAction]]
    [history [:vec Entry]] [r ReadTxn]]
-  (l/given [keep (l/forall [k :nat]
+  (l/given [keep [(l/forall [k :nat]
                    (= (n/all-keep-to? (l/result w (raft/sys-run-cluster universe init token (List/take k actions))) history)
-                      true))
+                      true)) "universally quantified invariant holds for all k"]
             right (right-read? w universe init token actions r)]
     (<= 0 (:seen (:txn r))))
   {:proof [(l/obtain [_ [acks [leader [leader-in [_ [reads _]]]]]] := right)
@@ -293,16 +295,16 @@
 (l/deflemma real-time-goes-on
   [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [token [:maybe :string]] [actions [:vec SysAction]]
    [history [:vec Entry]] [reads [:vec ReadTxn]] [x :nat] [y :nat]]
-  (l/given [ok (= (m/dyn-ids-ok? universe init) true)
-            short (< (raft/work actions) 9223372036854775807)
-            keep (l/forall [k :nat]
+  (l/given [ok [(= (m/dyn-ids-ok? universe init) true) "(m/dyn-ids-ok? universe init) holds"]
+            short [(< (raft/work actions) 9223372036854775807) "(raft/work actions) stays within signed 64-bit bounds"]
+            keep [(l/forall [k :nat]
                    (= (n/all-keep-to? (l/result w (raft/sys-run-cluster universe init token (List/take k actions))) history)
-                      true))
-            known (l/forall [k :nat
+                      true)) "universally quantified invariant holds for all k"]
+            known [(l/forall [k :nat
                              node :in (l/result w (raft/sys-run-cluster universe init token (List/take k actions)))
                              e :in (List/take (l/nat (l/int (:commit-index (:mem node)))) history)]
-                    (l/in? (:command e) (cons nil (cons 0 (raft/commands-in (List/take k actions))))))
-            right (l/forall [r :in reads] (right-read? w universe init token actions r))
+                    (l/in? (:command e) (cons nil (cons 0 (raft/commands-in (List/take k actions)))))) "universally quantified invariant holds for all k"]
+            right [(l/forall [r :in reads] (right-read? w universe init token actions r)) "every r in reads satisfies (right-read? w universe init token actions r)"]
             before (earlier? w universe init token actions history reads x y)]
     (goes-before? reads x y))
   {:proof [(l/unfold earlier? :at before)
@@ -343,8 +345,8 @@
   "What a transaction depends on goes before it, and it goes before what overwrites its reads."
   [[log [:vec Command]] [reads [:vec ReadTxn]] [before? Arrows] [x :nat] [y :nat]]
   (l/given [right (serial/right-log? log)
-            numbers (l/forall [r :in reads] (<= 0 (:seen (:txn r))))
-            in-time (l/forall [x :nat y :nat] (l/=> (before? x y) (goes-before? reads x y)))]
+            numbers [(l/forall [r :in reads] (<= 0 (:seen (:txn r)))) "every r in reads satisfies (<= 0 (:seen (:txn r)))"]
+            in-time [(l/forall [x :nat y :nat] (l/=> (before? x y) (goes-before? reads x y))) "universally quantified invariant holds for all x"]]
     (and (l/=> (serial/depends? (graph-with (txns/outcomes log) reads before?) serial/in-real-time x y) (goes-before? reads x y))
          (l/=> (serial/overwrites? (graph-with (txns/outcomes log) reads before?) x y) (goes-before? reads x y))))
   {:proof [(l/have up := (fn [a b] (serial/each-arrow-goes-up log a b right)))
@@ -386,9 +388,10 @@
   transaction whose answer was there before it was asked, before each that was sent after it had
   its version, and after each read that was over before."
   [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [token [:maybe :string]] [actions [:vec SysAction]] [reads [:vec ReadTxn]]]
-  (l/given [ok (= (m/dyn-ids-ok? universe init) true)
-            short (< (raft/work actions) 9223372036854775807)
-            right (l/forall [r :in reads] (right-read? w universe init token actions r))]
+  (l/given [ok (m/valid-dyn-cluster? universe init)
+            short (raft/short-sys-work? actions)
+            right [(l/forall [r :in reads] (right-read? w universe init token actions r))
+                   "every read-only transaction uses a quorum-confirmed Raft ReadIndex"]]
     (l/exists [history [:vec Entry]]
       (and (ns/numbered? history)
            (l/forall [k :nat]
@@ -399,7 +402,7 @@
              (graph-with (txns/outcomes (cluster/commands-of history)) reads
                          (fn [[x :nat] [y :nat]] (earlier? w universe init token actions history reads x y)))))))
   {:proof [(l/obtain [history numbered few keep known] := (raft/one-history w universe init token actions ok short))
-           (l/have right-log := (cluster/a-history-is-a-right-log history numbered (by l/omega)))
+           (l/have right-log := (cluster/a-history-is-a-right-log history numbered (by (l/unfold raft/short-sys-work? :at short) l/omega)))
            (l/have each := (fn [x y] (each-dependency-goes-on (cluster/commands-of history) reads
                                        (fn [x y] (earlier? w universe init token actions history reads x y)) x y right-log
                                        (fn [r r-in] (a-version-is-a-number w universe init token actions history r keep (right r r-in)))

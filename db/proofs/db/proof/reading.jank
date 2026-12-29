@@ -68,6 +68,48 @@
 (l/defschema db.engine/files-path [[dir :string]] :string)
 (l/defschema db.engine/no-rows [] State)
 (l/defschema db.engine/oldest [[engine Engine]] :i64)
+
+(l/defprop fits-i64?
+  "Value fits in signed 64-bit bounds `[-2^63, 2^63 - 1]`."
+  [[x :i64]]
+  (and (<= -9223372036854775808 x) (<= x 9223372036854775807))
+  {:transparent true})
+
+(l/defprop in-i64-range?
+  "Value lies in the closed signed 64-bit interval `[-2^63, 2^63 - 1]`."
+  [[x :i64]]
+  (<= -9223372036854775808 x 9223372036854775807)
+  {:transparent true})
+
+(l/defprop state-next-id-fits?
+  "Engine state's `:next-id` stays below signed 64-bit max so run IDs never overflow."
+  [[state State]]
+  (< (:next-id state) 9223372036854775807)
+  {:transparent true})
+
+(l/defprop state-in-world?
+  "Engine's `:state` atom is allocated in world `w`."
+  [[w :world] [engine Engine]]
+  (l/in-world? w (:state engine))
+  {:transparent true})
+
+(l/defprop merge-in-world?
+  "Engine's `:merge` atom is allocated in world `w`."
+  [[w :world] [engine Engine]]
+  (l/in-world? w (:merge engine))
+  {:transparent true})
+
+(l/defprop unused-run-id?
+  "Run ID `id` has no rows written under it yet (`(written id) = []`)."
+  [[written [:fn :i64 [:vec [:vec Row]]]] [id :i64]]
+  (= (written id) [])
+  {:transparent true})
+
+(l/defprop version-at-least-oldest?
+  "Version `v` is at or above the engine's `:oldest` uncompacted watermark."
+  [[w :world] [engine Engine] [v :i64]]
+  (<= (:oldest (l/deref-in w (:state engine))) v)
+  {:transparent true})
 (l/defschema db.engine/applied [[engine Engine]] :i64)
 (l/defschema db.engine/flushed [[engine Engine]] :i64)
 (l/defschema db.file/read-part! [[d DbDiskHandle] [path :string] [at :i64] [n :i64]] :string)
@@ -94,8 +136,8 @@
   "A start of a piece that is as long as the piece is all of it."
   [[raw :string] [at :nat] [piece :string] [n :nat]]
   (l/given [there (bytes/at? raw at piece)
-            some-of-it (<= n (count piece))
-            long (= (count (subs raw at (+ at n))) (count piece))]
+            some-of-it [(<= n (count piece)) "n is at most length of piece"]
+            long [(= (count (subs raw at (+ at n))) (count piece)) "length of (subs raw at (+ at n)) equals length of piece"]]
     (= (subs raw at (+ at n)) piece))
   {:proof [(l/have at-most (<= (count (subs raw at (+ at n))) n) :by [(l/simp [subs]) l/omega])
            (l/have all (= n (count piece)) :by [l/omega])
@@ -202,7 +244,7 @@
   "`read-block!` of the engine gives the rows of the block, or it throws."
   [[w :world] [engine Engine] [run Run] [n :nat] [blocks [:vec [:vec Row]]]]
   (l/given [has (has-blocks? (l/deref-in w disk/disk) (:engine/dir engine) run blocks)
-            there (< n (count blocks))]
+            there [(< n (count blocks)) "n is strictly less than length of blocks"]]
     (and (= (l/after w (engine/read-block! engine run n))
             (l/reset-in w disk/disk (disk/later (l/deref-in w disk/disk))))
          (l/=> (l/returns? w (engine/read-block! engine run n))
@@ -240,8 +282,8 @@
 (l/deflemma keeping-one-more
   [[kept KeptBlocks] [written [:fn :i64 [:vec [:vec Row]]]] [run Run] [n :nat] [found [:vec Row]]]
   (l/given [right (kept-right? kept written)
-            there (< n (count (written (:id run))))
-            is (= found (nth (written (:id run)) n))]
+            there [(< n (count (written (:id run)))) "n is strictly less than length of (written (:id run))"]
+            is [(= found (nth (written (:id run)) n)) "found equals (written (:id run))[n]"]]
     (kept-right? (engine/keep-block kept (engine/block-id run n) found) written))
   {:proof [(l/obtain [blocks-ok blooms-ok] := right)
            (l/refine [?_ ?_])
@@ -300,7 +342,7 @@
 (l/deflemma nothing-read
   "Where nothing was read, nothing changed."
   [[w :world] [engine Engine]]
-  (l/given [in-it (l/in-world? w (:blocks engine))]
+  (l/given [in-it [(l/in-world? w (:blocks engine)) "atom engine.blocks is allocated in world w"]]
     (= (after-reads w engine (:fates (l/deref-in w disk/disk)) (l/deref-in w (:blocks engine))) w))
   {:proof [(l/simp [after-reads with-fates in-it])]})
 
@@ -338,7 +380,7 @@
   [[w :world] [engine Engine] [run Run] [n :nat] [written [:fn :i64 [:vec [:vec Row]]]]]
   (l/given [ready (ready? w engine written)
             has (has-blocks? (l/deref-in w disk/disk) (:engine/dir engine) run (written (:id run)))
-            there (< n (count (written (:id run))))]
+            there [(< n (count (written (:id run)))) "n is strictly less than length of (written (:id run))"]]
     (and (only-read? w (l/after w (engine/block! engine run n)) engine written)
          (l/=> (l/returns? w (engine/block! engine run n))
                (= (l/result w (engine/block! engine run n)) (nth (written (:id run)) n)))))
@@ -433,7 +475,7 @@
    [found [:maybe Row]] [older-found [:maybe Row]]]
   (l/given [below (pv/older-than? older newer)
             in-newer (is-the-newest? newer key version found)
-            in-older (l/=> (= found nil) (is-the-newest? older key version older-found))]
+            in-older [(l/=> (= found nil) (is-the-newest? older key version older-found)) "conditional precondition: when (= found nil), (is-the-newest? older key version older-found)"]]
     (is-the-newest? (into newer older) key version (if (nil? found) older-found found)))
   {:proof [(l/intro row)
            (l/rw [(pv/the-newer-ones-decide newer older key version (by l/omega) row below)])
@@ -474,8 +516,8 @@
 
 (l/deflemma older-than-each
   [[run Run] [runs [:vec Run]] [written [:fn :i64 [:vec [:vec Row]]]]]
-  (l/given [older (l/forall [other :in runs]
-                    (pv/older-than? (rows-of (written (:id other))) (rows-of (written (:id run)))))]
+  (l/given [older [(l/forall [other :in runs]
+                    (pv/older-than? (rows-of (written (:id other))) (rows-of (written (:id run))))) "every other in runs satisfies (pv/older-than? (rows-of (written (:id other))) (rows-of ..."]]
     (pv/older-than? (rows-of-runs runs written) (rows-of (written (:id run)))))
   {:proof [(l/intro r r-in)
            (l/simp [rows-of-runs] :at r-in)
@@ -643,6 +685,18 @@
        (right-runs? (l/deref-in w disk/disk) (:engine/dir engine) (:runs (l/deref-in w (:state engine))) written)
        (pv/older-than? (rows-of-runs (:runs (l/deref-in w (:state engine))) written)
                        (memory-rows (:recent (l/deref-in w (:state engine)))))))
+
+(l/defprop next-id-fits?
+  "The engine's next SST run ID stays below signed 64-bit max so incrementing it never wraps."
+  [[w :world] [engine Engine]]
+  (< (:next-id (l/deref-in w (:state engine))) 9223372036854775807)
+  {:transparent true})
+
+(l/defprop newer-version?
+  "Incoming commit version is strictly greater than the engine's last applied version."
+  [[w :world] [engine Engine] [version :i64]]
+  (< (:applied (l/deref-in w (:state engine))) version)
+  {:transparent true})
 
 (l/deflemma the-newest-of-these
   "`newest-row!` gives the newest row in memory and in `runs` that the version can see, or it

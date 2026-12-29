@@ -118,8 +118,9 @@
 
 (defn broadcast-pre-vote! [server]
   (let [s (deref (:state server))
+        round (:round (deref (:pre-vote server)))
         peers (remove (fn [p] (= p (:id server))) (:peers s))
-        msgs (map (fn [p] (protocol/pre-vote-request s p)) peers)]
+        msgs (map (fn [p] (protocol/pre-vote-request-round s p round)) peers)]
     (doseq [msg msgs] (send! server (:to msg) msg))))
 
 (defn should-reset-deadline?
@@ -162,11 +163,12 @@
   (let [s (deref (:state server))]
     (when (core/member? (:peers s) (:id s))
       (swap! (:state server) core/start-election)
-      (reset! (:pre-vote server) (protocol/empty-pre-vote))
-      (reset! (:election-deadline server)
-              (protocol/next-election-deadline now (:election-timeout server) (:id server)))
-      (persist! server)
+      (swap! (:pre-vote server) protocol/clear-pre-vote)
       (let [s2 (deref (:state server))]
+        (reset! (:election-deadline server)
+                (protocol/next-election-deadline-for-term
+                  now (:election-timeout server) (:id server) (:current-term s2)))
+        (persist! server)
         (if (= (:role s2) :leader)
           (do
             (swap! (:heard server) (fn [h] (protocol/listen s2 h now (:election-timeout server))))
@@ -175,7 +177,7 @@
   nil)
 
 (defn reset-deadline! [server]
-  (reset! (:pre-vote server) (protocol/empty-pre-vote))
+  (swap! (:pre-vote server) protocol/clear-pre-vote)
   (reset! (:election-deadline server)
           (+' ((:clock server)) (:election-timeout server))))
 
@@ -208,7 +210,7 @@
         (reset! state s)
         (persist! server)
         (when (became-leader? (:role old) (:role s))
-          (reset! (:pre-vote server) (protocol/empty-pre-vote))
+          (swap! (:pre-vote server) protocol/clear-pre-vote)
           (swap! (:heard server) (fn [h] (protocol/listen s h ((:clock server)) (:election-timeout server))))
           (broadcast-append! server)))
 
@@ -263,7 +265,8 @@
   (when (alive? server)
     (metrics/inc-counter! (:metrics server) :elections-started)
     (let [s (deref (:state server))
-          pv (protocol/start-pre-vote s)]
+          round (:round (deref (:pre-vote server)))
+          pv (protocol/start-pre-vote-round s round)]
       (reset! (:pre-vote server) pv)
       (when (:active pv)
         (if (protocol/pre-vote-won? s pv)
@@ -338,7 +341,7 @@
   (let [s (deref (:state server))]
     (send! server (:from msg)
            (if (hears-leader? server)
-             (protocol/reply-pre-vote (:id s) (:from msg) (:current-term s) false)
+             (protocol/reply-pre-vote (:id s) (:from msg) (:current-term s) false (get msg :round 0))
              (:reply (protocol/handle-pre-vote s msg))))))
 
 (defn handle-ext! [server msg]
@@ -354,13 +357,13 @@
                (not (hears-leader? server)))
         (let [s2 (protocol/step-up-from-pre-vote-reject s msg)]
           (reset! (:state server) s2)
-          (reset! (:pre-vote server) (protocol/empty-pre-vote))
+          (swap! (:pre-vote server) protocol/clear-pre-vote)
           (persist! server))
         (let [pv (protocol/record-pre-vote s (deref (:pre-vote server)) msg)]
           (reset! (:pre-vote server) pv)
           (when (and (not (hears-leader? server))
                      (protocol/pre-vote-won? s pv))
-            (reset! (:pre-vote server) (protocol/empty-pre-vote))
+            (swap! (:pre-vote server) protocol/clear-pre-vote)
             (start-election! server ((:clock server)))))))
 
     :timeout-now
@@ -379,12 +382,32 @@
     (handle! server msg))
   nil)
 
+(defn sender-allowed?
+  "Specular Raft D-7 fix: verify an incoming message is addressed to `state`'s node id,
+  has a valid positive integer sender id, and comes from a known member, learner, or
+  registered peer address (unless this node is bootstrapping with empty `:peers`)."
+  [state learners has-addr? msg]
+  (let [from (:from msg)
+        to (:to msg)
+        peers (:peers state)]
+    (and (int? from)
+         (> from 0)
+         (= to (:id state))
+         (or (empty? peers)
+             (core/member? peers from)
+             (core/member? learners from)
+             has-addr?))))
+
 (defn receive! [server]
   (let [msgs (transport/take! (:net server) (:id server))]
     (when (alive? server)
       (doseq [msg msgs]
-        (metrics/inc-counter! (:metrics server) :rpcs-received)
-        (handle-ext! server msg)))
+        (let [s (deref (:state server))
+              learners (deref (:learners server))
+              has-addr? (some? (transport/peer-address (:net server) (:from msg)))]
+          (when (sender-allowed? s learners has-addr? msg)
+            (metrics/inc-counter! (:metrics server) :rpcs-received)
+            (handle-ext! server msg)))))
     (count msgs)))
 
 (defn run! [server steps]

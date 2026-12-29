@@ -342,14 +342,19 @@ namespace jank_cpp {
 ;; 3. Universal Algebraic & Memory-Safety Theorems (`jank::runtime` Collections)
 ;; ---------------------------------------------------------------------------
 
+(l/defprop distinct-keys?
+  "Lookup key differs from the key being inserted or updated."
+  [[k2 :i64] [k :i64]]
+  (not= k2 k))
+
 (l/defthm cpp-array-map-get-after-assoc-same
   "ALGEBRAIC LAW (`get (assoc m k v) k = v` on `jank_cpp::NativeArrayMapKernel`):
   For ANY 8-slot native array map `m` with `0 <= len <= 8`, key `k`, value `v`,
   and fallback `d`, whenever the map has room (`len < 8`) OR already contains `k`,
   looking up `k` after `insert_or_assign(k, v)` ALWAYS returns `v`."
   [[m [:* cpp/jank_cpp.NativeArrayMapKernel]] [k :i64] [v :i64] [d :i64]]
-  (l/given [hlen (and (<= 0 (l/int (.-len m))) (<= (l/int (.-len m)) 8))
-            hfit (or (< (l/int (.-len m)) 8) (= (cpp-am-contains m k) true))]
+  (l/given [hlen [(and (<= 0 (l/int (.-len m))) (<= (l/int (.-len m)) 8)) "native_array_map holds between 0 and max_size (8) entries"]
+            hfit [(or (< (l/int (.-len m)) 8) (= (cpp-am-contains m k) true)) "entry fits without promoting to a HAMT (room left or updating existing key)"]]
     (= (cpp-am-assoc-find m k v k d) v))
   {:proof
    [(l/simp [cpp-am-assoc-find cpp-am-contains Int32/<=-by-value Int32/less-by-value] :at *)
@@ -360,10 +365,11 @@ namespace jank_cpp {
   For ANY native array map `m`, distinct keys `k2 != k`, value `v`, and fallback `d`,
   inserting or updating `k` NEVER perturbs the lookup result for `k2`."
   [[m [:* cpp/jank_cpp.NativeArrayMapKernel]] [k :i64] [k2 :i64] [v :i64] [d :i64]]
-  (l/given [hdiff (not= k2 k)]
+  (l/given [hdiff (distinct-keys? k2 k)]
     (= (cpp-am-assoc-find m k v k2 d) (cpp-am-find m k2 d)))
   {:proof
-   [(l/simp [cpp-am-assoc-find cpp-am-find Int32/<=-by-value Int32/less-by-value] :at *)
+   [(l/unfold distinct-keys? :at hdiff)
+    (l/simp [cpp-am-assoc-find cpp-am-find Int32/<=-by-value Int32/less-by-value] :at *)
     l/grind]})
 
 (l/defthm cpp-array-map-get-after-dissoc
@@ -404,7 +410,7 @@ namespace jank_cpp {
 (l/deflemma pvec-tail-offset-ge32
   "For all `size >= 32`, `((size - 1) >> 5) << 5` equals `((size - 1) / 32) * 32`."
   [[p [:* cpp/jank_cpp.PersistentVectorRadixKernel]] [size :i64]]
-  (l/given [h32 (<= 32 size)]
+  (l/given [h32 [(<= 32 size) "32 is at most size"]]
     (= (cpp-pv-tail-offset p size) (*' (/ (-' size 1) 32) 32)))
   {:proof
    [(l/simp [cpp-pv-tail-offset l/jank-wrap64])
@@ -485,7 +491,7 @@ namespace jank_cpp {
   5. Out-of-bounds `i < 0 ∨ i >= len v` returns `fallback` on `assoc`."
   [[p [:* cpp/jank_cpp.PersistentVectorRadixKernel]]
    [len :i64] [idx :i64] [i :i64] [old-v :i64] [new-v :i64] [fallback :i64]]
-  (l/given [hlen (<= 0 len)]
+  (l/given [hlen [(<= 0 len) "vector length is non-negative"]]
     (and (= (cpp-pv-nth-after-conj p len len old-v new-v fallback) new-v)
          (l/=> (and (<= 0 i) (< i len))
                (= (cpp-pv-nth-after-conj p len i old-v new-v fallback) old-v))
@@ -573,7 +579,7 @@ namespace jank_cpp {
 (l/defthm cpp-mutant-array-map-skip-overwrite-fails
   "C++ MUTANT: returning stale `v0` on existing key violates `get (assoc m k v) k = v`."
   [[m [:* cpp/jank_cpp_mutants.ArrayMapSkipsUpdate]] [k :i64] [v :i64] [d :i64]]
-  (l/given [hlen (and (<= 0 (l/int (.-len m))) (<= (l/int (.-len m)) 2))]
+  (l/given [hlen [(and (<= 0 (l/int (.-len m))) (<= (l/int (.-len m)) 2)) "2-slot mutant array map has valid length in [0, 2]"]]
     (= (m-am-skips-update m k v k d) v))
   {:expect :error
    :proof [(l/simp [m-am-skips-update Int32/<=-by-value Int32/less-by-value]) l/omega]})
@@ -581,22 +587,25 @@ namespace jank_cpp {
 (l/defthm cpp-mutant-array-map-clobber-other-fails
   "C++ MUTANT: clobbering slot 0 violates `k2 != k -> get (assoc m k v) k2 = get m k2`."
   [[m [:* cpp/jank_cpp_mutants.ArrayMapClobbersSlot0]] [k :i64] [k2 :i64] [v :i64] [d :i64]]
-  (l/given [hdiff (not= k2 k)]
+  (l/given [hdiff (distinct-keys? k2 k)]
     (= (m-am-clobbers-assoc m k v k2 d) (m-am-clobbers-find m k2 d)))
   {:expect :error
-   :proof [(l/simp [m-am-clobbers-assoc m-am-clobbers-find Int32/<=-by-value Int32/less-by-value]) l/omega]})
+   :proof [(l/unfold distinct-keys? :at hdiff)
+           (l/simp [m-am-clobbers-assoc m-am-clobbers-find Int32/<=-by-value Int32/less-by-value]) l/omega]})
 
 (l/defthm cpp-mutant-pvec-oob-idx-fails
   "C++ MUTANT: `idx <= size` allows out-of-bounds vector indexing at `idx = size`."
   [[p [:* cpp/jank_cpp_mutants.PvecOobAllowed]] [size :i64] [idx :i64]]
-  (l/=> (= (m-pv-oob p size idx) true) (< idx size))
+  (l/given [_ [(= (m-pv-oob p size idx) true) "mutant bounds check accepted vector index idx"]]
+    (< idx size))
   {:expect :error
    :proof [(l/simp [m-pv-oob]) l/omega]})
 
 (l/defthm cpp-mutant-pvec-bad-radix-mask-fails
   "C++ MUTANT: masking with `& 63` instead of `& 31` exceeds 32-way radix child slots."
   [[p [:* cpp/jank_cpp_mutants.PvecBadRadixMask]] [idx :i64]]
-  (l/=> (<= 0 idx) (< (m-pv-bad-mask p idx) 32))
+  (l/given [_ [(<= 0 idx) "vector element index is non-negative"]]
+    (< (m-pv-bad-mask p idx) 32))
   {:expect :error
    :proof [(l/simp [m-pv-bad-mask]) l/omega]})
 
@@ -682,6 +691,11 @@ namespace jank_cpp {
         [(l/exact (l/band-31 _))]
         [(l/exact (l/band-31 _))]]]]]]})
 
+(l/defprop valid-byte-bit?
+  "Bit position lies in [0, 7] within an 8-bit HAMT bitmap slice."
+  [[pos :i32]]
+  (and (<= 0 (l/int pos)) (< (l/int pos) 8)))
+
 (l/defthm cpp-hamt-pop8-and-sparse-bounds
   "HAMT POPCOUNT & SPARSE-INDEX MEMORY SAFETY (`immer/detail/hamts/bits.hpp`):
   For ANY byte `b ∈ [0, 255]` and bit position `pos ∈ [0, 7]`:
@@ -691,9 +705,9 @@ namespace jank_cpp {
   3. Whenever `pos1 < pos2` and bit `pos1` is set, `sparse_idx_8(b, pos1) < sparse_idx_8(b, pos2)`
      (strict injectivity: distinct present branches NEVER collide on the same sparse slot!)."
   [[h [:* cpp/jank_cpp.HamtBitmapKernel]] [b :i64] [pos :i32] [pos2 :i32]]
-  (l/given [hb (and (<= 0 b) (<= b 255))
-            hp (and (<= 0 (l/int pos)) (< (l/int pos) 8))
-            hp2 (and (<= 0 (l/int pos2)) (< (l/int pos2) 8))]
+  (l/given [hb [(and (<= 0 b) (<= b 255)) "bitmap slice is an unsigned 8-bit byte in [0, 255]"]
+            hp (valid-byte-bit? pos)
+            hp2 (valid-byte-bit? pos2)]
     (and (<= 0 (cpp-hamt-pop8 h b))
          (<= (cpp-hamt-pop8 h b) 8)
          (<= 0 (cpp-hamt-sidx8 h b pos))
@@ -703,7 +717,8 @@ namespace jank_cpp {
          (l/=> (and (< (l/int pos) (l/int pos2)) (= (cpp-hamt-bit8 h b pos) 1))
                (< (cpp-hamt-sidx8 h b pos) (cpp-hamt-sidx8 h b pos2)))))
   {:proof
-   [(l/simp [cpp-hamt-pop8 cpp-hamt-sidx8 cpp-hamt-bit8
+   [(l/unfold valid-byte-bit? :at [hp hp2])
+    (l/simp [cpp-hamt-pop8 cpp-hamt-sidx8 cpp-hamt-bit8
              Int32/<=-by-value Int32/less-by-value l/jank-add l/jank-wrap32 l/jank-wrap64] :at *)
     (l/have hs0 := (l/shr-i64-nonneg b (by l/omega) (by l/omega) 0 (by l/omega)))
     (l/have hs1 := (l/shr-i64-nonneg b (by l/omega) (by l/omega) 1 (by l/omega)))
@@ -803,14 +818,16 @@ namespace jank_cpp {
 (l/defthm cpp-mutant-hamt-bad-mask-fails
   "C++ MUTANT: `& 63` exceeds 32-branch HAMT bitmask `[0, 31]`."
   [[h [:* cpp/jank_cpp_j3_mutants.HamtBadMask]] [hash :i64]]
-  (l/=> (<= 0 hash) (< (m-hamt-bad-mask h hash) 32))
+  (l/given [_ [(<= 0 hash) "non-negative hash input for HAMT slot extraction"]]
+    (< (m-hamt-bad-mask h hash) 32))
   {:expect :error
    :proof [(l/simp [m-hamt-bad-mask]) l/omega]})
 
 (l/defthm cpp-mutant-pstr-inverted-slice-fails
   "C++ MUTANT: omitting `start <= end` admits negative-length string slices."
   [[s [:* cpp/jank_cpp_j3_mutants.PstrInvertedSliceAllowed]] [len :i64] [start :i64] [end :i64]]
-  (l/=> (= (m-pstr-inv s len start end) true) (<= start end))
+  (l/given [_ [(= (m-pstr-inv s len start end) true) "mutant slice validator accepted (start, end)"]]
+    (<= start end))
   {:expect :error
    :proof [(l/simp [m-pstr-inv]) l/omega]})
 
@@ -818,7 +835,8 @@ namespace jank_cpp {
   "C++ MUTANT: ignoring missing outer map fails `get-in` short-circuit law."
   [[g [:* cpp/jank_cpp_j3_mutants.GetInIgnoresMissingOuter]]
    [has-o :bool] [o-map :bool] [has-i :bool] [val :i64] [nf :i64]]
-  (l/=> (= has-o false) (= (m-get-in-bad g has-o o-map has-i val nf) nf))
+  (l/given [_ [(= has-o false) "outer key is absent from the outer map"]]
+    (= (m-get-in-bad g has-o o-map has-i val nf) nf))
   {:expect :error
    :proof [(l/simp [m-get-in-bad]) l/omega]})
 

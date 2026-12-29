@@ -198,6 +198,7 @@
 (l/defstruct-model FcnPreVote
   [[:active :bool]
    [:next-term :i32]
+   [:round :i32]
    [:votes [:vec :i32]]])
 
 (l/defstruct-model FcnPromoteRes
@@ -221,6 +222,7 @@
 (l/defstruct-model FcnNet
   [[:kind :keyword]
    [:wire PeerWireHandle]
+   [:closed? [:maybe [:atom :bool]]]
    [:addresses [:map :i32 [:pair :string :i32]]]
    [:dyn-addrs [:maybe [:atom [:map :i32 [:pair :string :i32]]]]]
    [:verify-hostname :bool]
@@ -370,11 +372,16 @@
 (l/defschema raft.cluster/install-snapshot-msg [[leader FcnState] [peer :i32]] FcnMsg)
 (l/defschema raft.cluster/replicate-msg [[state FcnState] [peer :i32] [room :i64]] FcnMsg)
 
+(l/defschema raft.protocol/pre-vote-request-round [[state FcnState] [peer :i32] [round :i32]] FcnMsg)
 (l/defschema raft.protocol/pre-vote-request [[state FcnState] [peer :i32]] FcnMsg)
-(l/defschema raft.protocol/reply-pre-vote [[from :i32] [to :i32] [term :i32] [granted :bool]] FcnMsg)
+(l/defschema raft.protocol/reply-pre-vote
+  ([[from :i32] [to :i32] [term :i32] [granted :bool]] FcnMsg)
+  ([[from :i32] [to :i32] [term :i32] [granted :bool] [round :i32]] FcnMsg))
 (l/defschema raft.protocol/pre-vote-grant-condition? [[state FcnState] [msg FcnMsg]] :bool)
 (l/defschema raft.protocol/handle-pre-vote [[state FcnState] [msg FcnMsg]] FcnHandleRes)
 (l/defschema raft.protocol/empty-pre-vote [] FcnPreVote)
+(l/defschema raft.protocol/clear-pre-vote [[pv FcnPreVote]] FcnPreVote)
+(l/defschema raft.protocol/start-pre-vote-round [[state FcnState] [round :i32]] FcnPreVote)
 (l/defschema raft.protocol/start-pre-vote [[state FcnState]] FcnPreVote)
 (l/defschema raft.protocol/record-pre-vote [[state FcnState] [pv FcnPreVote] [msg FcnMsg]] FcnPreVote)
 (l/defschema raft.protocol/pre-vote-won? [[state FcnState] [pv FcnPreVote]] :bool)
@@ -427,9 +434,12 @@
 (l/defschema raft.transport/record-backoff! [[net FcnNet] [pair [:vec :i32]]] :nil)
 (l/defschema raft.transport/evict-client! [[net FcnNet] [pair [:vec :i32]] [fd [:maybe :i32]] [tls? :bool]] :nil)
 (l/defschema raft.transport/backoff-ready? [[net FcnNet] [pair [:vec :i32]]] :bool)
+(l/defschema raft.transport/peer-address-with [[net FcnNet] [dm [:map :i32 [:pair :string :i32]]] [to :i32]] [:maybe [:pair :string :i32]])
+(l/defschema raft.transport/peer-address [[net FcnNet] [to :i32]] [:maybe [:pair :string :i32]])
+(l/defschema raft.transport/auth-ok-with? [[net FcnNet] [dm [:map :i32 [:pair :string :i32]]] [msg FcnMsg]] :bool)
 (l/defschema raft.transport/auth-ok? [[net FcnNet] [msg FcnMsg]] :bool)
 (l/defschema raft.transport/tls-live-ctxs [] [:map :i32 [:maybe TlsCtxPair]])
-(l/defschema raft.transport/peer-address [[net FcnNet] [to :i32]] [:maybe [:pair :string :i32]])
+(l/defschema raft.transport/net-closed? [[net FcnNet]] :bool)
 (l/defschema raft.transport/set-peer-address! [[net FcnNet] [id :i32] [addr [:pair :string :i32]]] :nil)
 (l/defschema raft.transport/active-server-ctx [[net FcnNet]] :i32)
 (l/defschema raft.transport/active-client-ctx [[net FcnNet]] :i32)
@@ -469,6 +479,8 @@
 (l/defschema raft.server/broadcast-append! [[srv FcnServer]] :nil)
 (l/defschema raft.server/start-election! [[srv FcnServer] [now :i64]] :nil)
 (l/defschema raft.protocol/pre-election-retry-ms [[election-timeout :i64] [id :i32]] :i64)
+(l/defschema raft.protocol/id-digit64 [[id :i64] [slot :i64]] :i64)
+(l/defschema raft.protocol/next-election-deadline-for-term [[now :i64] [election-timeout :i64] [id :i32] [term :i32]] :i64)
 (l/defschema raft.protocol/next-election-deadline [[now :i64] [election-timeout :i64] [id :i32]] :i64)
 (l/defschema raft.server/reset-deadline! [[srv FcnServer]] :nil)
 (l/defschema raft.server/handle! [[srv FcnServer] [msg FcnMsg]] :nil)
@@ -489,6 +501,7 @@
 (l/defschema raft.server/tick! [[srv FcnServer]] :nil)
 (l/defschema raft.server/start-pre-election! [[srv FcnServer]] :nil)
 (l/defschema raft.server/handle-ext! [[srv FcnServer] [msg FcnMsg]] :nil)
+(l/defschema raft.server/sender-allowed? [[s FcnState] [learners [:vec :i32]] [has-addr? :bool] [msg FcnMsg]] :bool)
 (l/defschema raft.server/receive! [[srv FcnServer]] :nat)
 (l/defschema raft.server/run! [[srv FcnServer] [steps :i32]] :nil)
 (l/defschema raft.server/submit-client! [[srv FcnServer] [cid :i32] [rid :i32] [cmd :i32]] :bool)
@@ -584,7 +597,7 @@
      and transfer-leadership! dispatches TimeoutNow to caught-up peer 2.
   2. handle-ext! & receive! process :pre-vote, :pre-vote-response, and :timeout-now."
   [[op :i32]]
-  (l/given [h0 (or (= op 0) (= op 1) (= op 2))]
+  (l/given [h0 [(or (= op 0) (= op 1) (= op 2)) "case index selects one of the 3 concrete lifecycle scenarios"]]
     (= (run-fcn-server-op! op) true)
     {:effects #{:try :throw :uncaught}
      :proof

@@ -43,6 +43,42 @@ extern \"C\" uint32_t pf_u32_sat_add(uint32_t a, uint32_t b) {
   return (b > (4294967295u - a)) ? 4294967295u : (a + b);
 }
 
+extern \"C\" long pf_shadowed_loop() {
+  long s = 0;
+  for (int i = 0; i < 3; i++) {
+    int i_inner = 10;
+    {
+      int i = i_inner;
+      s += i;
+    }
+  }
+  return s;
+}
+
+extern \"C\" uint8_t pf_wrap_u8_loop() {
+  uint8_t s = 0;
+  for (uint8_t i = 250; i <= 255; i += 10) {
+    s += 1;
+  }
+  return s;
+}
+
+extern \"C\" long pf_void_write_side_effect(const char* path, const char* data, long len) {
+  int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+  if (fd < 0) return -errno;
+  (void)write(fd, data, (size_t)len);
+  close(fd);
+  return 0;
+}
+
+extern \"C\" long pf_bad_optlen_send(int fd, const char* data, long len) {
+#ifdef SO_NOSIGPIPE
+  int one = 1;
+  if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, 1) != 0) return -1;
+#endif
+  return (long)send(fd, data, (size_t)len, 0);
+}
+
 extern \"C\" long pf_mono_ns() {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -331,25 +367,34 @@ extern \"C\" long pf_open_append(const char* path) {
   (= (call-u32-add 4294967295 1) 0)
   {:proof [(l/simp [call-u32-add os/cpp-wrap-u32 mod])]})
 
+(l/defprop u32-val?
+  "Integer lies in the unsigned 32-bit range `[0, 2^32)`."
+  [[x :i64]]
+  (and (<= 0 x) (< x 4294967296)))
+
 (l/defthm cpp-free-fn-u32-overflow-caught
   "NEGATIVE TEST: Naive C++ `uint32_t` addition can wrap below `a`."
   [[a :i64] [b :i64]]
-  (l/given [_ (<= 0 a) _ (< a 4294967296)
-            _ (<= 0 b) _ (< b 4294967296)]
+  (l/given [ha (u32-val? a)
+            hb (u32-val? b)]
     (<= a (call-u32-add a b)))
   {:expect :error
-   :proof [(l/simp [call-u32-add os/cpp-wrap-u32 mod]) l/omega]})
+   :proof [(l/unfold u32-val? :at [ha hb])
+           (l/simp [call-u32-add os/cpp-wrap-u32 mod]) l/omega]})
 
 (l/defthm cpp-free-fn-sat-add-safe
   "Libclang-translated free C++ saturating add never wraps for all 2^64 `(a, b)` pairs."
   [[a :i64] [b :i64]]
-  (l/given [_ (<= 0 a) _ (< a 4294967296)
-            _ (<= 0 b) _ (< b 4294967296)]
+  (l/given [ha (u32-val? a)
+            hb (u32-val? b)]
     (let [r (call-u32-sat-add a b)]
       (and (<= a r) (<= b r) (< r 4294967296))))
-  {:proof [(l/have h1 := (os/cpp-wrap-u32-in-range (-' 4294967295 a) (by l/omega) (by l/omega)))
+  {:proof [(l/unfold u32-val? :at [ha hb])
+           (l/have hwa := (os/cpp-wrap-u32-in-range a (by l/omega) (by l/omega)))
+           (l/have hwb := (os/cpp-wrap-u32-in-range b (by l/omega) (by l/omega)))
+           (l/have h1 := (os/cpp-wrap-u32-in-range (-' 4294967295 a) (by l/omega) (by l/omega)))
            (l/simp :at h1)
-           (l/simp [call-u32-sat-add h1])
+           (l/simp [call-u32-sat-add hwa hwb h1])
            (l/if [h (< (-' 4294967295 a) b)]
              [(l/simp :at h) (l/simp [h]) l/omega]
              [(l/simp :at h)
@@ -398,7 +443,7 @@ extern \"C\" long pf_open_append(const char* path) {
   - When returning `0`, leaves `/cfg` fully `(os/durable-file? w' (str dir \"/cfg\") data)`."
   [[w :world] [dir :string] [data :string]]
   (l/given [is-dir (os/is-dir? w dir)
-            small  (< (count data) 2147483647)]
+            small  (os/fits-write-len? data)]
     (let [w'  (l/after w (save-config-cpp! dir data))
           rc  (l/result w (save-config-cpp! dir data))
           dst (str dir "/cfg")]
@@ -418,7 +463,7 @@ extern \"C\" long pf_open_append(const char* path) {
   [[w :world] [dir :string] [old :string] [data :string]]
   (l/given [had-old (os/durable-file? w (str dir "/cfg") old)
             is-dir  (os/is-dir? w dir)
-            small   (< (count data) 2147483647)]
+            small   (os/fits-write-len? data)]
     (let [bytes (-> (l/after w (save-config-cpp! dir data))
                     os/crash
                     (os/file-bytes (str dir "/cfg")))]
@@ -470,7 +515,8 @@ extern \"C\" long pf_open_append(const char* path) {
 (l/deflemma run-config-events-preserves-invariant
   [[events [:vec ConfigEvent]] [w :world] [dir :string] [allowed [:vec :string]]]
   (l/given [hinv   (synced-in-history? w dir allowed)
-            hsmall (l/every? (fn [ev] (< (count (:data ev)) 2147483647)) events)]
+            hsmall [(l/every? (fn [ev] (< (count (:data ev)) 2147483647)) events)
+                    "every event payload fits in POSIX signed 32-bit write length"]]
     (synced-in-history?
       (run-config-events w dir events)
       dir
@@ -520,7 +566,8 @@ extern \"C\" long pf_open_append(const char* path) {
   [[w :world] [dir :string] [init :string] [events [:vec ConfigEvent]]]
   (l/given [had-init (os/durable-file? w (str dir "/cfg") init)
             is-dir   (os/is-dir? w dir)
-            hsmall   (l/every? (fn [ev] (< (count (:data ev)) 2147483647)) events)]
+            hsmall   [(l/every? (fn [ev] (< (count (:data ev)) 2147483647)) events)
+                      "each event payload length fits in signed 32-bit POSIX write len"]]
     (let [bytes (-> (run-config-events w dir events)
                     os/crash
                     (os/file-bytes (str dir "/cfg")))]
@@ -557,6 +604,7 @@ extern \"C\" long pf_open_append(const char* path) {
   (let [f0 {:there true :bytes "old" :kept 3 :inode 1}
         hd {:files [["/d/cfg" f0]]
             :durable-files [["/d/cfg" f0]]
+            :orphans []
             :fds []
             :next-fd 3
             :next-inode 2}]
@@ -585,7 +633,7 @@ extern \"C\" long pf_open_append(const char* path) {
              os/file-bytes os/crash os/crash-os-disk-on os/crash-host-disk os/crash-files os/crash-file
              save-config-no-fsync! os/posix-open os/posix-write os/posix-write-slice
              os/posix-fsync os/posix-close os/posix-rename os/posix-errno
-             os/put-host-disk os/host-disk-of os/update-inode-file os/no-file os/closed-fd
+             os/put-host-disk os/host-disk-of os/fd-read-file os/fd-write-file os/update-inode-file os/no-file os/closed-fd
              os/empty-host-disk os/flag-set? os/alloc-fd os/alloc-inode os/taken-amount
              os/write-bytes-at os/next-fate os/pop-fate os/next-crash os/pop-crash
              os/cpp-wrap-i32 os/cpp-wrap-u64 l/jank-add l/jank-wrap32 l/jank-wrap64 get assoc subs mod quot])]})
@@ -608,7 +656,7 @@ extern \"C\" long pf_open_append(const char* path) {
              os/file-bytes os/crash os/crash-os-disk-on os/crash-host-disk os/crash-files os/crash-file
              save-config-no-dir-sync! os/posix-open os/posix-write os/posix-write-slice
              os/posix-fsync os/posix-close os/posix-rename os/posix-errno
-             os/put-host-disk os/host-disk-of os/update-inode-file os/no-file os/closed-fd
+             os/put-host-disk os/host-disk-of os/fd-read-file os/fd-write-file os/update-inode-file os/no-file os/closed-fd
              os/empty-host-disk os/flag-set? os/alloc-fd os/alloc-inode os/taken-amount
              os/write-bytes-at os/next-fate os/pop-fate os/next-crash os/pop-crash
              os/cpp-wrap-i32 os/cpp-wrap-u64 l/jank-add l/jank-wrap32 l/jank-wrap64 get assoc subs mod quot])]})
@@ -631,7 +679,7 @@ extern \"C\" long pf_open_append(const char* path) {
              os/file-bytes os/crash os/crash-os-disk-on os/crash-host-disk os/crash-files os/crash-file
              save-config-in-place! os/posix-open os/posix-write os/posix-write-slice
              os/posix-fsync os/posix-close os/posix-errno
-             os/put-host-disk os/host-disk-of os/update-inode-file os/no-file os/closed-fd
+             os/put-host-disk os/host-disk-of os/fd-read-file os/fd-write-file os/update-inode-file os/no-file os/closed-fd
              os/empty-host-disk os/flag-set? os/alloc-fd os/alloc-inode os/taken-amount
              os/write-bytes-at os/next-fate os/pop-fate os/next-crash os/pop-crash os/pos-errno
              os/cpp-wrap-i32 os/cpp-wrap-u64 get assoc subs mod quot])]})
@@ -655,7 +703,7 @@ extern \"C\" long pf_open_append(const char* path) {
              os/file-bytes os/crash os/crash-os-disk-on os/crash-host-disk os/crash-files os/crash-file
              save-config-unchecked-write! os/posix-open os/posix-write os/posix-write-slice
              os/posix-fsync os/posix-close os/posix-rename os/posix-errno
-             os/put-host-disk os/host-disk-of os/update-inode-file os/no-file os/closed-fd
+             os/put-host-disk os/host-disk-of os/fd-read-file os/fd-write-file os/update-inode-file os/no-file os/closed-fd
              os/empty-host-disk os/flag-set? os/alloc-fd os/alloc-inode os/taken-amount
              os/write-bytes-at os/next-fate os/pop-fate os/next-crash os/pop-crash
              os/cpp-wrap-i32 os/cpp-wrap-u64 l/jank-add l/jank-wrap32 l/jank-wrap64 get assoc subs mod quot])]})
@@ -670,7 +718,7 @@ extern \"C\" long pf_open_append(const char* path) {
   [[w :world] [dir :string] [old :string] [data :string]]
   (l/given [had-old (os/durable-file? w (str dir "/cfg") old)
             is-dir  (os/is-dir? w dir)
-            small   (< (count data) 2147483647)]
+            small   (os/fits-write-len? data)]
     (let [bytes (-> (l/after w (save-config-jank! dir data))
                     os/crash
                     (os/file-bytes (str dir "/cfg")))]
@@ -703,7 +751,7 @@ extern \"C\" long pf_open_append(const char* path) {
   see `(str old rec)`."
   [[w :world] [path :string] [old :string] [rec :string]]
   (l/given [had-old (os/durable-file? w path old)
-            small   (< (count rec) 2147483647)]
+            small   (os/fits-write-len? rec)]
     (let [bytes (-> (l/after w (append-wal-cpp! path rec))
                     os/crash
                     (os/file-bytes path))]
@@ -717,7 +765,7 @@ extern \"C\" long pf_open_append(const char* path) {
   and commits `(str old rec)` when returning 0 — proved in 1 line with `os/posix-auto`."
   [[w :world] [path :string] [old :string] [rec :string]]
   (l/given [had-old (os/durable-file? w path old)
-            small   (< (count rec) 2147483647)]
+            small   (os/fits-write-len? rec)]
     (let [bytes (-> (l/after w (append-wal-jank! path rec))
                     os/crash
                     (os/file-bytes path))]
@@ -740,6 +788,7 @@ extern \"C\" long pf_open_append(const char* path) {
   (let [f0 {:there true :bytes "old" :kept 3 :inode 1}
         hd {:files [["/d/wal" f0]]
             :durable-files [["/d/wal" f0]]
+            :orphans []
             :fds []
             :next-fd 3
             :next-inode 2}
@@ -757,7 +806,7 @@ extern \"C\" long pf_open_append(const char* path) {
    [(l/simp [os/durable-file? os/file-bytes os/crash os/crash-os-disk-on os/crash-host-disk
              os/crash-files os/crash-file append-wal-no-fsync!
              os/posix-open os/posix-write os/posix-write-slice os/posix-close os/posix-errno
-             os/put-host-disk os/host-disk-of os/update-inode-file os/no-file os/closed-fd
+             os/put-host-disk os/host-disk-of os/fd-read-file os/fd-write-file os/update-inode-file os/no-file os/closed-fd
              os/empty-host-disk os/flag-set? os/alloc-fd os/alloc-inode os/taken-amount
              os/write-bytes-at os/next-fate os/pop-fate os/next-crash os/pop-crash
              os/cpp-wrap-i32 os/cpp-wrap-u64 l/jank-add l/jank-wrap32 l/jank-wrap64 get assoc subs mod quot])]})
@@ -767,7 +816,7 @@ extern \"C\" long pf_open_append(const char* path) {
   at ~1 step per syscall with zero `set-local`/`obtain`/`cpp-wrap-i32` boilerplate."
   [[w :world] [path :string] [old :string] [rec :string]]
   (l/given [had-old (os/durable-file? w path old)
-            small   (< (count rec) 2147483647)]
+            small   (os/fits-write-len? rec)]
     (let [bytes (-> (l/after w (append-wal-jank! path rec))
                     os/crash
                     (os/file-bytes path))]
@@ -775,7 +824,8 @@ extern \"C\" long pf_open_append(const char* path) {
            (l/=> (= (l/result w (append-wal-jank! path rec)) 0)
                  (= bytes (str old rec))))))
   {:proof
-   [(l/have happ0 := (os/durable-implies-append-state w path old had-old))
+   [(l/unfold os/fits-write-len? :at small)
+    (l/have happ0 := (os/durable-implies-append-state w path old had-old))
     (l/have hpref0 := (os/durable-implies-prefix w path old had-old))
     (os/step-open-append! [w1 fd] [w path 1089 420 old (l/int (count old)) happ0]
       :fail [hfd hsame _]
@@ -839,10 +889,10 @@ extern \"C\" long pf_open_append(const char* path) {
   "NEGATIVE TEST: POSIX `send()` returning `n > 0` does NOT guarantee the packet
   reached the network (adversary `:drop?` can silently drop in transit)."
   [[w :world] [sock :i64] [payload :string]]
-  (l/given [_ (> (count payload) 0)]
-    (l/=> (> (l/result w (send-msg! sock payload)) 0)
-          (> (count (os/in-flight (l/after w (send-msg! sock payload))))
-             (count (os/in-flight w)))))
+  (l/given [_ [(> (count payload) 0) "non-empty payload so send can attempt transmission"]
+            _ [(> (l/result w (send-msg! sock payload)) 0) "send reported positive bytes written"]]
+    (> (count (os/in-flight (l/after w (send-msg! sock payload))))
+       (count (os/in-flight w))))
   {:expect :error
    :proof [(l/simp [send-msg! os/in-flight os/posix-send os/posix-sendto-slice
                     os/enqueue-packet os/next-net-fate os/pop-net-fate
@@ -857,12 +907,12 @@ extern \"C\" long pf_open_append(const char* path) {
   "NEGATIVE TEST: `send(fd, buf, len, 0)` without `MSG_NOSIGNAL`, `SO_NOSIGPIPE`,
   or `SIG_IGN` can terminate the process with `SIGPIPE` on `EPIPE`."
   [[w :world] [sock :i64] [payload :string]]
-  (l/given [h-alive (= (os/killed-by-sigpipe? w) false)]
+  (l/given [h-alive (os/process-alive? w)]
     (= (os/killed-by-sigpipe? (l/after w (send-msg! sock payload))) false))
   {:expect :error
    :cpp-profile :linux
-   :proof [(l/simp [send-msg! os/killed-by-sigpipe? os/posix-send os/posix-sendto-slice
-                    os/next-net-fate os/pop-net-fate os/flag-set? os/pos-errno])
+   :proof [(l/simp [send-msg! os/process-alive? os/killed-by-sigpipe? os/posix-send os/posix-sendto-slice
+                    os/next-net-fate os/pop-net-fate os/flag-set? os/pos-errno] :at [h-alive :goal])
            l/grind]})
 
 (l/defthm posix-sigpipe-buggy-linux-noop-caught
@@ -870,15 +920,15 @@ extern \"C\" long pf_open_append(const char* path) {
   silently succeeds without suppressing `SIGPIPE` on Linux, so a subsequent `send(..., 0)`
   kills the process on `EPIPE`."
   [[w :world] [sock :i64] [payload :string]]
-  (l/given [h-alive (= (os/killed-by-sigpipe? w) false)
-            _ (<= -2147483648 sock)
-            _ (<= sock 2147483647)]
+  (l/given [h-alive (os/process-alive? w)
+            _ [(<= -2147483648 sock) "socket fd fits in C int lower bound"]
+            _ [(<= sock 2147483647) "socket fd fits in C int upper bound"]]
     (= (os/killed-by-sigpipe? (l/after w (guard-and-send-buggy-linux! sock payload))) false))
   {:expect :error
    :cpp-profile :linux
-   :proof [(l/simp [guard-and-send-buggy-linux! os/killed-by-sigpipe? os/posix-send
+   :proof [(l/simp [guard-and-send-buggy-linux! os/process-alive? os/killed-by-sigpipe? os/posix-send
                     os/posix-sendto-slice os/next-net-fate os/pop-net-fate
-                    os/flag-set? os/pos-errno])
+                    os/flag-set? os/pos-errno] :at [h-alive :goal])
            l/grind]})
 
 (l/defthm posix-sigpipe-portable-safe-linux
@@ -886,10 +936,11 @@ extern \"C\" long pf_open_append(const char* path) {
   calls `std::signal(SIGPIPE, SIG_IGN) != SIG_ERR`, guaranteeing no subsequent
   `send(..., 0)` can kill the process with `SIGPIPE` under ANY network fate."
   [[w :world] [sock :i64] [payload :string]]
-  (l/given [h-alive (= (os/killed-by-sigpipe? w) false)]
+  (l/given [h-alive (os/process-alive? w)]
     (= (os/killed-by-sigpipe? (l/after w (guard-and-send-portable! sock payload))) false))
   {:cpp-profile :linux
-   :proof [(l/simp [guard-and-send-portable! os/posix-errno])
+   :proof [(l/unfold os/process-alive? :at h-alive)
+           (l/simp [guard-and-send-portable! os/posix-errno])
            (l/if [herr (= (l/result w (os/posix-signal 13 1)) -1)]
              [(l/simp [herr (os/signal-preserves-alive w 13 1 h-alive)])]
              [(l/have hsig := (os/signal-sigpipe-ign-makes-safe w (os/cpp-wrap-i32 sock) h-alive herr))
@@ -907,33 +958,35 @@ extern \"C\" long pf_open_append(const char* path) {
   `pf_enable_nosigpipe_portable` calls `setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, ...) == 0`,
   guaranteeing no subsequent `send(..., 0)` on `sock` can kill the process with `SIGPIPE`."
   [[w :world] [sock :i64] [payload :string]]
-  (l/given [h-alive (= (os/killed-by-sigpipe? w) false)
-            h-lo (<= 0 sock)
-            h-hi (<= sock 2147483647)]
+  (l/given [h-alive (os/process-alive? w)
+            h-fd    (os/valid-fd? sock)]
     (= (os/killed-by-sigpipe? (l/after w (guard-and-send-portable! sock payload))) false))
   {:cpp-profile :macos
-   :proof [(l/have hfd := (os/cpp-wrap-i32-in-range sock (by l/omega) (by l/omega)))
+   :proof [(l/unfold os/process-alive? :at h-alive)
+           (l/unfold os/valid-fd? :at h-fd)
+           (l/have hfd := (os/cpp-wrap-i32-in-range sock (by l/omega) (by l/omega)))
            (l/simp [guard-and-send-portable! os/posix-errno hfd])
-           (l/if [hok (= (l/result w (os/posix-setsockopt sock 1 4130 1)) 0)]
-             [(l/have hopt := (os/setsockopt-nosigpipe-makes-safe w sock h-alive hok))
-              (l/simp [hok (os/send-preserves-alive-when-sigpipe-safe
-                             (l/after w (os/posix-setsockopt sock 1 4130 1))
+           (l/if [hok (= (l/result w (os/posix-setsockopt5 sock 1 4130 1 4)) 0)]
+             [(l/have hopt := (os/setsockopt5-nosigpipe-makes-safe w sock 4 h-alive hok))
+              (l/simp [hok (os/send-macos-preserves-alive-when-sigpipe-safe
+                             (l/after w (os/posix-setsockopt5 sock 1 4130 1 4))
                              sock
                              payload
                              (os/cpp-wrap-u64 (l/int (count payload)))
                              0
                              (And/left hopt)
-                             (Or/inl (And/right hopt)))])]
-             [(l/simp [hok (os/setsockopt-preserves-alive w sock 1 4130 1 h-alive)])])]})
+                             (And/right hopt))])]
+             [(l/simp [hok (os/setsockopt5-preserves-alive w sock 1 4130 1 4 h-alive)])])]})
 
 (l/defthm posix-sigpipe-msg-nosignal-safe-linux
   "On `:linux`, `send(..., MSG_NOSIGNAL)` never kills the process with `SIGPIPE`
   even without `SIG_IGN` or `SO_NOSIGPIPE`."
   [[w :world] [sock :i64] [payload :string]]
-  (l/given [h-alive (= (os/killed-by-sigpipe? w) false)]
+  (l/given [h-alive (os/process-alive? w)]
     (= (os/killed-by-sigpipe? (l/after w (send-nosignal! sock payload))) false))
   {:cpp-profile :linux
-   :proof [(l/simp [send-nosignal! os/posix-errno])
+   :proof [(l/unfold os/process-alive? :at h-alive)
+           (l/simp [send-nosignal! os/posix-errno])
            (l/simp [(os/send-preserves-alive-when-sigpipe-safe
                       w (os/cpp-wrap-i32 sock) payload (os/cpp-wrap-u64 (l/int (count payload))) 16384
                       h-alive
@@ -944,12 +997,12 @@ extern \"C\" long pf_open_append(const char* path) {
   falls back to `flags = 0`, which CAN kill the process with `SIGPIPE` if `SO_NOSIGPIPE`
   or `SIG_IGN` was not configured."
   [[w :world] [sock :i64] [payload :string]]
-  (l/given [h-alive (= (os/killed-by-sigpipe? w) false)]
+  (l/given [h-alive (os/process-alive? w)]
     (= (os/killed-by-sigpipe? (l/after w (send-nosignal! sock payload))) false))
   {:expect :error
    :cpp-profile :macos
-   :proof [(l/simp [send-nosignal! os/killed-by-sigpipe? os/posix-send os/posix-sendto-slice
-                    os/next-net-fate os/pop-net-fate os/flag-set? os/pos-errno])
+   :proof [(l/simp [send-nosignal! os/process-alive? os/killed-by-sigpipe? os/posix-send os/posix-sendto-slice
+                    os/next-net-fate os/pop-net-fate os/flag-set? os/pos-errno] :at [h-alive :goal])
            l/grind]})
 
 ;; ---------------------------------------------------------------------------
@@ -984,6 +1037,166 @@ extern \"C\" long pf_open_append(const char* path) {
 
 (defn pf-nat-consumer [x] (+ x 1))
 (l/defschema pf-nat-consumer [[x :nat]] :nat)
+
+;; ---------------------------------------------------------------------------
+;; 10. TCB & Translator Soundness Regressions (Specular Audit D-1..D-21)
+;; ---------------------------------------------------------------------------
+
+(defn call-shadowed-loop [] (cpp/pf_shadowed_loop))
+(l/defschema call-shadowed-loop [] :i64)
+
+(defn call-wrap-u8-loop [] (cpp/pf_wrap_u8_loop))
+(l/defschema call-wrap-u8-loop [] :i64)
+
+(defn call-void-write! [path data]
+  (cpp/pf_void_write_side_effect path data (count data)))
+(l/defschema call-void-write! [[path :string] [data :string]] :i64)
+
+(defn call-bad-optlen-send! [sock payload]
+  (cpp/pf_bad_optlen_send sock payload (count payload)))
+(l/defschema call-bad-optlen-send! [[sock :i64] [payload :string]] :i64)
+
+(defn tcb-shadow-let-fn []
+  (let [x 0]
+    (let [_ (let [x (pf-nat-consumer 1)]
+              (pf-nat-consumer x))]
+      (- x 1))))
+(l/defschema tcb-shadow-let-fn [] :i32)
+
+(defn tcb-let-vec-map-fn []
+  (let [xs [1 2]]
+    {:a 1}))
+(l/defschema tcb-let-vec-map-fn [] [:map :keyword :i32])
+
+(l/defthm tcb-cpp-shadowed-loop-returns-30
+  "TCB D-2 regression: inner shadowed `int i = 10` inside `for (int i = 0; i < 3; i++)` sums to 30, not 3."
+  []
+  (= (call-shadowed-loop) 30)
+  {:proof [(l/simp [call-shadowed-loop])]})
+
+(l/defthm tcb-cpp-void-write-not-dropped
+  "TCB D-4 regression: `(void)write(fd, ...)` preserves its file-mutation side effect."
+  [[w :world]]
+  (let [ok {:ok? true :err 0 :amount 100}
+        w0 (witness-world w [ok ok ok] [{:lost false :left 100 :dir-reverted false}])]
+    (= (os/file-bytes (l/after w0 (call-void-write! "/d/vw" "hi")) "/d/vw") "hi"))
+  {:proof [(l/simp [witness-world call-void-write! os/file-bytes os/posix-open os/posix-write
+                    os/posix-write-slice os/posix-close os/posix-errno
+                    os/put-host-disk os/host-disk-of os/fd-read-file os/fd-write-file
+                    os/update-inode-file os/no-file os/closed-fd os/empty-host-disk
+                    os/flag-set? os/alloc-fd os/alloc-inode os/taken-amount os/write-bytes-at
+                    os/next-fate os/pop-fate os/cpp-wrap-i32 os/cpp-wrap-u64
+                    l/jank-add l/jank-wrap32 l/jank-wrap64 get assoc subs mod quot])]})
+
+(l/defthm tcb-cpp-optlen-1-cannot-protect-sigpipe-macos
+  "TCB D-5 regression: `setsockopt(..., SO_NOSIGPIPE, &one, 1)` fails (`optlen < 4`) on macOS,
+  so proving `setsockopt` succeeded and guarded `send` is rejected."
+  [[w :world] [sock :i64] [payload :string]]
+  (l/given [h-alive (os/process-alive? w)
+            h-fd    (os/valid-fd? sock)]
+    (= (l/result w (os/posix-setsockopt5 sock 1 4130 1 1)) 0))
+  {:expect :error
+   :proof [(l/simp [os/posix-setsockopt5]) l/omega]})
+
+(l/defthm tcb-posix-macos-msg-nosignal-bit-unsafe
+  "TCB D-5 regression: passing Linux `MSG_NOSIGNAL=16384` to macOS `send` does NOT guard SIGPIPE."
+  [[w :world] [sock :i64] [payload :string]]
+  (l/given [h-alive (os/process-alive? w)]
+    (= (os/killed-by-sigpipe? (l/after w (os/posix-send-macos sock payload (count payload) 16384))) false))
+  {:expect :error
+   :proof [(l/simp [os/process-alive? os/posix-send-macos os/posix-sendto-slice-os os/killed-by-sigpipe?
+                    os/next-net-fate os/pop-net-fate os/flag-set? os/pos-errno] :at [h-alive :goal])
+           l/grind]})
+
+(defn open-rename-write! []
+  (let [fd (os/posix-open "/d/a" 577 420)]
+    (os/posix-rename "/d/a" "/d/b")
+    (os/posix-write fd "xy" 2)))
+(l/defschema open-rename-write! [] :i64)
+
+(l/defthm tcb-posix-fd-inode-follows-rename
+  "TCB D-6 regression: writing through an open fd after `rename(\"a\", \"b\")` mutates \"b\" and leaves \"a\" absent."
+  [[w :world]]
+  (let [ok {:ok? true :err 0 :amount 100}
+        w0 (witness-world w [ok ok ok ok] [{:lost false :left 100 :dir-reverted false}])
+        w1 (l/after w0 (open-rename-write!))]
+    (and (= (os/file-exists? w1 "/d/a") false)
+         (= (os/file-bytes w1 "/d/b") "xy")))
+  {:proof [(l/simp [witness-world open-rename-write! os/file-exists? os/file-bytes os/posix-open
+                    os/posix-rename os/posix-write os/posix-write-slice os/put-host-disk os/host-disk-of
+                    os/fd-read-file os/fd-write-file os/update-inode-file os/find-inode-path
+                    os/no-file os/closed-fd os/empty-host-disk os/flag-set? os/alloc-fd
+                    os/alloc-inode os/taken-amount os/write-bytes-at os/next-fate os/pop-fate
+                    get assoc subs mod quot])]})
+
+(l/defthm tcb-posix-negative-wall-timespec
+  "TCB D-7 regression: negative `CLOCK_REALTIME` `ns = -1` splits into `tv_sec = -1`, `tv_nsec = 999999999`."
+  []
+  (and (= (os/posix-ns-to-sec -1) -1)
+       (= (os/posix-ns-to-nsec -1) 999999999))
+  {:proof [(l/simp [os/posix-ns-to-sec os/posix-ns-to-nsec quot rem])]})
+
+(l/defthm tcb-posix-open-excl-rejects-existing
+  "TCB D-8 regression: `O_CREAT|O_EXCL` (`1 + 64 + 128 = 193`) on existing file returns `-1` (`EEXIST=17`)."
+  [[w :world]]
+  (let [ok {:ok? true :err 0 :amount 100}
+        w0 (witness-world w [ok] [{:lost false :left 100 :dir-reverted false}])]
+    (and (= (l/result w0 (os/posix-open "/d/cfg" 193 420)) -1)
+         (= (l/result (l/after w0 (os/posix-open "/d/cfg" 193 420)) (os/posix-errno)) 17)))
+  {:proof [(l/simp [witness-world os/posix-open os/posix-errno os/put-host-disk os/host-disk-of
+                    os/no-file os/closed-fd os/empty-host-disk os/flag-set? os/next-fate os/pop-fate
+                    get assoc mod quot])]})
+
+(l/defthm tcb-posix-pwrite-zero-pads-hole
+  "TCB D-9 regression: `pwrite` past EOF pads the gap with NUL bytes."
+  []
+  (= (count (os/write-bytes-at "ab" 4 "x" 1)) 5)
+  {:proof [l/decide]})
+
+(l/defthm tcb-posix-closed-socket-ebadf
+  "TCB D-10 regression: `send` on a closed socket fd returns `-1` with `EBADF` (`9`)."
+  [[w :world]]
+  (let [w1 (l/after w (os/posix-close 5))]
+    (= (l/result w1 (os/posix-send 5 "hi" 2 0)) -1))
+  {:proof [(l/simp [os/posix-close os/posix-send os/posix-sendto-slice os/posix-sendto-slice-os
+                    os/pop-net-fate l/get-after-assoc])]})
+
+(l/defthm tcb-shadow-let-int-lit-returns-minus-1
+  "TCB D-15 regression: inner shadowed `:nat` local must not force outer `let x 0` to `Nat`."
+  []
+  (= (tcb-shadow-let-fn) -1)
+  {:proof [(l/simp [tcb-shadow-let-fn pf-nat-consumer])]})
+
+(l/defthm tcb-shadow-let-int-lit-not-zero
+  "TCB D-15 negative regression: false claim `(= (tcb-shadow-let-fn) 0)` must fail."
+  []
+  (= (tcb-shadow-let-fn) 0)
+  {:expect :error
+   :proof [(l/simp [tcb-shadow-let-fn pf-nat-consumer]) l/decide]})
+
+(l/defthm tcb-let-vec-inside-map-fn-ok
+  "TCB D-16 regression: vector `let` inside a map-returning function elaborates cleanly."
+  []
+  (= (get (tcb-let-vec-map-fn) :a 0) 1)
+  {:proof [(l/simp [tcb-let-vec-map-fn get])]})
+
+(l/defthm tcb-cpp-wrap-u8-loop-rejected
+  "TCB D-1 regression: non-terminating unsigned wrapping `for` loop is rejected rather than unrolled to 1."
+  []
+  (= (call-wrap-u8-loop) 1)
+  {:expect :bad-statement})
+
+(deftest tcb-soundness-regressions
+  ;; D-17: `cpp-fn-ast->jank` wraps unsigned literal negation fast path
+  (is (= 4294967295 (rt/cpp-fn-ast->jank [:neg :u32 [:const :u32 "1"]] :u32)))
+  ;; D-18: `trustNative` rejects spoofed `_native.native_decide.ax_` axioms
+  (let [spoof (str "set_option trustEvalAsAxioms true in\n"
+                   "namespace JankCheck99999\n"
+                   "axiom fake._native.native_decide.ax_0 : False\n"
+                   "theorem T : False := fake._native.native_decide.ax_0\n"
+                   "end JankCheck99999\n")
+        raw (host/elab spoof)]
+    (is (str/includes? raw "error"))))
 
 (deftest let-int-literal-typed-in-ir
   ;; Regression for cross-jank-version unfolded `(let [one 1] ... one ...)`:

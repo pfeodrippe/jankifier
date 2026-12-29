@@ -13,17 +13,25 @@
      followers that voted for other candidates in earlier terms `< T + 1`), collecting
      RequestVote replies from any quorum `Q` with lower terms and `<=` logs ALWAYS elects
      `cand` as `:leader` in term `T + 1` in `|Q|` steps (`<= 2Δ`).
-  3. `gst-leader-backfill-and-commit-progress`:
+  3. `gst-leader-backfill-strictly-decreases-gap` & `gst-leader-commit-progress`:
      Once a leader leads term `t'` after GST, every rejecting AppendEntriesResponse strictly
      decreases the leader's `next-index` toward `match + 1` (bounded `O(|log| · Δ)` backfill
      termination), and a quorum-completing positive AppendEntriesResponse advances
      `:commit-index >= idx` in 1 RTT (`<= 2Δ`).
+  4. `gst-split-vote-symmetry-breaking` (Specular Raft D-2 — UNIVERSAL over ALL non-negative
+     `Int32` IDs `0 <= id1, id2 <= 2^31 - 1`, ZERO `<= 70` cap!):
+     Proves base-64 6-slot radix reconstruction + `gcd(29, 64) = 1` injectivity so ANY two
+     distinct non-negative 32-bit node IDs break split-vote symmetry within at most 6
+     consecutive terms (`(1, 72)` breaks immediately on Term 1).
+  5. `gst-stale-round-prevote-grant-rejected` (Specular Raft D-1):
+     Proves `proto/clear-pre-vote` strictly increments `:round` and `proto/record-pre-vote`
+     rejects any delayed PreVote grant whose `:round` does not match the active PreVote.
 
-  Includes 3 `l/defmutant` non-vacuity checks."
+  Includes 7 `l/defmutant` non-vacuity checks."
   (:require [jank2lean :as l :refer [by <- ?_]]
             [raft.core :as core]
             [raft.protocol :as proto]
-            [raft.proof.model :refer [Entry Message PreVoteState RaftState]]
+            [raft.proof.model :refer [Entry Message PreVoteState RaftState is-leader? valid-raft-id?]]
             [raft.proof.prod-features-safety :as pfs]
             [raft.proof.consensus-safety :as cs]
             [lean.and :as And]
@@ -31,10 +39,22 @@
             [lean.eq :as Eq]
             [lean.iff :as Iff]
             [lean.int :as Int]
+            [lean.int32 :as Int32]
             [lean.list :as List]
             [lean.nat :as Nat]
             [lean.or :as Or]
             [lean.core :refer [Int Bool Prop rfl absurd]]))
+
+(l/defprop non-leader-member?
+  "Candidate `cand` is a voting cluster member not currently leading."
+  [[cand RaftState]]
+  (and (not= (:role cand) :leader)
+       (= (core/member? (:peers cand) (:id cand)) true)))
+
+(l/defprop distinct-nonneg-ids?
+  "Two cluster node IDs `id1` and `id2` are distinct non-negative 32-bit integers."
+  [[id1 :i32] [id2 :i32]]
+  (and (<= 0 (l/int id1)) (<= 0 (l/int id2)) (not= id1 id2)))
 
 ;; ---------------------------------------------------------------------------
 ;; Pure quorum-fold helpers modeling bounded-RTT post-GST delivery rounds
@@ -72,7 +92,7 @@
 (l/deflemma distinct-votes-subset-le
   "If every element of `a` is in `b`, then `count(distinct-votes a) <= count(distinct-votes b)`."
   [[a [:vec :i32]] [b [:vec :i32]]]
-  (l/given [sub (l/forall [x :in a] (l/in? x b))]
+  (l/given [sub [(l/forall [x :in a] (l/in? x b)) "every x in a satisfies (l/in? x b)"]]
     (<= (count (core/distinct-votes a)) (count (core/distinct-votes b))))
   {:proof [(l/obtain [nda suba] := (cs/distinct-votes-props a))
            (l/have in-db (l/forall [x :in (core/distinct-votes a)] (l/in? x (core/distinct-votes b)))
@@ -105,8 +125,8 @@
 (l/deflemma majority-monotone
   "If `q` is already a majority of `peers` and `q ⊆ vs`, then `vs` is a majority of `peers`."
   [[peers [:vec :i32]] [q [:vec :i32]] [vs [:vec :i32]]]
-  (l/given [sub (l/forall [x :in q] (l/in? x vs))
-            maj (= (core/majority? peers q) true)]
+  (l/given [sub [(l/forall [x :in q] (l/in? x vs)) "every x in q satisfies (l/in? x vs)"]
+            maj [(= (core/majority? peers q) true) "(core/majority? peers q) holds"]]
     (= (core/majority? peers vs) true))
   {:proof [(l/have hle := (distinct-votes-subset-le q vs sub))
            (l/unfold core/majority? core/quorum :at [maj :goal])
@@ -119,15 +139,16 @@
 
 (l/deflemma collect-pre-votes-accumulates
   [[cand RaftState] [qstates [:vec RaftState]] [pv PreVoteState]]
-  (l/given [not-ldr (not= (:role cand) :leader)
-            id-ok (and (not= (:id cand) 0) (not= (:id cand) -1))
-            active (= (:active pv) true)
-            term-match (= (:next-term pv) (inc (:current-term cand)))
-            q-ok (l/forall [p :in qstates]
+  (l/given [not-ldr [(not= (:role cand) :leader) "cand is not in role :leader"]
+            id-ok [(and (not= (:id cand) 0) (not= (:id cand) -1)) "combined bounds/conditions: (not= (:id cand) 0) and (not= (:id cand) -1)"]
+            active [(= (:active pv) true) "pv.active holds"]
+            term-match [(= (:next-term pv) (inc (:current-term cand))) "pv.next-term equals (inc (:current-term cand))"]
+            round-zero [(= (:round pv) 0) "pv.round equals 0"]
+            q-ok [(l/forall [p :in qstates]
                    (and (not= (:role p) :leader)
                         (= (core/member? (:peers cand) (:id p)) true)
                         (<= (:current-term p) (inc (:current-term cand)))
-                        (= (core/up-to-date? p (core/last-term (:log cand)) (core/last-index (:log cand))) true)))]
+                        (= (core/up-to-date? p (core/last-term (:log cand)) (core/last-index (:log cand))) true))) "every p in qstates satisfies (and (not= (:role p) :leader) (= (core/member? (:peers ca..."]]
     (and (= (:active (collect-pre-votes cand pv qstates)) true)
          (= (:next-term (collect-pre-votes cand pv qstates)) (inc (:current-term cand)))
          (l/forall [x :in (:votes pv)] (l/in? x (:votes (collect-pre-votes cand pv qstates))))
@@ -139,18 +160,19 @@
              [(l/obtain [p-not-ldr p-mem p-term p-utd] := (q-ok p List/first-is-in))
               (l/have step-grant
                 (= (proto/pre-vote-grant-condition? p (proto/pre-vote-request cand (:id p))) true)
-                :by [(l/simp [proto/pre-vote-grant-condition? proto/pre-vote-request
+                :by [(l/simp [proto/pre-vote-grant-condition? proto/pre-vote-request proto/pre-vote-request-round
                               p-not-ldr p-term p-utd (And/left id-ok) (And/right id-ok)])])
               (l/have pv1-eq
                 (= (proto/record-pre-vote cand pv (:reply (proto/handle-pre-vote p (proto/pre-vote-request cand (:id p)))))
                    (assoc pv :votes (core/add-vote (:votes pv) (:id p))))
                 :by [(l/simp [proto/handle-pre-vote step-grant])
-                     (l/simp [proto/reply-pre-vote proto/pre-vote-request
-                              proto/record-pre-vote not-ldr active p-mem term-match])])
+                     (l/simp [proto/reply-pre-vote proto/pre-vote-request proto/pre-vote-request-round
+                              proto/record-pre-vote not-ldr active p-mem term-match round-zero])])
               (l/have next-res :=
                 (ih (assoc pv :votes (core/add-vote (:votes pv) (:id p)))
                     (by (l/simp [active]))
                     (by (l/simp [term-match]))
+                    (by (l/simp [round-zero]))
                     (fn [x hx] (q-ok x (List/in-rest p hx)))))
               (l/simp [collect-pre-votes pv1-eq])
               (l/obtain [ha ht hv hm] := next-res)
@@ -167,29 +189,34 @@
   majority of `(:peers cand)`: collecting PreVotes in `|qstates|` steps (`<= 2Δ`) ALWAYS
   wins PreVote and promotes `cand` via `promote-from-prevote` into term `T + 1`."
   [[cand RaftState] [qstates [:vec RaftState]]]
-  (l/given [not-ldr (not= (:role cand) :leader)
-            is-mem (= (core/member? (:peers cand) (:id cand)) true)
-            id-ok (and (not= (:id cand) 0) (not= (:id cand) -1))
-            q-ok (l/forall [p :in qstates]
-                   (and (not= (:role p) :leader)
-                        (= (core/member? (:peers cand) (:id p)) true)
-                        (<= (:current-term p) (inc (:current-term cand)))
-                        (= (core/up-to-date? p (core/last-term (:log cand)) (core/last-index (:log cand))) true)))
-            is-maj (= (core/majority? (:peers cand) (cons (:id cand) (map :id qstates))) true)]
+  (l/given [cand-ok (non-leader-member? cand)
+            id-ok [(valid-raft-id? (:id cand)) "condition (valid-raft-id? (:id cand)) holds"]
+            q-ok [(l/forall [p :in qstates]
+                    (and (not= (:role p) :leader)
+                         (= (core/member? (:peers cand) (:id p)) true)
+                         (<= (:current-term p) (inc (:current-term cand)))
+                         (= (core/up-to-date? p (core/last-term (:log cand)) (core/last-index (:log cand))) true)))
+                  "every peer in the post-GST quorum is a non-leader member with term <= T+1 and log <= cand"]
+            is-maj [(= (core/majority? (:peers cand) (cons (:id cand) (map :id qstates))) true)
+                    "candidate plus reachable peers form a voting majority"]]
     (l/let [pv (collect-pre-votes cand (proto/start-pre-vote cand) qstates)
             promoted (proto/promote-from-prevote cand pv)]
       (and (= (proto/pre-vote-won? cand pv) true)
            (= (:current-term promoted) (inc (:current-term cand)))
            (or (= (:role promoted) :candidate) (= (:role promoted) :leader)))))
   {:proof [(l/intro pv promoted)
-           (l/have pv0-act (= (:active (proto/start-pre-vote cand)) true) :by [(l/simp [proto/start-pre-vote is-mem])])
-           (l/have pv0-term (= (:next-term (proto/start-pre-vote cand)) (inc (:current-term cand))) :by [(l/simp [proto/start-pre-vote is-mem])])
-           (l/obtain [ha ht hv hm] := (collect-pre-votes-accumulates cand qstates (proto/start-pre-vote cand) not-ldr id-ok pv0-act pv0-term q-ok))
+           (l/unfold non-leader-member? :at cand-ok)
+           (l/obtain [not-ldr is-mem] := cand-ok)
+           (l/unfold valid-raft-id? :at id-ok)
+           (l/have pv0-act (= (:active (proto/start-pre-vote cand)) true) :by [(l/simp [proto/start-pre-vote proto/start-pre-vote-round is-mem])])
+           (l/have pv0-term (= (:next-term (proto/start-pre-vote cand)) (inc (:current-term cand))) :by [(l/simp [proto/start-pre-vote proto/start-pre-vote-round is-mem])])
+           (l/have pv0-rnd (= (:round (proto/start-pre-vote cand)) 0) :by [(l/simp [proto/start-pre-vote proto/start-pre-vote-round is-mem])])
+           (l/obtain [ha ht hv hm] := (collect-pre-votes-accumulates cand qstates (proto/start-pre-vote cand) not-ldr id-ok pv0-act pv0-term pv0-rnd q-ok))
            (l/have sub (l/forall [x :in (cons (:id cand) (map :id qstates))] (l/in? x (:votes pv)))
              :by [(l/intro x hx)
                   (l/obtain (or heq htail) := (Iff/forward List/mem-cons hx))
                   [(l/rw [heq])
-                   (l/exact (hv (:id cand) (by (l/simp [proto/start-pre-vote is-mem]))))]
+                   (l/exact (hv (:id cand) (by (l/simp [proto/start-pre-vote proto/start-pre-vote-round is-mem]))))]
                   [(l/simp :at htail)
                    (l/obtain [p hp heqp] := htail)
                    (l/rw [(<- heqp)])
@@ -211,8 +238,8 @@
   "Once a node is `:leader` in term `t`, RequestVote replies from peers at terms `< t`
   leave its state (term, peers, and `:leader` role) completely unchanged."
   [[ms [:vec RaftState]] [s RaftState]]
-  (l/given [hs (= (:role s) :leader)
-            hlt (l/forall [x :in ms] (< (:current-term x) (:current-term s)))]
+  (l/given [hs [(= (:role s) :leader) "s holds role :leader"]
+            hlt [(l/forall [x :in ms] (< (:current-term x) (:current-term s))) "every x in ms satisfies (< (:current-term x) (:current-term s))"]]
     (= (collect-votes s ms) s))
   {:proof [(l/induction ms :ih ihm
              [] [(l/simp [collect-votes])]
@@ -235,12 +262,12 @@
 
 (l/deflemma collect-votes-progress
   [[qstates [:vec RaftState]] [cand RaftState]]
-  (l/given [role-ok (or (= (:role cand) :candidate) (= (:role cand) :leader))
-            id-ok (and (not= (:id cand) 0) (not= (:id cand) -1))
-            q-ok (l/forall [p :in qstates]
+  (l/given [role-ok [(or (= (:role cand) :candidate) (= (:role cand) :leader)) "at least one case holds: (= (:role cand) :candidate) or (= (:role cand) :leader)"]
+            id-ok [(and (not= (:id cand) 0) (not= (:id cand) -1)) "combined bounds/conditions: (not= (:id cand) 0) and (not= (:id cand) -1)"]
+            q-ok [(l/forall [p :in qstates]
                    (and (= (core/member? (:peers cand) (:id p)) true)
                         (< (:current-term p) (:current-term cand))
-                        (= (core/up-to-date? p (core/last-term (:log cand)) (core/last-index (:log cand))) true)))]
+                        (= (core/up-to-date? p (core/last-term (:log cand)) (core/last-index (:log cand))) true))) "every p in qstates satisfies (and (= (core/member? (:peers cand) (:id p)) true) (< (:c..."]]
     (and (= (:current-term (collect-votes cand qstates)) (:current-term cand))
          (= (:peers (collect-votes cand qstates)) (:peers cand))
          (or (= (:role (collect-votes cand qstates)) :leader)
@@ -320,18 +347,22 @@
   earlier terms `< t'`, whose logs are no newer than `cand0`'s): collecting RequestVote replies
   in `|qstates|` steps (`<= 2Δ`) ALWAYS elects `cand0` as `:leader` in term `T + 1`."
   [[cand0 RaftState] [qstates [:vec RaftState]]]
-  (l/given [is-mem (= (core/member? (:peers cand0) (:id cand0)) true)
-            id-ok (and (not= (:id cand0) 0) (not= (:id cand0) -1))
-            q-ok (l/forall [p :in qstates]
-                   (and (= (core/member? (:peers cand0) (:id p)) true)
-                        (< (:current-term p) (inc (:current-term cand0)))
-                        (= (core/up-to-date? p (core/last-term (:log cand0)) (core/last-index (:log cand0))) true)))
-            is-maj (= (core/majority? (:peers cand0) (cons (:id cand0) (map :id qstates))) true)]
+  (l/given [is-mem [(= (core/member? (:peers cand0) (:id cand0)) true)
+                    "only a voting member can start and win an election"]
+            id-ok [(valid-raft-id? (:id cand0)) "condition (valid-raft-id? (:id cand0)) holds"]
+            q-ok [(l/forall [p :in qstates]
+                    (and (= (core/member? (:peers cand0) (:id p)) true)
+                         (< (:current-term p) (inc (:current-term cand0)))
+                         (= (core/up-to-date? p (core/last-term (:log cand0)) (core/last-index (:log cand0))) true)))
+                  "every peer in the post-GST quorum is a member at an older term with log <= cand0"]
+            is-maj [(= (core/majority? (:peers cand0) (cons (:id cand0) (map :id qstates))) true)
+                    "candidate plus reachable peers form a voting majority"]]
     (l/let [started (core/start-election cand0)
             elected (collect-votes started qstates)]
       (and (= (:role elected) :leader)
            (= (:current-term elected) (inc (:current-term cand0))))))
   {:proof [(l/intro started elected)
+           (l/unfold valid-raft-id? :at id-ok)
            (l/have started-ok
              (and (or (= (:role started) :candidate) (= (:role started) :leader))
                   (= (:current-term started) (inc (:current-term cand0)))
@@ -422,8 +453,9 @@
   decreases `next-index[peer]` while keeping `next-index[peer] >= match[peer] + 1`.
   Therefore backfill converges in strictly at most `next-index[peer] - (match[peer] + 1)` RTTs."
   [[ldr RaftState] [peer :i32] [follower-last :nat]]
-  (l/given [is-ldr (= (:role ldr) :leader)
-            gap (< (inc (get (:match ldr) peer 0)) (core/next-index ldr peer))]
+  (l/given [is-ldr [(is-leader? ldr) "condition (is-leader? ldr) holds"]
+            gap [(< (inc (get (:match ldr) peer 0)) (core/next-index ldr peer))
+                 "there is still an unbackfilled gap between match[peer]+1 and next[peer]"]]
     (l/let [rep (core/reply-append peer (:id ldr) (:current-term ldr) false follower-last)
             after (core/handle-append-response ldr rep)]
       (and (= (:role after) :leader)
@@ -431,10 +463,50 @@
            (<= (inc (get (:match ldr) peer 0)) (core/next-index after peer))
            (< (core/next-index after peer) (core/next-index ldr peer)))))
   {:proof [(l/intro rep after)
+           (l/unfold is-leader? :at is-ldr)
            (l/simp [core/next-index] :at gap)
            (l/have ngt (not (> (:current-term ldr) (:current-term ldr))) :by [l/omega])
            (l/simp [after rep core/handle-append-response core/append-response-state core/reply-append
                     core/next-index core/next-after-reject is-ldr ngt l/get-after-assoc gap])
+           l/omega]})
+
+(l/defthm gst-leader-commit-progress
+  "Post-GST 1-RTT Commit Progress (Proofs D-14):
+  Once a leader `ldr` in term `t` receives a positive `AppendEntriesResponse` from `from`
+  at `match-index = idx` advancing `from`'s match index, whose entry belongs to `t`,
+  lies at or past the latest configuration entry, and completes a majority (`commit-candidate = idx`),
+  `core/handle-append-response` advances `:commit-index` to `idx` in 1 RTT while remaining `:leader`."
+  [[ldr RaftState] [from :i32] [idx :i64]]
+  (l/given [is-ldr [(is-leader? ldr) "condition (is-leader? ldr) holds"]
+            advances [(< (get (:match ldr) from 0) idx)
+                      "peer match-index strictly advances so the leader updates :match and checks commit"]
+            newer [(< (:commit-index ldr) idx)
+                   "replicated index strictly advances past current commit-index"]
+            valid-idx [(<= 1 idx)
+                       "replicated log entry index is positive (>= 1; index 0 is the dummy sentinel)"]
+            past-cfg [(<= (core/latest-config-index ldr) idx)
+                      "index is at or past the latest configuration entry so Raft permits committing it"]
+            in-term [(= (:term (core/entry-at (:log ldr) idx)) (:current-term ldr))
+                     "Raft §5.4.2 permits committing by quorum count only for current-term entries"]
+            quorum [(= (core/commit-candidate (:peers ldr)
+                         (assoc (:match ldr) from idx))
+                       idx)
+                    "the peer's positive ack completes a majority at index `idx`"]]
+    (l/let [rep (core/reply-append from (:id ldr) (:current-term ldr) true idx)
+            after (core/handle-append-response ldr rep)]
+      (and (= (:role after) :leader)
+           (= (:current-term after) (:current-term ldr))
+           (<= idx (:commit-index after)))))
+  {:proof [(l/intro rep after)
+           (l/unfold is-leader? :at is-ldr)
+           (l/have ngt (not (> (:current-term ldr) (:current-term ldr))) :by [l/omega])
+           (l/have hgt (> idx (get (:match ldr) from 0)) :by [l/omega])
+           (l/have nle (not (<= idx (:commit-index ldr))) :by [l/omega])
+           (l/have nlt (not (< idx (core/latest-config-index ldr))) :by [l/omega])
+           (l/simp [core/latest-config-index] :at nlt)
+           (l/simp [after rep core/handle-append-response core/append-response-state core/reply-append
+                    core/advance-commit core/advance-commit-to core/commit-index-next core/latest-config-index
+                    is-ldr ngt hgt nle nlt quorum in-term newer])
            l/omega]})
 
 ;; ---------------------------------------------------------------------------
@@ -442,6 +514,8 @@
 ;; ---------------------------------------------------------------------------
 
 (l/defschema raft.protocol/pre-election-retry-ms [[election-timeout :i64] [id :i32]] :i64)
+(l/defschema raft.protocol/id-digit64 [[id :i64] [slot :i64]] :i64)
+(l/defschema raft.protocol/next-election-deadline-for-term [[now :i64] [election-timeout :i64] [id :i32] [term :nat]] :i64)
 (l/defschema raft.protocol/next-election-deadline [[now :i64] [election-timeout :i64] [id :i32]] :i64)
 
 (defn prevote-retry-collides?
@@ -451,36 +525,154 @@
   (= (mod (-' t2 t1) (proto/pre-election-retry-ms t1 id1)) 0))
 (l/defschema prevote-retry-collides? [[t1 :i64] [id1 :i32] [t2 :i64]] :bool)
 
+(l/deflemma id-digit64-reconstruct
+  "Base-64 6-slot reconstruction for ALL non-negative 32-bit node IDs (`0 <= id < 2^31`):
+  every non-negative `Int32` is uniquely determined by its 6 base-64 digits `0..5`."
+  [[id :i32]]
+  (l/given [hnn [(<= 0 (l/int id)) "id is non-negative"]]
+    (and (<= 0 (proto/id-digit64 (l/int id) 0)) (< (proto/id-digit64 (l/int id) 0) 64)
+         (<= 0 (proto/id-digit64 (l/int id) 1)) (< (proto/id-digit64 (l/int id) 1) 64)
+         (<= 0 (proto/id-digit64 (l/int id) 2)) (< (proto/id-digit64 (l/int id) 2) 64)
+         (<= 0 (proto/id-digit64 (l/int id) 3)) (< (proto/id-digit64 (l/int id) 3) 64)
+         (<= 0 (proto/id-digit64 (l/int id) 4)) (< (proto/id-digit64 (l/int id) 4) 64)
+         (<= 0 (proto/id-digit64 (l/int id) 5)) (< (proto/id-digit64 (l/int id) 5) 64)
+         (= (l/int id)
+            (+' (proto/id-digit64 (l/int id) 0)
+                (*' 64 (+' (proto/id-digit64 (l/int id) 1)
+                           (*' 64 (+' (proto/id-digit64 (l/int id) 2)
+                                      (*' 64 (+' (proto/id-digit64 (l/int id) 3)
+                                                 (*' 64 (+' (proto/id-digit64 (l/int id) 4)
+                                                            (*' 64 (proto/id-digit64 (l/int id) 5))))))))))))))
+  {:proof [(l/have hhi := (Int32/value-below id))
+           (l/simp [proto/id-digit64 mod quot Int/fmod-eq-emod Int/tdiv-eq-ediv-of-nonneg hnn])
+           l/omega]})
+
+(defn term-slot-nat [term]
+  (mod (max 0 (-' term 1)) 6))
+(l/defschema term-slot-nat [[term :nat]] :nat)
+
+(l/deflemma radix64-jitter-injective
+  "Because `gcd(29, 64) = 1`, distinct base-64 digits `a ≠ b` always map to distinct
+  jitter offsets `(now + 29 * digit) mod 64`."
+  [[now Int] [a Int] [b Int]]
+  (l/given [ha0 [(<= 0 a) "a is non-negative"] ha1 [(< a 64) "a is strictly less than 64"] hb0 [(<= 0 b) "b is non-negative"] hb1 [(< b 64) "b is strictly less than 64"] hne [(not= a b) "a is distinct from b"]]
+    (not= (mod (+' now (*' 29 a)) 64) (mod (+' now (*' 29 b)) 64)))
+  {:proof [(l/simp [mod Int/fmod-eq-emod]) l/omega]})
+
 (l/defthm gst-split-vote-symmetry-breaking
-  "Concurrent Split-Vote Anti-Livelock (Raft §5.2):
+  "Concurrent Split-Vote Anti-Livelock (Raft §5.2, Specular Raft D-2 — UNIVERSAL over ALL
+  non-negative `Int32` IDs `0 <= id1, id2 <= 2^31 - 1`, ZERO `<= 70` cap!):
   For ANY clock instant `now :i64`, ANY shared base election timeout `timeout :i64`,
-  and ANY two distinct cluster node IDs `1 <= id1 < id2 <= 70` that split a vote at
-  the exact same millisecond `now`:
-  1. `proto/next-election-deadline` assigns strictly distinct next election deadlines
-     (breaking lockstep split votes on the very next round).
-  2. Each deadline stays within `[now + timeout, now + timeout + 71)` (bounded jitter).
-  3. `proto/pre-election-retry-ms` stays strictly within `[43, 80)` ms."
-  [[now :i64] [timeout :i64] [id1 :i32] [id2 :i32]]
-  (l/given [h1 (<= 1 (l/int id1))
-            h12 (< (l/int id1) (l/int id2))
-            h2 (<= (l/int id2) 70)]
-    (l/let [d1 (proto/next-election-deadline now timeout id1)
-            d2 (proto/next-election-deadline now timeout id2)
+  ANY starting term `term >= 1`, and ANY two distinct non-negative 32-bit node IDs `id1 ≠ id2`:
+  1. Across the 6 consecutive terms `term..term+5`, at least one term assigns STRICTLY
+     DISTINCT deadlines `d1 ≠ d2` (breaking lockstep split votes for ALL 32-bit IDs).
+  2. Every deadline stays within `[now + timeout, now + timeout + 64)` (bounded jitter).
+  3. Specifically, the mod-71 collision pair `(1, 72)` breaks symmetry immediately on Term 1.
+  4. `proto/pre-election-retry-ms` stays strictly within `[43, 80)` ms."
+  [[now :i64] [timeout :i64] [term :nat] [id1 :i32] [id2 :i32]]
+  (l/given [hids (distinct-nonneg-ids? id1 id2)
+            hterm [(<= 1 term) "real Raft elections start at term >= 1"]]
+    (l/let [d (fn [[id :i32] [k :nat]] (proto/next-election-deadline-for-term now timeout id (+ term k)))
             r1 (proto/pre-election-retry-ms timeout id1)]
-      (and (not= d1 d2)
-           (<= (+' now timeout) d1)
-           (< d1 (+' now (+' timeout 71)))
+      (and (or (not= (d id1 0) (d id2 0))
+               (not= (d id1 1) (d id2 1))
+               (not= (d id1 2) (d id2 2))
+               (not= (d id1 3) (d id2 3))
+               (not= (d id1 4) (d id2 4))
+               (not= (d id1 5) (d id2 5)))
+           (<= (+' now timeout) (d id1 0))
+           (< (d id1 0) (+' now (+' timeout 64)))
+           (not= (proto/next-election-deadline-for-term now timeout 1 1)
+                 (proto/next-election-deadline-for-term now timeout 72 1))
+           (= (proto/next-election-deadline now timeout id1)
+              (proto/next-election-deadline-for-term now timeout id1 1))
            (<= 43 r1)
            (< r1 80))))
-  {:proof [(l/intro d1 d2 r1)
-           (l/have hb1 (= (l/int (*' 29 id1)) (*' 29 (l/int id1)))
-             :by [(l/simp) (l/exact (Int/bmod-eq-of-le (by l/omega) (by l/omega)))])
-           (l/have hb2 (= (l/int (*' 29 id2)) (*' 29 (l/int id2)))
-             :by [(l/simp) (l/exact (Int/bmod-eq-of-le (by l/omega) (by l/omega)))])
-           (l/have hb3 (= (l/int (*' 17 id1)) (*' 17 (l/int id1)))
-             :by [(l/simp) (l/exact (Int/bmod-eq-of-le (by l/omega) (by l/omega)))])
-           (l/simp [d1 d2 r1 proto/next-election-deadline proto/pre-election-retry-ms mod Int/fmod-eq-emod hb1 hb2 hb3])
-           l/omega]})
+  {:proof [(l/intro d r1)
+           (l/unfold distinct-nonneg-ids? :at hids)
+           (l/obtain [h1nn h2nn hne] := hids)
+           (l/have hne-int (not= (l/int id1) (l/int id2))
+             :by [(l/intro heq) (l/exact (hne ((Iff/forward Int32/same-by-value) heq)))])
+           (l/obtain [a0l a0h a1l a1h a2l a2h a3l a3h a4l a4h a5l a5h rec1] := (id-digit64-reconstruct id1 h1nn))
+           (l/obtain [b0l b0h b1l b1h b2l b2h b3l b3h b4l b4h b5l b5h rec2] := (id-digit64-reconstruct id2 h2nn))
+           (l/have hdiff-digit
+             (or (not= (proto/id-digit64 (l/int id1) 0) (proto/id-digit64 (l/int id2) 0))
+                 (not= (proto/id-digit64 (l/int id1) 1) (proto/id-digit64 (l/int id2) 1))
+                 (not= (proto/id-digit64 (l/int id1) 2) (proto/id-digit64 (l/int id2) 2))
+                 (not= (proto/id-digit64 (l/int id1) 3) (proto/id-digit64 (l/int id2) 3))
+                 (not= (proto/id-digit64 (l/int id1) 4) (proto/id-digit64 (l/int id2) 4))
+                 (not= (proto/id-digit64 (l/int id1) 5) (proto/id-digit64 (l/int id2) 5)))
+             :by [l/omega])
+           (l/refine [?_ ?_ ?_ ?_ ?_ ?_ ?_])
+           [(l/have hmod (l/forall [s Int]
+                           (l/=> (<= 0 s) (< s 6)
+                                 (not= (proto/id-digit64 (l/int id1) s) (proto/id-digit64 (l/int id2) s))
+                                 (or (not= (d id1 0) (d id2 0))
+                                     (not= (d id1 1) (d id2 1))
+                                     (not= (d id1 2) (d id2 2))
+                                     (not= (d id1 3) (d id2 3))
+                                     (not= (d id1 4) (d id2 4))
+                                     (not= (d id1 5) (d id2 5)))))
+              :by [(l/intro s hs0 hs6 hds)
+                   (l/have hslot (or (= s 0) (= s 1) (= s 2) (= s 3) (= s 4) (= s 5)) :by [l/omega])
+                   (l/have hbounds
+                     (and (<= 0 (proto/id-digit64 (l/int id1) s)) (< (proto/id-digit64 (l/int id1) s) 64)
+                          (<= 0 (proto/id-digit64 (l/int id2) s)) (< (proto/id-digit64 (l/int id2) s) 64))
+                     :by [(l/rcases hslot [e0 e1 e2 e3 e4 e5])
+                          [(l/rw [e0]) l/omega]
+                          [(l/rw [e1]) l/omega]
+                          [(l/rw [e2]) l/omega]
+                          [(l/rw [e3]) l/omega]
+                          [(l/rw [e4]) l/omega]
+                          [(l/rw [e5]) l/omega]])
+                   (l/have hjne := (radix64-jitter-injective now (proto/id-digit64 (l/int id1) s) (proto/id-digit64 (l/int id2) s)
+                                     (And/left hbounds) (And/left (And/right hbounds))
+                                     (And/left (And/right (And/right hbounds))) (And/right (And/right (And/right hbounds)))
+                                     hds))
+                   (l/have hk (or (= (l/int (term-slot-nat (+ term 0))) s)
+                                  (= (l/int (term-slot-nat (+ term 1))) s)
+                                  (= (l/int (term-slot-nat (+ term 2))) s)
+                                  (= (l/int (term-slot-nat (+ term 3))) s)
+                                  (= (l/int (term-slot-nat (+ term 4))) s)
+                                  (= (l/int (term-slot-nat (+ term 5))) s))
+                     :by [(l/simp [term-slot-nat]) l/omega])
+                   (l/rcases hk [k0 k1 k2 k3 k4 k5])
+                   [(l/left) (l/simp :only [term-slot-nat Int/nat-as-int] :at k0) (l/simp :only [d proto/next-election-deadline-for-term Int/nat-as-int]) (l/rw [k0]) l/omega]
+                   [(l/right) (l/left) (l/simp :only [term-slot-nat Int/nat-as-int] :at k1) (l/simp :only [d proto/next-election-deadline-for-term Int/nat-as-int]) (l/rw [k1]) l/omega]
+                   [(l/right) (l/right) (l/left) (l/simp :only [term-slot-nat Int/nat-as-int] :at k2) (l/simp :only [d proto/next-election-deadline-for-term Int/nat-as-int]) (l/rw [k2]) l/omega]
+                   [(l/right) (l/right) (l/right) (l/left) (l/simp :only [term-slot-nat Int/nat-as-int] :at k3) (l/simp :only [d proto/next-election-deadline-for-term Int/nat-as-int]) (l/rw [k3]) l/omega]
+                   [(l/right) (l/right) (l/right) (l/right) (l/left) (l/simp :only [term-slot-nat Int/nat-as-int] :at k4) (l/simp :only [d proto/next-election-deadline-for-term Int/nat-as-int]) (l/rw [k4]) l/omega]
+                   [(l/right) (l/right) (l/right) (l/right) (l/right) (l/simp :only [term-slot-nat Int/nat-as-int] :at k5) (l/simp :only [d proto/next-election-deadline-for-term Int/nat-as-int]) (l/rw [k5]) l/omega]])
+            (l/rcases hdiff-digit [d0 d1 d2 d3 d4 d5])
+            [(l/exact (hmod 0 (by l/omega) (by l/omega) d0))]
+            [(l/exact (hmod 1 (by l/omega) (by l/omega) d1))]
+            [(l/exact (hmod 2 (by l/omega) (by l/omega) d2))]
+            [(l/exact (hmod 3 (by l/omega) (by l/omega) d3))]
+            [(l/exact (hmod 4 (by l/omega) (by l/omega) d4))]
+            [(l/exact (hmod 5 (by l/omega) (by l/omega) d5))]]
+           [(l/simp [d proto/next-election-deadline-for-term mod Int/fmod-eq-emod]) l/omega]
+           [(l/simp [d proto/next-election-deadline-for-term mod Int/fmod-eq-emod]) l/omega]
+           [(l/simp [proto/next-election-deadline-for-term proto/id-digit64 mod Int/fmod-eq-emod]) l/omega]
+           [(l/simp [proto/next-election-deadline])]
+           [(l/simp [r1 proto/pre-election-retry-ms mod Int/fmod-eq-emod]) l/omega]
+           [(l/simp [r1 proto/pre-election-retry-ms mod Int/fmod-eq-emod]) l/omega]]})
+
+(l/defthm gst-stale-round-prevote-grant-rejected
+  "Specular Raft D-1 (Ongaro §9.6):
+  1. `proto/clear-pre-vote` strictly increments `:round`, clears `:active` to `false`,
+     and empties `:votes`.
+  2. `proto/record-pre-vote` ALWAYS ignores any delayed `:pre-vote-response` whose
+     `:round` does not match the active PreVote's `:round`."
+  [[state RaftState] [pv PreVoteState] [msg Message]]
+  (and (= (:active (proto/clear-pre-vote pv)) false)
+       (= (:votes (proto/clear-pre-vote pv)) [])
+       (< (:round pv) (:round (proto/clear-pre-vote pv)))
+       (l/=> (not= (:round msg) (:round pv))
+             (= (proto/record-pre-vote state pv msg) pv)))
+  {:proof [(l/refine [(by (l/simp [proto/clear-pre-vote]))
+                      (by (l/simp [proto/clear-pre-vote]))
+                      (by (l/simp [proto/clear-pre-vote]))
+                      (by (l/intro hne) (l/simp [proto/record-pre-vote hne]))])]})
 
 (l/defthm gst-staggered-50ms-grid-breaks-prevote-collision
   "Concurrent PreVote Anti-Phase-Lock (Raft §9.6):
@@ -502,6 +694,13 @@
   {(core/add-vote (:votes pv) (:from msg)) (:votes pv)}
   {:noticed-by [gst-prevote-quorum-succeeds-from-arbitrary-state]})
 
+(l/defmutant gst-prevote-ignores-round
+  "Specular Raft D-1 mutant: ignoring `:round` in `record-pre-vote` allows delayed
+  same-term PreVote grants from before a leader heartbeat to trigger elections."
+  proto/record-pre-vote
+  {(= (get msg :round 0) (:round pv)) true}
+  {:noticed-by [gst-stale-round-prevote-grant-rejected]})
+
 (l/defmutant gst-vote-skips-become-leader
   "Not promoting to `:leader` on majority votes prevents post-GST election."
   core/vote-response-state
@@ -514,11 +713,19 @@
   {(dec next) next}
   {:noticed-by [gst-leader-backfill-strictly-decreases-gap]})
 
+(l/defmutant gst-append-response-skips-advance-commit
+  "Proofs D-14 mutant: skipping `advance-commit` on positive AppendEntriesResponse
+  stalls commit progress after quorum replication."
+  core/append-response-state
+  {(advance-commit (assoc s :match (assoc (:match s) from match-index)))
+   (assoc s :match (assoc (:match s) from match-index))}
+  {:noticed-by [gst-leader-commit-progress]})
+
 (l/defmutant gst-unjittered-election-deadline
-  "Reverting `next-election-deadline` to unjittered `(+' now election-timeout)`
-  re-introduces split-vote lockstep across terms."
-  proto/next-election-deadline
-  {(+' now (+' election-timeout (mod (+' now (*' 29 id)) 71))) (+' now election-timeout)}
+  "Specular Raft D-2 mutant: reverting `next-election-deadline-for-term` to unjittered
+  `(+' now election-timeout)` re-introduces split-vote lockstep across terms."
+  proto/next-election-deadline-for-term
+  {(+' now (+' election-timeout (mod (+' now (*' 29 digit)) 64))) (+' now election-timeout)}
   {:noticed-by [gst-split-vote-symmetry-breaking]})
 
 (l/defmutant gst-fixed-50ms-prevote-retry

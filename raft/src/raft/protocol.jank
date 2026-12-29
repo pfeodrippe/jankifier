@@ -12,21 +12,29 @@
 ;; PreVote (Ongaro PhD §9.6)
 ;; ---------------------------------------------------------------------------
 
-(defn pre-vote-request [state peer]
+(defn pre-vote-request-round [state peer round]
   {:type :pre-vote
    :from (:id state)
    :to peer
    :term (inc (:current-term state))
    :candidate-id (:id state)
    :last-log-index (core/last-index (:log state))
-   :last-log-term (core/last-term (:log state))})
+   :last-log-term (core/last-term (:log state))
+   :round round})
 
-(defn reply-pre-vote [from to term granted]
-  {:type :pre-vote-response
-   :from from
-   :to to
-   :term term
-   :granted granted})
+(defn pre-vote-request [state peer]
+  (pre-vote-request-round state peer 0))
+
+(defn reply-pre-vote
+  ([from to term granted]
+   (reply-pre-vote from to term granted 0))
+  ([from to term granted round]
+   {:type :pre-vote-response
+    :from from
+    :to to
+    :term term
+    :granted granted
+    :round round}))
 
 (defn pre-vote-grant-condition? [state msg]
   ;; Ongaro PhD §9.6 (Bug #38) & §4.2.3: an active leader NEVER grants a PreVote
@@ -41,37 +49,50 @@
 
 ;; PreVote NEVER advances :current-term, NEVER mutates :voted-for, and NEVER
 ;; forces a receiver to step down. When granted, echo the candidate's requested
-;; pre-vote term (Ongaro PhD §9.6 / etcd-raft) so delayed old-term responses
-;; cannot match a future pre-election.
+;; pre-vote term and `:round` (Ongaro PhD §9.6 / Specular Raft D-1) so delayed
+;; responses from an earlier cleared PreVote attempt cannot match a later one.
 (defn handle-pre-vote [state msg]
   (let [granted (pre-vote-grant-condition? state msg)]
     {:state state
      :reply (reply-pre-vote (:id state) (:from msg)
                             (if granted (:term msg) (:current-term state))
-                            granted)}))
+                            granted
+                            (get msg :round 0))}))
 
 (defn empty-pre-vote []
-  {:active false :next-term 0 :votes []})
+  {:active false :next-term 0 :round 0 :votes []})
 
-(defn start-pre-vote [state]
+(defn clear-pre-vote
+  "Specular Raft D-1 fix: clear active PreVote state and bump `:round` monotonically
+  so delayed same-term PreVote grants from before a leader heartbeat can never be
+  accepted by a later PreVote attempt."
+  [pv]
+  {:active false :next-term 0 :round (inc (:round pv)) :votes []})
+
+(defn start-pre-vote-round [state round]
   (if (core/member? (:peers state) (:id state))
     {:active true
      :next-term (inc (:current-term state))
+     :round round
      :votes [(:id state)]}
-    (empty-pre-vote)))
+    {:active false :next-term 0 :round round :votes []}))
+
+(defn start-pre-vote [state]
+  (start-pre-vote-round state 0))
 
 (defn record-pre-vote [state pv msg]
-  ;; Bug #38 + Specular D-2 fix: only a non-leader running an active pre-vote
-  ;; whose :next-term STILL equals (inc (:current-term state)) may record
-  ;; granted responses matching (:next-term pv), so stale pre-votes after a
-  ;; term advance never trigger disruptive elections.
+  ;; Bug #38 + Specular D-2 + Raft D-1 fix: only a non-leader running an active
+  ;; pre-vote whose :next-term STILL equals (inc (:current-term state)) and whose
+  ;; :round matches the response's :round may record granted responses, so stale
+  ;; same-term pre-vote grants from before a heartbeat clear never depose a leader.
   (if (and (not= (:role state) :leader)
            (:active pv)
            (= (:next-term pv) (inc (:current-term state)))
            (= (:type msg) :pre-vote-response)
            (:granted msg)
            (core/member? (:peers state) (:from msg))
-           (= (:term msg) (:next-term pv)))
+           (= (:term msg) (:next-term pv))
+           (= (get msg :round 0) (:round pv)))
     (assoc pv :votes (core/add-vote (:votes pv) (:from msg)))
     pv))
 
@@ -112,12 +133,35 @@
   [election-timeout id]
   (+' 43 (mod (+' election-timeout (*' 17 id)) 37)))
 
+(defn id-digit64
+  "Extract base-64 digit `slot` (0..5) of non-negative 32-bit node ID `id`.
+  Because `64^6 > 2^31 - 1`, every distinct pair of non-negative `Int32` IDs
+  differs in at least one digit `slot` in `0..5` (Specular Raft D-2 fix)."
+  [id slot]
+  (case slot
+    0 (mod id 64)
+    1 (mod (quot id 64) 64)
+    2 (mod (quot id 4096) 64)
+    3 (mod (quot id 262144) 64)
+    4 (mod (quot id 16777216) 64)
+    (mod (quot id 1073741824) 64)))
+
+(defn next-election-deadline-for-term
+  "Raft §5.2 (Specular Raft D-2 fix): compute the next election deadline when
+  starting a real election at `now` in `term`, adding per-(now, term, id)
+  base-64 radix jitter in `[0, 64)`. Across any 6 consecutive terms, ANY two
+  distinct non-negative 32-bit IDs (including mod-71 collisions such as 1 and 72)
+  are guaranteed to receive strictly distinct deadlines."
+  [now election-timeout id term]
+  (let [slot (mod (max 0 (-' term 1)) 6)
+        digit (id-digit64 id slot)]
+    (+' now (+' election-timeout (mod (+' now (*' 29 digit)) 64)))))
+
 (defn next-election-deadline
   "Raft §5.2: compute the next election deadline when starting a real election
-  at `now`, adding per-(now, id) jitter so distinct nodes that split a vote at
-  the same instant do not stay phase-locked across terms."
+  at `now` (3-arity delegates to term 1 of `next-election-deadline-for-term`)."
   [now election-timeout id]
-  (+' now (+' election-timeout (mod (+' now (*' 29 id)) 71))))
+  (next-election-deadline-for-term now election-timeout id 1))
 
 ;; ---------------------------------------------------------------------------
 ;; A leader that is cut off (Ongaro PhD §6.2) or committed its own removal

@@ -53,14 +53,20 @@
   [[copy Copy] [state State]]
   (= (:told copy) (engine/told state)))
 
+(l/defprop next-part-none?
+  "All bytes of every SST file told by the source node have already been received."
+  [[copy Copy]]
+  (= (copy/next-part copy) nil))
+
 (l/defthm all-parts-are-here
   "When there is no next part, all bytes of each file are here."
   [[copy Copy] [state State]]
   (l/given [says (tells-of? copy state)
-            none (= (copy/next-part copy) nil)]
+            none (next-part-none? copy)]
     (l/forall [run :in (:runs state)]
       (<= (+ (l/int (:at run)) (l/int (:size run))) (l/int (get (:have copy) (:id run) 0)))))
-  {:proof [(l/simp :only [tells-of?] :at says)
+  {:proof [(l/unfold next-part-none? :at none)
+           (l/simp :only [tells-of?] :at says)
            (l/simp [copy/next-part copy/first-lacking copy/lacking says engine/told assoc get] :at none)
            (l/exact none)]})
 
@@ -93,12 +99,12 @@
   the others."
   [[w :world] [copy Copy] [text [:fn :i64 [:vec :char]]] [id :i64] [bytes :string] [have :nat] [data [:vec :char]]]
   (l/given [right (right-so-far? (l/deref-in w disk/disk) copy text)
-            here (= (get (:have copy) id 0) have)
-            its-text (l/=> (not= have 0) (= (text id) data))
-            part (= (vec bytes) (List/take (l/len (vec bytes)) (List/drop have data)))
-            some (< 0 (count bytes))
-            small (< (count bytes) 2147483648)
-            back (l/returns? w (copy/write-part! copy id bytes))]
+            here [(= (get (:have copy) id 0) have) "copy tracks have bytes already written for SST file id"]
+            its-text [(l/=> (not= have 0) (= (text id) data)) "if any bytes of id were already written, they came from data"]
+            part [(= (vec bytes) (List/take (l/len (vec bytes)) (List/drop have data))) "incoming chunk bytes matches the next slice of data at offset have"]
+            some [(< 0 (count bytes)) "incoming chunk is non-empty"]
+            small (bytes/fits-i32-len? bytes)
+            back [(l/returns? w (copy/write-part! copy id bytes)) "writing the part succeeded without disk I/O fault"]]
     (right-so-far? (l/deref-in (l/after w (copy/write-part! copy id bytes)) disk/disk) (l/result w (copy/write-part! copy id bytes)) (with-text text id data)))
   {:effects #{:throw :uncaught :try}
    :proof [(l/obtain [sound its-dir its-parent [before files] each] := right)
@@ -151,7 +157,7 @@
 
 (l/deflemma what-a-copy-has-then
   [[w :world] [copy Copy] [id :i64] [bytes :string]]
-  (l/given [back (l/returns? w (copy/write-part! copy id bytes))]
+  (l/given [back [(l/returns? w (copy/write-part! copy id bytes)) "call (copy/write-part! copy id bytes) completes without throwing in w"]]
     (= (l/result w (copy/write-part! copy id bytes))
        (assoc copy :have (assoc (:have copy) id (+' (get (:have copy) id 0) (count bytes))))))
   {:effects #{:throw :uncaught :try}
@@ -166,8 +172,8 @@
   [[d Disk] [copy Copy] [text [:fn :i64 [:vec :char]]] [run Run] [blocks [:vec [:vec Row]]]]
   (l/given [right (right-so-far? d copy text)
             whole (flushing/whole-text? (text (:id run)) run blocks)
-            in-range (and (<= 0 (:id run)) (<= (:id run) 9223372036854775807))
-            here (<= (+ (l/int (:at run)) (l/int (:size run))) (l/int (get (:have copy) (:id run) 0)))]
+            in-range [(and (<= 0 (:id run)) (<= (:id run) 9223372036854775807)) "combined bounds/conditions: (<= 0 (:id run)) and (<= (:id run) 9223372036854775807)"]
+            here [(<= (+ (l/int (:at run)) (l/int (:size run))) (l/int (get (:have copy) (:id run) 0))) "run.at + run.size is at most copy.have[run.id]"]]
     (disk/here? d (engine/run-path (:to copy) (:id run)) [(l/some-val (text (:id run)))]))
   {:proof [(l/obtain [_ _ _ _ each] := right)
            (l/obtain [not-empty length] := (a-file-has-bytes _ run blocks whole))
@@ -216,8 +222,8 @@
   (l/given [right (right-so-far? (l/deref-in w disk/disk) copy text)
             says (tells-of? copy state)
             good (good-files? state written text)
-            none (= (copy/next-part copy) nil)
-            back (l/returns? w (copy/keep-files! copy))]
+            none (next-part-none? copy)
+            back [(l/returns? w (copy/keep-files! copy)) "persisting the copied manifest succeeded without I/O fault"]]
     (opening/left-behind? (l/deref-in (l/after w (copy/keep-files! copy)) disk/disk) (:to copy) written [state]))
   {:effects #{:throw :uncaught :try}
    :proof [(l/have right-too := right)
@@ -268,7 +274,7 @@
 
 (l/deflemma a-read-gives-a-piece
   [[w :world] [path :string] [data [:vec :char]] [at :nat] [n :nat]]
-  (l/given [has (= (disk/contents (:files (l/deref-in w disk/disk)) path) (l/some-val data))]
+  (l/given [has [(= (disk/contents (:files (l/deref-in w disk/disk)) path) (l/some-val data)) "(disk/contents (:files (l/deref-in w disk/disk)) path) resolves to data"]]
     (and (= (vec (l/result w (disk/read-part path at n)))
             (List/take (l/len (vec (l/result w (disk/read-part path at n)))) (List/drop at data)))
          (<= (count (l/result w (disk/read-part path at n))) n)))
@@ -297,7 +303,7 @@
   Otherwise it is empty."
   [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [of :string] [id :i64] [at :nat]]
   (l/given [right (flushing/right? w engine written saved)
-            some (not= (l/result w (copy/part-of! engine of id at)) "")]
+            some [(not= (l/result w (copy/part-of! engine of id at)) "") "node returned a non-empty file chunk"]]
     (l/exists [data [:vec :char]]
       (and (has-a-file-with? w engine of id data)
            (= (vec (l/result w (copy/part-of! engine of id at)))
@@ -373,8 +379,8 @@
 
 (l/deflemma when-it-tells-its-files
   [[v :world] [w :world] [e Engine] [least :i64] [reply Reply] [copy Copy] [next Copy]]
-  (l/given [says (= (l/some-val reply) (l/result v (copy/answer! e {:say :files? :least least})))
-            is (= (l/some-val next) (l/result w (copy/with-reply! copy reply)))]
+  (l/given [says [(= (l/some-val reply) (l/result v (copy/answer! e {:say :files? :least least}))) "(l/some-val reply) equals (l/result v (copy/answer! e {:say :files? :least least}))"]
+            is [(= (l/some-val next) (l/result w (copy/with-reply! copy reply))) "(l/some-val next) equals (l/result w (copy/with-reply! copy reply))"]]
     (and (<= (l/int (:least copy)) (l/int (:flushed (l/deref-in v (:state e)))))
          (= next (with-those-files copy e (l/deref-in v (:state e))))
          (= (l/after w (copy/with-reply! copy reply)) w)))
@@ -390,7 +396,7 @@
 
 (l/deflemma when-it-sends-a-part
   [[v :world] [w :world] [e Engine] [of :string] [id :i64] [at :i64] [reply Reply] [copy Copy]]
-  (l/given [says (= (l/some-val reply) (l/result v (copy/answer! e {:say :part? :of of :id id :at at})))]
+  (l/given [says [(= (l/some-val reply) (l/result v (copy/answer! e {:say :part? :of of :id id :at at}))) "(l/some-val reply) equals (l/result v (copy/answer! e {:say :part? :of of :id id :a..."]]
     (l/exists [bytes :string]
       (and (= bytes (l/result v (copy/part-of! e of id at)))
            (= reply {:say :part :of of :id id :at at :bytes bytes}))))
@@ -401,7 +407,7 @@
 (l/deflemma nothing-to-ask
   "When there is no question, the files were told, and no part is lacking."
   [[copy Copy]]
-  (l/given [none (= (copy/question copy) nil)]
+  (l/given [none [(= (copy/question copy) nil) "(copy/question copy) is absent"]]
     (and (not= (:told copy) nil) (= (copy/next-part copy) nil)))
   {:proof [(l/if [untold (= (:told copy) nil)]
              [(l/simp [copy/question untold] :at none)]
@@ -441,7 +447,7 @@
           (= data text))))
 
 (l/deflemma a-text-that-is-not-empty [[text :string]]
-  (l/given [some (not= text "")]
+  (l/given [some [(not= text "") "text is distinct from \"\""]]
     (< 0 (count text)))
   {:proof [(l/if [none (= (count text) 0)]
              [(l/simp :at none) (l/exact (lean/absurd none some))]
@@ -449,7 +455,7 @@
 
 (l/deflemma a-lacking-part-is-behind-what-is-here
   [[have [:map :i64 :i64]] [id Int] [at Int] [size Int] [part NextPart]]
-  (l/given [is (= (copy/lacking have id at size) (l/some-val part))]
+  (l/given [is [(= (copy/lacking have id at size) (l/some-val part)) "(copy/lacking have id at size) resolves to part"]]
     (= (get have (:id part) 0) (:at part)))
   {:proof [(l/if [more (< (get have id 0) (+' at size))]
              [(l/simp [copy/lacking more] :at is)
@@ -458,7 +464,7 @@
 
 (l/deflemma the-next-part-is-behind-what-is-here
   [[have [:map :i64 :i64]] [entries [:vec :any]] [part NextPart]]
-  (l/given [is (= (copy/first-lacking have entries) (l/some-val part))]
+  (l/given [is [(= (copy/first-lacking have entries) (l/some-val part)) "(copy/first-lacking have entries) resolves to part"]]
     (= (get have (:id part) 0) (:at part)))
   {:proof [(l/simp [copy/first-lacking] :at is)
            (l/obtain [entry _ its] := (List/the-first-comes-from-one-of-them is))
@@ -467,8 +473,8 @@
 (l/defthm what-an-answer-does
   "Only the part that is lacking next is written, whatever answers come, and however late."
   [[w :world] [copy Copy] [of :string] [id :i64] [at :i64] [bytes :string] [next Copy]]
-  (l/given [is (= (l/some-val next) (l/result w (copy/with-part! copy of id at bytes)))
-            back (l/returns? w (copy/with-part! copy of id at bytes))]
+  (l/given [is [(= (l/some-val next) (l/result w (copy/with-part! copy of id at bytes))) "with-part! accepted the reply and returned next copy state"]
+            back [(l/returns? w (copy/with-part! copy of id at bytes)) "applying the part reply succeeded without disk I/O fault"]]
     (or (and (= next (assoc copy :told nil))
              (= (l/after w (copy/with-part! copy of id at bytes)) w))
         (and (= (:of copy) of)
@@ -573,10 +579,10 @@
   (l/given [is-right (is-right-until? worlds engines now)
             same (files-never-change-until? worlds engines now)
             empty (empty-directory? (l/deref-in (places 0) disk/disk) to)
-            its-dir (= (:to (copies 0)) to)
-            nothing (empty? (:have (copies 0)))
-            untold (= (:told (copies 0)) nil)
-            on (l/forall [j :nat] (l/=> (< j n) (copies-on? worlds engines now (places j) (places (+ j 1)) (copies j) (copies (+ j 1)))))]
+            its-dir [(= (:to (copies 0)) to) "(copies 0).to equals to"]
+            nothing [(empty? (:have (copies 0))) "condition (empty? (:have (copies 0))) holds"]
+            untold [(= (:told (copies 0)) nil) "(copies 0).told is absent"]
+            on [(l/forall [j :nat] (l/=> (< j n) (copies-on? worlds engines now (places j) (places (+ j 1)) (copies j) (copies (+ j 1))))) "universally quantified invariant holds for all j"]]
     (l/exists [text [:fn :i64 [:vec :char]]]
       (and (right-so-far? (l/deref-in (places n) disk/disk) (copies n) text)
            (comes-from? worlds engines now (copies n) text)
@@ -621,16 +627,16 @@
   [[worlds [:fn :nat :world]] [engines [:fn :nat [:maybe Engine]]] [now :nat] [copy Copy] [text [:fn :i64 [:vec :char]]]
    [t :nat] [e Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]]
   (l/given [same (files-never-change-until? worlds engines now)
-            before (<= t now)
-            runs (= (engines t) (l/some-val e))
+            before [(<= t now) "t is at most now"]
+            runs [(= (engines t) (l/some-val e)) "(engines t) resolves to e"]
             engine-ok (flushing/right? (worlds t) e written saved)
-            its-dir (= (:of copy) (:engine/dir e))
+            its-dir [(= (:of copy) (:engine/dir e)) "copy.of equals e.engine/dir"]
             says (tells-of? copy (l/deref-in (worlds t) (:state e)))
-            none (= (copy/next-part copy) nil)
-            each (l/forall [id :i64]
+            none [(= (copy/next-part copy) nil) "(copy/next-part copy) is absent"]
+            each [(l/forall [id :i64]
                    (l/=> (not= (get (:have copy) id 0) 0)
                          (l/exists [s :nat other Engine]
-                           (and (<= s now) (= (engines s) (l/some-val other)) (has-a-file-with? (worlds s) other (:of copy) id (text id))))))]
+                           (and (<= s now) (= (engines s) (l/some-val other)) (has-a-file-with? (worlds s) other (:of copy) id (text id)))))) "universally quantified invariant holds for all id"]]
     (good-files? (l/deref-in (worlds t) (:state e)) written text))
   {:proof [(l/obtain [_ _ _ _ _ _ on-disk numbers _] := engine-ok)
            (l/obtain [files order some-rows] := (on-disk (l/deref-in (worlds t) (:state e)) (by (l/simp))))
@@ -759,8 +765,9 @@
   "A `:part` reply from another directory or for anything other than `(next-part copy)`
   (duplicate, reordered, or stale) is rejected with nil and leaves the disk untouched."
   [[w :world] [copy Copy] [of :string] [id :i64] [at :i64] [bytes :string]]
-  (l/given [wrong (or (not= (:of copy) of)
-                      (not= (copy/next-part copy) (l/some-val {:id id :at at})))]
+  (l/given [wrong [(or (not= (:of copy) of)
+                       (not= (copy/next-part copy) (l/some-val {:id id :at at})))
+                   "part reply comes from another directory or does not match next-part"]]
     (and (= (l/result w (copy/with-reply! copy {:say :part :of of :id id :at at :bytes bytes})) nil)
          (= (l/after w (copy/with-reply! copy {:say :part :of of :id id :at at :bytes bytes})) w)))
   {:effects #{:throw :uncaught :try}
@@ -774,8 +781,8 @@
   "When `new-dir!` returns, the destination directory it creates uses `(next-dir-number n) = (inc n)`
   — strictly above the node's active directory number, never overwriting live rows."
   [[w :world] [d DbDiskHandle] [dir :string] [n :i64]]
-  (l/given [cur (= (l/result w (copy/number! d dir)) n)
-            back (l/returns? w (copy/new-dir! d dir))]
+  (l/given [cur [(= (l/result w (copy/number! d dir)) n) "current active directory number on disk is n"]
+            back [(l/returns? w (copy/new-dir! d dir)) "creating the new scratch directory succeeded without I/O fault"]]
     (and (= (copy/next-dir-number n) (inc n))
          (= (l/result w (copy/new-dir! d dir))
             (copy/rows-dir dir (inc n)))))
@@ -802,8 +809,8 @@
   (l/given [right (right-so-far? (l/deref-in w disk/disk) copy text)
             says (tells-of? copy state)
             good (good-files? state written text)
-            done (= (copy/question copy) nil)
-            back (l/returns? w (copy/copy-all! copy ask!))]
+            done [(= (copy/question copy) nil) "no further files or parts remain to ask the source node for"]
+            back [(l/returns? w (copy/copy-all! copy ask!)) "copy-all! completed and persisted the manifest without I/O fault"]]
     (opening/left-behind? (l/deref-in (l/after w (copy/copy-all! copy ask!)) disk/disk) (:to copy) written [state]))
   {:effects #{:throw :uncaught :try}
    :proof [(l/obtain [_ no-part] := (nothing-to-ask copy done))
@@ -838,10 +845,10 @@
   whose byte length equals `(+ at size)`, `copy/lacking` returns `nil` (zero bytes transferred);
   when partial (`n < at + size`), `copy/lacking` resumes from byte `n`."
   [[id :i64] [at :i64] [size :i64] [n :i64]]
-  (l/given [nonneg-at (<= 0 at)
-            nonneg-size (<= 0 size)
-            fits-sum (<= (+ at size) 9223372036854775807)
-            nonneg-n (<= 0 n)]
+  (l/given [nonneg-at [(<= 0 at) "SST index offset at is non-negative"]
+            nonneg-size [(<= 0 size) "SST index block byte size is non-negative"]
+            fits-sum [(<= (+ at size) 9223372036854775807) "total SST file length (+ at size) fits in signed 64-bit integer"]
+            nonneg-n [(<= 0 n) "already-present file byte count n is non-negative"]]
     (and (= (copy/lacking {id (+' at size)} id at size) nil)
          (l/=> (< n (+' at size))
                (= (copy/lacking {id n} id at size) (l/some-val {:id id :at n})))))
@@ -856,7 +863,7 @@
   {:noticed-by [incremental-backup-skips-complete-runs]})
 
 ;; ---------------------------------------------------------------------------
-;; Specular D-6: Incremental backup refuses cross-source SST reuse
+;; Specular D-6 & DB D-3: Incremental backup refuses cross-source & cross-incarnation SST reuse
 ;; ---------------------------------------------------------------------------
 
 (defn cp-file-size [path] 0)
@@ -864,37 +871,53 @@
 (l/defcpp-model "raft_file_size" cp-file-size)
 (l/defschema raft.durable/os-file-size [[path :string]] :i64)
 
+(l/defschema backup/same-source?
+  [[saved-of [:maybe :string]] [of [:maybe :string]]
+   [saved-inc [:maybe :string]] [inc [:maybe :string]]]
+  :bool)
+
 (l/defschema backup/existing-run-bytes
-  [[d DbDiskHandle] [dir :string] [runs [:vec [:vec :i64]]] [saved-of [:maybe :string]] [of [:maybe :string]]]
+  [[d DbDiskHandle] [dir :string] [runs [:vec [:vec :i64]]]
+   [saved-of [:maybe :string]] [of [:maybe :string]]
+   [saved-inc [:maybe :string]] [inc [:maybe :string]]]
   [:map :i64 :i64])
 
 (l/defthm incremental-backup-refuses-cross-source-reuse
-  "Specular D-6: `backup/existing-run-bytes` returns `{}` (reusing ZERO existing `.rows`
-  files) whenever `saved-of` is nil, `of` is nil, or `saved-of != of`, preventing an
-  incremental backup from silently mixing SSTs from different nodes or copied directories."
+  "Specular D-6 & DB D-3: `backup/existing-run-bytes` returns `{}` (reusing ZERO existing `.rows`
+  files) whenever `saved-of` or `of` is nil, `saved-of != of`, `saved-inc` or `inc` is nil, OR
+  `saved-inc != inc` — preventing silent SST reuse both across distinct directories AND across
+  a recreated database at the exact same path."
   [[w :world] [d DbDiskHandle] [dir :string] [runs [:vec [:vec :i64]]]
-   [saved-of [:maybe :string]] [of [:maybe :string]]]
-  (l/given [mismatch (or (= saved-of nil) (= of nil) (not= saved-of of))]
-    (= (l/result w (backup/existing-run-bytes d dir runs saved-of of)) {}))
+   [saved-of [:maybe :string]] [of [:maybe :string]]
+   [saved-inc [:maybe :string]] [inc [:maybe :string]]]
+  (l/given [mismatch [(or (= saved-of nil) (= of nil) (not= saved-of of)
+                          (= saved-inc nil) (= inc nil) (not= saved-inc inc))
+                      "saved backup source directory or unique incarnation token is absent or differs from live source"]]
+    (= (l/result w (backup/existing-run-bytes d dir runs saved-of of saved-inc inc)) {}))
   {:effects #{:throw :uncaught :try}
-   :proof [(l/rcases mismatch [h1 h23])
-           [(l/simp [backup/existing-run-bytes h1])]
-           [(l/rcases h23 [h2 h3])
-            [(l/cases saved-of)
-             [(l/simp [backup/existing-run-bytes h2])]
-             [(l/simp [backup/existing-run-bytes h2])]]
-            [(l/cases saved-of)
-             [(l/simp [backup/existing-run-bytes])]
-             [(l/cases of)
-              [(l/simp [backup/existing-run-bytes])]
-              [(l/simp [backup/existing-run-bytes] :at *)
-               (l/simp [backup/existing-run-bytes h3])]]]]]})
+   :proof [(l/have hfalse (= (backup/same-source? saved-of of saved-inc inc) false)
+             :by [(l/simp [backup/same-source?])
+                  (l/rcases mismatch [h1 h2 h3 h4 h5 h6])
+                  [(l/simp [h1])]
+                  [(l/cases saved-of) [(l/simp)] [(l/simp [h2])]]
+                  [(l/cases saved-of) [(l/simp)] [(l/cases of) [(l/simp)] [(l/simp :at h3) (l/simp [h3])]]]
+                  [(l/cases saved-of) [(l/simp)] [(l/cases of) [(l/simp)] [(l/simp [h4])]]]
+                  [(l/cases saved-of) [(l/simp)] [(l/cases of) [(l/simp)] [(l/cases saved-inc) [(l/simp)] [(l/simp [h5])]]]]
+                  [(l/cases saved-of) [(l/simp)] [(l/cases of) [(l/simp)] [(l/cases saved-inc) [(l/simp)] [(l/cases inc) [(l/simp)] [(l/simp :at h6) (l/simp [h6])]]]]]])
+           (l/simp [backup/existing-run-bytes hfalse])]})
 
 (l/defmutant backup-reuses-runs-across-different-sources
   "Ignoring source directory identity `(= saved-of of)` allows silently corrupting backups
   when two nodes/directories happen to share a run id and byte length (Specular D-6)."
-  backup/existing-run-bytes
-  {(and (some? saved-of) (some? of) (= saved-of of)) true}
+  backup/same-source?
+  {(= saved-of of) true}
+  {:noticed-by [incremental-backup-refuses-cross-source-reuse]})
+
+(l/defmutant backup-reuses-runs-across-recreated-incarnation
+  "Specular DB D-3 mutant: ignoring `(= saved-inc inc)` allows silently reusing stale SSTs
+  when a database is wiped and recreated at the same directory path."
+  backup/same-source?
+  {(= saved-inc inc) true}
   {:noticed-by [incremental-backup-refuses-cross-source-reuse]})
 
 ;; ---------------------------------------------------------------------------
@@ -902,51 +925,72 @@
 ;; ---------------------------------------------------------------------------
 
 (l/defschema backup/source-path [[dir :string]] :string)
-(l/defschema backup/write-saved-source! [[d DbDiskHandle] [dir :string] [of [:maybe :string]]] :nil)
+(l/defschema backup/write-saved-source! [[d DbDiskHandle] [dir :string] [of [:maybe :string]] [incarnation [:maybe :string]]] :nil)
 (l/defschema backup/read-saved-source [[d DbDiskHandle] [dir :string]] :any)
 
-(defn saved-source-val [of] {:of of})
-(l/defschema saved-source-val [[of :string]] :any)
+(defn saved-source-val [of inc] {:of of :incarnation inc})
+(l/defschema saved-source-val [[of :string] [inc :string]] :any)
 
-(defn of-any [of] of)
-(l/defschema of-any [[of :string]] :any)
+(l/deflemma read-saved-source-after-write
+  "Given a disk state where `backup.source` exists with non-empty `raw` bytes decoding to
+  `(saved-source-val of inc)` and both disk reads succeed, `backup/read-saved-source` returns
+  `(saved-source-val of inc)` cleanly."
+  [[w :world] [dh DbDiskHandle] [dir :string] [of :string] [inc :string] [raw :string]]
+  (l/given [has [(= (disk/contents (:files (l/deref-in w disk/disk)) (backup/source-path dir)) (l/some-val (vec raw))) "(disk/contents (:files (l/deref-in w disk/disk)) (backup/... resolves to (vec raw)"]
+            ok1 [(= (:works (disk/next-fate (l/deref-in w disk/disk))) true) "(disk/next-fate (l/deref-in w disk/disk)).works holds"]
+            ok2 [(= (:works (disk/next-fate (disk/later (l/deref-in w disk/disk)))) true) "(disk/next-fate (disk/later (l/deref-in w disk/disk))).works holds"]
+            hpos [(< 0 (count raw)) "length of raw is strictly positive"]
+            hdec [(= (bin/decode-frame-checked raw) {:ok true :val (saved-source-val of inc)}) "(bin/decode-frame-checked raw) equals {:ok true :val (saved-source-val of inc)}"]]
+    (and (l/returns? w (backup/read-saved-source dh dir))
+         (= (l/result w (backup/read-saved-source dh dir)) (saved-source-val of inc))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/simp [disk/later] :at ok2)
+           (l/simp [backup/read-saved-source durable/file-exists? db-disk/OsDbDisk-Disk-file-exists?
+                    durable/os-file-exists? durable/done! opening/exists ok1 has])
+           (l/simp [durable/read-file db-disk/OsDbDisk-Disk-read-file bin/read-file
+                    opening/read-whole ok2 has disk/later disk/part-of disk/text-of subs
+                    String/the-characters-it-is-made-of])
+           (l/simp [hpos hdec saved-source-val get])]})
 
 (l/defthm saved-source-roundtrip
-  "Positive round-trip across `backup/write-saved-source!` and `backup/read-saved-source`:
-  when `write-saved-source!` persists a source directory `of` to `dir/backup.source` and returns,
+  "Positive round-trip across `backup/write-saved-source!` and `backup/read-saved-source` (DB D-3):
+  when `write-saved-source!` persists `{:of of :incarnation inc}` to `dir/backup.source` and returns,
   a subsequent `read-saved-source` (with working disk reads) decodes the frame and recovers the
-  exact `:of` value (not `nil` and not a wrong map field)."
-  [[w :world] [dh DbDiskHandle] [dir :string] [of :string] [before [:vec [:maybe [:vec :char]]]]]
+  exact `{:of of :incarnation inc}` map."
+  [[w :world] [dh DbDiskHandle] [dir :string] [of :string] [inc :string] [before [:vec [:maybe [:vec :char]]]]]
   (l/given [sound (disk/sound-disk? (l/deref-in w disk/disk))
             kept (disk/on-disk? (l/deref-in w disk/disk) (backup/source-path dir) before)
-            its-dir (= (durable/parent-dir (backup/source-path dir)) (:dir (l/deref-in w disk/disk)))
-            saved (bytes/saved? (saved-source-val of))
-            written (l/returns? w (backup/write-saved-source! dh dir (l/some-val of)))
-            read-ok1 (= (:works (disk/next-fate (l/deref-in (l/after w (backup/write-saved-source! dh dir (l/some-val of))) disk/disk))) true)
-            read-ok2 (= (:works (disk/next-fate (disk/later (l/deref-in (l/after w (backup/write-saved-source! dh dir (l/some-val of))) disk/disk)))) true)]
-    (l/let [w1 (l/after w (backup/write-saved-source! dh dir (l/some-val of)))]
+            its-dir (disk/in-dir? (durable/parent-dir (backup/source-path dir)) (l/deref-in w disk/disk))
+            saved (bytes/saved? (saved-source-val of inc))
+            written [(l/returns? w (backup/write-saved-source! dh dir (l/some-val of) (l/some-val inc)))
+                     "writing backup.source completed without disk I/O fault"]
+            read-ok1 [(= (:works (disk/next-fate (l/deref-in (l/after w (backup/write-saved-source! dh dir (l/some-val of) (l/some-val inc))) disk/disk))) true)
+                      "disk fate for file-exists? check succeeds"]
+            read-ok2 [(= (:works (disk/next-fate (disk/later (l/deref-in (l/after w (backup/write-saved-source! dh dir (l/some-val of) (l/some-val inc))) disk/disk)))) true)
+                      "disk fate for read-file succeeds"]]
+    (l/let [w1 (l/after w (backup/write-saved-source! dh dir (l/some-val of) (l/some-val inc)))]
       (and (l/returns? w1 (backup/read-saved-source dh dir))
-           (= (l/result w1 (backup/read-saved-source dh dir)) (of-any of)))))
+           (= (l/result w1 (backup/read-saved-source dh dir)) (saved-source-val of inc)))))
   {:effects #{:throw :uncaught :try}
    :proof [(l/intro w1)
            (l/obtain [enc real fits] := saved)
-           (l/have frame-len := (bytes/count-of-a-frame (bin/body-bytes (saved-source-val of)) fits))
-           (l/have hle (not (< 2147483630 (l/int (count (bin/body-bytes (saved-source-val of)))))) :by [l/omega])
-           (l/if [taken (l/exception-is-ok (bin/encode-frame (saved-source-val of)))]
+           (l/have frame-len := (bytes/count-of-a-frame (bin/body-bytes (saved-source-val of inc)) fits))
+           (l/have hle (not (< 2147483630 (l/int (count (bin/body-bytes (saved-source-val of inc)))))) :by [l/omega])
+           (l/if [taken (l/exception-is-ok (bin/encode-frame (saved-source-val of inc)))]
              [(l/obtain [bytes is] := (l/gave taken))
-              (l/have bytes-is (= (bin/frame (bin/body-bytes (saved-source-val of))) bytes)
+              (l/have bytes-is (= (bin/frame (bin/body-bytes (saved-source-val of inc))) bytes)
                 :by [(l/simp [bin/encode-frame enc bin/max-bytes hle] :at is)
                      (l/exact is)])
               (l/rw [(<- bytes-is)] :at is)
               (l/have is-raw := is)
               (l/simp [saved-source-val] :at is-raw)
               (l/obtain [e is-then _ _ all] :=
-                (disk/replacing w dh (backup/source-path dir) (bin/frame (bin/body-bytes (saved-source-val of))) before
+                (disk/replacing w dh (backup/source-path dir) (bin/frame (bin/body-bytes (saved-source-val of inc))) before
                                 sound kept its-dir (by l/omega)))
               (l/have is-then-raw := is-then)
               (l/simp [saved-source-val] :at is-then-raw)
-              (l/have rep-back (l/returns? w (durable/replace! dh (backup/source-path dir) (bin/frame (bin/body-bytes (saved-source-val of)))))
-                :by [(l/if [rback (l/returns? w (durable/replace! dh (backup/source-path dir) (bin/frame (bin/body-bytes (saved-source-val of)))))]
+              (l/have rep-back (l/returns? w (durable/replace! dh (backup/source-path dir) (bin/frame (bin/body-bytes (saved-source-val of inc)))))
+                :by [(l/if [rback (l/returns? w (durable/replace! dh (backup/source-path dir) (bin/frame (bin/body-bytes (saved-source-val of inc)))))]
                        [(l/exact rback)]
                        [(l/obtain [_ _ ris] := (l/threw rback))
                         (l/simp [saved-source-val] :at ris)
@@ -959,20 +1003,17 @@
               (l/obtain [on-d _] := (all rep-back))
               (l/have has-bytes := (disk/reads-what-it-has _ _ _
                                      (disk/what-is-on-the-disk-is-here _ _ _ on-d)))
-              (l/have dec-ok := (opening/a-saved-value-is-read (saved-source-val of) [enc real fits]))
-              (l/have pos-len (< 0 (l/int (count (bin/frame (bin/body-bytes (saved-source-val of)))))) :by [l/omega])
+              (l/have dec-ok := (opening/a-saved-value-is-read (saved-source-val of inc) [enc real fits]))
+              (l/have pos-len (< 0 (l/int (count (bin/frame (bin/body-bytes (saved-source-val of inc)))))) :by [l/omega])
               (l/have w1-raw := w1-eq)
               (l/simp :only [w1] :at w1-raw)
               (l/rw [w1-raw] :at [read-ok1 read-ok2])
               (l/simp [disk/later] :at [read-ok1 read-ok2])
-              (l/simp [saved-source-val] :at [dec-ok pos-len frame-len])
               (l/rw [w1-eq])
-              (l/simp [backup/read-saved-source durable/file-exists? db-disk/OsDbDisk-Disk-file-exists?
-                       durable/os-file-exists? durable/done! opening/exists read-ok1 has-bytes
-                       durable/read-file db-disk/OsDbDisk-Disk-read-file bin/read-file
-                       opening/read-whole read-ok2 disk/later disk/part-of disk/text-of subs
-                       String/the-characters-it-is-made-of dec-ok pos-len frame-len
-                       saved-source-val of-any get])]
+              (l/have hpos (< 0 (count (bin/frame (bin/body-bytes (saved-source-val of inc))))) :by [l/omega])
+              (l/exact (read-saved-source-after-write (l/reset-in w disk/disk e) dh dir of inc
+                                                      (bin/frame (bin/body-bytes (saved-source-val of inc)))
+                                                      has-bytes read-ok1 read-ok2 hpos dec-ok))]
              [(l/obtain [_ is] := (l/failed taken))
               (l/simp [saved-source-val] :at is)
               (l/simp [backup/write-saved-source! is] :at written)])]})
@@ -981,11 +1022,11 @@
   "Reading the wrong key (`:source` instead of `:of`) from the decoded backup.source frame
   silently returns nil and disables incremental SST reuse."
   backup/read-saved-source
-  {(:of (:val dec)) (:source (:val dec))}
+  {{:of (:of v) :incarnation (:incarnation v)} {:of (:source v) :incarnation (:incarnation v)}}
   {:noticed-by [saved-source-roundtrip]})
 
 (l/defmutant write-saved-source-wrong-key
-  "Persisting `{:source of}` instead of `{:of of}` breaks agreement with `read-saved-source`."
+  "Persisting `{:source of :incarnation incarnation}` instead of `{:of of :incarnation incarnation}` breaks agreement with `read-saved-source`."
   backup/write-saved-source!
-  {{:of of} {:source of}}
+  {{:of of :incarnation incarnation} {:source of :incarnation incarnation}}
   {:noticed-by [saved-source-roundtrip]})

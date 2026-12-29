@@ -338,11 +338,73 @@ typedef long ssize_t;
 ;; 5. Public Generic Verifiers
 ;; ---------------------------------------------------------------------------
 
+(defn- parse-nm-symbols
+  "Extract exact defined symbol names from `nm` output (stripping addresses and type letters)."
+  [nm-out]
+  (let [lines (str/split-lines nm-out)]
+    (reduce (fn [acc line]
+              (let [parts (remove str/blank? (str/split (str/trim line) #"\s+"))]
+                (if (>= (count parts) 2)
+                  (conj acc (last parts))
+                  acc)))
+            #{}
+            lines)))
+
+(defn- nm-has-symbol?
+  "Exact symbol match against `nm` output (allowing optional leading Mach-O `_` prefix)."
+  [sym-set sym]
+  (or (contains? sym-set sym)
+      (contains? sym-set (str "_" sym))))
+
+(defn- parse-hex-u64 [s]
+  (let [hex (str "0123456789abcdef")]
+    (reduce (fn [acc ch]
+              (let [idx (str/index-of hex (str/lower-case (str ch)))]
+                (if idx (+' (*' acc 16) idx) acc)))
+            0
+            (seq s))))
+
+(defn- extract-fn-text-slice
+  "Locate `fn-name`'s exact byte range inside `.text` of compiled object file `obj-path`
+  using `nm -n` (so multi-function `.text` sections execute `fn-name` rather than offset 0)."
+  [obj-path text fn-name]
+  (let [nm-out (run-checked! (str "nm -n " (shell-quote obj-path)) (str "nm -n " obj-path))
+        syms (reduce (fn [acc line]
+                       (let [parts (vec (remove str/blank? (str/split (str/trim line) #"\s+")))]
+                         (if (and (= 3 (count parts))
+                                  (contains? #{"T" "t"} (nth parts 1)))
+                           (conj acc {:addr (parse-hex-u64 (nth parts 0))
+                                      :name (nth parts 2)})
+                           acc)))
+                     []
+                     (str/split-lines nm-out))
+        sorted (vec (sort-by :addr syms))
+        idx (first (keep-indexed (fn [i s]
+                                   (when (or (= (:name s) fn-name)
+                                             (= (:name s) (str "_" fn-name)))
+                                     i))
+                                 sorted))]
+    (if (nil? idx)
+      (throw (ex-info (str "jank2lean.bin-verify: function symbol " fn-name
+                           " not found in .text of " obj-path)
+                      {:obj-path obj-path :fn-name fn-name :symbols sorted}))
+      (let [base (:addr (first sorted))
+            start-addr (:addr (nth sorted idx))
+            start (-' start-addr base)
+            next-sym (first (filter (fn [s] (> (:addr s) start-addr)) (subvec sorted (inc idx))))
+            end (if next-sym
+                  (min (count text) (-' (:addr next-sym) base))
+                  (count text))]
+        (if (or (< start 0) (> start (count text)) (<= end start))
+          (throw (ex-info (str "jank2lean.bin-verify: invalid symbol slice for " fn-name)
+                          {:fn-name fn-name :start start :end end :text-len (count text)}))
+          (subvec text start end))))))
+
 (defn verify-aot-binary!
   "Verify a real compiled AOT binary (`:macho64`, `:elf64-a64`, or `:elf64-x64`):
   validates container magic/architecture, non-empty executable `.text` section,
-  and (when `:symbols` is non-empty) confirms every expected symbol fragment is
-  exported by `nm`."
+  and (when `:symbols` is non-empty) confirms every expected symbol is exported
+  by `nm` (exact symbol match, not substring)."
   [{:keys [path format symbols]}]
   (let [info (case format
                :macho64   (parse-macho64 path {:read-text? false})
@@ -350,9 +412,10 @@ typedef long ssize_t;
                :elf64-x64 (parse-elf64 path {:expected-machine EM-X86-64 :read-text? false})
                (throw (ex-info (str "Unsupported AOT format: " format) {:format format})))]
     (when (seq symbols)
-      (let [nm-out (run-checked! (str "nm " (shell-quote path)) (str "nm " path))]
+      (let [nm-out (run-checked! (str "nm " (shell-quote path)) (str "nm " path))
+            sym-set (parse-nm-symbols nm-out)]
         (doseq [sym symbols]
-          (when-not (str/includes? nm-out sym)
+          (when-not (nm-has-symbol? sym-set sym)
             (throw (ex-info (str "Missing expected symbol in " path ": " sym)
                             {:path path :symbol sym}))))))
     {:ok true
@@ -394,12 +457,20 @@ typedef long ssize_t;
       (let [norm-cases (mapv (fn [c] (if (vector? c) c [c])) cases)
             call-a64 (fn [bytes args]
                        (let [a0 (nth args 0 0) a1 (nth args 1 0)
-                             a2 (nth args 2 0) a3 (nth args 3 0)]
-                         (:w0 (bi/a64-exec-bytes bytes a0 a1 a2 a3))))
+                             a2 (nth args 2 0) a3 (nth args 3 0)
+                             st (bi/a64-exec-bytes bytes a0 a1 a2 a3)]
+                         (when (or (:faulted st) (not (:halted st)))
+                           (throw (ex-info (str "ARM64 decoder faulted or did not halt for " name)
+                                           {:name name :args args :state st})))
+                         (:w0 st)))
             call-x64 (fn [bytes args]
                        (let [a0 (nth args 0 0) a1 (nth args 1 0)
-                             a2 (nth args 2 0) a3 (nth args 3 0)]
-                         (:eax (bi/x64-exec-bytes bytes a0 a1 a2 a3))))
+                             a2 (nth args 2 0) a3 (nth args 3 0)
+                             st (bi/x64-exec-bytes bytes a0 a1 a2 a3)]
+                         (when (or (:faulted st) (not (:halted st)))
+                           (throw (ex-info (str "x86-64 decoder faulted or did not halt for " name)
+                                           {:name name :args args :state st})))
+                         (:eax st)))
             res (atom {:ok true :name name})]
         ;; 1. Live Mach-O64 ARM64
         (when (contains? tset :macho-a64)
@@ -408,7 +479,8 @@ typedef long ssize_t;
                                (shell-quote src-path) " -o " (shell-quote o-a64))
                           (str "clang++ Mach-O64 ARM64 " name))
             (let [img (parse-macho64 o-a64 {:read-text? true})
-                  text (bi/macho64-extract-text img)]
+                  full-text (bi/macho64-extract-text img)
+                  text (if fn-name (extract-fn-text-slice o-a64 full-text fn-name) full-text)]
               (when-not (bi/macho64-header-ok? img)
                 (throw (ex-info (str "Lean-proved macho64-header-ok? rejected " name) {:img img})))
               (when-let [exp (:a64 expected)]
@@ -430,7 +502,8 @@ typedef long ssize_t;
                                (shell-quote src-path) " -o " (shell-quote o-x64))
                           (str "clang++ ELF64 x86-64 " name))
             (let [img (parse-elf64 o-x64 {:expected-machine EM-X86-64 :read-text? true})
-                  text (bi/elf64-extract-text img)]
+                  full-text (bi/elf64-extract-text img)
+                  text (if fn-name (extract-fn-text-slice o-x64 full-text fn-name) full-text)]
               (when-not (bi/elf64-header-ok? img)
                 (throw (ex-info (str "Lean-proved elf64-header-ok? rejected " name) {:img img})))
               (when-let [exp (:x64 expected)]

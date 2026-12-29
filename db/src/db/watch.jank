@@ -6,6 +6,7 @@
   `:prefix`, sorted in ascending `:version` order (tie-breaking by `:key`), with a resumable
   `:next-version` cursor."
   (:require [db.engine :as engine]
+            [db.lease :as lease]
             [db.ranges :as ranges]
             [db.rows :as rows]
             [db.txn :as txn]))
@@ -39,12 +40,14 @@
        (starts-with-prefix? (strip-user-key (:key row)) prefix)))
 
 (defn row->event
-  "Convert an internal MVCC `row` into a public changefeed event map."
+  "Convert an internal MVCC `row` into a public changefeed event map, unescaping plain
+  `\"P1:\"` values transparently."
   [row]
-  {:key (strip-user-key (:key row))
-   :value (:value row)
-   :version (:version row)
-   :deleted? (= (:value row) "")})
+  (let [v (:value row)]
+    {:key (strip-user-key (:key row))
+     :value (if (= v "") "" (lease/unescape-plain v))
+     :version (:version row)
+     :deleted? (= v "")}))
 
 (defn event-before?
   "Canonical ascending order for changefeed events: oldest `:version` first, then `:key`."
@@ -118,9 +121,12 @@
   (if (empty? prefix)
     nil
     (let [n (count prefix)
-          last-code (int (nth prefix (dec n)))]
+          last-code (int (nth (vec prefix) (dec n)))]
       (if (< last-code 126)
-        (str (subs prefix 0 (dec n)) (char (inc last-code)))
+        (let [head (subs prefix 0 (dec n))
+              tail (str (char (inc last-code)))
+              res (str head tail)]
+          res)
         nil))))
 
 (defn rows-for-watch!
@@ -129,21 +135,22 @@
   (let [state (deref (:state engine))
         u-from (txn/user-key prefix)
         u-end (txn/end-key (prefix-end-key prefix))
-        mem-rows (engine/recent-rows (:recent state) u-from u-end)
-        run-rows (reduce (fn [acc run]
-                           (if (> (:newest run) from-version)
-                             (let [nums (ranges/blocks-of-range (:index run) u-from u-end)]
-                               (ranges/rows-of-blocks! engine run acc nums))
-                             acc))
-                         []
-                         (:runs state))]
-    (into mem-rows run-rows)))
+        mem-rows (engine/recent-rows (:recent state) u-from u-end)]
+    (reduce (fn [acc run]
+              (if (> (:newest run) from-version)
+                (let [nums (ranges/blocks-of-range (:index run) u-from u-end)]
+                  (ranges/rows-of-blocks! engine run acc nums))
+                acc))
+            mem-rows
+            (:runs state))))
 
 (defn watch!
   "Extract resumable prefix changefeed events from `engine` starting strictly after `from-version`."
   [engine from-version prefix limit]
   (let [oldest (engine/oldest engine)
-        eff-limit (if (and (some? limit) (pos? limit)) limit (default-limit))
+        eff-limit (if-let [lim limit]
+                    (if (pos? lim) lim (default-limit))
+                    (default-limit))
         eff-prefix (or prefix "")]
     (when (version-too-old? from-version oldest)
       (throw (ex-info "db: watch version too old" {:from-version from-version :oldest oldest})))

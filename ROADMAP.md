@@ -169,3 +169,36 @@ Compile the same statically-typed, effect-tracked Analyzer IR that `jank2lean` p
 - [ ] **L.5 — Close the TCB Loop (`zig → Lean` Equivalence + Backend-Agnostic Binary/ISA Certification):**
   - Add a small independent Zig-subset → Lean reader (`jank2lean.zig-verify`) that parses the emitted `.zig` back into Lean 4 and proves `∀ x, zig_fn(x) = jank_fn(x)`, automatically transporting all existing `raft`/`db` theorems to the generated Zig code and removing the Zig emitter + FBIP optimizer from the TCB.
   - Certify compiled Zig objects/binaries directly against the proved Lean 4 specs via `jank2lean`'s backend-agnostic `isa.jank` + `bin_ingest.jank` + `bin_verify.jank` (independent of whether Zig uses its self-hosted x86-64/ARM64 backend or LLVM).
+
+---
+
+## Phase M — Hegel Property-Based Testing & Schema-Driven DST (`jank2lean.hegel`)
+
+Integrate **Hegel** (`libhegel` / `hegel-core` — the Hypothesis/Antithesis universal PBT engine via its C ABI `libhegel_c` / C++20 `hegel-cpp` frontend) directly into `jank2lean` so we get Hypothesis-grade choice-sequence generation, boundary targeting, stateful testing, and automatic counterexample shrinking without building or maintaining a custom PBT library:
+
+- [ ] **M.1 — Native `jank2lean.hegel` FFI bridge & schema-derived generators:**
+  - Link `libhegel_c` / `hegel-cpp` in-process from jank via native C++20 interop (zero JVM/IPC overhead).
+  - Derive Hegel generators automatically from existing `jank2lean` schemas (`l/defschema`, `l/defstruct-model`, `l/defdata`), targeting boundary values (`INT64_MIN`/`-1`, non-contiguous colliding IDs like `1`/`72`, non-ASCII UTF-8, C0 control bytes, `"L1:"`/`"L2:"` magic prefixes, empty/duplicate collections, malformed maps/frames) with automatic shrinking to minimal counterexamples.
+- [ ] **M.2 — Hegel-backed `l/defsearch`, `l/defmutant` falsification & `zig/verify-diff!`:**
+  - Back `l/defsearch` (and optional pre-proof fast falsification for `l/defthm` / `l/defmutant`) with Hegel so weak or false theorems and un-caught mutants are falsified and shrunk in milliseconds before/alongside Lean elaboration.
+  - Drive `jank2lean.zig/verify-diff!` with Hegel schema-derived inputs so lowered Zig code is fuzzed against live jank across full domain edge cases instead of hand-picked test vectors.
+- [ ] **M.3 — Hegel-driven custom DST (`determinismo` workloads for `raft` & `db`):**
+  - Wire `jank2lean.hegel` stateful choice-sequence generators into `raft/workload/` and `db/workload/` so DST explores arbitrary valid and adversarial input spaces (non-contiguous node IDs with equal timeouts, malformed RPC/HTTP frames, invalid peer IDs, non-encodable snapshot values, same-path DB recreation before incremental backup, concurrent multi-client leases) and shrinks failing runs automatically.
+
+---
+
+## Phase N — Zero-Loophole Precondition Auditability (`l/given`, `l/defprop`, Top-Level `l/=>` Ban)
+
+Make every single precondition in every proof file self-documenting, auditable, and impossible to sneak past silently — closing all remaining DSL loopholes across `jank2lean`, `hitchhikers-guide`, `raft`, `db`, and `examples`:
+
+- [x] **N.1 — Mandatory `l/given` rationales on `l/defthm` + polymorphic `[T :type]` / `[P :prop]` `l/defprop`:**
+  - Enforced `[h [pred "brief reason"]]` or documented `l/defprop` on every `l/defthm` across `jank2lean`, `hitchhikers-guide`, `raft`, `db`, `examples/misc`, and `tools/verify-consumer-smoke.sh`, with repeated preconditions (3+ uses) abstracted into reusable `l/defprop`s.
+- [x] **N.2 — Enforce mandatory `l/given` rationales EVERYWHERE (`deflemma`, `defsearch`, `defclaim`, nested `l/given`, `prove!`, `try-prove`, `defprop`):**
+  - Removed the `defthm`-only exception in `jank2lean/parse-given-bindings` / `expand-statement-sugar` so EVERY `(l/given ...)` in ANY form requires either `[pred "brief phrase why this is needed"]` or a documented `l/defprop`.
+- [x] **N.3 — Mandatory non-empty docstrings on `l/defprop`:**
+  - Rejected any `(l/defprop name ...)` without a non-blank docstring at definition time so undocumented predicates can never enter the vocabulary.
+- [x] **N.4 — Reject top-level `(l/=> P Q)` / `(l/implies P Q)` loopholes on `defthm` / `deflemma` / `defsearch` / `defclaim` / `try-prove`:**
+  - Banned bare top-level `(l/=> ...)` / `(l/implies ...)` as the outer body of a theorem/lemma/search/claim/try-prove (peeling outer `let`/`l/given`/`l/forall`), while keeping inner `(l/=> ...)` inside multi-branch conclusions like `(and (l/=> case1 ...) (l/=> case2 ...))` for total case-split specifications.
+- [x] **N.5 — Repo-wide migration, `{:transparent true}` `l/defprop` abstractions & docs:**
+  - Added `{:transparent true}` trailing option on `l/defprop` (statement-level capture-avoiding expansion + Lean `abbrev` emission, preserving readable `[h (prop args) "docstring"]` in `l/explain` / `:givens` while keeping `l/omega`, `l/rw`, `l/simp`, and `l/grind` friction-free), and abstracted repeated preconditions across `jank2lean.posix` (POSIX flags/sync/liveness), `raft`, and `db` into documented `l/defprop`s.
+  - Migrated all remaining bare `l/given` and top-level `l/=>` sites across `jank2lean` (8/8 shards, 581 theorems, 84/84 test-suites), `hitchhikers-guide` (4/4 shards, 92/92 proved), `raft` (36/36 shards, 691 theorems, 584/584 coverage, 13/13 proof test-suites, 38/38 `lein test`), `db` (28/28 shards, 319 theorems, 2/2 proof test-suites, 8/8 `lein test`), `examples/misc`, and `tools/verify-consumer-smoke.sh`, and updated `jank2lean/CONVENTIONS.md` & `PROOFS.md`.

@@ -1,0 +1,136 @@
+(ns raft.specular-regressions-test
+  "Runtime regression tests covering every Specular Raft audit finding (D-1..D-7):
+   - D-1: Stale same-term PreVote grant after heartbeat clear is rejected by round tag
+   - D-2: Base-64 term-rotating jitter breaks election tie for node IDs (1, 72) and arbitrary IDs
+   - D-3: Double `transport/close-network!` is idempotent and post-close `reload-tls!` returns false
+   - D-4: Malformed `:kv-put` RPC missing `:client-id`/`:request-id`/`:cmd` returns `:bad-request`
+   - D-5: `:add-peer`/`:remove-peer` & `ops/add-learner` reject nil/0/negative/non-int peer IDs
+   - D-6: Unencodable command/snapshot rejected cleanly without poisoning `storage/save!`
+   - D-7: Spoofed non-member / wrong-recipient sender rejected by `transport/auth-ok?` and `server/receive!`"
+  (:require [clojure.test :refer [deftest is]]
+            [raft.bin :as bin]
+            [raft.core :as core]
+            [raft.ops :as ops]
+            [raft.protocol :as proto]
+            [raft.rpc :as rpc]
+            [raft.server :as server]
+            [raft.storage :as storage]
+            [raft.transport :as transport]))
+
+(deftest d1-stale-same-term-prevote-rejected-by-round
+  (let [now (atom 0)
+        net (transport/memory-network {:token "t"})
+        srv (server/new-server 1 [1 2 3] net {:clock (fn [] (deref now)) :election-timeout 200})]
+    ;; Start PreVote round 1 (now >= deadline).
+    (reset! now 500)
+    (server/tick! srv)
+    (let [pv1 (deref (:pre-vote srv))
+          r1 (:round pv1)]
+      (is (true? (:active pv1)))
+      (is (= 0 r1))
+      ;; Heartbeat from leader clears active PreVote and advances round to 1.
+      (server/reset-deadline! srv)
+      (let [pv-cleared (deref (:pre-vote srv))]
+        (is (false? (:active pv-cleared)))
+        (is (= 1 (:round pv-cleared))))
+      ;; Start a second PreVote round (round 3) later.
+      (reset! now 1000)
+      (server/tick! srv)
+      (let [pv2 (deref (:pre-vote srv))
+            r2 (:round pv2)]
+        (is (true? (:active pv2)))
+        (is (> r2 r1))
+        ;; Deliver delayed same-term grant from old round r1 — MUST be ignored!
+        (let [stale-grant (proto/reply-pre-vote 2 1 (:next-term pv2) true r1)]
+          (server/handle-ext! srv stale-grant)
+          (is (= :follower (:role (deref (:state srv)))))
+          (is (= [1] (:votes (deref (:pre-vote srv))))))
+        ;; Deliver fresh grant with matching round r2 — wins PreVote and starts election!
+        (let [fresh-grant (proto/reply-pre-vote 2 1 (:next-term pv2) true r2)]
+          (server/handle-ext! srv fresh-grant)
+          (is (= :candidate (:role (deref (:state srv))))))))))
+
+(deftest d2-radix64-jitter-breaks-id-1-vs-72-tie
+  ;; Previously `(mod id 71)` collided for IDs 1 and 72 on every term.
+  (let [d1-t1 (proto/next-election-deadline-for-term 0 450 1 1)
+        d72-t1 (proto/next-election-deadline-for-term 0 450 72 1)]
+    (is (not= d1-t1 d72-t1)))
+  ;; Check a wider set of colliding mod-71 pairs and large IDs all separate within 6 terms.
+  (doseq [[a b] [[1 72] [2 73] [10 152] [100 100000] [1000000 1000064]]]
+    (is (some (fn [t] (not= (proto/next-election-deadline-for-term 0 450 a t)
+                            (proto/next-election-deadline-for-term 0 450 b t)))
+              (range 6)))))
+
+(deftest d3-close-network-idempotent-and-reload-tls-safe
+  ;; TCP network marks :closed? true on close-network!, is idempotent on double close,
+  ;; and refuses reload-tls! after close.
+  (let [net (transport/tcp-network {} {:token "t"})]
+    (is (false? (transport/net-closed? net)))
+    (transport/close-network! net)
+    (is (true? (transport/net-closed? net)))
+    ;; Second close must be a safe no-op.
+    (transport/close-network! net)
+    (is (true? (transport/net-closed? net)))
+    ;; reload-tls! on a closed network returns false without touching freed ctxs.
+    (is (false? (transport/reload-tls! net "a" "b" "c")))))
+
+(deftest d4-d5-rpc-request-validation-and-positive-peer-ids
+  ;; D-4: malformed :kv-put missing required fields must fail validation.
+  (is (false? (rpc/valid-rpc-request? {:op :kv-put :client-id 1 :request-id 1})))
+  (is (false? (rpc/valid-rpc-request? {:op :kv-put :cmd 42})))
+  (is (true? (rpc/valid-rpc-request? {:op :kv-put :client-id 1 :request-id 1 :cmd 42})))
+  ;; D-5: :add-peer / :remove-peer / :transfer-leadership reject missing, 0, negative, or string peer IDs.
+  (is (false? (rpc/valid-rpc-request? {:op :add-peer})))
+  (is (false? (rpc/valid-rpc-request? {:op :add-peer :peer 0})))
+  (is (false? (rpc/valid-rpc-request? {:op :add-peer :peer -1})))
+  (is (false? (rpc/valid-rpc-request? {:op :add-peer :peer "bad"})))
+  (is (true? (rpc/valid-rpc-request? {:op :add-peer :peer 4})))
+  (is (false? (rpc/valid-rpc-request? {:op :remove-peer :peer 0})))
+  (is (false? (rpc/valid-rpc-request? {:op :transfer-leadership :target 0})))
+  ;; Core membership & learner guards also reject non-positive peer IDs.
+  (let [s (assoc (core/become-leader (core/become-candidate (core/new-state 1 [1])))
+                 :commit-index 1
+                 :log [(core/entry 0 0 0) (core/entry 1 1 0)])]
+    (is (false? (core/can-add-peer? s 0)))
+    (is (false? (core/can-add-peer? s -1)))
+    (is (true? (core/can-add-peer? s 2)))
+    (is (= [] (ops/add-learner s [] 0)))
+    (is (= [] (ops/add-learner s [] -5)))
+    (is (= [2] (ops/add-learner s [] 2)))))
+
+(deftest d6-unencodable-snapshot-rejected-and-save-unpoisoned
+  (let [e (core/entry 1 1 #{:unencodable-set})
+        st (assoc (core/empty-store) :contents #{:unencodable-set})]
+    (is (false? (core/snapshot-ok? e (core/empty-store) [1])))
+    (is (false? (core/snapshot-ok? (core/entry 1 1 0) st [1])))
+    (is (true? (core/snapshot-ok? (core/entry 1 1 0) (core/empty-store) [1]))))
+  ;; Storage save! must encode BEFORE clearing :saved so an encode error never poisons :saved.
+  (let [dir (str "/tmp/raft-d6-reg-" (cpp/jank.runtime.current_time))
+        s0 (core/new-state 1 [1 2 3])
+        store (storage/open! dir s0)
+        s1 (assoc s0 :current-term 2)]
+    (is (true? (storage/save! store s1)))
+    (let [threw? (try
+                   (storage/save! store (assoc s1 :log [(core/entry 1 1 #{:bad})]))
+                   false
+                   (catch cpp/jank.runtime.object_ref _ true))]
+      (is (true? threw?))
+      ;; Store must still remember s1 (not poisoned to nil) and subsequent saves succeed.
+      (is (= s1 (storage/state store)))
+      (is (true? (storage/save! store (assoc s1 :current-term 3)))))))
+
+(deftest d7-spoofed-non-member-rejected-by-auth-and-receive
+  (let [net (transport/memory-network {:token "sec"})
+        st (core/new-state 1 [1 2 3])]
+    ;; Spoofed non-positive sender or recipient rejected by transport/auth-ok?.
+    (is (false? (transport/auth-ok? net {:type :append-entries :from 0 :to 1 :auth "sec"})))
+    (is (false? (transport/auth-ok? net {:type :append-entries :from -5 :to 1 :auth "sec"})))
+    (is (false? (transport/auth-ok? net {:type :append-entries :from 2 :to 0 :auth "sec"})))
+    ;; Network with registered addresses rejects unknown sender 99.
+    (let [net-addrs (assoc net :addresses {1 ["127.0.0.1" 9001] 2 ["127.0.0.1" 9002]})]
+      (is (false? (transport/auth-ok? net-addrs {:type :append-entries :from 99 :to 1 :auth "sec"})))
+      (is (true? (transport/auth-ok? net-addrs {:type :append-entries :from 2 :to 1 :auth "sec"}))))
+    ;; server/sender-allowed? rejects spoofed non-member & wrong recipient.
+    (is (false? (server/sender-allowed? st [] false {:from 99 :to 1 :type :append-entries})))
+    (is (false? (server/sender-allowed? st [] false {:from 2 :to 99 :type :append-entries})))
+    (is (true? (server/sender-allowed? st [] false {:from 2 :to 1 :type :append-entries})))))

@@ -41,18 +41,19 @@
 (l/defschema txn/scan! [[engine Engine] [from :string] [end [:maybe :string]] [version :i64]] Scan)
 
 (l/deflemma a-users-row
-  "A command gives a user's key the value that its transaction writes, when it is committed."
+  "A command gives a user's key the commit-resolved value that its transaction writes, when it is committed."
   [[o Outcome] [key :string] [value :string]]
   (l/given [once (writing/each-key-once? (:writes (:txn o)))
-            both (l/=> (= (:committed? o) true) (= (:new? o) true))]
+            version-ok (pg/in-i64-range? (:version o))
+            both [(l/=> (= (:committed? o) true) (= (:new? o) true)) "conditional precondition: when (= (:committed? o) true), (= (:new? o) true)"]]
     (l/iff (l/in? [(txn/user-key key) value] (txns/writes-of o))
-           (and (= (:committed? o) true) (l/in? [key value] (:writes (:txn o))))))
+           (and (= (:committed? o) true) (l/in? [key value] (txns/resolved-writes (:writes (:txn o)) (:version o))))))
   {:proof [(l/have never (l/forall [client :string] (not= (txn/client-key client) (txn/user-key key))) := (fn [client] (txns/no-client-is-a-key client key)))
            (l/have never-2 := (fn [client] (Ne/symm (never client))))
            (l/if [new (= (:new? o) true)]
-             [(l/rw [(txns/what-a-new-one-writes o once new)])
+             [(l/rw [(txns/what-a-new-one-writes o once version-ok new)])
               (l/if [yes (= (:committed? o) true)]
-                [(l/simp [txns/users-part yes txns/another-user-key never never-2])]
+                [(l/simp [txns/users-part txns/resolved-writes yes txns/another-user-key never never-2])]
                 [(l/simp :at yes)
                  (l/simp [txns/users-part yes never never-2])])]
              [(l/have no (not= (:committed? o) true) := (fn [yes] (new (both yes))))
@@ -72,25 +73,26 @@
 (l/deflemma the-same-after-one-more
   [[o Outcome] [rows [:map :string :string]] [plain [:map :string :string]] [key :string]]
   (l/given [once (writing/each-key-once? (:writes (:txn o)))
-            both (l/=> (= (:committed? o) true) (= (:new? o) true))
-            same (l/forall [value :string] (l/iff (= (get rows (txn/user-key key)) (l/some-val value)) (= (get plain key) (l/some-val value))))]
+            version-ok (pg/in-i64-range? (:version o))
+            both [(l/=> (= (:committed? o) true) (= (:new? o) true)) "conditional precondition: when (= (:committed? o) true), (= (:new? o) true)"]
+            same [(l/forall [value :string] (l/iff (= (get rows (txn/user-key key)) (l/some-val value)) (= (get plain key) (l/some-val value)))) "universally quantified invariant holds for all value"]]
     (l/forall [value :string]
       (l/iff (= (get (history/after-writes rows (txns/writes-of o)) (txn/user-key key)) (l/some-val value))
-             (= (get (if (:committed? o) (history/after-writes plain (:writes (:txn o))) plain) key) (l/some-val value)))))
+             (= (get (if (:committed? o) (history/after-writes plain (txns/resolved-writes (:writes (:txn o)) (:version o))) plain) key) (l/some-val value)))))
   {:proof [(l/intro value)
-           (l/have one-row := (fn [value] (a-users-row o key value once both)))
-           (l/rw [(after-its-writes rows _ (txn/user-key key) value (txns/each-key-is-written-once o once)) (same value)])
+           (l/have one-row := (fn [value] (a-users-row o key value once version-ok both)))
+           (l/rw [(after-its-writes rows _ (txn/user-key key) value (txns/each-key-is-written-once o once version-ok)) (same value)])
            (l/simp :only [one-row])
            (l/if [yes (= (:committed? o) true)]
              [(l/simp :only [yes])
-              (l/simp [(after-its-writes plain _ key value once)])]
+              (l/simp [(after-its-writes plain _ key value (txns/resolved-writes-each-key-once _ (:version o) version-ok once))])]
              [(l/simp [yes])])]})
 
 (l/deflemma has-the-same-value
   "The row of a user's key has what the plain map has at that key."
   [[past [:vec Outcome]] [rows [:map :string :string]] [plain [:map :string :string]] [key :string] [version :i64]]
   (l/given [right (txns/right-past? past)
-            same (l/forall [value :string] (l/iff (= (get rows (txn/user-key key)) (l/some-val value)) (= (get plain key) (l/some-val value))))]
+            same [(l/forall [value :string] (l/iff (= (get rows (txn/user-key key)) (l/some-val value)) (= (get plain key) (l/some-val value)))) "universally quantified invariant holds for all value"]]
     (l/forall [value :string]
       (l/iff (= (get (history/map-from rows (txns/history-of past) version) (txn/user-key key)) (l/some-val value))
              (= (get (serial/database-from plain past version) key) (l/some-val value)))))
@@ -98,9 +100,9 @@
              [] [(l/simp [txns/history-of history/map-from serial/database-from])
                  (l/exact same)]
              [o & more]
-             [(l/obtain [[once _] both _] := (right o List/first-is-in))
+             [(l/obtain [[once _] both lo hi] := (right o List/first-is-in))
               (l/have right-too := (fn [x in] (right x (List/in-rest _ in))))
-              (l/have one-more := (the-same-after-one-more o rows plain key once both same))
+              (l/have one-more := (the-same-after-one-more o rows plain key once (by l/omega) both same))
               (l/if [early (<= (:version o) version)]
                 [(l/have all := (ih _ _ right-too one-more))
                  (l/simp [txns/history-of history/map-from serial/database-from] :at all)
@@ -123,7 +125,7 @@
 
 (l/deflemma the-past-is-still-there
   [[log [:vec Command]] [past [:vec Outcome]] [o Outcome]]
-  (l/given [in (l/in? o past)]
+  (l/given [in [(l/in? o past) "o is present in past"]]
     (l/in? o (txns/outcomes-after past log)))
   {:proof [(l/induction log :generalizing [past] :ih ih
              [] [(l/simp [txns/outcomes-after])
@@ -135,7 +137,7 @@
 
 (l/deflemma each-command-has-an-outcome
   [[log [:vec Command]] [past [:vec Outcome]] [c Command]]
-  (l/given [in (l/in? c log)]
+  (l/given [in [(l/in? c log) "c is present in log"]]
     (l/exists [o :in (txns/outcomes-after past log)] (= (:version o) (:version c))))
   {:proof [(l/induction log :generalizing [past] :ih ih
              [] [(l/simp :at in)]
@@ -153,7 +155,7 @@
 (l/deflemma no-command-is-newer
   [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [log [:vec Command]] [c Command]]
   (l/given [did (did-the-log? w engine written saved log)
-            in (l/in? c log)]
+            in [(l/in? c log) "c is present in log"]]
     (<= (:version c) (:applied (l/deref-in w (:state engine)))))
   {:proof [(l/obtain [_ [_ _ _ _ applied _ _ _]] := did)
            (l/obtain [o there is] := (each-command-has-an-outcome log [] c in))
@@ -165,8 +167,8 @@
   [[log [:vec Command]] [version :i64] [t Txn]]
   (l/given [right (serial/right-log? log)
             fits (txns/right-txn? t)
-            real (< 0 version)
-            newest (l/forall [c :in log] (< (:version c) version))]
+            real [(< 0 version) "version is strictly positive"]
+            newest [(l/forall [c :in log] (< (:version c) version)) "every c in log satisfies (< (:version c) version)"]]
     (serial/right-log? (conj log {:version version :txn t})))
   {:proof [(l/obtain [ordered each] := right)
            (l/constructor)
@@ -185,7 +187,7 @@
    [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [log [:vec Command]]]
   (l/given [did (did-the-log? w engine written saved log)
             fits (txns/right-txn? t)
-            next (< (:applied (l/deref-in w (:state engine))) version)]
+            next (pg/newer-version? w engine version)]
     (and (l/=> (l/returns? w (txn/apply! engine version t))
                (and (did-the-log? (l/after w (txn/apply! engine version t)) engine written saved
                                   (conj log {:version version :txn t}))
@@ -244,8 +246,8 @@
 (l/deflemma only-users-keys-are-there
   "All rows of a user's range are of users' keys."
   [[row-key :string] [from :string]]
-  (l/given [behind (not= (engine/before-key? row-key (txn/user-key from)) true)
-            before (= (engine/before-key? row-key "l") true)]
+  (l/given [behind [(not= (engine/before-key? row-key (txn/user-key from)) true) "(engine/before-key? row-key (txn/user-key from)) is distinct from true"]
+            before [(= (engine/before-key? row-key "l") true) "(engine/before-key? row-key \"l\") holds"]]
     (l/exists [key :string] (= row-key (txn/user-key key))))
   {:proof [(l/simp [engine/before-key? txn/user-key] :at [behind before])
            (l/rw [(<- String/less-by-characters) String/toList-append] :at behind)
@@ -284,8 +286,8 @@
 (l/deflemma a-row-of-a-range
   "The rows of a user's range are of users' keys, also when it ends before a `next`."
   [[row-key :string] [from :string] [end [:maybe :string]] [next [:maybe :string]]]
-  (l/given [before-next (l/forall [n :string] (l/=> (= next (l/some-val n)) (= (engine/before-key? n (l/some-val (txn/end-key end))) true)))
-            inside (= (ranges/in-range? row-key (txn/user-key from) (if (some? next) next (l/some-val (txn/end-key end)))) true)]
+  (l/given [before-next [(l/forall [n :string] (l/=> (= next (l/some-val n)) (= (engine/before-key? n (l/some-val (txn/end-key end))) true))) "universally quantified invariant holds for all n"]
+            inside [(= (ranges/in-range? row-key (txn/user-key from) (if (some? next) next (l/some-val (txn/end-key end)))) true) "(ranges/in-range? row-key (txn/user-key from) (if (some? ... holds"]]
     (l/exists [key :string] (= row-key (txn/user-key key))))
   {:proof [(l/simp [ranges/in-range?] :at inside)
            (l/obtain [behind before] := inside)
@@ -302,8 +304,8 @@
   "A scan of the rows shows the user's range in the user's words."
   [[scan Scan] [rows [:map :string :string]] [plain [:map :string :string]] [from :string] [end [:maybe :string]]]
   (l/given [shown (in-ranges/shows-the-range? scan (fn [row-key] (get rows row-key)) (txn/user-key from) (l/some-val (txn/end-key end)))
-            same (l/forall [key :string value :string]
-                   (l/iff (= (get rows (txn/user-key key)) (l/some-val value)) (= (get plain key) (l/some-val value))))]
+            same [(l/forall [key :string value :string]
+                   (l/iff (= (get rows (txn/user-key key)) (l/some-val value)) (= (get plain key) (l/some-val value)))) "universally quantified invariant holds for all key"]]
     (in-ranges/shows-the-range? (txn/in-users-words scan) (fn [key] (get plain key)) from end))
   {:proof [(l/obtain [ordered found next-is] := shown)
            (l/have users-key (l/forall [row-key :string value :string]
@@ -394,7 +396,7 @@
 
 (l/deflemma later-ones-are-left-out
   [[log [:vec Command]] [past [:vec Outcome]] [version :i64]]
-  (l/given [later (l/forall [c :in log] (< version (:version c)))]
+  (l/given [later [(l/forall [c :in log] (< version (:version c))) "every c in log satisfies (< version (:version c))"]]
     (= (history/up-to (txns/history-of (txns/outcomes-after past log)) version)
        (history/up-to (txns/history-of past) version)))
   {:proof [(l/induction log :generalizing [past] :ih ih
@@ -410,7 +412,7 @@
 (l/deflemma a-part-of-the-log-says-the-same
   [[log [:vec Command]] [past [:vec Outcome]] [version :i64]]
   (l/given [ordered (serial/numbers-go-up? log)
-            before (l/forall [o :in past] (<= (:version o) version))]
+            before [(l/forall [o :in past] (<= (:version o) version)) "every o in past satisfies (<= (:version o) version)"]]
     (= (history/up-to (txns/history-of (txns/outcomes-after past log)) version)
        (txns/history-of (txns/outcomes-after past (commands-up-to log version)))))
   {:proof [(l/induction log :generalizing [past] :ih ih
@@ -457,7 +459,7 @@
   [[w :world] [v :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [log [:vec Command]]]
   (l/given [did (did-the-log? w engine written saved log)
             crash (opening/after-a-crash? (l/deref-in w disk/disk) (l/deref-in v disk/disk))
-            opened (l/returns? v (engine/open! (:engine/dir engine)))]
+            opened (opening/engine-reopens? v engine)]
     (l/exists [another Engine has [:fn :i64 [:vec [:vec Row]]] now [:vec State]]
       (and (= (l/result v (engine/open! (:engine/dir engine))) another)
            (<= (:flushed (l/deref-in w (:state engine))) (:applied (l/deref-in (l/after v (engine/open! (:engine/dir engine))) (:state another))))
@@ -477,10 +479,11 @@
 (l/defthm it-begins-with-nothing
   "The engine of an empty directory did the empty log."
   [[w :world] [dir :string] [written [:fn :i64 [:vec [:vec Row]]]]]
-  (l/given [no-files (and (= (disk/names (:files (l/deref-in w disk/disk))) []) (= (disk/synced-names (:files (l/deref-in w disk/disk))) []) (= (:seen (l/deref-in w disk/disk)) []))
-            its-dir (= (:dir (l/deref-in w disk/disk)) dir)
-            its-parent (= (durable/parent-dir (engine/files-path dir)) dir)
-            opened (l/returns? w (engine/open! dir))]
+  (l/given [no-files [(and (= (disk/names (:files (l/deref-in w disk/disk))) []) (= (disk/synced-names (:files (l/deref-in w disk/disk))) []) (= (:seen (l/deref-in w disk/disk)) []))
+                      "target directory starts completely empty with no files or prior directory syncs"]
+            its-dir [(= (:dir (l/deref-in w disk/disk)) dir) "disk model is rooted at dir"]
+            its-parent [(= (durable/parent-dir (engine/files-path dir)) dir) "manifest path lives directly inside dir"]
+            opened [(l/returns? w (engine/open! dir)) "opening the empty directory succeeds without I/O fault"]]
     (l/exists [engine Engine has [:fn :i64 [:vec [:vec Row]]] now [:vec State]]
       (and (= (l/result w (engine/open! dir)) engine)
            (did-the-log? (l/after w (engine/open! dir)) engine has now []))))
@@ -496,7 +499,7 @@
   "Wherever `tidy!` stops, flushing and merging, the node is one that did the same log."
   [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [log [:vec Command]]]
   (l/given [did (did-the-log? w engine written saved log)
-            room (< (:next-id (l/deref-in w (:state engine))) 9223372036854775807)]
+            room (pg/next-id-fits? w engine)]
     (l/exists [has [:fn :i64 [:vec [:vec Row]]] now [:vec State]]
       (and (did-the-log? (l/after w (engine/tidy! engine)) engine has now log)
            (= (:applied (l/deref-in (l/after w (engine/tidy! engine)) (:state engine))) (:applied (l/deref-in w (:state engine)))))))
@@ -530,7 +533,7 @@
 (l/defmutant a-refused-one-writes
   "What a refused transaction wanted to write is there anyway."
   txn/apply!
-  {(if ok (user-writes (:writes txn)) {}) (user-writes (:writes txn))}
+  {(if ok (user-writes (:writes txn) version) {}) (user-writes (:writes txn) version)}
   {:noticed-by [it-does-a-command]})
 
 (l/defmutant a-client-is-a-key

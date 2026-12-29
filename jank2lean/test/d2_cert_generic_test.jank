@@ -130,6 +130,15 @@
   (swap! (:counts env) update k (fn [v] (+ (or v 0) delta)))
   (reset! (:last-key env) k))
 
+(defn gen-cond-reset! [env flag v-true v-false]
+  (if flag
+    (reset! (:a env) v-true)
+    (reset! (:b env) v-false)))
+
+(defn gen-reset-map-local! [env k v]
+  (let [m (assoc (deref (:counts env)) k v)]
+    (reset! (:counts env) m)))
+
 ;; ---------------------------------------------------------------------------
 ;; 2. Auto-Generated D2 Certificates Over Live Analyzer IR
 ;; ---------------------------------------------------------------------------
@@ -210,6 +219,8 @@
 (d2/def-auto-d2-ir ir-gen-checked-inc d2-cert-generic-test/gen-checked-inc :i32)
 (d2/def-auto-d2-ir ir-gen-error-msg d2-cert-generic-test/gen-error-msg :i32)
 (d2/def-auto-d2-ir ir-gen-bump-state d2-cert-generic-test/gen-bump-state! :i32)
+(d2/def-auto-d2-ir ir-gen-cond-reset d2-cert-generic-test/gen-cond-reset! :i32)
+(d2/def-auto-d2-ir ir-gen-reset-map-local d2-cert-generic-test/gen-reset-map-local! :i32)
 
 ;; ---------------------------------------------------------------------------
 ;; 3. Universal Deep-IR Theorems for `loop`/`recur`, `try`/`throw`, and Multi-Atom State
@@ -292,8 +303,8 @@
   3. `:error` remains `nil`."
   [[k :keyword] [k2 :keyword] [cur :i32] [delta :i32]
    [old-last :keyword] [m0 [:map :keyword d2/D2Atom]]]
-  (l/given [hdiff (not= k2 k)
-            hhas  (= (get m0 k (d2/da-nil)) (d2/da-i32 cur))]
+  (l/given [hdiff [(not= k2 k) "distinct key whose count must remain unaffected"]
+            hhas  [(= (get m0 k (d2/da-nil)) (d2/da-i32 cur)) "initial map binds k to integer counter cur"]]
     (let [slots0 (assoc (d2/d2-empty-map) :last-key (d2/da-kw old-last))
           maps0  (assoc (d2/d2-empty-maps) :counts m0)
           res    (d2/d2-eval-state (ir-gen-bump-state)
@@ -306,11 +317,50 @@
            (nil? (:error res)))))
   {:proof
    [(l/simp [ir-gen-bump-state l/get-after-assoc
-             d2/d2-eval-state d2/d2-step-state d2/d2-eval-pure-ins
+             d2/d2-eval-state d2/d2-step-state d2/d2-is-map? d2/d2-read-slot d2/d2-write-slot
+             d2/d2-eval-pure-ins
              d2/d2-eval-mid-prog d2/d2-step-mid d2/d2-eval-mid
              d2/d2-eval-leaf d2/d2-eval-bin d2/d2-capture-regs d2/d2-reg-get
              d2/d2-empty-map d2/d2-empty-maps d2/d2-val->atom d2/d2-atom->val
              d2/d2-as-i32 d2/d2-as-kw d2/d2-as-map d2/d2-truthy? hhas hdiff])]})
+
+(l/defthm cert-gen-cond-reset-branch-isolated
+  "TCB D-14 regression: stateful `if` at top level guards branch mutations so only the taken branch writes."
+  [[flag :bool] [vt :i32] [vf :i32] [a0 :i32] [b0 :i32]]
+  (let [slots0 (assoc (assoc (d2/d2-empty-map) :a (d2/da-i32 a0)) :b (d2/da-i32 b0))
+        res    (d2/d2-eval-state (ir-gen-cond-reset)
+                                 [(d2/dv-map (d2/d2-empty-map)) (d2/dv-bool flag)
+                                  (d2/dv-i32 vt) (d2/dv-i32 vf)]
+                                 slots0 (d2/d2-empty-maps))]
+    (and (= (get (:slots res) :a (d2/da-err)) (d2/da-i32 (if flag vt a0)))
+         (= (get (:slots res) :b (d2/da-err)) (d2/da-i32 (if flag b0 vf)))
+         (nil? (:error res))))
+  {:proof
+   [(l/cases flag)
+    (l/all-goals
+      (l/simp [ir-gen-cond-reset l/get-after-assoc
+               d2/d2-eval-state d2/d2-step-state d2/d2-is-map? d2/d2-read-slot d2/d2-write-slot
+               d2/d2-eval-pure-ins d2/d2-eval-mid d2/d2-eval-leaf
+               d2/d2-eval-un d2/d2-eval-bin d2/d2-reg-get
+               d2/d2-empty-map d2/d2-empty-maps d2/d2-val->atom d2/d2-atom->val
+               d2/d2-truthy?]))]})
+
+(l/defthm cert-gen-reset-map-local-stores-in-maps
+  "TCB D-15 regression: `reset!` with a map local writes to `:maps`, not `:slots`."
+  [[k :keyword] [v :i32] [m0 [:map :keyword d2/D2Atom]]]
+  (let [maps0 (assoc (d2/d2-empty-maps) :counts m0)
+        res   (d2/d2-eval-state (ir-gen-reset-map-local)
+                                [(d2/dv-map (d2/d2-empty-map)) (d2/dv-kw k) (d2/dv-i32 v)]
+                                (d2/d2-empty-map) maps0)
+        m1    (get (:maps res) :counts (d2/d2-empty-map))]
+    (and (= (get m1 k (d2/da-nil)) (d2/da-i32 v))
+         (nil? (:error res))))
+  {:proof
+   [(l/simp [ir-gen-reset-map-local l/get-after-assoc
+             d2/d2-eval-state d2/d2-step-state d2/d2-is-map? d2/d2-read-slot d2/d2-write-slot
+             d2/d2-eval-pure-ins d2/d2-eval-mid d2/d2-eval-leaf d2/d2-eval-tern d2/d2-reg-get
+             d2/d2-empty-map d2/d2-empty-maps d2/d2-val->atom d2/d2-atom->val
+             d2/d2-as-kw d2/d2-as-map d2/d2-truthy?])]})
 
 ;; ---------------------------------------------------------------------------
 ;; 4. Negative Non-Vacuity Mutants (MUST FAIL -> :error!)

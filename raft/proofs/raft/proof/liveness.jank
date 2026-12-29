@@ -73,6 +73,24 @@
           true nodes))
 (l/defschema all-committed? [[nodes [:vec Node]] [cmd :any]] :bool)
 
+(l/defprop no-crash?
+  "Schedule step executes without crashing the node."
+  [[step Step]]
+  (= (:crash step) false)
+  {:transparent true})
+
+(l/defprop non-zero-id?
+  "Node identifier is non-zero (0 is the 'no leader' sentinel rejected by vote-grant-condition?)."
+  [[id :i32]]
+  (not= id 0)
+  {:transparent true})
+
+(l/defprop not-in-ids?
+  "Identifier `id` is not already present in peer list `ids`."
+  [[id :i32] [ids [:vec :i32]]]
+  (not (l/in? id ids))
+  {:transparent true})
+
 ;; ---------------------------------------------------------------------------
 ;; Concrete Lean-side search checks for cluster sizes N = 1..6.
 ;; ---------------------------------------------------------------------------
@@ -197,7 +215,7 @@
 (l/deflemma node-step-pure
   "A crash-free node-step equals pure-node-step, independent of the world w."
   [[w :world] [n Node] [step Step]]
-  (l/given [no-crash (= (:crash step) false)]
+  (l/given [no-crash (no-crash? step)]
     (= (l/result w (c/node-step n step false)) (pure-node-step n step))
     {:proof
    [(l/unfold c/node-step pure-node-step)
@@ -206,7 +224,7 @@
 (l/deflemma step-node-pure
   "A crash-free step-node equals pure-step-node, independent of the world w."
   [[w :world] [n Node] [target :i32] [step Step]]
-  (l/given [no-crash (= (:crash step) false)]
+  (l/given [no-crash (no-crash? step)]
     (= (l/result w (s/step-node n target step false)) (pure-step-node n target step))
     {:proof
    [(l/unfold s/step-node pure-step-node)
@@ -217,7 +235,7 @@
 (l/deflemma step-nodes-pure
   "A crash-free step-nodes equals pure-step-nodes, independent of the world w."
   [[w :world] [nodes [:vec Node]] [target :i32] [step Step]]
-  (l/given [no-crash (= (:crash step) false)]
+  (l/given [no-crash (no-crash? step)]
     (= (l/result w (s/step-nodes nodes target step false)) (pure-step-nodes nodes target step))
     {:proof
    [(l/have mapped
@@ -237,7 +255,7 @@
 (l/deflemma step-and-restart-pure
   "A crash-free step-and-restart equals pure-step-nodes, independent of the world w."
   [[w :world] [nodes [:vec Node]] [target :i32] [step Step]]
-  (l/given [no-crash (= (:crash step) false)]
+  (l/given [no-crash (no-crash? step)]
     (= (l/result w (s/step-and-restart nodes target step false)) (pure-step-nodes nodes target step))
     {:proof
    [(l/rw [ss/step-and-restart-result no-crash ss/restart-nodes-none])
@@ -246,7 +264,7 @@
 (l/deflemma cluster-step-pure
   "A crash-free cluster-step equals pure-cluster-step, independent of the world w."
   [[w :world] [nodes [:vec Node]] [a Action]]
-  (l/given [no-crash (= (:crash a) false)]
+  (l/given [no-crash (no-crash? a)]
     (= (l/result w (s/cluster-step nodes a false)) (pure-cluster-step nodes a))
     {:proof
    [(l/unfold s/cluster-step pure-cluster-step deliver-step action-step)
@@ -262,7 +280,7 @@
 (l/deflemma run-from-pure
   "A crash-free run-from equals pure-run, independent of the world w."
   [[w :world] [nodes [:vec Node]] [actions [:vec Action]]]
-  (l/given [no-crash (l/forall [a :in actions] (= (:crash a) false))]
+  (l/given [no-crash [(l/forall [a :in actions] (= (:crash a) false)) "every a in actions satisfies (= (:crash a) false)"]]
     (= (l/result w (s/run-from nodes actions false)) (pure-run nodes actions))
     {:proof
    [(l/unfold s/run-from pure-run)
@@ -286,7 +304,7 @@
 (l/deflemma disk-of-sends
   "Send-only events do not change the disk."
   [[d RaftState] [evs [:vec WorldEvent]]]
-  (l/given [sends (l/forall [e :in evs] (= (:kind e) :send))]
+  (l/given [sends [(l/forall [e :in evs] (= (:kind e) :send)) "every e in evs satisfies (= (:kind e) :send)"]]
     (= (reduce c/disk-step d evs) d)
     {:proof
    [(l/induction evs :generalizing [d] :ih ih
@@ -327,8 +345,8 @@
   "When snapshot-index = 0 and peers are distinct, appending append-sends
   appends (append-msg s p) for each peer p != (:id srv)."
   [[srv Server] [s RaftState] [peers [:vec :i32]] [acc [:vec Message]]]
-  (l/given [snap0 (= (:snapshot-index s) 0)
-            nd (l/nodup? peers)]
+  (l/given [snap0 [(= (:snapshot-index s) 0) "s has snapshot index 0"]
+            nd (cs/distinct-ids? peers)]
     (= (reduce c/sent-step acc (cs/sends-to srv s {} peers))
        (concat acc (map (fn [p] (cluster/append-msg s p (cluster/max-room))) (filter (fn [p] (not= p (:id srv))) peers))))
     {:proof
@@ -377,7 +395,7 @@
 (l/deflemma deliver-picks-crash-free
   "Every action in deliver-picks is crash-free."
   [[start :nat] [step :nat] [n :nat] [a Action]]
-  (l/given [a-in (l/in? a (deliver-picks start step n))]
+  (l/given [a-in [(l/in? a (deliver-picks start step n)) "a is present in (deliver-picks start step n)"]]
     (= (:crash a) false)
     {:proof
    [(l/unfold deliver-picks :at a-in)
@@ -442,7 +460,7 @@
 (l/deflemma network-map-empty
   "A list of nodes with empty :sent contributes nothing to the network."
   [[ps [:vec :i32]] [f [:fn :i32 Node]]]
-  (l/given [empty-sent (l/forall [p :in ps] (= (:sent (f p)) (empty-msgs)))]
+  (l/given [empty-sent [(l/forall [p :in ps] (= (:sent (f p)) (empty-msgs))) "every p in ps satisfies (= (:sent (f p)) (empty-msgs))"]]
     (= (s/network (map (fn [p] (f p)) ps)) (empty-msgs))
     {:proof
    [(l/unfold empty-msgs :at [empty-sent :goal])
@@ -455,7 +473,7 @@
 (l/deflemma network-map-one
   "A list of nodes each sending one message contributes the map of those messages."
   [[ps [:vec :i32]] [f [:fn :i32 Node]] [g [:fn :i32 Message]]]
-  (l/given [one-sent (l/forall [p :in ps] (= (:sent (f p)) (one-msg (g p))))]
+  (l/given [one-sent [(l/forall [p :in ps] (= (:sent (f p)) (one-msg (g p)))) "every p in ps satisfies (= (:sent (f p)) (one-msg (g p)))"]]
     (= (s/network (map (fn [p] (f p)) ps)) (map (fn [p] (g p)) ps))
     {:proof
    [(l/unfold one-msg :at one-sent)
@@ -470,7 +488,7 @@
   "In a list of nodes each sending two messages [g1 p, g2 p], index 2*i + 1
   is g2 (nth ps i), and total length is 2 * len ps."
   [[ps [:vec :i32]] [f [:fn :i32 Node]] [g1 [:fn :i32 Message]] [g2 [:fn :i32 Message]]]
-  (l/given [two-sent (l/forall [p :in ps] (= (:sent (f p)) (two-msgs (g1 p) (g2 p))))]
+  (l/given [two-sent [(l/forall [p :in ps] (= (:sent (f p)) (two-msgs (g1 p) (g2 p)))) "every p in ps satisfies (= (:sent (f p)) (two-msgs (g1 p) (g2 p)))"]]
     (and (= (l/len (s/network (map (fn [p] (f p)) ps))) (* 2 (l/len ps)))
        (l/forall [i :nat]
          (l/implies (< i (l/len ps))
@@ -496,7 +514,7 @@
 (l/deflemma pure-step-nodes-unchanged
   "pure-step-nodes leaves a list of nodes unchanged when none has id target."
   [[nodes [:vec Node]] [target :i32] [step Step]]
-  (l/given [miss (l/forall [n :in nodes] (not= (:id (:mem n)) target))]
+  (l/given [miss [(l/forall [n :in nodes] (not= (:id (:mem n)) target)) "every n in nodes satisfies (not= (:id (:mem n)) target)"]]
     (= (pure-step-nodes nodes target step) nodes)
     {:proof
    [(l/unfold pure-step-nodes)
@@ -548,7 +566,7 @@
 (l/deflemma add-vote-new
   "add-vote appends a fresh id not already in votes."
   [[votes [:vec :i32]] [x :i32]]
-  (l/given [fresh (not (l/in? x votes))]
+  (l/given [fresh (not-in-ids? x votes)]
     (= (core/add-vote votes x) (concat votes [x]))
     {:proof
    [(l/unfold core/add-vote)
@@ -560,7 +578,7 @@
   "Folding add-vote-acc over xs starting from a Nodup acc whose elements are
   disjoint from Nodup xs simply appends xs to acc."
   [[xs [:vec :i32]] [acc [:vec :i32]]]
-  (l/given [nd-xs (l/nodup? xs) disj (l/forall [x :in xs] (not (l/in? x acc)))]
+  (l/given [nd-xs [(l/nodup? xs) "xs has no duplicate elements"] disj [(l/forall [x :in xs] (not (l/in? x acc))) "every x in xs satisfies (not (l/in? x acc))"]]
     (= (reduce core/add-vote-acc acc xs) (concat acc xs))
     {:proof
    [(l/induction xs :generalizing [acc] :ih ih
@@ -582,7 +600,7 @@
 (l/deflemma distinct-votes-of-nodup
   "distinct-votes is the identity on a Nodup list."
   [[xs [:vec :i32]]]
-  (l/given [nd (l/nodup? xs)]
+  (l/given [nd (cs/distinct-ids? xs)]
     (= (core/distinct-votes xs) xs)
     {:proof
    [(l/unfold core/distinct-votes)
@@ -592,7 +610,7 @@
 (l/deflemma liveness-ids-spec
   "liveness-ids-ok? unpacks to ids = id0 :: rest with Nodup, no -1, and no 0."
   [[ids [:vec :i32]]]
-  (l/given [ok (= (liveness-ids-ok? ids) true)]
+  (l/given [ok [(= (liveness-ids-ok? ids) true) "(liveness-ids-ok? ids) holds"]]
     (l/exists [id0 :i32 rest [:vec :i32]]
     (and (= ids (cons id0 rest))
          (l/nodup? ids)
@@ -668,7 +686,7 @@
 (l/deflemma remove-eq-not-in
   "Removing x from a list not containing x leaves it unchanged."
   [[xs [:vec :i32]] [x :i32]]
-  (l/given [notin (not (l/in? x xs))]
+  (l/given [notin (not-in-ids? x xs)]
     (= (remove (fn [p] (= p x)) xs) xs)
     {:proof
    [(l/induction xs :ih ih
@@ -681,7 +699,7 @@
 (l/deflemma filter-ne-cons-self
   "Filtering out id0 from (cons id0 rest) when id0 not in rest yields rest."
   [[id0 :i32] [rest [:vec :i32]]]
-  (l/given [notin (not (l/in? id0 rest))]
+  (l/given [notin (not-in-ids? id0 rest)]
     (= (filter (fn [p] (not= p id0)) (cons id0 rest)) rest)
     {:proof
    [(l/simp [List/filter-cons])
@@ -693,14 +711,14 @@
 (l/deflemma remove-eq-cons-self
   "Removing id0 from (cons id0 rest) when id0 not in rest yields rest."
   [[id0 :i32] [rest [:vec :i32]]]
-  (l/given [notin (not (l/in? id0 rest))]
+  (l/given [notin (not-in-ids? id0 rest)]
     (= (remove (fn [p] (= p id0)) (cons id0 rest)) rest)
     {:proof [(l/simp [(remove-eq-not-in rest id0 notin)])]}))
 
 (l/deflemma take-append-nth
   "take (m + 1) xs = take m xs ++ [nth xs m] when m < len xs."
   [[xs [:vec :i32]] [m :nat]]
-  (l/given [lt (< m (l/len xs))]
+  (l/given [lt (cs/idx-in-bounds? m xs)]
     (= (List/take (+ m 1) xs) (concat (List/take m xs) [(nth xs m)]))
     {:proof
    [(l/induction xs :generalizing [m] :ih ih
@@ -715,14 +733,14 @@
 (l/deflemma nth-mem-i32
   "nth xs m is a member of xs when m < len xs."
   [[xs [:vec :i32]] [m :nat]]
-  (l/given [lt (< m (l/len xs))]
+  (l/given [lt (cs/idx-in-bounds? m xs)]
     (l/in? (nth xs m) xs)
     {:proof [l/grind]}))
 
 (l/deflemma nth-not-in-take
   "In a Nodup list, nth xs m is not in take m xs."
   [[xs [:vec :i32]] [m :nat]]
-  (l/given [nd (l/nodup? xs) lt (< m (l/len xs))]
+  (l/given [nd [(l/nodup? xs) "xs has no duplicate elements"] lt (cs/idx-in-bounds? m xs)]
     (not (l/in? (nth xs m) (List/take m xs)))
     {:proof
    [(l/induction xs :generalizing [m] :ih ih
@@ -746,7 +764,7 @@
 (l/deflemma nth-not-in-drop-succ
   "In a Nodup list, nth xs m is not in drop (m + 1) xs."
   [[xs [:vec :i32]] [m :nat]]
-  (l/given [nd (l/nodup? xs) lt (< m (l/len xs))]
+  (l/given [nd [(l/nodup? xs) "xs has no duplicate elements"] lt (cs/idx-in-bounds? m xs)]
     (not (l/in? (nth xs m) (List/drop (+ m 1) xs)))
     {:proof
    [(l/induction xs :generalizing [m] :ih ih
@@ -828,7 +846,7 @@
   "Ticking id0 in a cluster with len rest > 0 makes id0 a term-1 candidate
   sending rv-msgs to rest."
   [[id0 :i32] [rest [:vec :i32]]]
-  (l/given [notin (not (l/in? id0 rest)) pos (< 0 (l/len rest))]
+  (l/given [notin (not-in-ids? id0 rest) pos (cs/nonempty-vec? rest)]
     (= (pure-cluster-step (s/boot (cons id0 rest)) (tick-act id0))
      (cons (mk-node (cand-state id0 (cons id0 rest) [id0]) (rv-msgs id0 rest))
            (map (fn [p] (init-node p (cons id0 rest))) rest)))
@@ -882,7 +900,7 @@
 (l/deflemma init-node-gets-rv
   "A freshly booted peer p grants id0's term-1 RequestVote and sends vr-msg."
   [[p :i32] [id0 :i32] [ids [:vec :i32]]]
-  (l/given [ne0 (not= id0 0) neneg1 (not= id0 -1)]
+  (l/given [ne0 (non-zero-id? id0) neneg1 (cs/real-id? id0)]
     (= (pure-node-step (init-node p ids) (deliver-step (rv-msg id0 p) 0 {}))
      (voted-node p id0 ids))
     {:proof
@@ -918,7 +936,7 @@
 (l/deflemma nth-append-left-msg
   "nth (xs ++ ys) i = nth xs i when i < len xs."
   [[xs [:vec Message]] [ys [:vec Message]] [i :nat]]
-  (l/given [lt (< i (l/len xs))]
+  (l/given [lt (cs/idx-in-bounds? i xs)]
     (= (nth (concat xs ys) i) (nth xs i))
     {:proof
    [(l/simp [List/nth-by-lookup (List/lookup-in-first-list lt)])]}))
@@ -935,7 +953,7 @@
 (l/deflemma nth-map-i32-msg
   "nth (map f xs) i = f (nth xs i) when i < len xs."
   [[xs [:vec :i32]] [f [:fn :i32 Message]] [i :nat]]
-  (l/given [lt (< i (l/len xs))]
+  (l/given [lt (cs/idx-in-bounds? i xs)]
     (= (nth (map (fn [p] (f p)) xs) i) (f (nth xs i)))
     {:proof
    [(l/induction xs :generalizing [i] :ih ih
@@ -954,10 +972,10 @@
   voted-node while leaving id0 and drop m rest unchanged."
   [[id0 :i32] [rest [:vec :i32]] [m :nat]]
   (l/given [
-    nd (l/nodup? (cons id0 rest))
-    ne0 (not= id0 0)
-    neneg1 (not= id0 -1)
-    le (<= m (l/len rest))]
+    nd [(l/nodup? (cons id0 rest)) "(id0 :: rest) has no duplicate elements"]
+    ne0 (non-zero-id? id0)
+    neneg1 (cs/real-id? id0)
+    le (cs/prefix-len? m rest)]
     (= (pure-run (cons (mk-node (cand-state id0 (cons id0 rest) [id0]) (rv-msgs id0 rest))
                      (map (fn [p] (init-node p (cons id0 rest))) rest))
                (deliver-picks 0 1 m))
@@ -1067,7 +1085,7 @@
 (l/deflemma nodup-take
   "take m of a Nodup list is Nodup."
   [[xs [:vec :i32]] [m :nat]]
-  (l/given [nd (l/nodup? xs)]
+  (l/given [nd [(l/nodup? xs) "xs has no duplicate elements"]]
     (l/nodup? (List/take m xs))
     {:proof
    [(l/induction xs :generalizing [m] :ih ih
@@ -1087,10 +1105,10 @@
   candidate, and sends nothing."
   [[id0 :i32] [rest [:vec :i32]] [vs [:vec :i32]] [p :i32] [ms [:vec Message]]]
   (l/given [
-    nd-vs (l/nodup? vs)
-    p-in (l/in? p (cons id0 rest))
-    p-fresh (not (l/in? p vs))
-    short (< (+ (l/len vs) 1) (core/quorum (cons id0 rest)))]
+    nd-vs (cs/distinct-ids? vs)
+    p-in [(l/in? p (cons id0 rest)) "p is present in (id0 :: rest)"]
+    p-fresh (not-in-ids? p vs)
+    short [(< (+ (l/len vs) 1) (core/quorum (cons id0 rest))) "length of vs + 1 is strictly less than (core/quorum (cons id0 rest))"]]
     (= (pure-node-step (mk-node (cand-state id0 (cons id0 rest) vs) ms)
                      (deliver-step (vr-msg p id0) 0 {}))
      (mk-node (cand-state id0 (cons id0 rest) (concat vs [p])) ms))
@@ -1133,12 +1151,12 @@
   heartbeats to rest."
   [[id0 :i32] [rest [:vec :i32]] [vs [:vec :i32]] [p :i32] [ms [:vec Message]]]
   (l/given [
-    nd (l/nodup? (cons id0 rest))
-    id0-notin (not (l/in? id0 rest))
-    nd-vs (l/nodup? vs)
-    p-in (l/in? p (cons id0 rest))
-    p-fresh (not (l/in? p vs))
-    reaches (<= (core/quorum (cons id0 rest)) (+ (l/len vs) 1))]
+    nd (cs/distinct-ids? (cons id0 rest))
+    id0-notin (not-in-ids? id0 rest)
+    nd-vs (cs/distinct-ids? vs)
+    p-in [(l/in? p (cons id0 rest)) "p is present in (id0 :: rest)"]
+    p-fresh (not-in-ids? p vs)
+    reaches [(<= (core/quorum (cons id0 rest)) (+ (l/len vs) 1)) "(core/quorum (cons id0 rest)) is at most length of vs + 1"]]
     (= (pure-node-step (mk-node (cand-state id0 (cons id0 rest) vs) ms)
                      (deliver-step (vr-msg p id0) 0 {}))
      (mk-node (leader-state0 id0 (cons id0 rest) (concat vs [p]))
@@ -1201,10 +1219,10 @@
   votes id0 :: take m rest on candidate id0 without changing sent or tail."
   [[id0 :i32] [rest [:vec :i32]] [r :nat] [m :nat]]
   (l/given [
-    nd (l/nodup? (cons id0 rest))
-    r-le (<= r (l/len rest))
-    r-def (= (+ r 1) (core/quorum (cons id0 rest)))
-    m-lt (< m r)]
+    nd [(l/nodup? (cons id0 rest)) "(id0 :: rest) has no duplicate elements"]
+    r-le (cs/prefix-len? r rest)
+    r-def [(= (+ r 1) (core/quorum (cons id0 rest))) "r + 1 equals (core/quorum (cons id0 rest))"]
+    m-lt [(< m r) "m is strictly less than r"]]
     (= (pure-run
        (cons (mk-node (cand-state id0 (cons id0 rest) [id0]) (rv-msgs id0 rest))
              (concat (map (fn [p] (voted-node p id0 (cons id0 rest))) (List/take r rest))
@@ -1344,9 +1362,9 @@
   voted-node, and drop r rest are init-node. Holds uniformly for all N >= 1."
   [[id0 :i32] [rest [:vec :i32]]]
   (l/given [
-    nd (l/nodup? (cons id0 rest))
-    ne0 (not= id0 0)
-    neneg1 (not= id0 -1)]
+    nd [(l/nodup? (cons id0 rest)) "(id0 :: rest) has no duplicate elements"]
+    ne0 (non-zero-id? id0)
+    neneg1 (cs/real-id? id0)]
     (let [ids (cons id0 rest)
         r (- (core/quorum ids) 1)
         vs (cons id0 (List/take r rest))]
@@ -1569,7 +1587,7 @@
 (l/deflemma get-assoc-ne
   "Associating k2 does not change lookups of k1 != k2."
   [[m [:map :i32 :i64]] [k1 :i32] [k2 :i32] [v Int] [d Int]]
-  (l/given [ne (not= k1 k2)]
+  (l/given [ne [(not= k1 k2) "k1 is distinct from k2"]]
     (= (get (assoc m k2 v) k1 d) (get m k1 d))
     {:proof
    [(l/have ne2 (not= k2 k1) := (fn [eq] (ne (Eq/symm eq))))
@@ -1604,7 +1622,7 @@
 (l/deflemma mem-assoc-other
   "Associating k2 preserves any pair (k1, v1) already in m with k1 != k2."
   [[m [:map :i32 :i64]] [k2 :i32] [v2 Int] [k1 :i32] [v1 Int]]
-  (l/given [has (l/exists [p :in m] (and (= (nth p 0) k1) (= (nth p 1) v1))) ne (not= k1 k2)]
+  (l/given [has [(l/exists [p :in m] (and (= (nth p 0) k1) (= (nth p 1) v1))) "witness exists satisfying (and (= (nth p 0) k1) (= (nth p 1) v1))"] ne [(not= k1 k2) "k1 is distinct from k2"]]
     (l/exists [p :in (assoc m k2 v2)] (and (= (nth p 0) k1) (= (nth p 1) v1)))
     {:proof
    [(l/obtain [[pa pb] p-in [pk pv]] := has)
@@ -1632,7 +1650,7 @@
   distinct keys), every entry has value v (if acc did), and get returns v for
   every p in ps (or in acc)."
   [[ps [:vec :i32]] [v Int] [acc [:map :i32 :i64]]]
-  (l/given [nd-acc (l/nodup? (map (fn [q] (nth q 0)) acc)) vals-acc (l/forall [q :in acc] (= (nth q 1) v))]
+  (l/given [nd-acc (cs/distinct-ids? (map (fn [q] (nth q 0)) acc)) vals-acc [(l/forall [q :in acc] (= (nth q 1) v)) "every q in acc satisfies (= (nth q 1) v)"]]
     (let [res (reduce (fn [m p] (assoc m p v)) acc ps)]
     (and (l/nodup? (map (fn [q] (nth q 0)) res))
          (l/forall [q :in res] (= (nth q 1) v))
@@ -1676,8 +1694,8 @@
   "In a map with distinct keys, looking a pair's key up gives its value."
   [[m [:map :i32 :i64]] [k :i32] [v Int] [d Int]]
   (l/given [
-    nd (l/nodup? (map (fn [p] (nth p 0)) m))
-    has (l/exists [p :in m] (and (= (nth p 0) k) (= (nth p 1) v)))]
+    nd [(l/nodup? (map (fn [p] (nth p 0)) m)) "(map (fn [p] (nth p 0)) m) has no duplicate elements"]
+    has [(l/exists [p :in m] (and (= (nth p 0) k) (= (nth p 1) v))) "witness exists satisfying (and (= (nth p 0) k) (= (nth p 1) v))"]]
     (= (get m k d) v)
     {:proof
    [(l/induction m :ih ih
@@ -1715,9 +1733,9 @@
   match values does."
   [[peers [:vec :i32]] [m [:map :i32 :i64]] [k :i32] [c Int]]
   (l/given [
-    nd (l/nodup? peers)
-    one (<= 1 (l/int c))
-    others (l/forall [p :in m] (l/implies (not= (nth p 0) k) (< (l/int (nth p 1)) (l/int c))))]
+    nd (cs/distinct-ids? peers)
+    one [(<= 1 (l/int c)) "c is at least 1"]
+    others [(l/forall [p :in m] (l/implies (not= (nth p 0) k) (< (l/int (nth p 1)) (l/int c)))) "every p in m satisfies (l/implies (not= (nth p 0) k) (< (l/int (nth p 1)) (l/int..."]]
     (<= (core/count-at-least (core/match-values peers m) c) 1)
     {:proof
    [(l/obtain [r-nd r-len r-each] := (cm/reaching-majority peers m c nd one))
@@ -1738,11 +1756,11 @@
   distinct keys, at least |S| of the members' match values are at least c."
   [[peers [:vec :i32]] [m [:map :i32 :i64]] [S [:vec :i32]] [c Int]]
   (l/given [
-    one (<= 1 (l/int c))
-    nd-m (l/nodup? (map (fn [p] (nth p 0)) m))
-    nd-S (l/nodup? S)
-    members (l/forall [x :in S] (l/in? x peers))
-    has-all (l/forall [x :in S] (l/exists [p :in m] (and (= (nth p 0) x) (= (nth p 1) c))))]
+    one [(<= 1 (l/int c)) "c is at least 1"]
+    nd-m (cs/distinct-ids? (map (fn [p] (nth p 0)) m))
+    nd-S (cs/distinct-ids? S)
+    members [(l/forall [x :in S] (l/in? x peers)) "every x in S satisfies (l/in? x peers)"]
+    has-all [(l/forall [x :in S] (l/exists [p :in m] (and (= (nth p 0) x) (= (nth p 1) c)))) "every x in S satisfies (l/exists [p :in m] (and (= (nth p 0) x) (= (nth p 1) c)))"]]
     (<= (l/len S) (core/count-at-least (core/match-values peers m) c))
     {:proof
    [(l/have as-list (= (core/count-at-least (core/match-values peers m) c) (l/len (cm/reaching peers m c)))
@@ -1759,7 +1777,7 @@
 (l/deflemma commit-candidate-fold-le
   "If every v in vs has v <= hi and best <= hi, the commit-candidate fold stays <= hi."
   [[all-vs [:vec :i64]] [vs [:vec :i64]] [q :nat] [best Int] [hi Int]]
-  (l/given [best-le (<= (l/int best) (l/int hi)) vs-le (l/forall [v :in vs] (<= (l/int v) (l/int hi)))]
+  (l/given [best-le [(<= (l/int best) (l/int hi)) "best is at most hi"] vs-le [(l/forall [v :in vs] (<= (l/int v) (l/int hi))) "every v in vs satisfies (<= (l/int v) (l/int hi))"]]
     (<= (l/int (reduce (fn [b v] (if (and (>= (core/count-at-least all-vs v) q) (> v b)) v b)) best vs))
       (l/int hi))
     {:proof
@@ -1798,7 +1816,7 @@
 (l/deflemma commit-candidate-fold-ge
   "If target is in vs and reaches quorum q, the commit-candidate fold ends >= target."
   [[all-vs [:vec :i64]] [vs [:vec :i64]] [q :nat] [best Int] [target Int]]
-  (l/given [t-in (l/in? target vs) reaches (<= q (core/count-at-least all-vs target))]
+  (l/given [t-in [(l/in? target vs) "target is present in vs"] reaches [(<= q (core/count-at-least all-vs target)) "q is at most (core/count-at-least all-vs target)"]]
     (<= (l/int target)
       (l/int (reduce (fn [b v] (if (and (>= (core/count-at-least all-vs v) q) (> v b)) v b)) best vs)))
     {:proof
@@ -1830,10 +1848,10 @@
   commit candidate is c."
   [[ids [:vec :i32]] [m [:map :i32 :i64]] [c Int]]
   (l/given [
-    one (<= 1 (l/int c))
-    all-le (l/forall [p :in m] (<= (l/int (nth p 1)) (l/int c)))
-    enough (<= (core/quorum ids) (core/count-at-least (core/match-values ids m) c))
-    q-pos (<= 1 (core/quorum ids))]
+    one [(<= 1 (l/int c)) "c is at least 1"]
+    all-le [(l/forall [p :in m] (<= (l/int (nth p 1)) (l/int c))) "every p in m satisfies (<= (l/int (nth p 1)) (l/int c))"]
+    enough [(<= (core/quorum ids) (core/count-at-least (core/match-values ids m) c)) "(core/quorum ids) is at most (core/count-at-least (core/match-values ids m) c)"]
+    q-pos [(<= 1 (core/quorum ids)) "(core/quorum ids) is at least 1"]]
     (= (core/commit-candidate ids m) c)
     {:proof
    [(l/unfold core/commit-candidate)
@@ -1871,7 +1889,7 @@
   "If every value in match is 0 or 1, and count-at-least 1 < quorum ids,
   then commit-candidate ids match = 0."
   [[ids [:vec :i32]] [m [:map :i32 :i64]]]
-  (l/given [all-01 (l/forall [p :in m] (or (= (nth p 1) 0) (= (nth p 1) 1))) few (< (core/count-at-least (core/match-values ids m) 1) (core/quorum ids))]
+  (l/given [all-01 [(l/forall [p :in m] (or (= (nth p 1) 0) (= (nth p 1) 1))) "every p in m satisfies (or (= (nth p 1) 0) (= (nth p 1) 1))"] few [(< (core/count-at-least (core/match-values ids m) 1) (core/quorum ids)) "(core/count-at-least (core/match-values ids m) 1) is strictly less than (core/quorum ids)"]]
     (= (core/commit-candidate ids m) 0)
     {:proof
    [(l/unfold core/commit-candidate)
@@ -2009,7 +2027,7 @@
   "In a multi-node cluster (len rest > 0), submitting cmd appends e1(cmd), sets
   match[id0]=1, keeps commit-index=0, and append-msg for any peer p in rest is ae1-msg."
   [[id0 :i32] [rest [:vec :i32]] [vs [:vec :i32]] [cmd :any]]
-  (l/given [nd (l/nodup? (cons id0 rest)) pos (< 0 (l/len rest))]
+  (l/given [nd (cs/distinct-ids? (cons id0 rest)) pos (cs/nonempty-vec? rest)]
     (let [ids (cons id0 rest)
         st (leader-state1 id0 ids vs cmd)]
     (and (= (:id st) id0)
@@ -2081,7 +2099,7 @@
 (l/deflemma step-submit-singleton
   "Submitting cmd to the 1-node leader after election commits index 1."
   [[id0 :i32] [cmd :any]]
-  (l/given [fits (= (cluster/batch-fits? [cmd]) true)]
+  (l/given [fits [(= (cluster/batch-fits? [cmd]) true) "batch [cmd] fits within the protocol size cap"]]
     (= (pure-cluster-step [(mk-node (leader-state0 id0 [id0] [id0]) (empty-msgs))] (submit-act id0 cmd))
        [(mk-node (leader-state1 id0 [id0] [id0] cmd) (empty-msgs))]))
   {:proof
@@ -2106,11 +2124,11 @@
   and appends ae1-msgs to id0's sent list, leaving all peers in tail unchanged."
   [[id0 :i32] [rest [:vec :i32]] [vs [:vec :i32]] [cmd :any] [ms [:vec Message]] [tail [:vec Node]]]
   (l/given [
-    nd (l/nodup? (cons id0 rest))
-    id0-notin (not (l/in? id0 rest))
-    pos (< 0 (l/len rest))
-    fits (= (cluster/batch-fits? [cmd]) true)
-    tail-ne (l/forall [n :in tail] (not= (:id (:mem n)) id0))]
+    nd (cs/distinct-ids? (cons id0 rest))
+    id0-notin (not-in-ids? id0 rest)
+    pos (cs/nonempty-vec? rest)
+    fits [(= (cluster/batch-fits? [cmd]) true) "batch [cmd] fits within the protocol size cap"]
+    tail-ne [(l/forall [n :in tail] (not= (:id (:mem n)) id0)) "every n in tail satisfies (not= (:id (:mem n)) id0)"]]
     (= (pure-cluster-step (cons (mk-node (leader-state0 id0 (cons id0 rest) vs) ms) tail)
                         (submit-act id0 cmd))
      (cons (mk-node (leader-state1 id0 (cons id0 rest) vs cmd)
@@ -2234,7 +2252,7 @@
 (l/deflemma drop-take-split
   "When j < r <= len xs, drop j (take r xs) = (nth xs j) :: drop (j + 1) (take r xs)."
   [[xs [:vec :i32]] [j :nat] [r :nat]]
-  (l/given [j-lt-r (< j r) r-le (<= r (l/len xs))]
+  (l/given [j-lt-r [(< j r) "j is strictly less than r"] r-le (cs/prefix-len? r xs)]
     (= (List/drop j (List/take r xs))
      (cons (nth xs j) (List/drop (+ j 1) (List/take r xs))))
     {:proof
@@ -2247,9 +2265,9 @@
   "In a Nodup list, nth xs j is not in drop (j + 1) (take r xs) when j < r <= len xs."
   [[xs [:vec :i32]] [j :nat] [r :nat]]
   (l/given [
-    nd (l/nodup? xs)
-    j-lt-r (< j r)
-    r-le (<= r (l/len xs))]
+    nd (cs/distinct-ids? xs)
+    j-lt-r [(< j r) "j is strictly less than r"]
+    r-le (cs/prefix-len? r xs)]
     (not (l/in? (nth xs j) (List/drop (+ j 1) (List/take r xs))))
     {:proof
    [(l/have nd-t := (nodup-take xs r nd))
@@ -2264,9 +2282,9 @@
   "In a Nodup list, nth xs j is not in drop r xs when j < r <= len xs."
   [[xs [:vec :i32]] [j :nat] [r :nat]]
   (l/given [
-    nd (l/nodup? xs)
-    j-lt-r (< j r)
-    r-le (<= r (l/len xs))]
+    nd [(l/nodup? xs) "xs has no duplicate elements"]
+    j-lt-r [(< j r) "j is strictly less than r"]
+    r-le (cs/prefix-len? r xs)]
     (not (l/in? (nth xs j) (List/drop r xs)))
     {:proof
    [(l/induction xs :generalizing [j r] :ih ih
@@ -2291,10 +2309,10 @@
   remaining nodes unchanged."
   [[id0 :i32] [rest [:vec :i32]] [vs [:vec :i32]] [cmd :any] [r :nat] [m :nat]]
   (l/given [
-    nd (l/nodup? (cons id0 rest))
-    pos (< 0 (l/len rest))
-    r-le (<= r (l/len rest))
-    m-le (<= m r)]
+    nd [(l/nodup? (cons id0 rest)) "(id0 :: rest) has no duplicate elements"]
+    pos (cs/nonempty-vec? rest)
+    r-le (cs/prefix-len? r rest)
+    m-le [(<= m r) "m is at most r"]]
     (let [ids (cons id0 rest)
         sent3 (concat (concat (rv-msgs id0 rest) (hb0-msgs id0 ids vs rest)) (ae1-msgs id0 rest cmd))
         head (mk-node (leader-state1 id0 ids vs cmd) sent3)]
@@ -2491,7 +2509,7 @@
 (l/deflemma commit-candidate-01
   "If every value in match is 0 or 1, commit-candidate ids match is 0 or 1."
   [[ids [:vec :i32]] [m [:map :i32 :i64]]]
-  (l/given [all-01 (l/forall [q :in m] (or (= (nth q 1) 0) (= (nth q 1) 1)))]
+  (l/given [all-01 [(l/forall [q :in m] (or (= (nth q 1) 0) (= (nth q 1) 1))) "every q in m satisfies (or (= (nth q 1) 0) (= (nth q 1) 1))"]]
     (or (= (core/commit-candidate ids m) 0) (= (core/commit-candidate ids m) 1))
     {:proof
    [(l/unfold core/commit-candidate)
@@ -2534,10 +2552,10 @@
   whenever commit-candidate = 1."
   [[st RaftState] [cmd :any]]
   (l/given [
-    h-term (= (:current-term st) 1)
-    h-log (= (:log st) (log1 cmd))
-    h-ci (or (= (:commit-index st) 0) (= (:commit-index st) 1))
-    h-m01 (l/forall [q :in (:match st)] (or (= (nth q 1) 0) (= (nth q 1) 1)))]
+    h-term [(= (:current-term st) 1) "st is in term 1"]
+    h-log [(= (:log st) (log1 cmd)) "st has expected log (log1 cmd)"]
+    h-ci [(or (= (:commit-index st) 0) (= (:commit-index st) 1)) "at least one case holds: (= (:commit-index st) 0) or (= (:commit-index st) 1)"]
+    h-m01 [(l/forall [q :in (:match st)] (or (= (nth q 1) 0) (= (nth q 1) 1))) "every q in st.match satisfies (or (= (nth q 1) 0) (= (nth q 1) 1))"]]
     (and (or (= (:commit-index (core/advance-commit st)) 0)
            (= (:commit-index (core/advance-commit st)) 1))
        (l/implies (= (core/commit-candidate (:peers st) (:match st)) 1)
@@ -2565,7 +2583,7 @@
 (l/deflemma get-eq-0-of-all-0
   "If every entry in map m has value 0, then (get m k 0) = 0."
   [[m [:map :i32 :i64]] [k :i32]]
-  (l/given [h0 (l/forall [q :in m] (= (nth q 1) 0))]
+  (l/given [h0 [(l/forall [q :in m] (= (nth q 1) 0)) "every q in m satisfies (= (nth q 1) 0)"]]
     (= (get m k 0) 0)
     {:proof
      [(l/induction m :ih ih
@@ -2580,7 +2598,7 @@
 (l/deflemma leader-after-ars-match0
   "For any p != id0 not in ps, get (:match (leader-after-ars ... ps)) p 0 = 0."
   [[id0 :i32] [rest [:vec :i32]] [vs [:vec :i32]] [cmd :any] [ps [:vec :i32]] [p :i32]]
-  (l/given [ne (not= p id0) notin (not (l/in? p ps))]
+  (l/given [ne [(not= p id0) "p is distinct from id0"] notin (not-in-ids? p ps)]
     (= (get (:match (leader-after-ars id0 (cons id0 rest) vs cmd ps)) p 0) 0)
     {:proof
      [(l/have go
@@ -2630,9 +2648,9 @@
   next maps every p in take m rest to 2 and every p in drop m rest to 1."
   [[id0 :i32] [rest [:vec :i32]] [vs [:vec :i32]] [cmd :any] [m :nat]]
   (l/given [
-    nd (l/nodup? (cons id0 rest))
-    pos (< 0 (l/len rest))
-    m-le (<= m (l/len rest))]
+    nd [(l/nodup? (cons id0 rest)) "(id0 :: rest) has no duplicate elements"]
+    pos (cs/nonempty-vec? rest)
+    m-le (cs/prefix-len? m rest)]
     (let [ids (cons id0 rest)
         st (leader-after-ars id0 ids vs cmd (List/take m rest))]
     (and (= (:id st) id0)
@@ -2791,11 +2809,11 @@
   "On a term-1 leader with p in its peers, match[p]=0, and next-index[p]=1, handle-append-response of ar1-msg is advance-commit after with-match-next."
   [[st RaftState] [p :i32] [id0 :i32]]
   (l/given [
-    h-role (= (:role st) :leader)
-    h-term (= (:current-term st) 1)
-    h-mem (= (core/member? (:peers st) p) true)
-    h-m0 (= (get (:match st) p 0) 0)
-    h-n1 (= (core/next-index st p) 1)]
+    h-role (cs/leader-role? st)
+    h-term [(= (:current-term st) 1) "st is in term 1"]
+    h-mem [(= (core/member? (:peers st) p) true) "p is a member of st.peers"]
+    h-m0 [(= (get (:match st) p 0) 0) "st.match[p] equals 0"]
+    h-n1 [(= (core/next-index st p) 1) "(core/next-index st p) equals 1"]]
     (= (core/handle-append-response st (ar1-msg p id0))
      (core/advance-commit (with-match-next st p 1 2)))
     {:proof
@@ -2807,7 +2825,7 @@
   "Once the leader has processed r = quorum ids - 1 successful term-1 acks
   (with len rest > 0), its commit-index is 1."
   [[id0 :i32] [rest [:vec :i32]] [vs [:vec :i32]] [cmd :any]]
-  (l/given [nd (l/nodup? (cons id0 rest)) pos (< 0 (l/len rest))]
+  (l/given [nd [(l/nodup? (cons id0 rest)) "(id0 :: rest) has no duplicate elements"] pos (cs/nonempty-vec? rest)]
     (let [ids (cons id0 rest)
         r (- (core/quorum ids) 1)]
     (= (:commit-index (leader-after-ars id0 ids vs cmd (List/take r rest))) 1))
@@ -2923,10 +2941,10 @@
   without changing sent3 or tail."
   [[id0 :i32] [rest [:vec :i32]] [vs [:vec :i32]] [cmd :any] [r :nat] [m :nat]]
   (l/given [
-    nd (l/nodup? (cons id0 rest))
-    pos (< 0 (l/len rest))
-    r-le (<= r (l/len rest))
-    m-le (<= m r)]
+    nd [(l/nodup? (cons id0 rest)) "(id0 :: rest) has no duplicate elements"]
+    pos (cs/nonempty-vec? rest)
+    r-le (cs/prefix-len? r rest)
+    m-le [(<= m r) "m is at most r"]]
     (let [ids (cons id0 rest)
         sent3 (concat (concat (rv-msgs id0 rest) (hb0-msgs id0 ids vs rest)) (ae1-msgs id0 rest cmd))
         tail (concat (map (fn [p] (acked-node p id0 ids cmd)) (List/take r rest))
@@ -3137,10 +3155,10 @@
   take r rest are acked-node, and drop r rest are init-node."
   [[id0 :i32] [rest [:vec :i32]] [cmd :any]]
   (l/given [
-    nd (l/nodup? (cons id0 rest))
-    ne0 (not= id0 0)
-    neneg1 (not= id0 -1)
-    fits (= (cluster/batch-fits? [cmd]) true)]
+    nd [(l/nodup? (cons id0 rest)) "(id0 :: rest) has no duplicate elements"]
+    ne0 (non-zero-id? id0)
+    neneg1 (cs/real-id? id0)
+    fits [(= (cluster/batch-fits? [cmd]) true) "batch [cmd] fits within the protocol size cap"]]
     (let [ids (cons id0 rest)
         r (- (core/quorum ids) 1)
         vs (cons id0 (List/take r rest))
@@ -3372,9 +3390,9 @@
   "For p in take r rest, append-msg from leader-after-ars ... (take r rest) is hb2-acked-msg."
   [[id0 :i32] [rest [:vec :i32]] [vs [:vec :i32]] [cmd :any] [p :i32]]
   (l/given [
-    nd (l/nodup? (cons id0 rest))
-    pos (< 0 (l/len rest))
-    p-in (l/in? p (List/take (- (core/quorum (cons id0 rest)) 1) rest))]
+    nd (cs/distinct-ids? (cons id0 rest))
+    pos (cs/nonempty-vec? rest)
+    p-in [(l/in? p (List/take (- (core/quorum (cons id0 rest)) 1) rest)) "p is present in (List/take (- (core/quorum (cons id0 rest)) 1) rest)"]]
     (= (cluster/append-msg
        (leader-after-ars id0 (cons id0 rest) vs cmd (List/take (- (core/quorum (cons id0 rest)) 1) rest))
        p (cluster/max-room))
@@ -3394,9 +3412,9 @@
   "For p in drop r rest, append-msg from leader-after-ars ... (take r rest) is hb2-init-msg."
   [[id0 :i32] [rest [:vec :i32]] [vs [:vec :i32]] [cmd :any] [p :i32]]
   (l/given [
-    nd (l/nodup? (cons id0 rest))
-    pos (< 0 (l/len rest))
-    p-in (l/in? p (List/drop (- (core/quorum (cons id0 rest)) 1) rest))]
+    nd (cs/distinct-ids? (cons id0 rest))
+    pos (cs/nonempty-vec? rest)
+    p-in [(l/in? p (List/drop (- (core/quorum (cons id0 rest)) 1) rest)) "p is present in (List/drop (- (core/quorum (cons id0 rest)) 1) rest)"]]
     (= (cluster/append-msg
        (leader-after-ars id0 (cons id0 rest) vs cmd (List/take (- (core/quorum (cons id0 rest)) 1) rest))
        p (cluster/max-room))
@@ -3452,13 +3470,13 @@
   sent list."
   [[id0 :i32] [rest [:vec :i32]] [st RaftState] [ms [:vec Message]] [tail [:vec Node]]]
   (l/given [
-    nd (l/nodup? (cons id0 rest))
-    id0-notin (not (l/in? id0 rest))
-    h-id (= (:id st) id0)
-    h-peers (= (:peers st) (cons id0 rest))
-    h-role (= (:role st) :leader)
-    h-snap (= (:snapshot-index st) 0)
-    tail-ne (l/forall [n :in tail] (not= (:id (:mem n)) id0))]
+    nd (cs/distinct-ids? (cons id0 rest))
+    id0-notin (not-in-ids? id0 rest)
+    h-id [(= (:id st) id0) "st has server id id0"]
+    h-peers [(= (:peers st) (cons id0 rest)) "st has peer set (id0 :: rest)"]
+    h-role (cs/leader-role? st)
+    h-snap [(= (:snapshot-index st) 0) "st has snapshot index 0"]
+    tail-ne [(l/forall [n :in tail] (not= (:id (:mem n)) id0)) "every n in tail satisfies (not= (:id (:mem n)) id0)"]]
     (= (pure-cluster-step (cons (mk-node st ms) tail) (tick-act id0))
      (cons (mk-node st (concat ms (map (fn [p] (cluster/append-msg st p (cluster/max-room))) rest))) tail))
     {:proof
@@ -3495,9 +3513,9 @@
   take m rest from acked-node to done-acked-node."
   [[id0 :i32] [rest [:vec :i32]] [vs [:vec :i32]] [cmd :any] [m :nat]]
   (l/given [
-    nd (l/nodup? (cons id0 rest))
-    pos (< 0 (l/len rest))
-    m-le (<= m (- (core/quorum (cons id0 rest)) 1))]
+    nd [(l/nodup? (cons id0 rest)) "(id0 :: rest) has no duplicate elements"]
+    pos (cs/nonempty-vec? rest)
+    m-le [(<= m (- (core/quorum (cons id0 rest)) 1)) "m is at most (core/quorum (cons id0 rest)) - 1"]]
     (let [ids (cons id0 rest)
         r (- (core/quorum ids) 1)
         st (leader-after-ars id0 ids vs cmd (List/take r rest))
@@ -3694,7 +3712,7 @@
 (l/deflemma mem-take-mono
   "If a <= b and x is in take a xs, then x is in take b xs."
   [[xs [:vec :i32]] [a :nat] [b :nat] [x :i32]]
-  (l/given [le (<= a b) h (l/in? x (List/take a xs))]
+  (l/given [le [(<= a b) "a is at most b"] h [(l/in? x (List/take a xs)) "x is present in (List/take a xs)"]]
     (l/in? x (List/take b xs))
     {:proof
    [(l/induction xs :generalizing [a b] :ih ih
@@ -3714,7 +3732,7 @@
 (l/deflemma nodup-drop
   "drop k of a Nodup list is Nodup."
   [[xs [:vec :i32]] [k :nat]]
-  (l/given [nd (l/nodup? xs)]
+  (l/given [nd [(l/nodup? xs) "xs has no duplicate elements"]]
     (l/nodup? (List/drop k xs))
     {:proof
    [(l/induction xs :generalizing [k] :ih ih
@@ -3733,9 +3751,9 @@
   3*k + r .. 3*k + r + m - 1 moves take m (drop r rest) from init-node to done-init-node."
   [[id0 :i32] [rest [:vec :i32]] [vs [:vec :i32]] [cmd :any] [m :nat]]
   (l/given [
-    nd (l/nodup? (cons id0 rest))
-    pos (< 0 (l/len rest))
-    m-le (<= (+ (- (core/quorum (cons id0 rest)) 1) m) (l/len rest))]
+    nd [(l/nodup? (cons id0 rest)) "(id0 :: rest) has no duplicate elements"]
+    pos (cs/nonempty-vec? rest)
+    m-le (cs/prefix-len? (+ (- (core/quorum (cons id0 rest)) 1) m) rest)]
     (let [ids (cons id0 rest)
         r (- (core/quorum ids) 1)
         st (leader-after-ars id0 ids vs cmd (List/take r rest))

@@ -253,8 +253,8 @@
 ;; Inside of a transaction
 ;; ---------------------------------------------------------------------------
 
-(defn get
-  "The value of `key`, or nil."
+(defn raw-get
+  "Raw stored bytes of `key` inside `tx` (without unescaping plain `\"P1:\"` envelopes)."
   [tx key]
   (let [mine (clojure.core/get (deref (:writes tx)) key)]
     (if (some? mine)
@@ -263,14 +263,26 @@
         (swap! (:keys tx) conj key)
         (:value (told! (ask-read! (:conn tx) {:ask :read :version (:version tx) :key key})))))))
 
-(defn put!
-  "Give `key` the value `value`, when the transaction is done."
-  [tx key value]
-  (swap! (:writes tx) assoc key value)
+(defn get
+  "The value of `key`, or nil."
+  [tx key]
+  (when-let [raw (raw-get tx key)]
+    (lease/unescape-plain raw)))
+
+(defn put-raw!
+  "Write raw stored bytes directly into `tx`'s write-set (used by lease encoders)."
+  [tx key raw-value]
+  (swap! (:writes tx) assoc key raw-value)
   nil)
 
+(defn put!
+  "Give `key` the value `value`, when the transaction is done. Plain values starting with
+  reserved lease prefixes are escaped transparently (Specular DB D-5 fix)."
+  [tx key value]
+  (put-raw! tx key (if (= value "") "" (lease/escape-plain value))))
+
 (defn delete! [tx key]
-  (put! tx key ""))
+  (put-raw! tx key ""))
 
 (defn scan-parts!
   "`found` and all that the database has from `from` on and before `end`."
@@ -299,7 +311,7 @@
                          :else (assoc m key value)))
                      found
                      (deref (:writes tx)))
-         sorted (mapv (fn [key] [key (clojure.core/get all key)]) (sort (keys all)))]
+         sorted (mapv (fn [key] [key (lease/unescape-plain (clojure.core/get all key))]) (sort (keys all)))]
      (ranges/shape-scan-page sorted (:limit opts) (boolean (:reverse? opts)) (boolean (:keys-only? opts))))))
 
 (defn scan
@@ -312,30 +324,39 @@
 
 (defn put-leased!
   "Write `key` with deterministic version-based TTL (`ttl-versions` committed Raft versions).
-  Specular D-7 fix: anchor expiry to minimum commit version `(inc (:version tx))` so
-  `ttl-versions = 1` is alive upon commit instead of dead-on-arrival."
+  Specular DB D-2 fix: encodes a commit-anchored pending lease (`\"L2:\"`) resolved by
+  `txn/apply!` at the transaction's ACTUAL commit version so concurrent commits never
+  cause dead-on-arrival leases. Returns the minimum guaranteed expiration version."
   [tx key value ttl-versions]
-  (let [exp (lease/grant-expiry-for-tx (:version tx) ttl-versions)]
-    (put! tx key (lease/encode-leased exp value))
-    exp))
+  (put-raw! tx key (lease/encode-pending-grant ttl-versions value))
+  (lease/grant-expiry-for-tx (:version tx) ttl-versions))
 
 (defn get-leased
   "Read a lease-enveloped (or plain) key at `tx`'s committed version, returning `nil` if
   absent or deterministically expired (`(:version tx) >= expires-at`)."
   [tx key]
-  (lease/visible-value (get tx key) (:version tx)))
+  (lease/visible-value (raw-get tx key) (:version tx)))
 
 (defn renew-leased!
-  "Extend an active lease on `key` by `ttl-versions` without shortening it. Returns the new
-  expiration version, or `nil` if the key is absent or already expired."
+  "Extend an active lease on `key` by `ttl-versions` without shortening it (anchored to
+  the actual commit version, Specular DB D-2 & D-5 fixes). Returns the minimum guaranteed
+  new expiration version, or `nil` if the key is absent, plain (non-leased), or expired."
   [tx key ttl-versions]
-  (let [raw (get tx key)]
-    (when (and (some? raw) (lease/leased-bytes? raw))
+  (let [raw (raw-get tx key)]
+    (cond
+      (and (some? raw) (lease/leased-bytes? raw))
       (let [old-exp (lease/decode-expires-at raw)]
         (when (lease/alive? old-exp (:version tx))
-          (let [new-exp (lease/renew-expiry-for-tx old-exp (:version tx) ttl-versions)]
-            (put! tx key (lease/encode-leased new-exp (lease/decode-value raw)))
-            new-exp))))))
+          (put-raw! tx key (lease/encode-pending-renew old-exp ttl-versions (lease/decode-value raw)))
+          (lease/renew-expiry-for-tx old-exp (:version tx) ttl-versions)))
+
+      (and (some? raw) (lease/pending-bytes? raw))
+      (let [min-exp (lease/decode-pending-min-expiry raw)
+            new-ttl (max (lease/decode-pending-ttl raw) (max 1 ttl-versions))]
+        (put-raw! tx key (lease/encode-pending-renew min-exp new-ttl (lease/decode-pending-value raw)))
+        (lease/renew-expiry-for-tx min-exp (:version tx) new-ttl))
+
+      :else nil)))
 
 (defn revoke-leased!
   "Immediately revoke/delete a leased key inside `tx`."

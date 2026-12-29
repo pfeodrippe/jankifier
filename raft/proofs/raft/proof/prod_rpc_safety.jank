@@ -92,9 +92,9 @@
       `can-accept-proposal? = false` and `accept-proposal` leaves `pending` unchanged.
    2. `complete-proposal` never underflows below 0."
   [[pending :i32] [max-p :i32]]
-  (l/given [hp0 (<= 0 (l/int pending))
-            hple (<= (l/int pending) (l/int max-p))
-            hpmax (< (l/int max-p) 2147483647)]
+  (l/given [hp0 [(<= 0 (l/int pending)) "pending proposal count is non-negative"]
+            hple [(<= (l/int pending) (l/int max-p)) "pending proposals do not already exceed configured cap"]
+            hpmax [(< (l/int max-p) 2147483647) "max-pending stays below i32 max so inc never wraps"]]
     (and (<= 0 (l/int (rpc/accept-proposal pending max-p)))
          (<= (l/int (rpc/accept-proposal pending max-p)) (l/int max-p))
          (<= 0 (l/int (rpc/complete-proposal pending))))
@@ -314,6 +314,7 @@
 (l/defstruct-model PrNet
   [[:kind :keyword]
    [:wire PeerWireHandle]
+   [:closed? [:maybe [:atom :bool]]]
    [:addresses [:map :i32 [:pair :string :i32]]]
    [:dyn-addrs [:maybe [:atom [:map :i32 [:pair :string :i32]]]]]
    [:verify-hostname :bool]
@@ -432,7 +433,7 @@
   Zero leaked TCP sockets (pr-fds = 0)
   across listen/close and bounded client RPC redirect paths."
   [[op :i32]]
-  (l/given [h0 (or (= op 0) (= op 1))]
+  (l/given [h0 [(or (= op 0) (= op 1)) "case index selects one of the 2 concrete RPC transport scenarios"]]
     (= (run-real-rpc-transport! op) true)
     {:effects #{:try :throw :uncaught}
      :proof
@@ -490,6 +491,8 @@
 (l/defschema raft.metrics/inc-counter! [[m [:atom [:map :keyword :i32]]] [k :keyword]] [:map :keyword :i32])
 (l/defschema raft.wire/frame-size-ok? [[n :i32]] :bool)
 (l/defschema raft.transport/tls-live-ctxs [] [:map :i32 [:maybe TlsCtxPair]])
+(l/defschema raft.transport/net-closed? [[net PrNet]] :bool)
+(l/defschema raft.transport/peer-address-with [[net PrNet] [dm [:map :i32 [:pair :string :i32]]] [to :i32]] [:maybe [:pair :string :i32]])
 (l/defschema raft.transport/peer-address [[net PrNet] [to :i32]] [:maybe [:pair :string :i32]])
 (l/defschema raft.transport/set-peer-address! [[net PrNet] [id :i32] [addr [:pair :string :i32]]] :nil)
 (l/defschema raft.transport/active-server-ctx [[net PrNet]] :i32)
@@ -570,6 +573,7 @@
 (l/defschema raft.rpc/start-put! [[srv PrServer] [rpc-state PrRpcState] [fd :i32] [req RpcReq] [now :i64]] RpcReply)
 (l/defschema raft.rpc/start-read-index! [[srv PrServer] [rpc-state PrRpcState] [fd :i32] [now :i64]] RpcReply)
 (l/defschema raft.rpc/finish-waits! [[l LinksHandle] [srv PrServer] [rpc-state PrRpcState]] :nat)
+(l/defschema raft.rpc/valid-rpc-request? [[req RpcReq]] :bool)
 (l/defschema raft.rpc/handle-rpc-request! [[srv PrServer] [rpc-state PrRpcState] [fd :i32] [req RpcReq]] RpcReply)
 (l/defschema raft.rpc/poll-rpc-server! [[rpc-srv PrRpcSrv] [srv PrServer] [rpc-state PrRpcState]] :nat)
 
@@ -755,7 +759,8 @@
    6. Every answered client is closed, and `poll-rpc-server!` +
       `close-rpc-server!` leave zero leaked sockets."
   [[op :i32]]
-  (l/given [h0 (or (= op 0) (= op 1) (= op 2) (= op 3) (= op 4) (= op 5))]
+  (l/given [h0 [(or (= op 0) (= op 1) (= op 2) (= op 3) (= op 4) (= op 5))
+                "case index selects one of the 6 concrete RPC handler scenarios"]]
     (= (run-real-rpc-handler! op) true)
     {:effects #{:try :throw :uncaught}
      :proof
@@ -789,8 +794,8 @@
   it, once its commit index reaches the write. (A leader never drops an entry
   of its log: cluster-leader-append-only.)"
   [[s PrState] [w RpcWait] [now :i64]]
-  (l/given [hop (not= (:op w) :read-index)
-            hok (= (rpc/wait-outcome s w now) :ok)]
+  (l/given [hop [(not= (:op w) :read-index) "write/config waits complete by log commit rather than ReadIndex"]
+            hok [(= (rpc/wait-outcome s w now) :ok) "only waits answered :ok promise committed leadership"]]
     (and (= (:role s) :leader)
          (= (:current-term s) (:term w))
          (>= (:commit-index s) (:index w)))
@@ -803,7 +808,8 @@
 (l/defthm raft-rpc-read-ack-counts-for-its-own-check
   "Only the answer to this very check, asked in this very term, is counted."
   [[w RpcWait] [msg PrMsg]]
-  (l/given [hother (or (not= (:term w) (:term msg)) (not= (:seq w) (:seq msg)))]
+  (l/given [hother [(or (not= (:term w) (:term msg)) (not= (:seq w) (:seq msg)))
+                    "ack belongs to a different term or read-check sequence number"]]
     (= (rpc/add-read-ack w msg) w)
     {:proof [(l/unfold rpc/add-read-ack) l/grind]}))
 
@@ -881,8 +887,9 @@
   `:ok false`) so callers NEVER observe `:ok true` before the configuration entry commits
   in the same term (by `raft-rpc-write-ok-only-when-committed`)."
   [[w :world] [rs PrRpcState] [fd :i32] [op :keyword] [term :i32] [index :i32] [peer :i32] [now :i64]]
-  (l/given [waits-live (l/in-world? w (:waits rs))
-            admin-op (or (= op :add-peer) (= op :remove-peer) (= op :promote-learner))]
+  (l/given [waits-live [(l/in-world? w (:waits rs)) "RPC server :waits atom is allocated in world w"]
+            admin-op [(or (= op :add-peer) (= op :remove-peer) (= op :promote-learner))
+                      "admin op is one of the 3 membership-change RPCs"]]
     (and (= (l/result w (rpc/wait-for-config! rs fd op term index peer now))
             (rpc/waiting-reply term))
          (= (:ok (l/result w (rpc/wait-for-config! rs fd op term index peer now))) false)

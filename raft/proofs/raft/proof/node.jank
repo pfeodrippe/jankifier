@@ -304,7 +304,7 @@
           term (if (< pick (count net)) (:term (nth net pick)) 0)]
       (assoc (:action step)
              :pick pick
-             :waits {:pre-vote {:active true :next-term term :votes (:promised step)}
+             :waits {:pre-vote {:active true :next-term term :round 0 :votes (:promised step)}
                      :deadline 0 :heard (protocol/nobody-heard)}))
     (:action step)))
 (l/defschema action-of [[nodes [:vec Node]] [step Told]] DynAction)
@@ -341,12 +341,27 @@
   (s/leaders-agree? (run-told universe init steps))
   {:in {universe [[1 2 3]] init [[1 2 3]] steps [just-handed-over-run hand-over-run]}})
 
+(l/defthm handle-timeout-now-advances-term-via-election
+  "Universal guard (Proofs D-15): an accepted `:timeout-now` ALWAYS enters a real
+  election at `term + 1` via `core/start-election` (never promoting in-place via
+  `core/become-leader` without requesting votes)."
+  [[state RaftState] [msg Message]]
+  (l/given [accepted [(= (ops/timeout-now-accepted? state msg) true)
+                      "only valid follower TimeoutNow messages trigger handoff"]
+            is-mem [(= (core/member? (:peers state) (:id state)) true)
+                    "only a voting cluster member can start an election"]]
+    (= (:current-term (ops/handle-timeout-now state msg))
+       (inc (:current-term state))))
+  {:proof [(l/simp [ops/handle-timeout-now accepted core/start-election is-mem
+                    core/become-candidate core/become-leader])
+           l/grind]})
+
 (l/defmutant leads-without-asking
   "A server that is handed the leadership takes it without the others' votes, while the
   old leader still leads."
   ops/handle-timeout-now
   {(core/start-election state) (core/become-leader state)}
-  {:noticed-by [search-just-handed-over]})
+  {:noticed-by [search-just-handed-over handle-timeout-now-advances-term-via-election]})
 
 (defn replicate-to
   "The step in which node `id`'s timer fires while it has these learners."
@@ -402,12 +417,19 @@
   (s/commits-agree? (run-told universe init steps))
   {:in {universe [[1 2 3 4]] init [[1 2 3]] steps [learner-has-it-run]}})
 
+(l/defthm match-values-length-equals-peer-count
+  "Universal guard (Proofs D-15): `core/match-values` projects strictly over
+  voting `peers` (so non-member learner entries in `match` never inflate quorum counts)."
+  [[peers [:vec :i32]] [match [:map :i32 :i64]]]
+  (= (count (core/match-values peers match)) (count peers))
+  {:proof [(l/simp [core/match-values])]})
+
 (l/defmutant counts-learners
   "A learner's answer counts towards a commit like a member's: 1 commits 42 while 2 and
   3 commit 43."
   core/match-values
   {(map (fn [p] (get match p 0)) peers) (map (fn [p] (nth p 1)) match)}
-  {:noticed-by [search-learner-has-it]})
+  {:noticed-by [search-learner-has-it match-values-length-equals-peer-count]})
 
 (def live-join-remove-run
   "Server 1 commits 42, adds 4, which started with no members at all, and removes 3. Then 4
@@ -501,17 +523,47 @@
   (s/leaders-agree? (run-told universe init steps))
   {:in {universe [[1 2 3 4]] init [[1 2 3 4]] steps [early-change-run]}})
 
+(l/defthm vote-grant-requires-up-to-date
+  "Universal guard (Proofs D-15, Rule 1): `core/vote-grant-condition?` never grants
+  a vote unless the candidate's log is at least as up to date as the voter's."
+  [[state RaftState] [msg Message]]
+  (l/given [granted [(= (core/vote-grant-condition? state msg) true)
+                     "only granted votes constrain candidate log freshness"]]
+    (= (core/up-to-date? (core/vote-advance-state state (:term msg))
+                         (:last-log-term msg) (:last-log-index msg))
+       true))
+  {:proof [(l/simp [core/vote-grant-condition?] :at granted) l/grind]})
+
+(l/defthm commit-index-next-requires-current-term
+  "Universal guard (Proofs D-15, Rule 2): `core/commit-index-next` never advances
+  commit index by counting an entry from an older term."
+  [[commit :i64] [current-term :nat] [candidate :i64] [candidate-term :nat]]
+  (l/given [older [(not= candidate-term current-term)
+                   "candidate entry belongs to a different term than the leader's current term"]]
+    (= (core/commit-index-next commit current-term candidate candidate-term) commit))
+  {:proof [(l/simp [core/commit-index-next older])]})
+
+(l/defthm can-change-config-requires-current-term-commit
+  "Universal guard (Proofs D-15, Rule 3): `core/can-change-config?` requires the
+  leader to have committed an entry from its own current term (Ongaro §4.1)."
+  [[state RaftState]]
+  (l/given [allowed [(= (core/can-change-config? state) true)
+                     "only permitted membership changes enforce the current-term commit guard"]]
+    (= (:term (core/entry-at (:log state) (:commit-index state)))
+       (:current-term state)))
+  {:proof [(l/simp [core/can-change-config?] :at allowed) l/grind]})
+
 (l/defmutant votes-for-an-older-log
   "Rule 1: a server votes only for a log at least as up to date as its own."
   core/vote-grant-condition?
   {(up-to-date? s (:last-log-term msg) (:last-log-index msg)) true}
-  {:noticed-by [search-older-log]})
+  {:noticed-by [search-older-log vote-grant-requires-up-to-date]})
 
 (l/defmutant commits-an-older-term-by-count
   "Rule 2: a leader commits by counting only entries of its own term."
   core/commit-index-next
   {(= candidate-term current-term) true}
-  {:noticed-by [search-older-term]})
+  {:noticed-by [search-older-term commit-index-next-requires-current-term]})
 
 (l/defmutant changes-members-too-early
   "Rule 3: a leader changes the members only once it has committed in its own term."
@@ -519,4 +571,4 @@
   {(= (:term (entry-at (:log state) (:commit-index state)))
       (:current-term state))
    true}
-  {:noticed-by [search-early-change]})
+  {:noticed-by [search-early-change can-change-config-requires-current-term-commit]})

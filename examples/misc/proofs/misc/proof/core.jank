@@ -15,8 +15,8 @@
 (l/defthm flip-sign-involutive
   "The DB tuple sign-bit flip used by `misc.core/user-key` is an involution."
   [[u :i64]]
-  (l/given [_ (<= 0 u)
-            _ (< u 4294967296)]
+  (l/given [_ [(<= 0 u) "unsigned 32-bit input is non-negative"]
+            _ [(< u 4294967296) "unsigned 32-bit input fits below 2^32"]]
     (= (tuple/flip-sign-u32 (tuple/flip-sign-u32 u)) u))
   {:proof [(l/simp [tuple/flip-sign-u32]) l/omega]})
 
@@ -127,9 +127,9 @@
 (l/defthm atom-naive-overdraft-caught
   "NEGATIVE PROOF: Unguarded `swap!` allows the wallet atom to go negative."
   [[start :i64] [deposit :i64] [spend :i64]]
-  (l/given [_ (<= 0 start)
-            _ (<= 0 deposit)
-            _ (<= 0 spend)]
+  (l/given [_ [(<= 0 start) "initial wallet balance is non-negative"]
+            _ [(<= 0 deposit) "deposit amount is non-negative"]
+            _ [(<= 0 spend) "spend amount is non-negative"]]
     (<= 0 (c/deposit-and-spend-naive! start deposit spend)))
   {:expect :error
    :effects #{:atom :reset! :swap! :deref}
@@ -139,10 +139,10 @@
   "PROVED SAFE: Guarded `swap!` keeps the wallet atom non-negative for all
   non-negative `start`, `deposit`, and `spend`."
   [[start :i64] [deposit :i64] [spend :i64]]
-  (l/given [_ (<= 0 start)
-            _ (<= 0 deposit)
-            _ (<= 0 spend)
-            _ (<= (+ start deposit) 9223372036854775807)]
+  (l/given [_ [(<= 0 start) "initial wallet balance is non-negative"]
+            _ [(<= 0 deposit) "deposit amount is non-negative"]
+            _ [(<= 0 spend) "spend amount is non-negative"]
+            _ [(<= (+ start deposit) 9223372036854775807) "balance after deposit fits in signed 64-bit integer"]]
     (<= 0 (c/deposit-and-spend-safe! start deposit spend)))
   {:effects #{:atom :reset! :swap! :deref}
    :proof [(l/simp [c/deposit-and-spend-safe! c/wallet])
@@ -160,7 +160,7 @@
 (l/defthm net-naive-double-charge-caught
   "NEGATIVE PROOF: Under a retried network packet, `charge-naive` deducts twice."
   [[acct Account] [amount :i64]]
-  (l/given [_ (> amount 0)]
+  (l/given [_ [(> amount 0) "positive charge makes duplicate deduction observable"]]
     (= (:balance (c/charge-naive (c/charge-naive acct amount) amount))
        (:balance (c/charge-naive acct amount))))
   {:expect :error
@@ -188,7 +188,7 @@
   destroys existing `\"old\"` data on a `-EIO` write failure + crash (recovers `\"\"`)."
   [[w :world]]
   (let [f0  {:there true :bytes "old" :kept 3 :inode 1}
-        hd  {:files [["/d/cfg" f0]] :durable-files [["/d/cfg" f0]] :fds [] :next-fd 3 :next-inode 2}
+        hd  {:files [["/d/cfg" f0]] :durable-files [["/d/cfg" f0]] :orphans [] :fds [] :next-fd 3 :next-inode 2}
         ok  {:ok? true :err 0 :amount 100}
         eio {:ok? false :err 5 :amount 0}
         w0  (l/reset-in w os/os-disk
@@ -205,7 +205,7 @@
              os/file-bytes os/crash os/crash-os-disk-on os/crash-host-disk os/crash-files os/crash-file
              c/save-config-in-place! os/posix-open os/posix-write os/posix-write-slice
              os/posix-fsync os/posix-close os/posix-errno
-             os/put-host-disk os/host-disk-of os/update-inode-file os/no-file os/closed-fd
+             os/put-host-disk os/host-disk-of os/fd-read-file os/fd-write-file os/update-inode-file os/no-file os/closed-fd
              os/empty-host-disk os/flag-set? os/alloc-fd os/alloc-inode os/taken-amount
              os/write-bytes-at os/next-fate os/pop-fate os/next-crash os/pop-crash os/pos-errno
              os/cpp-wrap-i32 os/cpp-wrap-u64 get assoc subs mod quot])]})
@@ -217,7 +217,7 @@
   [[w :world] [dir :string] [old :string] [data :string]]
   (l/given [had-old (os/durable-file? w (str dir "/cfg") old)
             is-dir  (os/is-dir? w dir)
-            small   (< (count data) 2147483647)]
+            small   (os/fits-write-len? data)]
     (let [bytes (-> (l/after w (c/save-config! dir data))
                     os/crash
                     (os/file-bytes (str dir "/cfg")))]
@@ -254,7 +254,7 @@
   "NEGATIVE PROOF: Without a fencing token check, a paused worker with an older
   token silently overwrites a newer owner's value."
   [[st Storage] [stale-token :i64] [v :i64]]
-  (l/given [_ (< stale-token (:fence st))]
+  (l/given [_ [(< stale-token (:fence st)) "paused worker holds an older fencing token than storage"]]
     (= (:val (c/write-unfenced st stale-token v)) (:val st)))
   {:expect :error
    :proof [(l/simp [c/write-unfenced]) l/omega]})
@@ -263,7 +263,7 @@
   "PROVED SAFE: A stale worker (`stale-token < (:fence st)`) can never modify
   storage state."
   [[st Storage] [stale-token :i64] [v :i64]]
-  (l/given [hstale (< stale-token (:fence st))]
+  (l/given [hstale [(< stale-token (:fence st)) "paused worker holds an older fencing token than storage"]]
     (= (c/write-fenced st stale-token v) st))
   {:proof [(l/simp [c/write-fenced hstale])]})
 
@@ -279,14 +279,19 @@
 (l/defschema c/reboot-durable [[node NodeState]] NodeState)
 (l/defschema c/apply-charge-durable [[node NodeState] [req-id :i64] [amt :i64] [token :i64]] NodeState)
 
+(l/defprop fresh-token?
+  "Incoming fencing token is at least as new as the node's durable `:disk-fence`."
+  [[node NodeState] [token :i64]]
+  (>= token (:disk-fence node)))
+
 (l/defthm combo-ram-dedup-survives-retry-alone
   "Passes under network retry ALONE (no crash): RAM dedup catches the duplicate."
   [[node NodeState] [req-id :i64] [amt :i64] [token :i64]]
-  (l/given [ht (>= token (:disk-fence node))]
+  (l/given [ht (fresh-token? node token)]
     (let [n1 (c/apply-charge-ram-dedup node req-id amt token)
           n2 (c/apply-charge-ram-dedup n1 req-id amt token)]
       (= (:disk-bal n2) (:disk-bal n1))))
-  {:proof [(l/simp [c/apply-charge-ram-dedup]) l/grind]})
+  {:proof [(l/simp [fresh-token?] :at ht) (l/simp [c/apply-charge-ram-dedup]) l/grind]})
 
 (l/defthm combo-ram-dedup-survives-crash-alone
   "Passes under crash/reboot ALONE (no retry): durable balance survives reboot."
@@ -301,15 +306,15 @@
   alone and crash alone, yet FAILS when a reboot wipes RAM dedup right before
   the client retries the same request — Lean catches the double-charge!"
   [[node NodeState] [req-id :i64] [amt :i64] [token :i64]]
-  (l/given [_ (>= req-id 0)
-            _ (> amt 0)
-            _ (>= token (:disk-fence node))]
+  (l/given [_ [(>= req-id 0) "client request id is non-negative (distinct from reboot sentinel -1)"]
+            _ [(> amt 0) "positive charge makes duplicate deduction observable after reboot"]
+            ht (fresh-token? node token)]
     (let [n1 (c/apply-charge-ram-dedup node req-id amt token)
           n2 (c/reboot-ram-only n1)
           n3 (c/apply-charge-ram-dedup n2 req-id amt token)]
       (= (:disk-bal n3) (:disk-bal n1))))
   {:expect :error
-   :proof [(l/simp [c/apply-charge-ram-dedup c/reboot-ram-only]) l/grind]})
+   :proof [(l/simp [fresh-token?] :at ht) (l/simp [c/apply-charge-ram-dedup c/reboot-ram-only]) l/grind]})
 
 (l/defthm combo-durable-safe-under-crash-retry-and-stale-token
   "PROVED SAFE (COMBINATION FAULT): Persisting `:disk-last-req` atomically with
@@ -317,12 +322,12 @@
   1. Crash/reboot + retried network packet NEVER double-charges, AND
   2. A stale-token writer (`stale-token < token`) after reboot NEVER corrupts balance."
   [[node NodeState] [req-id :i64] [amt :i64] [token :i64] [stale-token :i64] [stale-req :i64] [stale-amt :i64]]
-  (l/given [ht (>= token (:disk-fence node))
-            hs (< stale-token token)]
+  (l/given [ht (fresh-token? node token)
+            hs [(< stale-token token) "post-reboot competing writer carries a strictly older fencing token"]]
     (let [n1 (c/apply-charge-durable node req-id amt token)
           n2 (c/reboot-durable n1)
           n3 (c/apply-charge-durable n2 req-id amt token)
           n4 (c/apply-charge-durable n3 stale-req stale-amt stale-token)]
       (and (= (:disk-bal n3) (:disk-bal n1))
            (= (:disk-bal n4) (:disk-bal n1)))))
-  {:proof [(l/simp [c/apply-charge-durable c/reboot-durable]) l/grind]})
+  {:proof [(l/simp [fresh-token?] :at ht) (l/simp [c/apply-charge-durable c/reboot-durable]) l/grind]})

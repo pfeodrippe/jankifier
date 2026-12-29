@@ -28,13 +28,19 @@
 (l/defstruct-model Part [[:rows [:vec Row]] [:next [:maybe :string]]])
 (l/defschema ranges/part-of-run! [[engine Engine] [run Run] [from :string]] Part)
 
+(l/defprop nonempty-key-range?
+  "Scan start key `from` precedes optional upper bound `end`."
+  [[from :string] [end [:maybe :string]]]
+  (= (engine/before-key? from end) true)
+  {:transparent true})
+
 (l/defschema ranges/rows-of-blocks! [[engine Engine] [run Run] [found [:vec Row]] [numbers [:vec :i64]]] [:vec Row])
 
 (l/deflemma reading-these-blocks
   [[engine Engine] [run Run] [written [:fn :i64 [:vec [:vec Row]]]] [numbers [:vec :i64]] [found [:vec Row]] [w :world]]
   (l/given [ready (pg/ready? w engine written)
             has (pg/has-blocks? (l/deref-in w disk/disk) (:engine/dir engine) run (written (:id run)))
-            there (l/forall [n :in numbers] (and (<= 0 n) (< n (l/int (count (written (:id run)))))))]
+            there [(l/forall [n :in numbers] (and (<= 0 n) (< n (l/int (count (written (:id run))))))) "every n in numbers satisfies (and (<= 0 n) (< n (l/int (count (written (:id run))))))"]]
     (and (pg/only-read? w (l/after w (ranges/rows-of-blocks! engine run found numbers)) engine written)
          (l/=> (l/returns? w (ranges/rows-of-blocks! engine run found numbers))
                (= (l/result w (ranges/rows-of-blocks! engine run found numbers))
@@ -71,8 +77,8 @@
   [[index [:vec Row]] [blocks [:vec [:vec Row]]] [start Row] [row Row]]
   (l/given [ordered (pr/in-order? (mapcat (fn [block] block) blocks))
             right (blocks/says-where? index blocks)
-            in (l/in? row (mapcat (fn [block] block) blocks))
-            from-start (= (rows/before? row start) false)]
+            in [(l/in? row (mapcat (fn [block] block) blocks)) "row is present in (mapcat (fn [block] block) blocks)"]
+            from-start [(= (rows/before? row start) false) "(rows/before? row start) is false"]]
     (l/exists [n :nat]
       (and (< n (count blocks))
            (l/in? row (nth blocks n))
@@ -111,7 +117,7 @@
 (l/deflemma these-blocks-are-in-order
   [[blocks [:vec [:vec Row]]] [first :nat] [end :nat]]
   (l/given [ordered (pr/in-order? (mapcat (fn [block] block) blocks))
-            there (<= end (count blocks))]
+            there [(<= end (count blocks)) "end is at most length of blocks"]]
     (pr/in-order? (mapcat (fn [n] (nth blocks (l/nat n))) (range (l/int first) (l/int end)))))
   {:proof [(l/obtain [each across] := (blocks/one-block-after-the-other blocks ordered))
            (l/refine (Iff/backward List/pairwise-of-mapcat [(fn [n in] ?_) ?_]))
@@ -126,7 +132,7 @@
   [[w :world] [engine Engine] [run Run] [written [:fn :i64 [:vec [:vec Row]]]] [first :nat] [end :nat]]
   (l/given [ready (pg/ready? w engine written)
             has (pg/has-blocks? (l/deref-in w disk/disk) (:engine/dir engine) run (written (:id run)))
-            there (<= end (count (written (:id run))))]
+            there [(<= end (count (written (:id run)))) "end is at most length of (written (:id run))"]]
     (and (pg/only-read? w (l/after w (ranges/rows-of-blocks! engine run [] (range (l/int first) (l/int end)))) engine written)
          (l/=> (l/returns? w (ranges/rows-of-blocks! engine run [] (range (l/int first) (l/int end))))
                (and (pr/in-order? (l/result w (ranges/rows-of-blocks! engine run [] (range (l/int first) (l/int end)))))
@@ -180,8 +186,8 @@
 
 (l/deflemma not-before-all
   [[row Row] [from :string]]
-  (l/given [high (<= (:version row) 9223372036854775807)
-            not-less (not (neg? (compare (:key row) from)))]
+  (l/given [high [(<= (:version row) 9223372036854775807) "row.version does not exceed 9223372036854775807"]
+            not-less [(not (neg? (compare (:key row) from))) "negated condition (neg? (compare (:key row) from)) does not hold"]]
     (= (rows/before? row (ranges/before-all from)) false))
   {:proof [(l/if [before (= (rows/before? row (ranges/before-all from)) true)]
              [(l/rcases (Iff/mp (pr/before-says _ _) before) [less [_ newer]])
@@ -195,15 +201,15 @@
             right (blocks/says-where? index blocks)
             versions (new-file/i64-versions? (mapcat (fn [block] block) blocks))
             rows-ordered (pr/in-order? rows)
-            rows-are (l/forall [row Row]
+            rows-are [(l/forall [row Row]
                        (l/iff (l/in? row rows)
-                              (l/exists [n :nat] (and (<= (rows/first-from index (ranges/before-all from)) n) (< n end) (l/in? row (nth blocks n))))))
-            there (<= end (count blocks))
-            next-is (or (and (= next l/none-val) (= end (count blocks)))
+                              (l/exists [n :nat] (and (<= (rows/first-from index (ranges/before-all from)) n) (< n end) (l/in? row (nth blocks n)))))) "universally quantified invariant holds for all row"]
+            there [(<= end (count blocks)) "end is at most length of blocks"]
+            next-is [(or (and (= next l/none-val) (= end (count blocks)))
                         (l/exists [last :nat]
                           (and (= end (inc last))
                                (= next (l/some-val (:key (nth index last))))
-                               (= (rows/before? (nth index last) (ranges/behind-all from)) false))))]
+                               (= (rows/before? (nth index last) (ranges/behind-all from)) false)))) "at least one case holds: (and (= next l/none-val) (= end (count blocks))) or (l/exists [last :nat] (and (= end (inc last)) (= next (l/..."]]
     (goes-from-to? {:rows rows :next next} (mapcat (fn [block] block) blocks) from))
   {:proof [(l/refine [rows-ordered (fn [row in] ?_) (fn [row in near] ?_) (fn [k is] ?_)])
            [(l/obtain [n _ before-end in-block] := (Iff/mp (rows-are row) in))
@@ -340,7 +346,7 @@
   [[engine Engine] [from :string] [written [:fn :i64 [:vec [:vec Row]]]] [runs [:vec Run]] [part Part] [rows [:vec Row]] [w :world]]
   (l/given [ready (pg/ready? w engine written)
             right (pg/right-runs? (l/deref-in w disk/disk) (:engine/dir engine) runs written)
-            versions (l/forall [run :in runs] (new-file/i64-versions? (pg/rows-of (written (:id run)))))
+            versions [(l/forall [run :in runs] (new-file/i64-versions? (pg/rows-of (written (:id run))))) "every run in runs satisfies (new-file/i64-versions? (pg/rows-of (written (:id run))))"]
             ok (goes-from-to? part rows from)
             newer (pv/older-than? (pg/rows-of-runs runs written) rows)]
     (and (pg/only-read? w (l/after w (ranges/with-runs! engine from part runs)) engine written)
@@ -398,7 +404,7 @@
   "`part!` gives rows from memory and from all files."
   [[w :world] [engine Engine] [from :string] [end [:maybe :string]] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]]
   (l/given [ok (flushing/right? w engine written saved)
-            some-keys (= (engine/before-key? from end) true)]
+            some-keys (nonempty-key-range? from end)]
     (and (pg/only-read? w (l/after w (ranges/part! engine from end)) engine written)
          (l/=> (l/returns? w (ranges/part! engine from end))
                (still-goes-from-to? (l/result w (ranges/part! engine from end)) {:rows [] :next end}
@@ -457,7 +463,7 @@
 
 (l/deflemma nothing-in-an-empty-range
   [[value-of [:fn :string [:maybe :string]]] [from :string] [end [:maybe :string]]]
-  (l/given [no-keys (= (engine/before-key? from end) false)]
+  (l/given [no-keys [(= (engine/before-key? from end) false) "(engine/before-key? from end) is false"]]
     (shows-the-range? {:found [] :next nil} value-of from end))
   {:proof [(l/refine [(by (l/simp)) (fn [key value] ?_) (fn [k is] (by (l/simp :at is)))])
            (l/simp)
@@ -473,10 +479,10 @@
 (l/deflemma behind-no-end
   "A part that doesn't go further than `end` ends at `end`, or at a key before it."
   [[next :string] [from :string] [end [:maybe :string]]]
-  (l/given [some-keys (= (engine/before-key? from end) true)
-            near (l/forall [key :string]
-                   (l/=> (= (ranges/in-range? key from (l/some-val next)) true) (= (ranges/in-range? key from end) true)))
-            other (not= (l/some-val next) end)]
+  (l/given [some-keys (nonempty-key-range? from end)
+            near [(l/forall [key :string]
+                   (l/=> (= (ranges/in-range? key from (l/some-val next)) true) (= (ranges/in-range? key from end) true))) "universally quantified invariant holds for all key"]
+            other [(not= (l/some-val next) end) "(l/some-val next) is distinct from end"]]
     (= (engine/before-key? next end) true))
   {:proof [(l/rcases (Option/nothing-or-something end) [none [last is]])
            [(l/simp [none engine/before-key?])]
@@ -492,9 +498,9 @@
 (l/deflemma without-an-end
   "A part without an end doesn't go further than `end` only when that is none either."
   [[from :string] [end [:maybe :string]]]
-  (l/given [some-keys (= (engine/before-key? from end) true)
-            near (l/forall [key :string]
-                   (l/=> (= (ranges/in-range? key from nil) true) (= (ranges/in-range? key from end) true)))]
+  (l/given [some-keys (nonempty-key-range? from end)
+            near [(l/forall [key :string]
+                   (l/=> (= (ranges/in-range? key from nil) true) (= (ranges/in-range? key from end) true))) "universally quantified invariant holds for all key"]]
     (= end nil))
   {:proof [(l/rcases (Option/nothing-or-something end) [none [last is]])
            [(l/exact none)]
@@ -507,22 +513,23 @@
   in order, up to the key from which to go on. Or it throws."
   [[w :world] [engine Engine] [from :string] [end [:maybe :string]] [version :i64]
    [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [history [:vec Transaction]]]
-  (l/given [ok (history/has-the-history? w engine written saved history)]
-    (l/=> (l/returns? w (ranges/scan! engine from end version))
-          (shows-the-range? (l/result w (ranges/scan! engine from end version))
-                            (fn [key] (get (history/map-at history version) key)) from end)))
+  (l/given [ok (history/has-the-history? w engine written saved history)
+            scan-ok [(l/returns? w (ranges/scan! engine from end version))
+                     "scan completes without throwing (version not yet compacted and I/O succeeded)"]]
+    (shows-the-range? (l/result w (ranges/scan! engine from end version))
+                      (fn [key] (get (history/map-at history version) key)) from end))
   {:effects #{:throw :uncaught :try}
    :proof [(l/obtain [right _ _ ordered _ reads _] := ok)
            (l/if [early (< version (:oldest (l/deref-in w (:state engine))))]
              [(l/simp :only [List/nth-by-lookup] :at early)
-              (l/simp [ranges/scan! engine/oldest early])]
+              (l/simp [ranges/scan! engine/oldest early] :at scan-ok)]
              [(l/have late (<= (:oldest (l/deref-in w (:state engine))) version) :by [l/omega])
               (l/simp :only [List/nth-by-lookup] :at early)
               (l/if [some-keys (= (engine/before-key? from end) true)]
                 [(l/obtain [_ gave] := (a-part-of-all w engine from end written saved right some-keys))
                  (l/if [back (l/returns? w (ranges/part! engine from end))]
-                   [(l/obtain [goes near] := (gave back))
-                    (l/obtain [part v is _] := (l/returned back))
+                   [(l/obtain [part v is _] := (l/returned back))
+                    (l/obtain [goes near] := (gave back))
                     (l/simp [is] :at [goes near])
                     (l/simp [ranges/scan! engine/oldest early some-keys is])
                     (l/have shown := (fn [key value] (shown-in-a-range part _ from version (by l/omega) key value goes)))
@@ -554,7 +561,7 @@
                          (l/rw [(<- is-next)])
                          (l/exact [(next-is-behind k l/rfl) (behind-no-end k from end some-keys near at-end)])]]])]
                    [(l/obtain [thrown v is] := (l/threw back))
-                    (l/simp [ranges/scan! engine/oldest early some-keys is])])]
+                    (l/simp [ranges/scan! engine/oldest early some-keys is] :at scan-ok)])]
                 [(l/simp :at some-keys)
                  (l/simp [ranges/scan! engine/oldest early some-keys])
                  (l/refine (nothing-in-an-empty-range _ from end some-keys))])])]})
@@ -587,7 +594,7 @@
    [numbers [:vec :i64]] [changed :bool] [w :world]]
   (l/given [ready (pg/ready? w engine written)
             has (pg/has-blocks? (l/deref-in w disk/disk) (:engine/dir engine) run (written (:id run)))
-            there (l/forall [n :in numbers] (and (<= 0 n) (< n (l/int (count (written (:id run)))))))]
+            there [(l/forall [n :in numbers] (and (<= 0 n) (< n (l/int (count (written (:id run))))))) "every n in numbers satisfies (and (<= 0 n) (< n (l/int (count (written (:id run))))))"]]
     (and (pg/only-read? w (l/after w (ranges/changed-in-blocks! engine run from end version changed numbers)) engine written)
          (l/=> (l/returns? w (ranges/changed-in-blocks! engine run from end version changed numbers))
                (l/iff (= (l/result w (ranges/changed-in-blocks! engine run from end version changed numbers)) true)
@@ -636,8 +643,8 @@
   (l/given [ordered (pr/in-order? (mapcat (fn [block] block) blocks))
             right (blocks/says-where? index blocks)
             versions (new-file/i64-versions? (mapcat (fn [block] block) blocks))
-            in (l/in? row (mapcat (fn [block] block) blocks))
-            near (= (ranges/in-range? (:key row) from end) true)]
+            in [(l/in? row (mapcat (fn [block] block) blocks)) "row is present in (mapcat (fn [block] block) blocks)"]
+            near [(= (ranges/in-range? (:key row) from end) true) "(ranges/in-range? (:key row) from end) holds"]]
     (l/exists [n :in (ranges/blocks-of-range index from end)] (l/in? row (nth blocks (l/nat n)))))
   {:proof [(l/obtain [not-less before-end] := (Iff/mp (in-range-says _ _ _) near))
            (l/obtain [low high] := (versions row in))
@@ -716,10 +723,10 @@
   [[engine Engine] [from :string] [end [:maybe :string]] [version :i64] [written [:fn :i64 [:vec [:vec Row]]]]
    [runs [:vec Run]] [changed :bool] [w :world]]
   (l/given [ready (pg/ready? w engine written)
-            files (l/forall [run :in runs]
+            files [(l/forall [run :in runs]
                     (and (pg/has-blocks? (l/deref-in w disk/disk) (:engine/dir engine) run (written (:id run)))
                          (new-file/i64-versions? (pg/rows-of (written (:id run))))
-                         (l/forall [row :in (pg/rows-of (written (:id run)))] (<= (:version row) (:newest run)))))]
+                         (l/forall [row :in (pg/rows-of (written (:id run)))] (<= (:version row) (:newest run))))) "every run in runs satisfies (and (pg/has-blocks? (l/deref-in w disk/disk) (:engine/di..."]]
     (and (pg/only-read? w (l/after w (ranges/changed-in-runs! engine from end version changed runs)) engine written)
          (l/=> (l/returns? w (ranges/changed-in-runs! engine from end version changed runs))
                (l/iff (= (l/result w (ranges/changed-in-runs! engine from end version changed runs)) true)
@@ -828,9 +835,9 @@
   `part` was searched, where all newer rows are."
   [[part [:vec Row]] [rows [:vec Row]] [key :string] [version :i64] [found [:maybe Row]]]
   (l/given [newest (pg/is-the-newest? part key 9223372036854775807 found)
-            fewer (l/forall [row :in part] (l/in? row rows))
-            enough (l/forall [row :in rows] (l/=> (< version (:version row)) (l/in? row part)))
-            fit (l/forall [row :in rows] (<= (:version row) 9223372036854775807))]
+            fewer [(l/forall [row :in part] (l/in? row rows)) "every row in part satisfies (l/in? row rows)"]
+            enough [(l/forall [row :in rows] (l/=> (< version (:version row)) (l/in? row part))) "every row in rows satisfies (l/=> (< version (:version row)) (l/in? row part))"]
+            fit [(l/forall [row :in rows] (<= (:version row) 9223372036854775807)) "every row in rows satisfies (<= (:version row) 9223372036854775807)"]]
     (l/iff (l/exists [row Row] (and (= found (l/some-val row)) (< version (:version row))))
            (newer-of-key? rows key version)))
   {:proof [(l/constructor)
@@ -957,8 +964,10 @@
   [[w :world] [engine Engine] [key :string] [version :i64]
    [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [history [:vec Transaction]]]
   (l/given [ok (history/has-the-history? w engine written saved history)
-            can-be-asked (<= (:oldest (l/deref-in w (:state engine))) version)
-            returned (l/returns? w (engine/changed? engine key version))]
+            can-be-asked [(<= (:oldest (l/deref-in w (:state engine))) version)
+                          "queried version has not been compacted away below the engine's oldest retained version"]
+            returned [(l/returns? w (engine/changed? engine key version))
+                      "disk read succeeded without throwing an I/O error"]]
     (l/iff (= (l/result w (engine/changed? engine key version)) true)
            (written-after? history key version)))
   {:effects #{:throw :uncaught :try}
@@ -978,8 +987,10 @@
   [[w :world] [engine Engine] [from :string] [end [:maybe :string]] [version :i64]
    [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [history [:vec Transaction]]]
   (l/given [ok (history/has-the-history? w engine written saved history)
-            can-be-asked (<= (:oldest (l/deref-in w (:state engine))) version)
-            returned (l/returns? w (ranges/changed-between? engine from end version))]
+            can-be-asked [(<= (:oldest (l/deref-in w (:state engine))) version)
+                          "queried version has not been compacted away below the engine's oldest retained version"]
+            returned [(l/returns? w (ranges/changed-between? engine from end version))
+                      "disk range read succeeded without throwing an I/O error"]]
     (l/iff (= (l/result w (ranges/changed-between? engine from end version)) true)
            (range-written-after? history from end version)))
   {:effects #{:throw :uncaught :try}

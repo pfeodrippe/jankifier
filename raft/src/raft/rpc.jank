@@ -314,6 +314,27 @@
       config? (ok-reply term (:client-id w))
       :else (ok-reply term (:commit-index s)))))
 
+(defn valid-rpc-request?
+  "Specular Raft D-4 & D-5 fix: validate required fields and scalar types for every
+  RPC op before dispatch so malformed client frames return `:bad-request` instead of
+  throwing or mutating cluster membership with phantom `nil`/non-positive peers."
+  [req]
+  (if-not (map? req)
+    false
+    (let [op (:op req)]
+      (cond
+        (or (= op :status) (= op :read-index)) true
+        (= op :kv-get) (int? (:key req))
+        (= op :kv-put) (and (int? (:client-id req))
+                            (int? (:request-id req))
+                            (int? (:cmd req)))
+        (or (= op :add-peer) (= op :remove-peer)
+            (= op :add-learner) (= op :promote-learner))
+          (and (int? (:peer req)) (> (:peer req) 0))
+        (= op :transfer-leadership)
+          (and (int? (:target req)) (> (:target req) 0))
+        :else true))))
+
 (defn handle-rpc-request!
   "Execute a decoded client/admin RPC request against a live Raft server,
   enforcing leader-only mutations and backpressure.
@@ -329,6 +350,7 @@
         max-p (:max-pending rpc-state)
         decision (rpc-dispatch-decision role op pending max-p)]
     (cond
+      (not (valid-rpc-request? req)) (error-reply :bad-request hint term)
       (= decision :not-leader) (not-leader-reply hint term)
       (= decision :overloaded) (overloaded-reply term)
       :else
@@ -428,9 +450,12 @@
                            (cond
                              (> (count frame) 0)
                              (let [req (bin/decode-frame frame)
-                                   resp (if (map? req)
-                                          (handle-rpc-request! srv rpc-state link req)
-                                          (error-reply :bad-frame 0 0))]
+                                   resp (try
+                                          (if (map? req)
+                                            (handle-rpc-request! srv rpc-state link req)
+                                            (error-reply :bad-frame 0 0))
+                                          (catch cpp/jank.runtime.object_ref _
+                                            (error-reply :bad-request 0 0)))]
                                (links/known! links link)
                                (when (not= (:error resp) :waiting)
                                  (answer! links link resp))

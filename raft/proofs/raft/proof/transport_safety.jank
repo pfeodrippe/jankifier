@@ -19,6 +19,8 @@
     and oversized-frame acceptance on pre-fix mutants."
   (:require [jank2lean :as l :refer [by <- ?_]]
             [raft.core :as core]
+            [raft.server :as server]
+            [raft.transport :as transport]
             [raft.wire :as wire]
             [raft.proof.model :refer [Entry Message RaftState]]
             [lean.and :as And]
@@ -106,12 +108,12 @@
 (l/defschema raft.proof.transport-safety/oversized-frame [[big-len :i32]] WireFrame)
 
 (l/defclaim forged-step-down-claim [dispatch-fn] [[bad-token :nat]]
-  (l/=> (not= bad-token 42)
-        (= (:role (dispatch-fn (leader-term1) 42 [1 2 3] (forged-step-down-frame bad-token))) :leader)))
+  (l/given [_ [(not= bad-token 42) "incoming frame token differs from cluster auth token 42"]]
+    (= (:role (dispatch-fn (leader-term1) 42 [1 2 3] (forged-step-down-frame bad-token))) :leader)))
 
 (l/defclaim oversized-reject-claim [verify-fn] [[big-len :i32]]
-  (l/=> (< (wire/max-frame-bytes) big-len)
-        (= (verify-fn 42 1 [1 2 3] (oversized-frame big-len)) false)))
+  (l/given [_ [(< (wire/max-frame-bytes) big-len) "frame byte length exceeds the 2 MiB protocol limit"]]
+    (= (verify-fn 42 1 [1 2 3] (oversized-frame big-len)) false)))
 
 ;; ---------------------------------------------------------------------------
 ;; Theorem 1: Valid envelope round-trip.
@@ -122,14 +124,14 @@
   token always passes wire/verify-envelope."
   [[expected-token :nat] [token :nat] [sender :i32] [recipient :i32]
    [byte-len :i32] [peers [:vec :i32]] [msg Message]]
-  (l/=> (wire/frame-size-ok? byte-len)
-        (wire/token-ok? expected-token token)
-        (= (:to msg) recipient)
-        (= (:from msg) sender)
-        (core/member? peers sender)
-        (wire/valid-msg-type? msg)
-        (wire/verify-envelope expected-token recipient peers
-                              (wire/encode-envelope token sender recipient byte-len msg)))
+  (l/given [_ [(wire/frame-size-ok? byte-len) "frame byte length lies within (0, 2 MiB]"]
+            _ [(wire/token-ok? expected-token token) "frame auth token matches cluster expectation"]
+            _ [(= (:to msg) recipient) "inner RPC recipient matches envelope recipient"]
+            _ [(= (:from msg) sender) "inner RPC sender matches envelope sender"]
+            _ [(core/member? peers sender) "sender belongs to the cluster peer set"]
+            _ [(wire/valid-msg-type? msg) "inner RPC carries a recognized Raft message type"]]
+    (wire/verify-envelope expected-token recipient peers
+                          (wire/encode-envelope token sender recipient byte-len msg)))
   {:by (l/grind-with wire/verify-envelope wire/encode-envelope)})
 
 ;; ---------------------------------------------------------------------------
@@ -140,8 +142,9 @@
   "Frames with byte-len <= 0 or byte-len > max-frame-bytes (2 MiB) fail
   verify-envelope and leave RaftState untouched."
   [[state RaftState] [expected-token :nat] [peers [:vec :i32]] [frame WireFrame]]
-  (l/given [h-bad (or (<= (:byte-len frame) 0)
-              (< (wire/max-frame-bytes) (:byte-len frame)))]
+  (l/given [h-bad [(or (<= (:byte-len frame) 0)
+                       (< (wire/max-frame-bytes) (:byte-len frame)))
+                   "frame byte length is outside the valid (0, 2 MiB] protocol window"]]
     (and (= (wire/verify-envelope expected-token (:id state) peers frame) false)
        (= (wire/dispatch-authenticated state expected-token peers frame) state))
     {:proof
@@ -157,10 +160,10 @@
   "When cluster authentication is enabled (expected-token != 0), any frame with
   a different token fails verify-envelope and leaves RaftState untouched."
   [[state RaftState] [expected-token :nat] [peers [:vec :i32]] [frame WireFrame]]
-  (l/=> (not= expected-token 0)
-        (not= (:token frame) expected-token)
-        (and (= (wire/verify-envelope expected-token (:id state) peers frame) false)
-             (= (wire/dispatch-authenticated state expected-token peers frame) state)))
+  (l/given [_ [(not= expected-token 0) "cluster authentication is enabled (expected token is non-zero)"]
+            _ [(not= (:token frame) expected-token) "incoming frame carries a mismatched auth token"]]
+    (and (= (wire/verify-envelope expected-token (:id state) peers frame) false)
+         (= (wire/dispatch-authenticated state expected-token peers frame) state)))
   {:by (l/grind-with wire/dispatch-authenticated wire/verify-envelope wire/token-ok?)})
 
 ;; ---------------------------------------------------------------------------
@@ -171,10 +174,11 @@
   "Any frame from a non-member or whose envelope sender disagrees with the inner
   RPC :from field fails verify-envelope and leaves RaftState untouched."
   [[state RaftState] [expected-token :nat] [peers [:vec :i32]] [frame WireFrame]]
-  (l/=> (or (= (core/member? peers (:sender frame)) false)
-            (not= (:from (:msg frame)) (:sender frame)))
-        (and (= (wire/verify-envelope expected-token (:id state) peers frame) false)
-             (= (wire/dispatch-authenticated state expected-token peers frame) state)))
+  (l/given [_ [(or (= (core/member? peers (:sender frame)) false)
+                   (not= (:from (:msg frame)) (:sender frame)))
+               "frame sender is outside peer set or disagrees with inner RPC :from"]]
+    (and (= (wire/verify-envelope expected-token (:id state) peers frame) false)
+         (= (wire/dispatch-authenticated state expected-token peers frame) state)))
   {:by (l/grind-with wire/dispatch-authenticated wire/verify-envelope)})
 
 ;; ---------------------------------------------------------------------------
@@ -185,10 +189,11 @@
   "Any frame whose envelope recipient or inner RPC :to does not match the
   receiving node's :id fails verify-envelope and leaves RaftState untouched."
   [[state RaftState] [expected-token :nat] [peers [:vec :i32]] [frame WireFrame]]
-  (l/=> (or (not= (:recipient frame) (:id state))
-            (not= (:to (:msg frame)) (:id state)))
-        (and (= (wire/verify-envelope expected-token (:id state) peers frame) false)
-             (= (wire/dispatch-authenticated state expected-token peers frame) state)))
+  (l/given [_ [(or (not= (:recipient frame) (:id state))
+                   (not= (:to (:msg frame)) (:id state)))
+               "envelope recipient or inner RPC :to does not match receiving node id"]]
+    (and (= (wire/verify-envelope expected-token (:id state) peers frame) false)
+         (= (wire/dispatch-authenticated state expected-token peers frame) state)))
   {:by (l/grind-with wire/dispatch-authenticated wire/verify-envelope)})
 
 ;; ---------------------------------------------------------------------------
@@ -225,7 +230,7 @@
 (l/deflemma transport-auth-dispatch-safety-lemma
   "Any sequence of rejected frames leaves RaftState completely unchanged."
   [[frames [:vec WireFrame]] [state RaftState] [expected-token :nat] [peers [:vec :i32]]]
-  (l/given [h-all (= (all-rejected-frames? expected-token (:id state) peers frames) true)]
+  (l/given [h-all [(= (all-rejected-frames? expected-token (:id state) peers frames) true) "(all-rejected-frames? expected-token (:id state) peers fr... holds"]]
     (= (wire/dispatch-batch state expected-token peers frames) state)
     {:proof
    [(l/induction frames :ih ih
@@ -250,9 +255,49 @@
   "Authenticated transport dispatch safety: any batch of unauthorized, oversized,
   malformed, or spoofed wire frames leaves RaftState identically unchanged."
   [[state RaftState] [expected-token :nat] [peers [:vec :i32]] [frames [:vec WireFrame]]]
-  (l/given [h-all (all-rejected-frames? expected-token (:id state) peers frames)]
+  (l/given [h-all [(all-rejected-frames? expected-token (:id state) peers frames)
+                   "every frame in the incoming batch fails envelope verification"]]
     (= (wire/dispatch-batch state expected-token peers frames) state)
     {:proof [(l/exact (transport-auth-dispatch-safety-lemma frames state expected-token peers h-all))]}))
+
+;; ---------------------------------------------------------------------------
+;; Theorem 7 (Specular Raft D-7 / Proofs D-12):
+;; Production `raft.server/sender-allowed?`
+;; (Production `raft.transport/auth-ok?` is proved in `raft.proof.imperative-stack-safety`
+;;  alongside `AuthNet`/`AuthMsg` so `wire/valid-msg-type?` keeps `Message` here.)
+;; ---------------------------------------------------------------------------
+
+(l/defschema raft.server/sender-allowed?
+  [[state RaftState] [learners [:vec :i32]] [has-addr? :bool] [msg Message]] :bool)
+
+(l/defthm server-sender-allowed-rejects-spoofed-and-non-member
+  "Specular Raft D-7 / Proofs D-12 (universal over REAL `raft.server/sender-allowed?`):
+  Any message addressed to another node (`to != (:id state)`), with non-positive `:from`,
+  or from an unknown non-member/non-learner without a registered address (when `:peers`
+  is non-empty) is ALWAYS rejected before reaching `server/handle-ext!`."
+  [[state RaftState] [learners [:vec :i32]] [has-addr? :bool] [msg Message]]
+  (and
+    (l/=> (or (<= (:from msg) 0) (not= (:to msg) (:id state)))
+          (= (server/sender-allowed? state learners has-addr? msg) false))
+    (l/=> (and (not (empty? (:peers state)))
+               (= (core/member? (:peers state) (:from msg)) false)
+               (= (core/member? learners (:from msg)) false)
+               (= has-addr? false))
+          (= (server/sender-allowed? state learners has-addr? msg) false)))
+  {:proof [(l/refine [?_ ?_])
+           [(l/intro hbad)
+            (l/simp [server/sender-allowed? Int32/<=-by-value Int32/less-by-value] :at [hbad :goal])
+            (l/rcases hbad [hf ht])
+            [(l/have hng (not (< 0 (l/int (:from msg)))) :by [l/omega]) (l/simp [hng])]
+            [(l/simp [ht])]]
+           [(l/intro [hne hm hl ha])
+            (l/simp [server/sender-allowed? hne hm hl ha])]]})
+
+(l/defmutant server-sender-allowed-skips-member-check
+  "Specular Raft D-7 mutant: allowing arbitrary `:from` lets non-member senders inject RPCs."
+  server/sender-allowed?
+  {(core/member? peers from) true}
+  {:noticed-by [server-sender-allowed-rejects-spoofed-and-non-member]})
 
 (l/defsearch search-forged-mutant
   (forged-step-down-claim dispatch-unauth-mutant)

@@ -16,6 +16,7 @@
   A client that gets no answer asks again, with the same number. It is done once: the
   database also has a row for each client, with its last request and what became of it."
   (:require [db.engine :as engine]
+            [db.lease :as lease]
             [db.ranges :as ranges]
             [raft.bin :as bin]))
 
@@ -114,8 +115,13 @@
   (and (no-key-changed? engine (:keys txn) (:seen txn))
        (no-range-changed? engine (:ranges txn) (:seen txn))))
 
-(defn user-writes [writes]
-  (reduce (fn [m [key value]] (assoc m (user-key key) value)) {} writes))
+(defn user-writes
+  "Map user write pairs to internal `\"k\"`-prefixed rows, resolving any commit-anchored
+  pending lease writes (`\"L2:\"`) at `version` when provided (Specular DB D-2 fix)."
+  ([writes]
+   (reduce (fn [m [key value]] (assoc m (user-key key) value)) {} writes))
+  ([writes version]
+   (reduce (fn [m [key value]] (assoc m (user-key key) (lease/resolve-write value version))) {} writes)))
 
 (defn apply!
   "Do `txn`, the command number `version` of the log."
@@ -124,7 +130,7 @@
     (engine/add! engine version {})
     (let [ok (and (readable? (:seen txn) version) (still-so? engine txn))]
       (engine/add! engine version
-                   (assoc (if ok (user-writes (:writes txn)) {})
+                   (assoc (if ok (user-writes (:writes txn) version) {})
                           (client-key (:client txn)) (answer-bytes (:request txn) ok version))))))
 
 (defn read!

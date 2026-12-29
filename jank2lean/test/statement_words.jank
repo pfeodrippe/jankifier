@@ -42,13 +42,13 @@
   (= (all-small? xs) (every? small? xs))
   {:proof [(l/simp [all-small?])]})
 (l/defthm every-one-given [[xs [:vec :i64]]]
-  (l/given [so (every? small? xs)] (= (all-small? xs) true))
+  (l/given [so [(every? small? xs) "assumes every element satisfies small?"]] (= (all-small? xs) true))
   {:proof [(l/simp [all-small? so])]})
 (l/defthm some-one [[xs [:vec :i64]]]
   (= (one-small? xs) (boolean (some small? xs)))
   {:proof [(l/simp [one-small?])]})
 (l/defthm some-one-given [[xs [:vec :i64]]]
-  (l/given [so (some small? xs)] (= (one-small? xs) true))
+  (l/given [so [(some small? xs) "assumes at least one element satisfies small?"]] (= (one-small? xs) true))
   {:proof [(l/simp :at [so]) (l/simp [one-small? so])]})
 (l/defthm not-one [[xs [:vec :i64]]]
   (= (none-small? xs) (not-any? (fn [x] (< x 10)) xs))
@@ -76,10 +76,10 @@
 
 ;; An item that may not be there
 (l/defthm nil-where-there-is-none [[xs [:vec :i64]]]
-  (l/given [none (= xs [])] (and (= (nth xs 3 nil) nil) (= (nth xs 3 7) 7)))
+  (l/given [none [(= xs []) "empty vector exercises out-of-bounds default"]] (and (= (nth xs 3 nil) nil) (= (nth xs 3 7) 7)))
   {:proof [(l/simp [none])]})
 (l/defthm not-another-default [[xs [:vec :i64]]]
-  (l/given [none (= xs [])] (= (nth xs 3 7) 8))
+  (l/given [none [(= xs []) "empty vector exercises out-of-bounds default"]] (= (nth xs 3 7) 8))
   {:expect :error :proof [(l/simp [none])]})
 
 ;; apply
@@ -118,6 +118,73 @@
 (l/defthm no-model-of-cycle [[xs [:vec :i64]]]
   (= (endlessly xs) xs)
   {:expect :unsupported})
+
+;; Mandatory rationale + polymorphic `:type` / `:prop` binders in `l/defprop`
+(l/defprop above-three?
+  "Value is strictly above 3."
+  [[x :nat]]
+  (> x 3))
+
+(l/defprop non-empty-vec?
+  "Vector has at least one element (polymorphic over any element type `T`)."
+  [[T :type] [xs [:vec T]]]
+  (< 0 (count xs)))
+
+(l/defprop both-hold?
+  "Both propositions `P` and `Q` hold."
+  [[P :prop] [Q :prop]]
+  (and P Q))
+
+(l/defthm given-with-documented-defprop
+  "Documented `l/defprop` satisfies `l/given` rationale automatically via its docstring."
+  [[x :nat]]
+  (l/given [big (above-three? x)]
+    (> x 2))
+  {:proof [(l/unfold above-three? :at big) l/omega]})
+
+(l/defthm given-with-polymorphic-defprop-implicit-and-explicit
+  "Polymorphic `l/defprop` with `[T :type]` works both implicitly `(non-empty-vec? xs)`
+  and explicitly `(non-empty-vec? :string ys)`, and `:prop` binders work over propositions."
+  [[xs [:vec :i64]] [ys [:vec :string]]]
+  (l/given [h1 (non-empty-vec? xs)
+            h2 (non-empty-vec? :string ys)
+            h3 (both-hold? (<= 1 (count xs)) (<= 1 (count ys)))]
+    (<= 2 (+ (count xs) (count ys))))
+  {:proof [(l/unfold non-empty-vec? :at [h1 h2])
+           (l/unfold both-hold? :at h3)
+           l/omega]})
+
+(defn- throws-ex? [f]
+  (try (f) false (catch cpp/jank.runtime.object_ref _ true)))
+
+(deftest given-precondition-rationale-enforced
+  ;; Inline rationale and documented defprop docstring are both captured in audit metadata
+  (let [rec-inline (first (l/audit every-one-given))
+        rec-prop   (first (l/audit given-with-documented-defprop))
+        rec-poly   (first (l/audit given-with-polymorphic-defprop-implicit-and-explicit))]
+    (is (= "assumes every element satisfies small?" (nth (first (:givens rec-inline)) 2)))
+    (is (= "Value is strictly above 3." (nth (first (:givens rec-prop)) 2)))
+    (is (= "Vector has at least one element (polymorphic over any element type `T`)."
+           (nth (first (:givens rec-poly)) 2))))
+  ;; Bare raw precondition in defthm, deflemma, defsearch, defclaim, and nested given is rejected
+  (is (throws-ex? (fn [] (l/parse-given-bindings "defthm" '[big (> x 3)]))))
+  (is (throws-ex? (fn [] (l/parse-given-bindings "deflemma" '[big (> x 3)]))))
+  (is (throws-ex? (fn [] (l/parse-given-bindings "defsearch" '[big (> x 3)]))))
+  (is (throws-ex? (fn [] (l/parse-given-bindings "defclaim" '[big (> x 3)]))))
+  (is (throws-ex? (fn [] (l/lemma-parts "deflemma" '([[x :nat]] (l/given [big (> x 3)] (> x 2)))))))
+  ;; Empty or blank rationale string is rejected
+  (is (throws-ex? (fn [] (l/parse-given-bindings "defthm" '[big [(> x 3) ""]]))))
+  (is (throws-ex? (fn [] (l/parse-given-bindings "deflemma" '[big [(> x 3) "   "]]))))
+  ;; Top-level l/=> and l/implies are rejected on defthm, deflemma, defsearch, defclaim
+  (is (throws-ex? (fn [] (l/lemma-parts "defthm" '([[x :nat]] (l/=> (> x 3) (> x 2)))))))
+  (is (throws-ex? (fn [] (l/lemma-parts "deflemma" '([[x :nat]] (l/implies (> x 3) (> x 2)))))))
+  (is (throws-ex? (fn [] (l/lemma-parts "defsearch" '([[x :nat]] (l/=> (> x 3) (> x 2)))))))
+  (is (throws-ex? (fn [] (l/check-no-top-level-implies! "defclaim" '(l/=> (> x 3) (> x 2))))))
+  ;; Inner l/=> inside (and ...) for case-split specs IS accepted
+  (is (map? (l/lemma-parts "defthm" '([[x :nat]] (and (l/=> (= x 0) (= x 0)) (l/=> (> x 0) (> x 0)))))))
+  ;; Calling a documented defprop in defthm or deflemma is accepted and inherits its docstring
+  (let [parsed (l/parse-given-bindings "deflemma" '[big (statement-words/above-three? x)])]
+    (is (= "Value is strictly above 3." (:reason (first parsed))))))
 
 (deftest a-function-without-a-translation-is-named
   (is (str/includes? (why-not no-model-of-cycle) "cycle, which has no translation")))

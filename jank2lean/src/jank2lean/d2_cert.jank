@@ -27,7 +27,9 @@
   (:require [clojure.string :as str]
             [jank2lean :as l]
             [jank2lean.runtime :as rt]
-            [lean.int32 :as Int32]))
+            [lean.int32 :as Int32]
+            [lean.list :as List]
+            [lean.string :as String]))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Pure-Jank 3-Tier Flat SSA Values, Instructions & Interpreter
@@ -619,12 +621,23 @@
     [:_ (dv-err)]))
 (l/defschema d2-vec-nth [[vxs D2Val] [vn D2Val]] D2Val)
 
+(defn d2-safe-subs-from [s n]
+  (if (<= n (count s)) (subs s n) ""))
+(l/defschema d2-safe-subs-from [[s :string] [n :nat]] :string)
+
+(defn d2-safe-subs [s a b]
+  (let [len (count s)]
+    (if (and (<= a len) (<= a b))
+      (subs s a (min b len))
+      "")))
+(l/defschema d2-safe-subs [[s :string] [a :nat] [b :nat]] :string)
+
 (defn d2-str-subs-from [vs vn]
   (let [s (d2-as-str vs)]
     (l/match vn
-      [:dv-nat [n] (dv-str (subs s n))]
-      [:dv-i32 [i] (dv-str (subs s i))]
-      [:dv-i64 [n] (dv-str (subs s n))]
+      [:dv-nat [n] (dv-str (d2-safe-subs-from s n))]
+      [:dv-i32 [i] (dv-str (if (and (<= 0 i) (<= i (count s))) (subs s i) ""))]
+      [:dv-i64 [n] (dv-str (if (and (<= 0 n) (<= n (count s))) (subs s n) ""))]
       [:_          (dv-err)])))
 (l/defschema d2-str-subs-from [[vs D2Val] [vn D2Val]] D2Val)
 
@@ -633,7 +646,7 @@
     (l/match va
       [:dv-nat [a]
        (l/match vb
-         [:dv-nat [b] (dv-str (subs s a b))]
+         [:dv-nat [b] (dv-str (d2-safe-subs s a b))]
          [:dv-i32 [b] (dv-str (subs s a b))]
          [:dv-i64 [b] (dv-str (subs s a b))]
          [:_          (dv-err)])]
@@ -1121,6 +1134,33 @@
       (d2-reg-get final (- (count final) 1)))))
 (l/defschema d2-eval [[prog [:vec D2Instr]] [init-regs [:vec D2Val]]] D2Val)
 
+(defn d2-is-map? [v]
+  (l/match v
+    [:dv-map [_] true]
+    [:_ false]))
+(l/defschema d2-is-map? [[v D2Val]] :bool)
+
+(defn d2-read-slot [slots maps slot]
+  (if (contains? maps slot)
+    (dv-map (get maps slot (d2-empty-map)))
+    (d2-atom->val (get slots slot (da-nil)))))
+(l/defschema d2-read-slot
+  [[slots [:map :keyword D2Atom]]
+   [maps [:map :keyword [:map :keyword D2Atom]]]
+   [slot :keyword]]
+  D2Val)
+
+(defn d2-write-slot [st slot val]
+  (let [regs (:regs st)]
+    (if (d2-is-map? val)
+      (assoc st
+             :regs (conj regs val)
+             :maps (assoc (:maps st) slot (d2-as-map val)))
+      (assoc st
+             :regs (conj regs val)
+             :slots (assoc (:slots st) slot (d2-val->atom val))))))
+(l/defschema d2-write-slot [[st D2State] [slot :keyword] [val D2Val]] D2State)
+
 (defn d2-step-state
   "Execute one SSA instruction (pure, multi-atom state-monad, or Except) against `D2State`."
   [st ins]
@@ -1133,18 +1173,12 @@
         [:di-thunk-call [slot]
          (assoc st :regs (conj regs (d2-atom->val (get slots slot (da-err)))))]
         [:di-state-deref-slot [slot]
-         (assoc st :regs (conj regs (d2-atom->val (get slots slot (da-nil)))))]
+         (assoc st :regs (conj regs (d2-read-slot slots maps slot)))]
         [:di-state-reset-slot [slot v]
-         (let [val (d2-reg-get regs v)]
-           (assoc st
-                  :regs (conj regs val)
-                  :slots (assoc slots slot (d2-val->atom val))))]
+         (d2-write-slot st slot (d2-reg-get regs v))]
         [:di-state-reset-slot-when [g slot v]
          (if (d2-truthy? (d2-reg-get regs g))
-           (let [val (d2-reg-get regs v)]
-             (assoc st
-                    :regs (conj regs val)
-                    :slots (assoc slots slot (d2-val->atom val))))
+           (d2-write-slot st slot (d2-reg-get regs v))
            (assoc st :regs (conj regs (dv-nil))))]
         [:di-state-deref-map [slot]
          (assoc st :regs (conj regs (dv-map (get maps slot (d2-empty-map)))))]
@@ -1161,18 +1195,14 @@
                     :maps (assoc maps slot (d2-as-map val))))
            (assoc st :regs (conj regs (dv-nil))))]
         [:di-state-swap-slot [slot caps upd]
-         (let [cur (d2-atom->val (get slots slot (da-nil)))
+         (let [cur (d2-read-slot slots maps slot)
                nxt (d2-eval-mid-prog upd (into [cur] (d2-capture-regs regs caps)))]
-           (assoc st
-                  :regs (conj regs nxt)
-                  :slots (assoc slots slot (d2-val->atom nxt))))]
+           (d2-write-slot st slot nxt))]
         [:di-state-swap-slot-when [g slot caps upd]
          (if (d2-truthy? (d2-reg-get regs g))
-           (let [cur (d2-atom->val (get slots slot (da-nil)))
+           (let [cur (d2-read-slot slots maps slot)
                  nxt (d2-eval-mid-prog upd (into [cur] (d2-capture-regs regs caps)))]
-             (assoc st
-                    :regs (conj regs nxt)
-                    :slots (assoc slots slot (d2-val->atom nxt))))
+             (d2-write-slot st slot nxt))
            (assoc st :regs (conj regs (dv-nil))))]
         [:di-state-swap-map [slot caps upd]
          (let [cur (dv-map (get maps slot (d2-empty-map)))
@@ -1264,12 +1294,43 @@
   (= (if a (dv-bool true) (dv-bool b)) (dv-bool (or a b)))
   {:proof [(l/cases a) [(l/simp)] [(l/simp)]]})
 
+(l/defthm d2-safe-subs-from-eq
+  "Clamped `d2-safe-subs-from` equals Lean's total `subs` on every string and `:nat` index."
+  [[s :string] [n :nat]]
+  (= (d2-safe-subs-from s n) (subs s n))
+  {:proof [(l/unfold d2-safe-subs-from)
+           (l/split)
+           [l/rfl]
+           [(l/simp [subs String/length-toList])
+            l/omega]]})
+
+(l/defthm d2-safe-subs-eq
+  "Clamped `d2-safe-subs` equals Lean's total `subs` on every string and `:nat` slice `[a, b)`."
+  [[s :string] [a :nat] [b :nat]]
+  (= (d2-safe-subs s a b) (subs s a b))
+  {:proof [(l/simp [d2-safe-subs])
+           (l/split)
+           [(l/simp [subs])
+            (l/if [hle (<= b (count s))]
+              [(l/have hmin (= (min b (count s)) b) :by [l/omega])
+               (l/rw [hmin])]
+              [(l/have hmin (= (min b (count s)) (count s)) :by [l/omega])
+               (l/rw [hmin])
+               (l/have ht1 (= (take (- (count s) a) (drop a (vec s))) (drop a (vec s)))
+                 :by [(l/apply List/take-all) (l/simp [String/length-toList])])
+               (l/have ht2 (= (take (- b a) (drop a (vec s))) (drop a (vec s)))
+                 :by [(l/apply List/take-all) (l/simp [String/length-toList]) l/omega])
+               (l/rw [ht1 ht2])])]
+           [(l/simp [subs String/length-toList])
+            l/omega]]})
+
 (l/defthm d2-reduce-sim-vec-i32
   "Generic fold simulation: `List.foldl` over `D2Val` vs `[:vec :i32]`."
   [[step [:-> D2Val :i32 D2Val]] [f [:-> [:vec :i32] :i32 [:vec :i32]]]
    [init [:vec :i32]] [xs [:vec :i32]]]
-  (l/given [hstep (l/forall [[a [:vec :i32]] [x :i32]]
-                    (= (step (dv-vec-i32 a) x) (dv-vec-i32 (f a x))))]
+  (l/given [hstep [(l/forall [[a [:vec :i32]] [x :i32]]
+                     (= (step (dv-vec-i32 a) x) (dv-vec-i32 (f a x))))
+                   "step simulates f pointwise on encoded [:vec :i32] accumulators"]]
     (= (reduce step (dv-vec-i32 init) xs)
        (dv-vec-i32 (reduce f init xs))))
   {:proof
@@ -1281,8 +1342,9 @@
   "Generic fold simulation: `List.foldl` over `D2Val` vs `:i32`."
   [[step [:-> D2Val :i32 D2Val]] [f [:-> :i32 :i32 :i32]]
    [init :i32] [xs [:vec :i32]]]
-  (l/given [hstep (l/forall [[a :i32] [x :i32]]
-                    (= (step (dv-i32 a) x) (dv-i32 (f a x))))]
+  (l/given [hstep [(l/forall [[a :i32] [x :i32]]
+                     (= (step (dv-i32 a) x) (dv-i32 (f a x))))
+                   "step simulates f pointwise on encoded :i32 accumulators"]]
     (= (reduce step (dv-i32 init) xs)
        (dv-i32 (reduce f init xs))))
   {:proof
@@ -1296,8 +1358,9 @@
   "Generic fold simulation: `List.foldl` over `D2Val` vs `:i64` (`Int`)."
   [[step [:-> D2Val :i32 D2Val]] [f [:-> lean-int :i32 lean-int]]
    [init lean-int] [xs [:vec :i32]]]
-  (l/given [hstep (l/forall [[a lean-int] [x :i32]]
-                    (= (step (dv-i64 a) x) (dv-i64 (f a x))))]
+  (l/given [hstep [(l/forall [[a lean-int] [x :i32]]
+                     (= (step (dv-i64 a) x) (dv-i64 (f a x))))
+                   "step simulates f pointwise on encoded :i64 accumulators"]]
     (= (reduce step (dv-i64 init) xs)
        (dv-i64 (reduce f init xs))))
   {:proof
@@ -1309,8 +1372,9 @@
   "Generic fold simulation: `List.foldl` over `D2Val` vs `:nat`."
   [[step [:-> D2Val :i32 D2Val]] [f [:-> :nat :i32 :nat]]
    [init :nat] [xs [:vec :i32]]]
-  (l/given [hstep (l/forall [[a :nat] [x :i32]]
-                    (= (step (dv-nat a) x) (dv-nat (f a x))))]
+  (l/given [hstep [(l/forall [[a :nat] [x :i32]]
+                     (= (step (dv-nat a) x) (dv-nat (f a x))))
+                   "step simulates f pointwise on encoded :nat accumulators"]]
     (= (reduce step (dv-nat init) xs)
        (dv-nat (reduce f init xs))))
   {:proof
@@ -1322,8 +1386,9 @@
   "Generic fold simulation: `List.foldl` over `D2Val` vs `[:vec :string]`."
   [[step [:-> D2Val :string D2Val]] [f [:-> [:vec :string] :string [:vec :string]]]
    [init [:vec :string]] [xs [:vec :string]]]
-  (l/given [hstep (l/forall [[a [:vec :string]] [x :string]]
-                    (= (step (dv-vec-str a) x) (dv-vec-str (f a x))))]
+  (l/given [hstep [(l/forall [[a [:vec :string]] [x :string]]
+                     (= (step (dv-vec-str a) x) (dv-vec-str (f a x))))
+                   "step simulates f pointwise on encoded [:vec :string] accumulators"]]
     (= (reduce step (dv-vec-str init) xs)
        (dv-vec-str (reduce f init xs))))
   {:proof
@@ -1335,8 +1400,9 @@
   "Generic fold simulation: `List.foldl` over `D2Val` vs `:string`."
   [[step [:-> D2Val :string D2Val]] [f [:-> :string :string :string]]
    [init :string] [xs [:vec :string]]]
-  (l/given [hstep (l/forall [[a :string] [x :string]]
-                    (= (step (dv-str a) x) (dv-str (f a x))))]
+  (l/given [hstep [(l/forall [[a :string] [x :string]]
+                     (= (step (dv-str a) x) (dv-str (f a x))))
+                   "step simulates f pointwise on encoded :string accumulators"]]
     (= (reduce step (dv-str init) xs)
        (dv-str (reduce f init xs))))
   {:proof
@@ -1348,8 +1414,9 @@
   "Generic fold simulation: `List.foldl` over `D2Val` vs `:nat` over `[:vec :string]`."
   [[step [:-> D2Val :string D2Val]] [f [:-> :nat :string :nat]]
    [init :nat] [xs [:vec :string]]]
-  (l/given [hstep (l/forall [[a :nat] [x :string]]
-                    (= (step (dv-nat a) x) (dv-nat (f a x))))]
+  (l/given [hstep [(l/forall [[a :nat] [x :string]]
+                     (= (step (dv-nat a) x) (dv-nat (f a x))))
+                   "step simulates f pointwise on encoded :nat accumulators"]]
     (= (reduce step (dv-nat init) xs)
        (dv-nat (reduce f init xs))))
   {:proof
@@ -1499,28 +1566,59 @@
     :else (throw (ex-info (str "d2-cert: unsupported literal " (pr-str v)) {:val v}))))
 
 (defn- is-map-ir?
-  "Heuristically detect whether an IR node produces a map/struct (`dv-map`) for
-  selecting map vs scalar atom instructions."
+  "Detect whether an IR node produces a map/struct (`dv-map`) for selecting map
+  vs scalar atom instructions (also recognizing tracked map-valued locals)."
+  ([node] (is-map-ir? node #{}))
+  ([node map-locals]
+   (let [n (unwrap-do node)
+         k (when (map? n) (get n "kind"))]
+     (cond
+       (= k "map") true
+       (and (= k "primitive_literal") (map? (get n "data"))) true
+       (= k "local_reference") (contains? map-locals (name (get n "name")))
+       (= k "let")
+       (let [ml2 (reduce (fn [ml [b v]]
+                           (if (is-map-ir? v ml) (conj ml (name b)) (disj ml (name b))))
+                         map-locals (get n "pairs"))]
+         (is-map-ir? (get n "body") ml2))
+       (= k "if_")
+       (or (is-map-ir? (get n "then") map-locals) (is-map-ir? (get n "else") map-locals))
+       (or (= k "call") (= k "cpp_call"))
+       (let [op (ir-op-short-name (get n "source"))]
+         (cond
+           (or (= op "assoc") (= op "dissoc") (= op "update")) true
+           :else
+           (let [qname (get (get n "source") "qualified_name")
+                 qns   (when (symbol? qname) (namespace qname))
+                 found (when qns (rt/source-of qname qns))]
+             (if found
+               (let [cir (rt/ir-analyze (second found) qns)
+                     cbody (get (first (get (get cir "value") "arities")) "body")]
+                 (is-map-ir? cbody #{}))
+               false))))
+       :else false))))
+
+(defn- ir-has-stateful-op?
+  "True if IR subtree `node` contains a `reset!`, `swap!`, or `throw_`."
   [node]
-  (let [n (unwrap-do node)
-        k (when (map? n) (get n "kind"))]
-    (cond
-      (= k "map") true
-      (and (= k "primitive_literal") (map? (get n "data"))) true
-      (or (= k "call") (= k "cpp_call"))
-      (let [op (ir-op-short-name (get n "source"))]
-        (cond
-          (or (= op "assoc") (= op "dissoc") (= op "update")) true
-          :else
-          (let [qname (get (get n "source") "qualified_name")
-                qns   (when (symbol? qname) (namespace qname))
-                found (when qns (rt/source-of qname qns))]
-            (if found
-              (let [cir (rt/ir-analyze (second found) qns)
-                    cbody (get (first (get (get cir "value") "arities")) "body")]
-                (is-map-ir? cbody))
-              false))))
-      :else false)))
+  (cond
+    (map? node)
+    (let [k (get node "kind")]
+      (cond
+        (= k "throw_") true
+        (or (= k "call") (= k "cpp_call"))
+        (let [op (ir-op-short-name (get node "source"))]
+          (or (= op "reset!") (= op "swap!")
+              (boolean (some ir-has-stateful-op? (get node "args")))))
+        :else (boolean (some ir-has-stateful-op? (vals node)))))
+    (sequential? node)
+    (boolean (some ir-has-stateful-op? node))
+    :else false))
+
+(defn- combine-guard [cur-g new-g tier st]
+  (if (nil? cur-g)
+    [new-g st]
+    (emit-leaf st tier `(jank2lean.d2-cert/dl-bin :and-val ~cur-g ~new-g))))
 
 (defn- infer-vec-ret-kind
   "Infer `ret-kind` (`:vec-i32`, `:vec-str`, or `:vec-atom`) for `map`/`mapv`."
@@ -1701,7 +1799,7 @@
       (emit-leaf st tier `(jank2lean.d2-cert/dl-const-nat 1024)))))
 
 (defn- lower-swap-call
-  "Lower `(swap! target f extra-args...)` (optionally guarded by `guard-reg`)."
+  "Lower `(swap! target f extra-args...)` (optionally guarded by `guard-reg` or `(:guard-reg st)`)."
   [args guard-reg env-map mode tier st]
   (let [_ (when-not (= tier :top)
             (throw (ex-info "d2-cert: swap! is only supported at top tier" {:tier tier})))
@@ -1709,39 +1807,48 @@
         slot (extract-atom-slot target-ir)
         _ (when-not slot
             (throw (ex-info "d2-cert: swap! target must be (:slot obj) or local atom" {:target target-ir})))
+        [eff-guard st0] (if guard-reg
+                          (combine-guard (:guard-reg st) guard-reg tier st)
+                          [(:guard-reg st) st])
         fn-ir (nth args 1)
         fn-op (ir-op-short-name fn-ir)
         extra-args (vec (drop 2 args))
-        map-atom? (or (= fn-op "update") (= fn-op "assoc") (= fn-op "dissoc"))
-        [cap-regs upd-prog st1] (compile-fn-application-subprog fn-ir [0] extra-args env-map mode :mid st)]
+        [cap-regs upd-prog st1] (compile-fn-application-subprog fn-ir [0] extra-args env-map mode :mid st0)
+        last-ins (last upd-prog)
+        last-op (when (seq? last-ins) (name (first last-ins)))
+        map-atom? (or (= fn-op "update") (= fn-op "assoc") (= fn-op "dissoc")
+                      (= last-op "di-mk-map") (= last-op "di-map-assoc") (= last-op "di-map-dissoc"))]
     (cond
-      (and map-atom? (some? guard-reg))
-      (emit-raw st1 `(jank2lean.d2-cert/di-state-swap-map-when ~guard-reg ~slot ~cap-regs ~upd-prog))
+      (and map-atom? (some? eff-guard))
+      (emit-raw st1 `(jank2lean.d2-cert/di-state-swap-map-when ~eff-guard ~slot ~cap-regs ~upd-prog))
       map-atom?
       (emit-raw st1 `(jank2lean.d2-cert/di-state-swap-map ~slot ~cap-regs ~upd-prog))
-      (some? guard-reg)
-      (emit-raw st1 `(jank2lean.d2-cert/di-state-swap-slot-when ~guard-reg ~slot ~cap-regs ~upd-prog))
+      (some? eff-guard)
+      (emit-raw st1 `(jank2lean.d2-cert/di-state-swap-slot-when ~eff-guard ~slot ~cap-regs ~upd-prog))
       :else
       (emit-raw st1 `(jank2lean.d2-cert/di-state-swap-slot ~slot ~cap-regs ~upd-prog)))))
 
 (defn- lower-reset-call
-  "Lower `(reset! target val)` (optionally guarded by `guard-reg`)."
+  "Lower `(reset! target val)` (optionally guarded by `guard-reg` or `(:guard-reg st)`)."
   [args guard-reg env-map mode tier st]
   (let [_ (when-not (= tier :top)
             (throw (ex-info "d2-cert: reset! is only supported at top tier" {:tier tier})))
         slot (extract-atom-slot (nth args 0))
         _ (when-not slot
             (throw (ex-info "d2-cert: reset! target must be (:slot obj) or local atom" {:target (nth args 0)})))
+        [eff-guard st0] (if guard-reg
+                          (combine-guard (:guard-reg st) guard-reg tier st)
+                          [(:guard-reg st) st])
         val-ir (nth args 1)
-        [rv st1] (lower-ir-node val-ir env-map mode tier st)
-        map-val? (is-map-ir? val-ir)]
+        [rv st1] (lower-ir-node val-ir env-map mode tier st0)
+        map-val? (is-map-ir? val-ir (or (:map-locals st1) #{}))]
     (cond
-      (and map-val? (some? guard-reg))
-      (emit-raw st1 `(jank2lean.d2-cert/di-state-reset-map-when ~guard-reg ~slot ~rv))
+      (and map-val? (some? eff-guard))
+      (emit-raw st1 `(jank2lean.d2-cert/di-state-reset-map-when ~eff-guard ~slot ~rv))
       map-val?
       (emit-raw st1 `(jank2lean.d2-cert/di-state-reset-map ~slot ~rv))
-      (some? guard-reg)
-      (emit-raw st1 `(jank2lean.d2-cert/di-state-reset-slot-when ~guard-reg ~slot ~rv))
+      (some? eff-guard)
+      (emit-raw st1 `(jank2lean.d2-cert/di-state-reset-slot-when ~eff-guard ~slot ~rv))
       :else
       (emit-raw st1 `(jank2lean.d2-cert/di-state-reset-slot ~slot ~rv)))))
 
@@ -1810,8 +1917,12 @@
                      (nth (get v-ir "args") 0)
                      v-ir)
             [rm s1] (lower-ir-node msg-ir env-map mode tier st)]
-        (if (= tier :top)
+        (cond
+          (and (= tier :top) (some? (:guard-reg s1)))
+          (emit-raw s1 `(jank2lean.d2-cert/di-throw-when ~(:guard-reg s1) ~rm))
+          (= tier :top)
           (emit-raw s1 `(jank2lean.d2-cert/di-throw ~rm))
+          :else
           (emit-leaf s1 tier `(jank2lean.d2-cert/dl-throw ~rm))))
 
       (= kind "try_")
@@ -1840,7 +1951,8 @@
             then-call? (or (= (get then-ir "kind") "call") (= (get then-ir "kind") "cpp_call"))
             then-op (when then-call? (ir-op-short-name (get then-ir "source")))
             then-args (when then-call? (get then-ir "args"))
-            has-throw? (or (ir-contains-kind? then-ir "throw_") (ir-contains-kind? else-ir "throw_"))]
+            has-throw? (or (ir-contains-kind? then-ir "throw_") (ir-contains-kind? else-ir "throw_"))
+            has-state? (or (ir-has-stateful-op? then-ir) (ir-has-stateful-op? else-ir))]
         (cond
           ;; Guarded `(when cond (swap! ...))`
           (and (= tier :top) else-nil? then-call? (= then-op "swap!"))
@@ -1855,14 +1967,28 @@
           ;; Guarded `(when cond (throw ...))` at top tier
           (and (= tier :top) else-nil? (= (get then-ir "kind") "throw_"))
           (let [[rc st1] (lower-ir-node cond-ir env-map mode tier st)
+                [eff-g st1b] (combine-guard (:guard-reg st1) rc tier st1)
                 v-ir (unwrap-ir (get then-ir "value"))
                 msg-ir (if (and (or (= (get v-ir "kind") "call") (= (get v-ir "kind") "cpp_call"))
                                 (= (ir-op-short-name (get v-ir "source")) "ex-info")
                                 (>= (count (get v-ir "args")) 1))
                          (nth (get v-ir "args") 0)
                          v-ir)
-                [rm st2] (lower-ir-node msg-ir env-map mode tier st1)]
-            (emit-raw st2 `(jank2lean.d2-cert/di-throw-when ~rc ~rm)))
+                [rm st2] (lower-ir-node msg-ir env-map mode tier st1b)]
+            (emit-raw st2 `(jank2lean.d2-cert/di-throw-when ~eff-g ~rm)))
+
+          ;; General stateful `if` at top tier: guard each branch's mutations with `rc` / `!rc` (TCB D-14)
+          (and (= tier :top) has-state?
+               (or (not has-throw?)
+                   (ir-has-stateful-op? (assoc node "kind" "do_"))))
+          (let [outer-g (:guard-reg st)
+                [rc st1] (lower-ir-node cond-ir env-map mode tier st)
+                [then-g st2] (combine-guard outer-g rc tier st1)
+                [rt st3] (lower-ir-node (get node "then") env-map mode tier (assoc st2 :guard-reg then-g))
+                [rnot st4] (emit-leaf (assoc st3 :guard-reg outer-g) tier `(jank2lean.d2-cert/dl-un :not ~rc))
+                [else-g st5] (combine-guard outer-g rnot tier st4)
+                [re st6] (lower-ir-node (get node "else") env-map mode tier (assoc st5 :guard-reg else-g))]
+            (emit-leaf (assoc st6 :guard-reg outer-g) tier `(jank2lean.d2-cert/dl-select ~rc ~rt ~re)))
 
           ;; Lazy `if` when either branch can throw (prevents eager throw on untaken branch!)
           (and has-throw? (not= tier :leaf))
@@ -1967,8 +2093,11 @@
                       (lower-ir-node body em mode tier s)
                       (let [p (first ps)
                             nm (name (first p))
-                            [r s'] (lower-ir-node (second p) em mode tier s)]
-                        (step-pairs (rest ps) (assoc em nm r) s'))))]
+                            val-ir (second p)
+                            ml (or (:map-locals s) #{})
+                            ml' (if (is-map-ir? val-ir ml) (conj ml nm) (disj ml nm))
+                            [r s'] (lower-ir-node val-ir em mode tier s)]
+                        (step-pairs (rest ps) (assoc em nm r) (assoc s' :map-locals ml')))))]
             (step-pairs pairs env-map st))))
 
       (or (= kind "cpp_call") (= kind "call"))
@@ -2605,6 +2734,7 @@
            jank2lean.d2-cert/d2-vec-first jank2lean.d2-cert/d2-vec-second
            jank2lean.d2-cert/d2-vec-last jank2lean.d2-cert/d2-vec-rest jank2lean.d2-cert/d2-vec-reverse
            jank2lean.d2-cert/d2-str-subs-from jank2lean.d2-cert/d2-str-subs
+           jank2lean.d2-cert/d2-safe-subs-from-eq jank2lean.d2-cert/d2-safe-subs-eq
            jank2lean.d2-cert/d2-is-nil? jank2lean.d2-cert/d2-is-ex? jank2lean.d2-cert/d2-ex-msg
            jank2lean.d2-cert/d2-to-int-poly
            jank2lean.d2-cert/d2-val-eq
@@ -2695,20 +2825,24 @@
                             jank2lean.d2-cert/d2-ite-dv-bool-self-or
                             jank2lean.d2-cert/d2-ite-dv-bool-self-and
                             jank2lean.d2-cert/d2-ite-dv-bool-false
-                            jank2lean.d2-cert/d2-ite-dv-bool-true]
+                            jank2lean.d2-cert/d2-ite-dv-bool-true
+                            jank2lean.d2-cert/d2-safe-subs-from-eq
+                            jank2lean.d2-cert/d2-safe-subs-eq]
                           sim-lemmas))
                    '[jank2lean.d2-cert/d2-eval-bin-or-bool
                      jank2lean.d2-cert/d2-eval-bin-and-bool
                      jank2lean.d2-cert/d2-ite-dv-bool-self-or
                      jank2lean.d2-cert/d2-ite-dv-bool-self-and
                      jank2lean.d2-cert/d2-ite-dv-bool-false
-                     jank2lean.d2-cert/d2-ite-dv-bool-true])
+                     jank2lean.d2-cert/d2-ite-dv-bool-true
+                     jank2lean.d2-cert/d2-safe-subs-from-eq
+                     jank2lean.d2-cert/d2-safe-subs-eq])
         proof-vec (vec (concat
                          maybe-splits
                          [`(l/all-goals ~simp-step)]
                          named-red-steps
                          anon-red-steps
-                         [`(l/all-goals (l/try-step (l/congr)))]
+                         [`(l/all-goals (l/try-step (l/congr 1)))]
                          pre-splits
                          [`(l/all-goals (l/try-step (l/split)))
                           `(l/all-goals (l/try-step (l/congr)))

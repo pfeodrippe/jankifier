@@ -1,0 +1,175 @@
+(ns db.specular-regressions-test
+  "Runtime regression tests covering all 12 Specular DB audit findings (D-1..D-9, D-11..D-13):
+   - D-1: Dynamic peer address survives `core/restarted` BEFORE log compaction (`node/persisted-node-addrs`)
+   - D-2: Commit-anchored pending leases (`L2:`) stay alive under concurrent commits (`ttl=1`)
+   - D-3: Incremental backup refuses SST reuse when source DB is recreated at the exact same path
+   - D-4 & D-9: HTTP framing rejects `Transfer-Encoding: chunked` (-2 / :not-implemented) and
+     duplicate `Content-Length` headers even when the first is `0` (-1 / :bad-request)
+   - D-5: Plain values starting with `\"L1:\"`, `\"L2:\"`, `\"P1:\"` are escaped cleanly and never
+     misinterpreted or rewritten as leases
+   - D-6: HTTP query params percent-decode `%XX` and `+`
+   - D-7: HTTP JSON serializer escapes all C0 control bytes (`< 32`) as valid RFC 8259 escapes
+   - D-8: Malformed `limit=abc` / `from_version=abc` rejected by `parse-opt-pos-int` / `parse-opt-nonneg-int`
+   - D-11: `backup/verify-backup!` opens strictly read-only and never deletes orphan `.rows` files
+   - D-12: `engine/read-files!` rejects valid-CRC non-map/malformed `files` manifest before touching `.rows`
+   - D-13: `disk/delete-dir!` removes all files and returns normalized `-errno` (not `-1`) on missing dir"
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is]]
+            [db.backup :as backup]
+            [db.disk :as disk]
+            [db.engine :as engine]
+            [db.http-kv :as http-kv]
+            [db.lease :as lease]
+            [db.node :as node]
+            [db.requests :as requests]
+            [db.txn :as txn]
+            [db.watch :as watch]
+            [raft.bin :as bin]
+            [raft.core :as core]
+            [raft.durable :as durable]))
+
+(deftest d1-persisted-node-addrs-survive-restart-before-compaction
+  (let [s0 (assoc (core/new-state 1 [1 2])
+                  :current-term 1
+                  :commit-index 2
+                  :snapshot-index 0
+                  :log [(core/entry 0 0 0)
+                        (core/entry 1 1 {:sys :node-addr :id 2 :addr ["127.0.0.1" 9602 9702]})
+                        (core/config-entry 1 2 [1 2])])
+        restarted (core/restarted s0)]
+    (is (= 0 (:commit-index restarted)))
+    (is (= {2 ["127.0.0.1" 9602 9702]} (node/persisted-node-addrs restarted)))))
+
+(deftest d2-concurrent-commit-anchored-leases-stay-alive
+  (let [dir (str "/tmp/db-reg-d2-" (cpp/jank.runtime.current_time))
+        eng (engine/open! dir)
+        ;; Two concurrent transactions both read at version 0 and request ttl=1.
+        tx1 {:client "c1" :request 1 :seen 0 :keys [] :ranges []
+             :writes {"k1" (lease/encode-pending-grant 1 "v1")}}
+        tx2 {:client "c2" :request 1 :seen 0 :keys [] :ranges []
+             :writes {"k2" (lease/encode-pending-grant 1 "v2")}}]
+    (txn/apply! eng 1 tx1)
+    (txn/apply! eng 2 tx2)
+    (let [raw1 (txn/read! eng "k1" 2)
+          raw2 (txn/read! eng "k2" 2)]
+      ;; k1 committed at v=1 with ttl=1 -> expires at 2 (expired at 2, alive at 1).
+      (is (= "v1" (lease/visible-value (txn/read! eng "k1" 1) 1)))
+      (is (nil? (lease/visible-value raw1 2)))
+      ;; k2 committed at v=2 with ttl=1 -> anchored to ACTUAL commit v=2 -> expires at 3 (ALIVE at 2!).
+      (is (true? (lease/leased-bytes? raw2)))
+      (is (= 3 (lease/decode-expires-at raw2)))
+      (is (= "v2" (lease/visible-value raw2 2)))
+      ;; Renewing k2 at commit version 3 extends expiry to 3 + 5 = 8.
+      (let [tx3 {:client "c3" :request 1 :seen 2 :keys [] :ranges []
+                 :writes {"k2" (lease/encode-pending-renew 3 5 "v2")}}]
+        (txn/apply! eng 3 tx3)
+        (let [raw3 (txn/read! eng "k2" 3)]
+          (is (= 8 (lease/decode-expires-at raw3)))
+          (is (= "v2" (lease/visible-value raw3 7)))
+          (is (nil? (lease/visible-value raw3 8))))))))
+
+(deftest d5-plain-values-with-reserved-prefixes-roundtrip-safely
+  (doseq [plain ["hello" "" "L1:" "L1:0123456789hello" "L2:01234567890123456789x" "P1:nested"]]
+    (let [esc (lease/escape-plain plain)]
+      (is (false? (lease/leased-bytes? esc)))
+      (is (false? (lease/pending-bytes? esc)))
+      (is (= plain (lease/unescape-plain esc)))
+      (is (= plain (lease/visible-value esc 999)))
+      ;; Applying through txn/apply! does NOT touch escaped plain values.
+      (is (= esc (lease/resolve-write esc 42)))))
+  ;; Watch row->event unescapes plain values transparently.
+  (let [ev (watch/row->event {:key "kmykey" :version 5 :value (lease/escape-plain "L1:0123456789hello")})]
+    (is (= "L1:0123456789hello" (:value ev)))))
+
+(deftest d3-d11-d12-backup-incarnation-readonly-verify-and-manifest-validation
+  (let [stamp (cpp/jank.runtime.current_time)
+        dir-a (str "/tmp/db-reg-d3-" stamp "/src/rows-1")
+        bkp (str "/tmp/db-reg-d3-" stamp "/bkp")]
+    (durable/make-dir! disk/os-disk dir-a)
+    (let [eA (engine/open! dir-a)]
+      (txn/apply! eA 1 {:client "c1" :request 1 :seen 0 :keys [] :ranges [] :writes {"k" "aaaa"}})
+      (engine/flush! eA)
+      (let [incA (engine/incarnation! eA)]
+        (is (string? incA))
+        (is (= incA (engine/incarnation! eA)))
+        ;; Recreate fresh DB at exact same path -> brand new incarnation token!
+        (disk/delete-dir! disk/os-disk dir-a)
+        (durable/make-dir! disk/os-disk dir-a)
+        (let [eB (engine/open! dir-a)]
+          (txn/apply! eB 1 {:client "c1" :request 1 :seen 0 :keys [] :ranges [] :writes {"k" "bbbb"}})
+          (engine/flush! eB)
+          (let [incB (engine/incarnation! eB)]
+            (is (string? incB))
+            (is (not= incA incB))
+            ;; existing-run-bytes MUST refuse reuse when incarnation changed even with identical :of path!
+            (is (= {} (backup/existing-run-bytes disk/os-disk dir-a [[1 0 100 1]] dir-a dir-a incA incB)))))
+        ;; D-11: verify-backup! must NOT delete unreferenced .rows files!
+        (durable/make-dir! disk/os-disk bkp)
+        (let [e-bkp (engine/open! bkp)]
+          (txn/apply! e-bkp 1 {:client "c1" :request 1 :seen 0 :keys [] :ranges [] :writes {"k" "ok"}})
+          (engine/flush! e-bkp))
+        (let [orphan (str bkp "/999.rows")]
+          (durable/write-to! disk/os-disk orphan false "partial-file")
+          (is (true? (durable/file-exists? disk/os-disk orphan)))
+          (let [v (backup/verify-backup! bkp)]
+            (is (true? (:ok v)))
+            (is (true? (durable/file-exists? disk/os-disk orphan)))))
+        ;; D-12: valid-CRC non-map `files` manifest must throw without deleting .rows files!
+        (let [corrupt-dir (str "/tmp/db-reg-d12-" stamp)]
+          (durable/make-dir! disk/os-disk corrupt-dir)
+          (let [e-c (engine/open! corrupt-dir)]
+            (txn/apply! e-c 1 {:client "c1" :request 1 :seen 0 :keys [] :ranges [] :writes {"k" "keep"}})
+            (engine/flush! e-c))
+          (durable/replace! disk/os-disk (engine/files-path corrupt-dir) (bin/encode-frame 0))
+          (let [threw? (try
+                         (engine/open! corrupt-dir)
+                         false
+                         (catch cpp/jank.runtime.object_ref _ true))]
+            (is (true? threw?))
+            (is (true? (durable/file-exists? disk/os-disk (engine/run-path corrupt-dir 1))))))))))
+
+(deftest d4-d6-d7-d8-d9-http-kv-hardening
+  ;; D-4: Transfer-Encoding: chunked returns -2 -> :not-implemented (never empty-body delete!).
+  (let [chunked-req "POST /kv?key=k HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+        framed (http-kv/frame-http-request chunked-req)]
+    (is (= :not-implemented (:status framed))))
+  ;; D-9: Duplicate Content-Length starting with 0 returns -1 -> :bad-request.
+  (let [dup-cl-req "POST /kv?key=k HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 5\r\n\r\nhello"
+        framed (http-kv/frame-http-request dup-cl-req)]
+    (is (= :bad-request (:status framed))))
+  ;; Valid single Content-Length still frames cleanly.
+  (let [ok-req "POST /kv?key=k HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello"
+        framed (http-kv/frame-http-request ok-req)]
+    (is (= :complete (:status framed)))
+    (is (= "hello" (:body framed))))
+  ;; D-6: percent-decode handles %20, %2520, +, %26, %3D.
+  (is (= "a b" (http-kv/percent-decode "a%20b")))
+  (is (= "a%20b" (http-kv/percent-decode "a%2520b")))
+  (is (= "a b" (http-kv/percent-decode "a+b")))
+  (is (= {"k&1" "v=2" "key" "a b"} (http-kv/parse-query "k%261=v%3D2&key=a%20b")))
+  ;; D-7: json-escape-char escapes ALL C0 control chars (< 32).
+  (is (= "\\u0000" (http-kv/json-escape-char (char 0))))
+  (is (= "\\b" (http-kv/json-escape-char (char 8))))
+  (is (= "\\f" (http-kv/json-escape-char (char 12))))
+  (is (= "\\u001f" (http-kv/json-escape-char (char 31))))
+  (let [encoded (http-kv/json-str (str "a" (char 0) (char 8) (char 31) "b"))]
+    (is (= "\"a\\u0000\\b\\u001fb\"" encoded)))
+  ;; D-8: malformed limit / from_version rejected instead of treated as absent.
+  (is (= {:ok true :val nil} (http-kv/parse-opt-pos-int nil)))
+  (is (= {:ok true :val 10} (http-kv/parse-opt-pos-int "10")))
+  (is (= {:ok false :val nil} (http-kv/parse-opt-pos-int "abc")))
+  (is (= {:ok false :val nil} (http-kv/parse-opt-pos-int "0")))
+  (is (= {:ok true :val 0} (http-kv/parse-opt-nonneg-int nil 0)))
+  (is (= {:ok true :val 0} (http-kv/parse-opt-nonneg-int "0" 0)))
+  (is (= {:ok false :val nil} (http-kv/parse-opt-nonneg-int "abc" 0))))
+
+(deftest d13-delete-dir-removes-children-and-returns-neg-errno
+  (let [stamp (cpp/jank.runtime.current_time)
+        dir (str "/tmp/db-reg-d13-" stamp)]
+    (durable/make-dir! disk/os-disk dir)
+    (doseq [i (range 20)]
+      (durable/write-to! disk/os-disk (str dir "/f-" i ".rows") false "x"))
+    (is (= 0 (disk/delete-dir! disk/os-disk dir)))
+    (is (false? (durable/file-exists? disk/os-disk dir)))
+    ;; Deleting a non-existent directory returns -ENOENT (< -1 on macOS/Linux, where ENOENT=2 -> -2).
+    (is (= -2 (disk/delete-dir! disk/os-disk dir)))))

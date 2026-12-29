@@ -143,8 +143,8 @@ cat > "$APP/proofs/my_app/proof/core_proof.jank" <<'EOF'
 
 (l/defthm flip-sign-involutive
   [[u :i64]]
-  (l/given [_ (<= 0 u)
-            _ (< u 4294967296)]
+  (l/given [_ [(<= 0 u) "unsigned 32-bit input is non-negative"]
+            _ [(< u 4294967296) "unsigned 32-bit input fits below 2^32"]]
     (= (tuple/flip-sign-u32 (tuple/flip-sign-u32 u)) u))
   {:proof [(l/simp [tuple/flip-sign-u32]) l/omega]})
 

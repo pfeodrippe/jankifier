@@ -36,6 +36,7 @@
 (l/defstruct-model D2PreVote
   [[:active :bool]
    [:next-term :nat]
+   [:round :nat]
    [:votes [:vec :i32]]])
 
 (l/defstruct-model D2TimeoutMsg
@@ -59,9 +60,10 @@
 
 (defn encode-d2-pre-vote [pv]
   (d2/dv-map
-    (assoc (assoc (assoc (d2/d2-empty-map)
-                         :active (d2/da-bool (:active pv)))
-                  :next-term (d2/da-nat (:next-term pv)))
+    (assoc (assoc (assoc (assoc (d2/d2-empty-map)
+                                :active (d2/da-bool (:active pv)))
+                         :next-term (d2/da-nat (:next-term pv)))
+                  :round (d2/da-nat (:round pv)))
            :votes (d2/da-vec-i32 (:votes pv)))))
 (l/defschema encode-d2-pre-vote [[pv D2PreVote]] d2/D2Val)
 
@@ -96,6 +98,7 @@
 (l/defschema raft.core/client-entry? [[e D2LogEntry]] :bool)
 (l/defschema raft.protocol/member-acks [[peers [:vec :i32]] [acks [:vec :i32]]] [:vec :i32])
 (l/defschema raft.protocol/empty-pre-vote [] D2PreVote)
+(l/defschema raft.protocol/start-pre-vote-round [[state D2RaftState] [round :nat]] D2PreVote)
 (l/defschema raft.protocol/start-pre-vote [[state D2RaftState]] D2PreVote)
 (l/defschema raft.protocol/pre-vote-won? [[state D2RaftState] [pv D2PreVote]] :bool)
 (l/defschema raft.ops/next-index-64 [[idx :i64]] :i64)
@@ -407,36 +410,42 @@
       [(by (l/intro h)
            (l/simp [protocol/pre-vote-won? h]))
        (by (l/intro h)
-           (l/simp [protocol/start-pre-vote h]))
+           (l/simp [protocol/start-pre-vote protocol/start-pre-vote-round protocol/empty-pre-vote h]))
        (by (l/intro h)
            (l/simp [core/add-vote h]))])]})
 
 (l/defthm d2-state-cert-server-reset-deadline
-  "STATE-MONAD DEEP-IR CERTIFICATE (Phase I.2):
+  "STATE-MONAD DEEP-IR CERTIFICATE (Phase I.2 + Specular Raft D-1):
   Proves universally over `d2-eval-state` on the REAL live Analyzer IR of
   `raft.server/reset-deadline!` that for ANY clock value `now :i64`, election
-  timeout `timeout :i64`, and prior `:pre-vote`/`:election-deadline` atoms:
+  timeout `timeout :i64`, and prior `:pre-vote` with round `r :i64`:
   1. `:election-deadline` is ALWAYS reset to `now +' timeout`.
-  2. `:pre-vote` is ALWAYS reset to `{:active false :next-term 0 :votes []}`."
-  [[now :i64] [timeout :i64] [old-dl :i64] [old-pv [:map :keyword d2/D2Atom]]]
-  (let [srv-val (d2/dv-map (assoc (d2/d2-empty-map) :election-timeout (d2/da-i64 timeout)))
-        slots0  (assoc (assoc (d2/d2-empty-map) :clock (d2/da-i64 now))
-                       :election-deadline (d2/da-i64 old-dl))
-        maps0   (assoc (d2/d2-empty-maps) :pre-vote old-pv)
-        res     (d2/d2-eval-state (auto-ir-server-reset-deadline) [srv-val] slots0 maps0)
-        pv1     (get (:maps res) :pre-vote (d2/d2-empty-map))]
-    (and (= (get (:slots res) :election-deadline (d2/da-err))
-            (d2/da-i64 (+' now timeout)))
-         (= (get pv1 :active (d2/da-err)) (d2/da-bool false))
-         (= (get pv1 :next-term (d2/da-err)) (d2/da-i64 0))
-         (= (get pv1 :votes (d2/da-err)) (d2/da-vec-i32 (d2/d2-empty-vec)))))
+  2. `:pre-vote` is ALWAYS cleared to `{:active false :next-term 0 :round (inc r) :votes []}`
+     (monotonically bumping `:round` so stale same-term PreVote grants are rejected)."
+  [[now :i64] [timeout :i64] [old-dl :i64] [r :i64] [old-pv [:map :keyword d2/D2Atom]]]
+  (l/given [hround [(= (get old-pv :round (d2/da-nil)) (d2/da-i64 r))
+                    "prior :pre-vote map holds integer :round counter r"]]
+    (let [srv-val (d2/dv-map (assoc (d2/d2-empty-map) :election-timeout (d2/da-i64 timeout)))
+          slots0  (assoc (assoc (d2/d2-empty-map) :clock (d2/da-i64 now))
+                         :election-deadline (d2/da-i64 old-dl))
+          maps0   (assoc (d2/d2-empty-maps) :pre-vote old-pv)
+          res     (d2/d2-eval-state (auto-ir-server-reset-deadline) [srv-val] slots0 maps0)
+          pv1     (get (:maps res) :pre-vote (d2/d2-empty-map))]
+      (and (= (get (:slots res) :election-deadline (d2/da-err))
+              (d2/da-i64 (+' now timeout)))
+           (= (get pv1 :active (d2/da-err)) (d2/da-bool false))
+           (= (get pv1 :next-term (d2/da-err)) (d2/da-i64 0))
+           (= (get pv1 :round (d2/da-err)) (d2/da-i64 (+' r 1)))
+           (= (get pv1 :votes (d2/da-err)) (d2/da-vec-i32 (d2/d2-empty-vec))))))
   {:proof
    [(l/simp [auto-ir-server-reset-deadline l/get-after-assoc
-             d2/d2-eval-state d2/d2-step-state d2/d2-eval-pure-ins
-             d2/d2-eval-mid d2/d2-eval-leaf
-             d2/d2-eval-un d2/d2-eval-bin d2/d2-add-poly d2/d2-reg-get
+             d2/d2-eval-state d2/d2-step-state d2/d2-write-slot d2/d2-read-slot d2/d2-is-map?
+             d2/d2-eval-pure-ins
+             d2/d2-eval-mid-prog d2/d2-step-mid d2/d2-eval-mid d2/d2-eval-leaf
+             d2/d2-eval-un d2/d2-eval-bin d2/d2-add-poly d2/d2-inc-poly
+             d2/d2-capture-regs d2/d2-reg-get
              d2/d2-empty-vec d2/d2-empty-map d2/d2-empty-maps
-             d2/d2-val->atom d2/d2-atom->val d2/d2-as-i64 d2/d2-as-map])]})
+             d2/d2-val->atom d2/d2-atom->val d2/d2-as-i64 d2/d2-as-map hround])]})
 
 (l/defthm d2-state-cert-metrics-inc-counter
   "STATE-MONAD DEEP-IR CERTIFICATE (Phase I.2 & J.2 — general `di-state-swap-map-when`):
@@ -446,8 +455,8 @@
      stepping the live Analyzer IR increments `k` to `n + 1` while leaving `k2` untouched.
   2. For a `nil` metrics atom (`dv-nil`), the `:metrics` map is untouched."
   [[k :keyword] [k2 :keyword] [n :i32] [m0 [:map :keyword d2/D2Atom]]]
-  (l/given [hdiff (not= k2 k)
-            hhas  (= (get m0 k (d2/da-nil)) (d2/da-i32 n))]
+  (l/given [hdiff [(not= k2 k) "k2 is a distinct counter key to verify frame isolation"]
+            hhas  [(= (get m0 k (d2/da-nil)) (d2/da-i32 n)) "initial counter value at key k is i32 n"]]
     (let [maps0 (assoc (d2/d2-empty-maps) :metrics m0)
           res1  (d2/d2-eval-state (auto-ir-metrics-inc-counter)
                                   [(d2/dv-bool true) (d2/dv-kw k)]
@@ -477,7 +486,7 @@
   `raft.sm`, and `raft.server`:
   1. `ops/graceful-handoff-step?` NEVER steps if not `:leader` or `elapsed >= max-grace`.
   2. `ops/timeout-now-accepted?` NEVER accepts wrong type, wrong target, non-follower, or wrong term.
-  3. `ops/add-learner` leaves `learners` unchanged if `peer = -1`, `peer = 0`, already in peers, or already a learner.
+  3. `ops/add-learner` leaves `learners` unchanged if `peer <= 0`, already in peers, or already a learner.
   4. `sm/encode-put` / `sm/kv-put?` / `sm/decode-key` / `sm/decode-val` form an exact bijection for all `k :nat, v < 1000`.
   5. `server/answer-ms` evaluates to `300`."
   [[role :keyword] [elapsed :i64] [max-g :i64]
@@ -495,7 +504,7 @@
           (= (d2/d2-eval (auto-ir-ops-timeout-now-accepted)
                          [(encode-d2-raft-state st) (encode-d2-timeout-msg msg)])
              (d2/dv-bool false)))
-    (l/=> (or (= peer -1) (= peer 0)
+    (l/=> (or (<= peer 0)
               (= (core/member? (:peers st) peer) true)
               (= (core/member? learners peer) true))
           (= (d2/d2-eval (auto-ir-ops-add-learner)
@@ -538,12 +547,11 @@
      [(l/simp [h3])]
      [(l/simp [h4])]]
     [(l/intro h)
-     (l/simp [ops/add-learner])
-     (l/rcases h [h1 h2 h3 h4])
-     [(l/simp [h1])]
+     (l/simp [ops/add-learner Int32/<=-by-value Int32/less-by-value] :at *)
+     (l/rcases h [h1 h2 h3])
+     [(l/have hng (not (< 0 (l/int peer))) :by [l/omega]) (l/simp [hng])]
      [(l/simp [h2])]
-     [(l/simp [h3])]
-     [(l/simp [h4])]]
+     [(l/simp [h3])]]
     [(l/intro hv)
      (l/simp [sm/encode-put sm/kv-put? sm/decode-key sm/decode-val sm/kv-radix])
      l/grind]
@@ -642,9 +650,9 @@
           (encode-d2-pre-vote (protocol/start-pre-vote {:id 1 :peers [1 2 3] :current-term 4 :role :follower})))
        (= (d2/d2-eval (auto-ir-protocol-pre-vote-won)
                       [(encode-d2-raft-state {:id 1 :peers [1 2 3] :current-term 4 :role :follower})
-                       (encode-d2-pre-vote {:active true :next-term 5 :votes [1 2]})])
+                       (encode-d2-pre-vote {:active true :next-term 5 :round 0 :votes [1 2]})])
           (d2/dv-bool (protocol/pre-vote-won? {:id 1 :peers [1 2 3] :current-term 4 :role :follower}
-                                              {:active true :next-term 5 :votes [1 2]})))
+                                              {:active true :next-term 5 :round 0 :votes [1 2]})))
        (= (d2/d2-eval (auto-ir-ops-graceful-handoff) [(d2/dv-kw :leader) (d2/dv-i64 50) (d2/dv-i64 500)])
           (d2/dv-bool (ops/graceful-handoff-step? :leader 50 500)))
        (= (d2/d2-eval (auto-ir-ops-add-learner)

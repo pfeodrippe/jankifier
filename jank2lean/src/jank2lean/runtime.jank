@@ -270,13 +270,26 @@
    "posix_recv"         "jank2lean.posix/posix-recv"
    "posix_errno"        "jank2lean.posix/posix-errno"
    "posix_strlen"       "jank2lean.posix/posix-strlen"
-   "posix_clock_gettime_ns" "jank2lean.posix/posix-clock-gettime-ns"})
+   "posix_clock_gettime_ns" "jank2lean.posix/posix-clock-gettime-ns"
+   "posix_ns_to_sec"    "jank2lean.posix/posix-ns-to-sec"
+   "posix_ns_to_nsec"   "jank2lean.posix/posix-ns-to-nsec"})
 
 (def builtin-posix-arity-models
   "Arity-specific POSIX variants when jank calls varargs POSIX directly."
   {["open" 2]  "jank2lean.posix/posix-open2"
    ["fcntl" 2] "jank2lean.posix/posix-fcntl2"
-   ["read" 3]  "jank2lean.posix/posix-read3"})
+   ["read" 3]  "jank2lean.posix/posix-read3"
+   ["setsockopt" 5]       "jank2lean.posix/posix-setsockopt5"
+   ["posix_setsockopt" 5] "jank2lean.posix/posix-setsockopt5"})
+
+(def macos-posix-send-models
+  "On :macos, MSG_NOSIGNAL does not exist; even passing 0x4000 (16384) does not suppress SIGPIPE."
+  {"send"               "jank2lean.posix/posix-send-macos"
+   "posix_send"         "jank2lean.posix/posix-send-macos"
+   "posix_send_slice"   "jank2lean.posix/posix-send-slice-macos"
+   "sendto"             "jank2lean.posix/posix-sendto-macos"
+   "posix_sendto"       "jank2lean.posix/posix-sendto-macos"
+   "posix_sendto_slice" "jank2lean.posix/posix-sendto-slice-macos"})
 
 (def cpp-profile-defines
   "Preprocessor flags passed to libclang shadow parsing for cross-OS `#ifdef` verification."
@@ -320,9 +333,20 @@
     :i64 'jank2lean.posix/cpp-wrap-i64
     nil))
 
+(defn wrap-cpp-const [t n]
+  (case t
+    :u8  (mod n 256)
+    :i8  (let [m (mod n 256)] (if (>= m 128) (-' m 256) m))
+    :u16 (mod n 65536)
+    :i16 (let [m (mod n 65536)] (if (>= m 32768) (-' m 65536) m))
+    :u32 (mod n 4294967296)
+    :i32 (let [m (mod n 4294967296)] (if (>= m 2147483648) (-' m 4294967296) m))
+    :u64 (if (< n 0) (list 'jank2lean.posix/cpp-wrap-u64 n) n)
+    n))
+
 (defn wrap-cpp-val [t form]
   (cond
-    (integer? form) form
+    (integer? form) (wrap-cpp-const t form)
     (contains? #{:u8 :i8 :u16 :i16 :u32 :i32 :u64} t)
       (list (cpp-wrap-sym-for t) form)
     :else form))
@@ -330,7 +354,7 @@
 (defn cpp-const-int [form]
   (when (integer? form) form))
 
-(declare ensure-cpp-fn-synthesized!)
+(declare ensure-cpp-fn-synthesized! active-cpp-profile)
 
 (defn cpp-fn-ast->jank
   "Compile a libclang free-function AST node (`[:cpp ...]` payload) into a clean
@@ -382,7 +406,7 @@
       :neg
       (let [t (second node)
             a (cpp-fn-ast->jank (nth node 2) by-name)]
-        (if (integer? a) (- 0 a) (wrap-cpp-val t (list '-' 0 a))))
+        (if (integer? a) (wrap-cpp-const t (-' 0 a)) (wrap-cpp-val t (list '-' 0 a))))
 
       :bnot
       (let [t (second node)
@@ -424,12 +448,12 @@
             a (cpp-fn-ast->jank (nth node 2) by-name)
             b (cpp-fn-ast->jank (nth node 3) by-name)]
         (cond
-          (and (integer? a) (integer? b)) (bit-or a b)
+          (and (integer? a) (integer? b)) (wrap-cpp-const t (bit-or a b))
           ;; Distribute constant flag masks over pure if-constants (`O_CREAT | O_WRONLY | (flag ? O_APPEND : O_TRUNC)`)
           (and (integer? a) (seq? b) (= 'if (first b)) (integer? (nth b 2)) (integer? (nth b 3)))
-            (list 'if (second b) (bit-or a (nth b 2)) (bit-or a (nth b 3)))
+            (list 'if (second b) (wrap-cpp-const t (bit-or a (nth b 2))) (wrap-cpp-const t (bit-or a (nth b 3))))
           (and (integer? b) (seq? a) (= 'if (first a)) (integer? (nth a 2)) (integer? (nth a 3)))
-            (list 'if (second a) (bit-or (nth a 2) b) (bit-or (nth a 3) b))
+            (list 'if (second a) (wrap-cpp-const t (bit-or (nth a 2) b)) (wrap-cpp-const t (bit-or (nth a 3) b)))
           :else (wrap-cpp-val t (list 'bit-or a b))))
 
       :band
@@ -437,7 +461,7 @@
             a (cpp-fn-ast->jank (nth node 2) by-name)
             b (cpp-fn-ast->jank (nth node 3) by-name)]
         (if (and (integer? a) (integer? b))
-          (bit-and a b)
+          (wrap-cpp-const t (bit-and a b))
           (wrap-cpp-val t (list 'bit-and a b))))
 
       :bxor
@@ -445,7 +469,7 @@
             a (cpp-fn-ast->jank (nth node 2) by-name)
             b (cpp-fn-ast->jank (nth node 3) by-name)]
         (if (and (integer? a) (integer? b))
-          (bit-xor a b)
+          (wrap-cpp-const t (bit-xor a b))
           (wrap-cpp-val t (list 'bit-xor a b))))
 
       :shl
@@ -473,10 +497,17 @@
 
       :call
       (let [cname (nth node 2)
-            cargs (map (fn [x] (cpp-fn-ast->jank x by-name)) (drop 3 node))]
+            cargs (mapv (fn [x] (cpp-fn-ast->jank x by-name)) (drop 3 node))
+            argc (count cargs)
+            macos-send (when (= (active-cpp-profile) :macos)
+                         (get macos-posix-send-models cname))]
         (cond
           (get (deref cpp-fn-models) cname)
             (cons (symbol (get (deref cpp-fn-models) cname)) cargs)
+          macos-send
+            (cons (symbol macos-send) cargs)
+          (get builtin-posix-arity-models [cname argc])
+            (cons (symbol (get builtin-posix-arity-models [cname argc])) cargs)
           (get builtin-posix-models cname)
             (cons (symbol (get builtin-posix-models cname)) cargs)
           (get by-name cname)
@@ -532,7 +563,17 @@
                           ret-schema (cpp-fn-schema-type (:ret f))]
                       ;; Reserve key before recursing into body to prevent cycles.
                       (swap! cpp-fn-synth-cache assoc [profile cname] synth-key [profile canon] synth-key)
-                      (let [body-form (cpp-fn-ast->jank (second (:body f)) by-name)
+                      (let [raw-body (cpp-fn-ast->jank (second (:body f)) by-name)
+                            ;; Enforce C++ fixed-width parameter truncation at function entry (TCB D-3).
+                            wrap-bindings
+                            (vec (mapcat (fn [[p t]]
+                                           (when (contains? #{:u8 :i8 :u16 :i16 :u32 :i32 :u64} t)
+                                             (let [ps (symbol (name p))]
+                                               [ps (list (cpp-wrap-sym-for t) ps)])))
+                                         (:args f)))
+                            body-form (if (seq wrap-bindings)
+                                        (list 'let wrap-bindings raw-body)
+                                        raw-body)
                             defn-form (list 'defn synth-sym params body-form)
                             defn-src (pr-str defn-form)]
                         (binding [*ns* (find-ns 'jank2lean.posix)]
@@ -572,7 +613,10 @@
            cpp-q (str/replace s "." "::")]
        (or (get (deref cpp-fn-models) s)
            (get (deref cpp-fn-models) short)
-           (when-let [pm (or (when argc (get builtin-posix-arity-models [short argc]))
+           (when-let [pm (or (when (= (active-cpp-profile) :macos)
+                               (or (get macos-posix-send-models s)
+                                   (get macos-posix-send-models short)))
+                             (when argc (get builtin-posix-arity-models [short argc]))
                              (get builtin-posix-models s)
                              (get builtin-posix-models short))]
              (ensure-posix-loaded!)
@@ -1957,9 +2001,27 @@
         (subs s 1 (dec (count s)))
         s))))
 
+(defn- type-ident-tokens
+  "Extract identifier tokens from a Lean type string so substring collisions
+  like `Read` inside `ReadOutcome` never trigger false positives."
+  [s]
+  (let [n (count s)]
+    (loop [i 0 start -1 acc #{}]
+      (if (>= i n)
+        (if (>= start 0) (conj acc (subs s start n)) acc)
+        (let [ch (nth s i)
+              c (int ch)
+              id? (or (and (>= c 65) (<= c 90))
+                      (and (>= c 97) (<= c 122))
+                      (and (>= c 48) (<= c 57))
+                      (= c 95) (= c 45) (= c 39))]
+          (if id?
+            (recur (inc i) (if (< start 0) i start) acc)
+            (recur (inc i) -1 (if (>= start 0) (conj acc (subs s start i)) acc))))))))
+
 (defn type-contains-map?
   "Conservative: true when a Lean type may contain a model map, directly, through a
-  struct field or as a value of any type. Unknown (nil) types are not maps."
+  struct/ADT field or as a value of any type. Unknown (nil) types are not maps."
   ([t] (type-contains-map? t 0))
   ([t depth]
    (cond
@@ -1979,11 +2041,12 @@
          (boolean (some (fn [[_ ft]]
                           (type-contains-map? (schema/lean-type-name ft) (inc depth)))
                         (:fields sdef)))
-         (boolean (some (fn [[sname _]]
-                          (and (not= t sname)
-                               (str/includes? t (str sname))
-                               (type-contains-map? (str sname) (inc depth))))
-                        structs)))))))
+         (let [toks (type-ident-tokens t)]
+           (boolean (some (fn [[sname _]]
+                            (and (not= t sname)
+                                 (contains? toks (str sname))
+                                 (type-contains-map? (str sname) (inc depth))))
+                          structs))))))))
 
 (def soundness-map-eq-msg
   "soundness: equality on a value that contains a map (a nested map, or a struct with a map field) is not modeled: jank map equality ignores entry order, the model's association lists do not")
@@ -2003,14 +2066,15 @@
 
 (defn binder-type
   "A binder's Lean type. In a statement or a proof, a type symbol, alone or
-  inside [:vec T] and the like, must name a type var (schema/check-type!);
-  model code's types come from schemas, checked where they were declared."
+  inside [:vec T] and the like, must name a type var (schema/check-type!) or
+  an in-scope `:type` parameter in `(:type-vars env)`."
   [ty env]
-  (let [check! (fn [] (when (strict-names? env) (schema/check-type! ty (:ns env) "a binder")))]
+  (let [tvs (or (:type-vars env) #{})
+        check! (fn [] (when (strict-names? env) (schema/check-type! ty (:ns env) "a binder" tvs)))]
     (when (strict-names? env)
       (schema/check-type-words! ty "a binder"))
     (cond
-      (symbol? ty) (do (check!) (name ty))
+      (symbol? ty) (do (check!) (if (contains? tvs ty) (lean-ident (name ty)) (name ty)))
       (string? ty) ty
       (keyword? ty) (or (schema/lean-type-name ty) (name ty))
       (vector? ty) (if-let [t (schema/lean-type-name ty)]
@@ -2037,11 +2101,14 @@
           ty-s (if over?
                  (strip-outer-parens (list-element-type (infer-type ty env)))
                  (binder-type ty env))
-          env2 (assoc env
-                      :bound (conj (:bound env) b)
-                      :local-types (if ty-s
-                                     (assoc (:local-types env) (name b) ty-s)
-                                     (:local-types env)))
+          env2-base (assoc env
+                           :bound (conj (:bound env) b)
+                           :local-types (if ty-s
+                                          (assoc (:local-types env) (name b) ty-s)
+                                          (:local-types env)))
+          env2 (if (and (not over?) (= ty :type))
+                 (assoc env2-base :type-vars (conj (or (:type-vars env) #{}) b))
+                 env2-base)
           rng (if over? nil (width-range-prop b ty))]
       (str "(" q " " (lean-ident (name b))
            (if over? (str " ∈ " (expr->lean ty env)) (str " : " ty-s))
@@ -3991,10 +4058,35 @@
 
           (spec-of-sym op env)
             (let [sp (spec-of-sym op env)
+                  pairs (vec (partition 2 (:binders sp)))
                   senv (assoc env :ns (:ns sp))
-                  takes (mapv (fn [[_ ty]] (binder-type ty senv)) (partition 2 (:binders sp)))]
-              (str "(" (spec-lean-name sp)
-                   (reduce (fn [acc [i x]] (str acc " " (arg->lean x env (get takes i))))
+                  [takes _] (reduce (fn [[acc cur-e] [b ty]]
+                                      (let [t (binder-type ty cur-e)
+                                            next-e (if (= ty :type)
+                                                     (assoc cur-e :type-vars (conj (or (:type-vars cur-e) #{}) b))
+                                                     cur-e)]
+                                        [(conj acc t) next-e]))
+                                    [[] senv]
+                                    pairs)
+                  imp-flags (mapv (fn [i]
+                                    (let [[b ty] (nth pairs i)]
+                                      (and (= ty :type)
+                                           (boolean (some (fn [[_ ty2]] (form-mentions? ty2 b))
+                                                          (subvec pairs (inc i)))))))
+                                  (range (count pairs)))
+                  explicit-all? (and (boolean (some identity imp-flags))
+                                     (= (count args) (count pairs)))
+                  eff-takes (if explicit-all?
+                              takes
+                              (vec (keep-indexed (fn [i t] (when-not (nth imp-flags i) t)) takes)))
+                  head-s (if explicit-all? (str "@" (spec-lean-name sp)) (spec-lean-name sp))]
+              (str "(" head-s
+                   (reduce (fn [acc [i x]]
+                             (let [t (get eff-takes i)
+                                   arg-s (if (= t "Type")
+                                           (str "(" (binder-type x env) ")")
+                                           (arg->lean x env t))]
+                               (str acc " " arg-s)))
                            "" (map-indexed vector args))
                    ")"))
 
@@ -4666,11 +4758,14 @@
           ty-s (if over?
                  (strip-outer-parens (list-element-type (infer-type ty env)))
                  (binder-type ty env))
-          env2 (assoc env
-                      :bound (conj (:bound env) b)
-                      :local-types (if ty-s
-                                     (assoc (:local-types env) (name b) ty-s)
-                                     (:local-types env)))
+          env2-base (assoc env
+                           :bound (conj (:bound env) b)
+                           :local-types (if ty-s
+                                          (assoc (:local-types env) (name b) ty-s)
+                                          (:local-types env)))
+          env2 (if (and (not over?) (= ty :type))
+                 (assoc env2-base :type-vars (conj (or (:type-vars env) #{}) b))
+                 env2-base)
           rng (if over? nil (width-range-prop b ty))]
       (str "(" q " " (lean-ident (name b))
            (if over? (str " ∈ " (expr->lean ty env)) (str " : " ty-s))
@@ -8716,46 +8811,76 @@
 (defn ir-int-lit-use-type
   "When a `let` binds a bare integer literal `v` to `nm`, infer `Nat`/`Int`/`Int32`
   from how `nm` is passed to schema'd callees, stored in struct fields, or returned
-  in `later`/`body` (allowing `Nat` only when `v` is non-negative)."
+  in `later`/`body` (allowing `Nat` only when `v` is non-negative).
+  Respects lexical shadowing so inner `let`/`fn`/`catch` bindings of `nm` never
+  pollute the outer binding's inferred type."
   [v later body nm env]
   (let [allow-nat? (ir-nonneg-int-lit? v)
         allowed? (fn [t] (or (= t "Int") (= t "Int32") (and allow-nat? (= t "Nat"))))]
     (or
-      (letfn [(walk [x]
+      (letfn [(walk-let-pairs [ps bdy]
+                (if (empty? ps)
+                  (walk bdy)
+                  (let [p (first ps)
+                        pnm (name (get p 0))
+                        pv (get p 1)]
+                    (or (walk pv)
+                        (when-not (= pnm nm)
+                          (walk-let-pairs (rest ps) bdy))))))
+              (walk [x]
                 (cond
                   (map? x)
-                    (or (when (= (get x "kind") "call")
-                          (let [q (get (get x "source") "qualified_name")
-                                args (vec (get x "args"))]
-                            (when q
-                              (let [key (resolved-key (if (symbol? q) q (symbol (str q))) (:ns env))]
-                                (some (fn [i]
-                                        (let [a (ir-unwrap-box (nth args i))]
-                                          (when (and (map? a)
-                                                     (= (get a "kind") "local_reference")
-                                                     (= (str (get a "name")) nm))
-                                            (let [pt (schema/lean-param-hint-at key i nil (count args))
-                                                  pt (if (option-type? pt) (option-inner pt) pt)]
-                                              (when (allowed? pt) pt)))))
-                                      (range (count args)))))))
-                        (when (= (get x "kind") "map")
-                          (when-let [sn (unique-struct-for-keys (ir-map-key-set x))]
-                            (let [sdef (get (deref schema/structs) sn)]
-                              (some (fn [p]
-                                      (let [kn (get p 0)
-                                            vn (ir-unwrap-box (get p 1))]
-                                        (when (and (map? vn)
-                                                   (= (get vn "kind") "local_reference")
-                                                   (= (str (get vn "name")) nm)
-                                                   (map? kn) (keyword? (get kn "data")))
-                                          (let [fnm (kw-field-name (get kn "data"))
-                                                ft (some (fn [[f t]] (when (= (kw-field-name f) fnm) (schema/lean-type-name t)))
-                                                         (:fields sdef))
-                                                ft (if (option-type? ft) (option-inner ft) ft)]
-                                            (when (allowed? ft) ft)))))
-                                    (get x "pairs")))))
-                        (some (fn [k] (when-not (ir-skip-key? k) (walk (get x k))))
-                              (keys x)))
+                    (let [kind (get x "kind")]
+                      (cond
+                        (= kind "let")
+                          (walk-let-pairs (get x "pairs") (get x "body"))
+                        (= kind "function")
+                          (some (fn [ar]
+                                  (when-not (some (fn [p] (= (name p) nm)) (get ar "params"))
+                                    (walk (get ar "body"))))
+                                (get x "arities"))
+                        (= kind "try_")
+                          (or (walk (get x "body"))
+                              (when-not (and (get x "catch_sym") (= (name (get x "catch_sym")) nm))
+                                (walk (get x "catch_body")))
+                              (some (fn [c]
+                                      (when-not (and (get c "sym") (= (name (get c "sym")) nm))
+                                        (walk (get c "body"))))
+                                    (get x "catches"))
+                              (walk (get x "finally_body")))
+                        :else
+                          (or (when (= kind "call")
+                                (let [q (get (get x "source") "qualified_name")
+                                      args (vec (get x "args"))]
+                                  (when q
+                                    (let [key (resolved-key (if (symbol? q) q (symbol (str q))) (:ns env))]
+                                      (some (fn [i]
+                                              (let [a (ir-unwrap-box (nth args i))]
+                                                (when (and (map? a)
+                                                           (= (get a "kind") "local_reference")
+                                                           (= (str (get a "name")) nm))
+                                                  (let [pt (schema/lean-param-hint-at key i nil (count args))
+                                                        pt (if (option-type? pt) (option-inner pt) pt)]
+                                                    (when (allowed? pt) pt)))))
+                                            (range (count args)))))))
+                              (when (= kind "map")
+                                (when-let [sn (unique-struct-for-keys (ir-map-key-set x))]
+                                  (let [sdef (get (deref schema/structs) sn)]
+                                    (some (fn [p]
+                                            (let [kn (get p 0)
+                                                  vn (ir-unwrap-box (get p 1))]
+                                              (when (and (map? vn)
+                                                         (= (get vn "kind") "local_reference")
+                                                         (= (str (get vn "name")) nm)
+                                                         (map? kn) (keyword? (get kn "data")))
+                                                (let [fnm (kw-field-name (get kn "data"))
+                                                      ft (some (fn [[f t]] (when (= (kw-field-name f) fnm) (schema/lean-type-name t)))
+                                                               (:fields sdef))
+                                                      ft (if (option-type? ft) (option-inner ft) ft)]
+                                                  (when (allowed? ft) ft)))))
+                                          (get x "pairs")))))
+                              (some (fn [k] (when-not (ir-skip-key? k) (walk (get x k))))
+                                    (keys x)))))
                   (sequential? x) (some walk x)
                   :else nil))]
         (walk later))
@@ -9561,9 +9686,9 @@
       (str "(" (ir-value->lean (first items) (dissoc env :expect) (pair-component-type expected 0))
            ", " (ir-value->lean (second items) (dissoc env :expect) (pair-component-type expected 1)) ")")
       (let [ty (cond
-                 (and expected (str/starts-with? expected "List "))
+                 (and expected (str/starts-with? expected "List ") (not (lean-map-type? expected)))
                    (subs expected 5)
-                 (seq items) (or (ir-type (first items) env) "Int32")
+                 (seq items) (or (ir-type (first items) (dissoc env :expect :ret)) "Int32")
                  :else "Int32")
             body (reduce (fn [acc x]
                            (let [s (ir-expr->lean x (assoc env :expect (strip-outer-parens ty)))]
@@ -10973,9 +11098,7 @@
                      (assoc-in env2 [:local-types (name b)] num-use-ty)
                      env2)
               ty (get-in env2 [:local-types (name b)] "Int32")
-              venv (if (or (option-type? (:expect env)) (= "JankVal" (:expect env)))
-                     (dissoc env :expect)
-                     env)]
+              venv (dissoc env :expect :ret)]
           (str "(let " (lean-ident (name b))
                (if (and (ir-untyped-int-lit? v) (contains? #{"Int32" "Int" "Nat"} ty))
                  (str " : " ty)
@@ -12788,14 +12911,16 @@
          ((if (ir-found v env) conj disj) (or (:maybe-nil-locals env) #{}) nm)))
 
 (defn ir-ends-in-local?
-  "The value of `e` is that of the local `nm`, or may be."
+  "The value of `e` is that of the local `nm`, or may be (stopping at shadowing `let` bindings)."
   [e nm]
   (let [e (ir-unboxed e)
         kind (when (map? e) (get e "kind"))]
     (cond
       (= kind "local_reference") (= nm (name (get e "name")))
       (= kind "do_") (ir-ends-in-local? (last (get e "body")) nm)
-      (= kind "let") (ir-ends-in-local? (get e "body") nm)
+      (= kind "let")
+        (when-not (some (fn [p] (= nm (name (get p 0)))) (get e "pairs"))
+          (ir-ends-in-local? (get e "body") nm))
       (= kind "if_") (or (ir-ends-in-local? (get e "then") nm)
                          (ir-ends-in-local? (get e "else") nm))
       :else false)))
@@ -13083,9 +13208,7 @@
                 empty-vec-ty (default-for-type empty-vec-ty)
                 bool-wrap? (str "(decide " (ir-expr->lean value (dissoc env :expect)) ")")
                 ;; The name has the type `ty`, not what is expected of the let.
-                :else (ir-expr->lean value (if (or (option-type? (:expect env)) (= "JankVal" (:expect env)))
-                                             (dissoc env :expect)
-                                             env)))]
+                :else (ir-expr->lean value (dissoc env :expect :ret)))]
       (str "(let " (lean-ident (name b))
            (if (and (not sty) (not empty-vec-ty) (not bool-wrap?)
                     (ir-untyped-int-lit? value)
@@ -15615,6 +15738,7 @@
         prefixes (atom {})
         files (atom {})
         neq-hyps (atom {})
+        fits-hyps (atom [])
         tracked-paths (atom [])
         add-path! (fn [p] (when (and p (not (some (fn [x] (= x p)) (deref tracked-paths))))
                             (swap! tracked-paths conj p)))
@@ -15644,6 +15768,8 @@
                       (let [[_ p b k] pargs]
                         (swap! files assoc p {:bytes b :kept k :synced? (= k (list 'jank2lean/int (list 'count b))) :hyp hlean})
                         (add-path! p))
+                    (and (= hk "jank2lean.posix/fits-write-len?") (= 1 (count pargs)))
+                      (swap! fits-hyps conj hlean)
                     (and (symbol? (first pform)) (= (name (first pform)) "not=") (= 2 (count pargs)))
                       (let [[a b] pargs]
                         (swap! neq-hyps assoc [a b] hlean)))))))
@@ -15694,6 +15820,7 @@
      :prefixes (deref prefixes)
      :files (deref files)
      :neq-hyps (deref neq-hyps)
+     :fits-hyps (deref fits-hyps)
      :tracked-paths (deref tracked-paths)
      :calls (deref calls)
      :concl-specs (vec (distinct (deref concl-specs)))}))
@@ -16211,7 +16338,10 @@
                     ho-dfd (pa-fresh st "hdfd")
                     elim-lines (concat gen-lines
                                        [(str "have " h " := " (pa-lemma "posix-open-dir-elim") " " w " (" (pa-expr-str path st) ") ("
-                                             (pa-int-expr-str flags-e st) ") (" (pa-int-expr-str mode st) ") " hdir " (by simp [jank_mod])")
+                                             (pa-int-expr-str flags-e st) ") (" (pa-int-expr-str mode st) ") " hdir
+                                             " (by simp [" (simp-arg 'jank2lean.posix/o-rdonly-flags? (:lean-env st)) ", jank_mod])"
+                                             " (by simp [" (simp-arg 'jank2lean.posix/no-o-creat-flags? (:lean-env st)) ", "
+                                             (simp-arg 'jank2lean.posix/flag-set? (:lean-env st)) ", jank_mod, jank_quot])")
                                         (str "rw [" w1-eq ", " fd1-eq "] at " h)
                                         (str "obtain (⟨" hf-eq ", " hf-same ", " hf-err "⟩ | ⟨" ho-lo ", " ho-hi ", " ho-w ", " ho-same ", " ho-dfd "⟩) := " h)])
                     [flines fst] (pa-transfer-same-all st-gen w w1 hf-same)
@@ -16257,9 +16387,13 @@
                                        [(str "have " h " := " (pa-lemma "posix-open-append-elim") " " w " (" (pa-expr-str path st0) ") ("
                                              (pa-int-expr-str flags-e st0) ") (" (pa-int-expr-str mode st0) ") ("
                                              (pa-expr-str (:bytes ainfo) st0) ") (" (pa-int-expr-str (:kept ainfo) st0) ") " (:hyp ainfo)
-                                             " (by simp [jank_mod])"
-                                             " (by simp [" (simp-arg 'jank2lean.posix/flag-set? (:lean-env st0)) ", jank_mod, jank_quot])"
-                                             " (by simp [" (simp-arg 'jank2lean.posix/flag-set? (:lean-env st0)) ", jank_mod, jank_quot])")
+                                             " (by simp [" (simp-arg 'jank2lean.posix/o-writable-flags? (:lean-env st0)) ", jank_mod])"
+                                             " (by simp [" (simp-arg 'jank2lean.posix/no-o-excl-flags? (:lean-env st0)) ", "
+                                             (simp-arg 'jank2lean.posix/flag-set? (:lean-env st0)) ", jank_mod, jank_quot])"
+                                             " (by simp [" (simp-arg 'jank2lean.posix/no-o-trunc-flags? (:lean-env st0)) ", "
+                                             (simp-arg 'jank2lean.posix/flag-set? (:lean-env st0)) ", jank_mod, jank_quot])"
+                                             " (by simp [" (simp-arg 'jank2lean.posix/o-append-flags? (:lean-env st0)) ", "
+                                             (simp-arg 'jank2lean.posix/flag-set? (:lean-env st0)) ", jank_mod, jank_quot])")
                                         (str "rw [" w1-eq ", " fd1-eq "] at " h)
                                         (str "obtain (⟨" hf-eq ", " hf-same ", " hf-err "⟩ | ⟨" ho-lo ", " ho-hi ", " ho-w ", " ho-same ", " ho-ofd "⟩) := " h)])
                     [flines fst] (pa-transfer-same-all st-gen0 w w1 hf-same)
@@ -16287,10 +16421,11 @@
                     elim-lines (concat gen-lines
                                        [(str "have " h " := " (pa-lemma "posix-open-trunc-elim") " " w " (" (pa-expr-str path st) ") ("
                                              (pa-int-expr-str flags-e st) ") (" (pa-int-expr-str mode st) ")"
-                                             " (by simp [jank_mod])"
-                                             " (by simp [" fset-s ", jank_mod, jank_quot])"
-                                             " (by simp [" fset-s ", jank_mod, jank_quot])"
-                                             " (by simp [" fset-s ", jank_mod, jank_quot])")
+                                             " (by simp [" (simp-arg 'jank2lean.posix/o-writable-flags? (:lean-env st)) ", jank_mod])"
+                                             " (by simp [" (simp-arg 'jank2lean.posix/o-creat-flags? (:lean-env st)) ", " fset-s ", jank_mod, jank_quot])"
+                                             " (by simp [" (simp-arg 'jank2lean.posix/no-o-excl-flags? (:lean-env st)) ", " fset-s ", jank_mod, jank_quot])"
+                                             " (by simp [" (simp-arg 'jank2lean.posix/o-trunc-flags? (:lean-env st)) ", " fset-s ", jank_mod, jank_quot])"
+                                             " (by simp [" (simp-arg 'jank2lean.posix/no-o-append-flags? (:lean-env st)) ", " fset-s ", jank_mod, jank_quot])")
                                         (str "rw [" w1-eq ", " fd1-eq "] at " h)
                                         (str "obtain (⟨" hf-eq ", " hf-same ", " hf-err "⟩ | ⟨" ho-lo ", " ho-hi ", " ho-w ", " ho-same ", " ho-ofd ", " ho-fs "⟩) := " h)])
                     [flines fst] (pa-transfer-same-all st-gen w w1 hf-same)
@@ -16847,6 +16982,16 @@
         :else
           (let [ck (pa-resolve-callee op (count args) (:cur-ns st))]
             (cond
+              (and ck (contains? #{"jank2lean.posix/posix-ns-to-sec"
+                                   "jank2lean.posix/posix-ns-to-nsec"} ck))
+                (pa-step-args args st []
+                              (fn [st1 arg-vals]
+                                (let [rebuilt (apply list op (map :expr arg-vals))
+                                      st1' (reduce (fn [s v]
+                                                     (if (:sym v) (assoc-in s [:locals (symbol (:sym v))] v) s))
+                                                   st1 arg-vals)]
+                                  (k st1' (pa-eval-pure rebuilt st1')))))
+
               (and ck (str/starts-with? ck "jank2lean.posix/posix-"))
                 (pa-step-args args st []
                               (fn [st1 arg-vals]
@@ -16925,9 +17070,18 @@
                      :tracked-paths (:tracked-paths info)
                      :concl-specs (:concl-specs info)}
                 call-expr (apply list (symbol (:fn-key c0)) (:args c0))
-                tactic-s (pa-step-expr call-expr st0
-                                       (fn [st-leaf ret-v]
-                                         (pa-close-leaf st-leaf ret-v)))]
+                fits-spec-name (when-let [sp (get (deref spec-registry) "jank2lean.posix/fits-write-len?")]
+                                 (spec-lean-name sp))
+                unfold-fits (if fits-spec-name
+                              (mapv (fn [h] (str "simp only [" fits-spec-name "] at " h))
+                                    (:fits-hyps info))
+                              [])
+                body-s (pa-step-expr call-expr st0
+                                     (fn [st-leaf ret-v]
+                                       (pa-close-leaf st-leaf ret-v)))
+                tactic-s (if (seq unfold-fits)
+                           (str (join-str "\n" unfold-fits) "\n" body-s)
+                           body-s)]
             [tactic-s env]))))))
 
 (defn tactic->lean [t env]
@@ -17835,6 +17989,14 @@
       :trust-native-thms (vec (sort (map :name (filter :trust-native? ok-recs))))
       :mutants (vec (sort (map :name err-recs)))})))
 
+(defn format-given-md [g]
+  (let [n (nth g 0)
+        p (nth g 1)
+        why (when (>= (count g) 3) (nth g 2))]
+    (if (and (string? why) (not (str/blank? why)))
+      (str "  - `" n "`: `" (pr-str p) "` — " why "\n")
+      (str "  - `" n "`: `" (pr-str p) "`\n"))))
+
 (defn format-audit-record-md [rec]
   (let [ins (:inputs rec)
         givs (:givens rec)
@@ -17846,7 +18008,9 @@
          (when (:elapsed-ms rec) (str ", " (:elapsed-ms rec) "ms")) ")\n\n"
          (when (:doc rec) (str (:doc rec) "\n\n"))
          (when (seq ins) (str "- **Inputs:** `" (pr-str ins) "`\n"))
-         (when (seq givs) (str "- **Preconditions (`l/given`):** `" (pr-str givs) "`\n"))
+         (when (seq givs)
+           (str "- **Preconditions (`l/given`):**\n"
+                (apply str (map format-given-md givs))))
          "- **Conclusion:** `" (pr-str (:conclusion rec)) "`\n"
          (when (seq pdeps)
            (str "- **Real production functions exercised (" (count pdeps) "):** "
@@ -18046,39 +18210,52 @@
   "Register a defprop/defspec: a Lean-side definition stated in jank. `ret`
   is \"Prop\" or a type in the binder vocabulary. A map-body `defprop`
   registers a named-field Lean proposition structure (optionally with
-  `:exists [[w T] ...]` data witnesses)."
-  [qname binders ret body ns doc]
-  (doseq [[_ t] (partition 2 binders)] (schema/check-type! t ns qname))
-  (when (not= ret "Prop") (schema/check-type! ret ns qname))
-  (let [sp (if (and (= ret "Prop") (map? body))
-             (do
-               (when-not (every? keyword? (keys body))
-                 (throw (ex-info (str qname ": map-body defprop requires keyword field names")
-                                 {:body body})))
-               (let [exists-sig (:exists body)
-                     exists-binders (if exists-sig (vec (mapcat identity exists-sig)) [])
-                     _ (doseq [[_ t] (partition 2 exists-binders)] (schema/check-type! t ns qname))
-                     prop-map (dissoc body :exists)
-                     _ (when (empty? prop-map)
-                         (throw (ex-info (str qname ": map-body defprop needs at least one Prop field")
-                                         {:body body})))
-                     witness-names (mapv (fn [[w _]] (name w)) (partition 2 exists-binders))
-                     prop-order (order-prop-fields prop-map)
-                     prop-names (set (map kw-field-name prop-order))
-                     _ (when-let [dup (first (filter (fn [w] (contains? prop-names w)) witness-names))]
-                         (throw (ex-info (str qname ": field :" dup " collides with :exists witness " dup)
-                                         {:field dup})))
-                     field-names (into prop-names witness-names)]
-                 {:name qname :binders binders :ret ret :body prop-map :ns ns :doc doc
-                  :struct-prop? true
-                  :exists-binders exists-binders
-                  :prop-order prop-order
-                  :prop-field-names field-names
-                  :has-witnesses? (boolean (seq exists-binders))}))
-             {:name qname :binders binders :ret ret :body body :ns ns :doc doc})]
-    (swap! spec-registry assoc qname sp)
-    (swap! specs-of-a-name update (lean-ident (name (symbol qname))) (fn [names] (conj (or names #{}) (str qname))))
-    sp))
+  `:exists [[w T] ...]` data witnesses). Supports polymorphic `[T :type]` binders
+  and optional `{:transparent true}` (emits Lean `abbrev`)."
+  ([qname binders ret body ns doc]
+   (register-spec! qname binders ret body ns doc nil))
+  ([qname binders ret body ns doc opts]
+   (let [type-vars (reduce (fn [tvs [b t]]
+                             (schema/check-type! t ns qname tvs)
+                             (if (= t :type) (conj tvs b) tvs))
+                           #{}
+                           (partition 2 binders))]
+     (when (not= ret "Prop") (schema/check-type! ret ns qname type-vars))
+     (let [sp (if (and (= ret "Prop") (map? body))
+                (do
+                  (when-not (every? keyword? (keys body))
+                    (throw (ex-info (str qname ": map-body defprop requires keyword field names")
+                                    {:body body})))
+                  (let [exists-sig (:exists body)
+                        exists-binders (if exists-sig (vec (mapcat identity exists-sig)) [])
+                        _ (reduce (fn [tvs [b t]]
+                                    (schema/check-type! t ns qname tvs)
+                                    (if (= t :type) (conj tvs b) tvs))
+                                  type-vars
+                                  (partition 2 exists-binders))
+                        prop-map (dissoc body :exists)
+                        _ (when (empty? prop-map)
+                            (throw (ex-info (str qname ": map-body defprop needs at least one Prop field")
+                                            {:body body})))
+                        witness-names (mapv (fn [[w _]] (name w)) (partition 2 exists-binders))
+                        prop-order (order-prop-fields prop-map)
+                        prop-names (set (map kw-field-name prop-order))
+                        _ (when-let [dup (first (filter (fn [w] (contains? prop-names w)) witness-names))]
+                            (throw (ex-info (str qname ": field :" dup " collides with :exists witness " dup)
+                                            {:field dup})))
+                        field-names (into prop-names witness-names)]
+                    {:name qname :binders binders :ret ret :body prop-map :ns ns :doc doc
+                     :struct-prop? true
+                     :exists-binders exists-binders
+                     :prop-order prop-order
+                     :prop-field-names field-names
+                     :has-witnesses? (boolean (seq exists-binders))}))
+                {:name qname :binders binders :ret ret :body body :ns ns :doc doc
+                 :transparent? (boolean (:transparent opts))
+                 :transparent-template (:transparent-template opts)})]
+       (swap! spec-registry assoc qname sp)
+       (swap! specs-of-a-name update (lean-ident (name (symbol qname))) (fn [names] (conj (or names #{}) (str qname))))
+       sp))))
 
 (defn list-cases-body
   "A spec body (if (empty? p) a b) over a list parameter p: [p a b], else
@@ -18122,26 +18299,43 @@
                   :exists-binders (when (:exists-binders sp)
                                     (lower-lean-names (:exists-binders sp) (:ns sp))))
         senv (assoc env :ns (:ns sp) :in-proof? true)
-        pairs (partition 2 (:binders sp))
-        benv (reduce (fn [e [b ty]]
-                       (assoc e
-                              :bound (conj (:bound e) b)
-                              :local-types (assoc (:local-types e) (name b) (binder-type ty e))))
-                     senv pairs)
-        ret (spec-type sp senv)
-        params (join-str " " (map (fn [[b ty]] (str "(" (lean-ident (name b)) " : " (binder-type ty senv) ")"))
-                                  pairs))
+        pairs (vec (partition 2 (:binders sp)))
+        [benv param-parts has-implicit?]
+        (reduce (fn [[e parts imp?] i]
+                  (let [[b ty] (nth pairs i)
+                        ty-s (binder-type ty e)
+                        is-imp? (and (= ty :type)
+                                     (boolean (some (fn [[_ ty2]] (form-mentions? ty2 b))
+                                                    (subvec pairs (inc i)))))
+                        e1 (assoc e
+                                  :bound (conj (:bound e) b)
+                                  :local-types (assoc (:local-types e) (name b) ty-s))
+                        e2 (if (= ty :type)
+                             (assoc e1 :type-vars (conj (or (:type-vars e) #{}) b))
+                             e1)
+                        p-s (if is-imp?
+                              (str "{" (lean-ident (name b)) " : " ty-s "}")
+                              (str "(" (lean-ident (name b)) " : " ty-s ")"))]
+                    [e2 (conj parts p-s) (or imp? is-imp?)]))
+                [senv [] false]
+                (range (count pairs)))
+        ret (spec-type sp benv)
+        params (join-str " " param-parts)
         lname (spec-lean-name sp)]
     (if (:struct-prop? sp)
       (let [exists-pairs (partition 2 (or (:exists-binders sp) []))
-            wenv (reduce (fn [e [w ty]]
-                           (assoc e
-                                  :bound (conj (:bound e) w)
-                                  :local-types (assoc (:local-types e) (name w) (binder-type ty senv))))
-                         benv exists-pairs)
-            witness-lines (mapv (fn [[w ty]]
-                                  (str "  " (lean-ident (name w)) " : " (binder-type ty senv)))
-                                exists-pairs)
+            [wenv witness-lines]
+            (reduce (fn [[e wlines] [w ty]]
+                      (let [ty-s (binder-type ty e)
+                            e1 (assoc e
+                                      :bound (conj (:bound e) w)
+                                      :local-types (assoc (:local-types e) (name w) ty-s))
+                            e2 (if (= ty :type)
+                                 (assoc e1 :type-vars (conj (or (:type-vars e) #{}) w))
+                                 e1)]
+                        [e2 (conj wlines (str "  " (lean-ident (name w)) " : " ty-s))]))
+                    [benv []]
+                    exists-pairs)
             [prop-lines _] (reduce (fn [[lines cur-env] k]
                                      (let [fnm (kw-field-name k)
                                            p-s (expr->lean (get (:body sp) k) (assoc cur-env :ret "Prop") "Prop")]
@@ -18154,7 +18348,8 @@
         (if (:has-witnesses? sp)
           (let [arg-names (join-str " " (map (fn [[b _]] (lean-ident (name b))) pairs))
                 data-name (str lname "_data")
-                data-app (if (seq pairs) (str "(" data-name " " arg-names ")") data-name)]
+                data-head (if has-implicit? (str "@" data-name) data-name)
+                data-app (if (seq pairs) (str "(" data-head " " arg-names ")") data-name)]
             (str doc-s
                  "structure " data-name (if (seq pairs) (str " " params) "") " where\n"
                  (join-str "\n" all-lines)
@@ -18163,7 +18358,8 @@
                "structure " lname (if (seq pairs) (str " " params) "") " : Prop where\n"
                (join-str "\n" all-lines))))
       (str (if (:doc sp) (str "/-- " (:doc sp) " -/\n") "")
-           "def " lname (if (seq pairs) (str " " params) "") " : " ret " :=\n  "
+           (if (:transparent? sp) "abbrev " "def ")
+           lname (if (seq pairs) (str " " params) "") " : " ret " :=\n  "
            (spec-body->lean (:body sp) pairs benv ret)))))
 
 (defn lemma-closure
@@ -19951,7 +20147,7 @@
   ["could not prove the goal" "`grind` failed" "`grind` has failed" "made no progress"
    "tactic failed" "Tactic `" "decide` proved that the proposition"
    "did not reduce to" "ould not close the goal" "not definitionally equal to the right-hand side"
-   "No goals to be solved"])
+   "is not a field of structure"])
 
 (defn classify-reason
   "Structured failure taxonomy (MASTER_PLAN §7a.4): returns {:reason kw :hint str}."
@@ -19991,6 +20187,10 @@
             (str/includes? msgs "l/auto: no step closed"))
           {:reason :unsolved-goals
            :hint "Inspect (l/goals t) and add missing hypotheses, induction, or targeted simp/grind steps."}
+        (and (seq diags)
+             (every? (fn [d] (str/includes? (str (:message d)) "No goals to be solved")) diags))
+          {:reason :proof-overproved
+           :hint "An earlier tactic already closed every goal; remove the trailing redundant tactic step."}
         (some (fn [said] (str/includes? msgs said)) proof-failures)
           {:reason :proof-failed
            :hint "The step understood its goal but it doesn't follow: see (l/goals t)."}

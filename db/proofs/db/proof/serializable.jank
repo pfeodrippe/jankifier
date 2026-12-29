@@ -62,10 +62,10 @@
 (l/deflemma nothing-it-read-was-written
   "What `still-so?` says, for each key."
   [[past [:vec Outcome]] [txn Txn] [writer Outcome] [key :string]]
-  (l/given [so (= (txns/still-so? past txn) true)
-            in (l/in? writer past)
-            yes (= (:committed? writer) true)
-            later (< (:seen txn) (:version writer))
+  (l/given [so [(= (txns/still-so? past txn) true) "(txns/still-so? past txn) holds"]
+            in [(l/in? writer past) "writer is present in past"]
+            yes [(= (:committed? writer) true) "writer.committed? holds"]
+            later [(< (:seen txn) (:version writer)) "txn.seen is strictly less than writer.version"]
             read (reads? txn key)
             wrote (writes? (:txn writer) key)]
     false)
@@ -96,12 +96,12 @@
 (l/deflemma one-by-one-with-one-more
   [[past [:vec Outcome]] [o Outcome]]
   (l/given [ok (one-by-one? past)
-            newest (l/forall [x :in past] (< (:version x) (:version o)))
-            when-new (l/=> (= (:new? o) true) (< (txns/last-request -1 past (:client (:txn o))) (:request (:txn o))))
-            when-committed (l/=> (= (:committed? o) true)
+            newest [(l/forall [x :in past] (< (:version x) (:version o))) "every x in past satisfies (< (:version x) (:version o))"]
+            when-new [(l/=> (= (:new? o) true) (< (txns/last-request -1 past (:client (:txn o))) (:request (:txn o)))) "conditional precondition: when (= (:new? o) true), (< (txns/last-request -1 past (:client (:txn o))) (:reque..."]
+            when-committed [(l/=> (= (:committed? o) true)
                                  (and (= (:new? o) true)
                                       (< (:seen (:txn o)) (:version o))
-                                      (= (txns/still-so? past (:txn o)) true)))]
+                                      (= (txns/still-so? past (:txn o)) true))) "conditional precondition: when (= (:committed? o) true), (and (= (:new? o) true) (< (:seen (:txn o)) (:version o))..."]]
     (one-by-one? (conj past o)))
   {:proof [(l/obtain [each nothing-between in-order highest] := ok)
            (l/refine [(fn [x in yes] ?_) (fn [reader in-1 writer in-2 yes-1 yes-2 later both] ?_)
@@ -168,7 +168,7 @@
   [[log [:vec Command]] [past [:vec Outcome]]]
   (l/given [ok (one-by-one? past)
             ordered (numbers-go-up? log)
-            newer (l/forall [o :in past c :in log] (< (:version o) (:version c)))]
+            newer [(l/forall [o :in past c :in log] (< (:version o) (:version c))) "every o in past satisfies (< (:version o) (:version c))"]]
     (one-by-one? (txns/outcomes-after past log)))
   {:proof [(l/induction log :generalizing [past] :ih ih
              [] [(l/simp [txns/outcomes-after ok])]
@@ -200,11 +200,12 @@
 ;; ---------------------------------------------------------------------------
 
 (defn database-from
-  "The map `m` after the writes of the committed transactions of `past`, up to `version`."
+  "The map `m` after the commit-version-resolved writes of the committed transactions of `past`,
+  up to `version`."
   [m past version]
   (reduce (fn [m outcome]
             (if (and (:committed? outcome) (<= (:version outcome) version))
-              (history/after-writes m (:writes (:txn outcome)))
+              (history/after-writes m (txns/resolved-writes (:writes (:txn outcome)) (:version outcome)))
               m))
           m
           past))
@@ -233,7 +234,7 @@
 (l/deflemma the-same-after-other-writes
   [[a [:map :string :string]] [b [:map :string :string]] [writes [:map :string :string]] [key :string]]
   (l/given [once (writing/each-key-once? writes)
-            other (not (l/in? key (keys writes)))
+            other [(not (l/in? key (keys writes))) "key is not in (keys writes)"]
             same (same-value? a b key)]
     (same-value? a (history/after-writes b writes) key))
   {:proof [(l/intro value)
@@ -245,9 +246,9 @@
   "A key has the same at two versions when no committed transaction between them wrote it."
   [[past [:vec Outcome]] [a [:map :string :string]] [b [:map :string :string]] [key :string] [seen :i64] [later :i64]]
   (l/given [right (txns/right-past? past)
-            up (<= seen later)
-            none (l/forall [o :in past]
-                   (l/=> (= (:committed? o) true) (< seen (:version o)) (writes? (:txn o) key) (< later (:version o))))
+            up [(<= seen later) "seen is at most later"]
+            none [(l/forall [o :in past]
+                   (l/=> (= (:committed? o) true) (< seen (:version o)) (writes? (:txn o) key) (< later (:version o)))) "every o in past satisfies (l/=> (= (:committed? o) true) (< seen (:version o)) (wri..."]
             same (same-value? a b key)]
     (same-value? (database-from a past seen) (database-from b past later) key))
   {:proof [(l/induction past :generalizing [a b] :ih ih
@@ -256,7 +257,7 @@
              [o & more]
              [(l/have right-too := (fn [x in] (right x (List/in-rest _ in))))
               (l/have none-too := (fn [x in] (none x (List/in-rest _ in))))
-              (l/have once := (And/left (And/left (right o List/first-is-in))))
+              (l/have once := (txns/resolved-writes-each-key-once _ (:version o) (by (l/obtain [_ _ lo hi] := (right o List/first-is-in)) l/omega) (And/left (And/left (right o List/first-is-in)))))
               (l/if [yes (= (:committed? o) true)]
                 [(l/if [before (<= (:version o) seen)]
                    [(l/have before-too (<= (:version o) later) :by [l/omega])
@@ -265,8 +266,9 @@
                     (l/simp [database-from yes before before-too])
                     (l/exact all)]
                    [(l/if [before-too (<= (:version o) later)]
-                      [(l/have other (not (l/in? key (keys (:writes (:txn o)))))
-                         :by [(l/intro wrote)
+                      [(l/have other (not (l/in? key (keys (txns/resolved-writes (:writes (:txn o)) (:version o)))))
+                         :by [(l/rw [(txns/resolved-writes-same-keys _ (:version o) (by (l/obtain [_ _ lo hi] := (right o List/first-is-in)) l/omega))])
+                              (l/intro wrote)
                               (l/have after := (none o List/first-is-in yes (by l/omega) wrote))
                               l/omega])
                        (l/have all := (ih _ _ right-too none-too (the-same-after-other-writes a b _ key once other same)))
@@ -298,7 +300,7 @@
 (l/deflemma right-after-more
   [[log [:vec Command]] [past [:vec Outcome]]]
   (l/given [right (txns/right-past? past)
-            each (l/forall [c :in log] (right-command? c))]
+            each [(l/forall [c :in log] (right-command? c)) "every c in log satisfies (right-command? c)"]]
     (txns/right-past? (txns/outcomes-after past log)))
   {:proof [(l/induction log :generalizing [past] :ih ih
              [] [(l/simp [txns/outcomes-after])
@@ -321,8 +323,8 @@
   own place in the log: the database has the same there as at the version that it did read."
   [[log [:vec Command]] [o Outcome] [key :string]]
   (l/given [right (right-log? log)
-            in (l/in? o (txns/outcomes log))
-            yes (= (:committed? o) true)
+            in [(l/in? o (txns/outcomes log)) "o is an outcome produced by applying log"]
+            yes [(= (:committed? o) true) "only committed transactions must observe serializable reads"]
             read (reads? (:txn o) key)]
     (same-value? (database (txns/outcomes log) (:seen (:txn o)))
                  (database (txns/outcomes log) (dec (:version o)))
@@ -339,12 +341,12 @@
   "A client can ask again as often as it wants: one command of the log at most does its request."
   [[log [:vec Command]] [a Outcome] [b Outcome]]
   (l/given [right (right-log? log)
-            in-a (l/in? a (txns/outcomes log))
-            in-b (l/in? b (txns/outcomes log))
-            new-a (= (:new? a) true)
-            new-b (= (:new? b) true)
-            client (= (:client (:txn a)) (:client (:txn b)))
-            request (= (:request (:txn a)) (:request (:txn b)))]
+            in-a [(l/in? a (txns/outcomes log)) "a is an outcome produced by applying log"]
+            in-b [(l/in? b (txns/outcomes log)) "b is an outcome produced by applying log"]
+            new-a [(= (:new? a) true) "a was accepted as a new (non-duplicate) client request"]
+            new-b [(= (:new? b) true) "b was accepted as a new (non-duplicate) client request"]
+            client [(= (:client (:txn a)) (:client (:txn b))) "both outcomes belong to the same client"]
+            request [(= (:request (:txn a)) (:request (:txn b))) "both outcomes carry the same client request number"]]
     (= (:version a) (:version b)))
   {:proof [(l/obtain [_ [_ _ in-order _]] := (right-outcomes log right))
            (l/have one := (in-order a in-a b in-b new-a new-b client))
@@ -423,10 +425,10 @@
   "The committed transaction that depends on another comes after it in the log."
   [[log [:vec Command]] [a :nat] [b :nat]]
   (l/given [right (right-log? log)
-            arrow (or (writes-again? (txns/outcomes log) a b)
+            arrow [(or (writes-again? (txns/outcomes log) a b)
                       (reads-it? (txns/outcomes log) a b)
                       (writes-what-it-read? (txns/outcomes log) a b)
-                      (same-client? (txns/outcomes log) a b))]
+                      (same-client? (txns/outcomes log) a b)) "at least one case holds: (writes-again? (txns/outcomes log) a b) or (reads-it? (txns/outcomes log) a b)"]]
     (< a b))
   {:proof [(l/obtain [_ [each nothing-between in-order _]] := (right-outcomes log right))
            (l/rcases arrow [[x [y [key [at-a [at-b [_ [_ goes-up]]]]]]]
@@ -458,7 +460,7 @@
 (l/deflemma each-dependency-goes-up
   [[log [:vec Command]] [earlier? Arrows] [a :nat] [b :nat]]
   (l/given [right (right-log? log)
-            in-time (l/forall [a :nat b :nat] (l/=> (earlier? a b) (< a b)))]
+            in-time [(l/forall [a :nat b :nat] (l/=> (earlier? a b) (< a b))) "universally quantified invariant holds for all a"]]
     (and (l/=> (depends? (graph-of (txns/outcomes log) earlier?) in-real-time a b) (< a b))
          (l/=> (overwrites? (graph-of (txns/outcomes log) earlier?) a b) (< a b))))
   {:proof [(l/have up := (each-arrow-goes-up log a b right))
@@ -468,9 +470,9 @@
 
 (l/deflemma a-path-keeps-an-order
   [[arrow Arrows] [before? Arrows] [a :nat] [b :nat]]
-  (l/given [in-order (l/forall [x :nat y :nat] (l/=> (arrow x y) (before? x y)))
-            on (l/forall [x :nat y :nat z :nat] (l/=> (before? x y) (before? y z) (before? x z)))
-            path (path? arrow a b)]
+  (l/given [in-order [(l/forall [x :nat y :nat] (l/=> (arrow x y) (before? x y))) "universally quantified invariant holds for all x"]
+            on [(l/forall [x :nat y :nat z :nat] (l/=> (before? x y) (before? y z) (before? x z))) "universally quantified invariant holds for all x"]
+            path [(path? arrow a b) "condition (path? arrow a b) holds"]]
     (before? a b))
   {:proof [(l/induction path
              (:one once) [(l/exact (in-order _ _ once))]
@@ -479,10 +481,10 @@
 (l/deflemma a-graph-in-order-has-no-cycle
   "Where every arrow goes from one that is before to one that is after it, there is no way back."
   [[g Graph] [before? Arrows]]
-  (l/given [on (l/forall [x :nat y :nat z :nat] (l/=> (before? x y) (before? y z) (before? x z)))
-            never-back (l/forall [x :nat] (not (before? x x)))
-            depends (l/forall [a :nat b :nat] (l/=> (depends? g in-real-time a b) (before? a b)))
-            overwrites (l/forall [a :nat b :nat] (l/=> (overwrites? g a b) (before? a b)))]
+  (l/given [on [(l/forall [x :nat y :nat z :nat] (l/=> (before? x y) (before? y z) (before? x z))) "universally quantified invariant holds for all x"]
+            never-back [(l/forall [x :nat] (not (before? x x))) "universally quantified invariant holds for all x"]
+            depends [(l/forall [a :nat b :nat] (l/=> (depends? g in-real-time a b) (before? a b))) "universally quantified invariant holds for all a"]
+            overwrites [(l/forall [a :nat b :nat] (l/=> (overwrites? g a b) (before? a b))) "universally quantified invariant holds for all a"]]
     (and (not (cycle-of-writes-and-reads? g in-real-time))
          (not (cycle-under-snapshots? g in-real-time))
          (not (cycle-with-an-overwritten-read? g in-real-time))))
@@ -500,6 +502,7 @@
             [(l/exact (overwrites x y arrow))]]]})
 
 (l/defprop has-a-lower-number?
+  "Transaction `a` precedes transaction `b` in strict log-version order."
   [[a :nat] [b :nat]]
   (< a b))
 
@@ -508,7 +511,8 @@
   requests and that of real time in it."
   [[log [:vec Command]] [earlier? Arrows]]
   (l/given [right (right-log? log)
-            in-time (l/forall [a :nat b :nat] (l/=> (earlier? a b) (< a b)))]
+            in-time [(l/forall [a :nat b :nat] (l/=> (earlier? a b) (< a b)))
+                     "real-time precedence respects committed log version order"]]
     (and (not (cycle-of-writes-and-reads? (graph-of (txns/outcomes log) earlier?) in-real-time))
          (not (cycle-under-snapshots? (graph-of (txns/outcomes log) earlier?) in-real-time))
          (not (cycle-with-an-overwritten-read? (graph-of (txns/outcomes log) earlier?) in-real-time))))

@@ -193,31 +193,37 @@
   [files long-base]
   (or (some? (:next files)) (> (:bytes files) (long-file-bytes long-base (:whole files)))))
 
+(defn write-frame!
+  "Write pre-encoded `frame` (producing `now`, which is `state`) and advance log replacement."
+  [{:store/keys [files] :raft.limits/keys [long-file-bytes part-bytes] :as store} frame now state]
+  (append! store frame)
+  (if (replacing? (deref files) long-file-bytes)
+    (or (go-on! store state (max part-bytes (*' 2 (count frame)))) now)
+    now))
+
 (defn write!
   "Write the record `r`, which makes `now` of what `store` holds; `now` is `state`. Returns
   what a node reads back."
-  [{:store/keys [files] :raft.limits/keys [long-file-bytes part-bytes] :as store} r now state]
-  (let [frame (bin/encode-frame r)]
-    (append! store frame)
-    (if (replacing? (deref files) long-file-bytes)
-      (or (go-on! store state (max part-bytes (*' 2 (count frame)))) now)
-      now)))
+  [store r now state]
+  (write-frame! store (bin/encode-frame r) now state))
 
 (defn save!
   "Write `state` down: once this returns, the node has it when it starts again,
   whatever happens. Returns whether there was anything to write.
 
-  Where it throws, nobody knows what the file holds, and `store` takes no more: open
-  it again."
+  Specular Raft D-6 fix: encode `frame` BEFORE clearing `:saved`, so a pure encoding
+  failure (e.g. non-encodable value) leaves `:saved` unpoisoned and performs zero disk I/O.
+  Where disk I/O throws, nobody knows what the file holds, and `store` takes no more."
   [{:store/keys [saved path] :as store} state]
   (let [old (deref saved)]
     (when (nil? old)
       (throw (ex-info "raft: an earlier save failed, open the store again" {:path path})))
     (if (= old state)
       false
-      (let [r (record old state)]
+      (let [r (record old state)
+            frame (bin/encode-frame r)]
         (reset! saved nil)
-        (reset! saved (write! store r (read-record old r) state))
+        (reset! saved (write-frame! store frame (read-record old r) state))
         true))))
 
 (defn new-store

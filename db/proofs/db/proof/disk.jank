@@ -49,6 +49,24 @@
 (l/deflean names "Determinismo.FileSystem.names" :imports ["Determinismo.Disk"]
   :takes [[files Files]] :gives [:vec [:pair :string :nat]])
 
+(l/defprop dir-synced-names?
+  "Current directory name table `(names files)` is recorded among the synced directory snapshots `dirs`."
+  [[files Files] [dirs [:vec [:vec [:pair :string :nat]]]]]
+  (l/in? (names files) dirs)
+  {:transparent true})
+
+(l/defprop distinct-paths?
+  "Two file names or paths are distinct."
+  [[a :string] [b :string]]
+  (not= a b)
+  {:transparent true})
+
+(l/defprop fits-i32-bytes?
+  "Byte payload length fits in signed 32-bit length arithmetic (`< 2^31`)."
+  [[data :string]]
+  (< (count data) 2147483648)
+  {:transparent true})
+
 ;; What a file has, on the disk and as reads see it, and what was written since its last sync.
 (l/deflean File "Determinismo.File Char" :imports ["Determinismo.Disk"] :type true)
 (l/deflean on-disk "Determinismo.File.disk" :imports ["Determinismo.Disk"]
@@ -165,7 +183,7 @@
 
 (l/deflemma another-file-stays
   [[files Files] [i :nat] [j :nat] [f File]]
-  (l/given [another (not= i j)]
+  (l/given [another [(not= i j) "i is distinct from j"]]
     (= (List/lookup i (numbered (with-file files j f))) (List/lookup i (numbered files))))
   {:proof [(l/simp [with-file])
            (l/induction (numbered files) :ih ih
@@ -187,13 +205,13 @@
 
 (l/deflemma it-is-there-already
   [[files Files] [name :string] [i :nat]]
-  (l/given [there (= (List/lookup name (names files)) (l/some-val i))]
+  (l/given [there [(= (List/lookup name (names files)) (l/some-val i)) "(List/lookup name (names files)) resolves to i"]]
     (= (created files name) files))
   {:proof [(l/simp [created number-of there])]})
 
 (l/deflemma made-anew
   [[files Files] [name :string]]
-  (l/given [new (= (List/lookup name (names files)) l/none-val)]
+  (l/given [new [(= (List/lookup name (names files)) l/none-val) "(List/lookup name (names files)) is absent"]]
     (l/exists [f File]
       (and (= (names (created files name)) (cons [name (next-number files)] (names files)))
            (= (synced-names (created files name)) (synced-names files))
@@ -204,7 +222,7 @@
 (l/deflemma made-beside
   [[files Files] [dirs [:vec [:vec [:pair :string :nat]]]] [name :string] [other :string] [options [:vec [:maybe [:vec :char]]]]]
   (l/given [kept (keeps? files dirs name options)
-            another (not= other name)]
+            another (distinct-paths? other name)]
     (keeps? (created files other) dirs name options))
   {:proof [(l/rcases (Option/nothing-or-something (List/lookup other (names files))) [new [n there]])
            [(l/intro dir in-dirs)
@@ -221,7 +239,7 @@
 (l/deflemma made-soundly
   [[files Files] [dirs [:vec [:vec [:pair :string :nat]]]] [name :string]]
   (l/given [sound (sound? files dirs)
-            now (l/in? (names files) dirs)]
+            now (dir-synced-names? files dirs)]
     (sound? (created files name) (cons (names (created files name)) dirs)))
   {:proof [(l/rcases (Option/nothing-or-something (List/lookup name (names files))) [new [n there]])
            [(l/obtain [g [names-are [_ [next-is files-are]]]] := (made-anew files name new))
@@ -238,8 +256,8 @@
 (l/deflemma another-is-changed
   [[files Files] [dirs [:vec [:vec [:pair :string :nat]]]] [name :string] [other :string] [options [:vec [:maybe [:vec :char]]]] [n :nat] [f File]]
   (l/given [kept (keeps? files dirs name options)
-            another (not= other name)
-            its (= (List/lookup other (names files)) (l/some-val n))]
+            another (distinct-paths? other name)
+            its [(= (List/lookup other (names files)) (l/some-val n)) "(List/lookup other (names files)) resolves to n"]]
     (keeps? (with-file files n f) dirs name options))
   {:proof [(l/intro dir in-dirs)
            (l/rcases (kept dir in-dirs) [none [i [means [now [small [g [there rest]]]]]]])
@@ -270,7 +288,7 @@
 (l/deflemma written-beside
   [[files Files] [dirs [:vec [:vec [:pair :string :nat]]]] [name :string] [other :string] [options [:vec [:maybe [:vec :char]]]] [change Change]]
   (l/given [kept (keeps? files dirs name options)
-            another (not= other name)]
+            another (distinct-paths? other name)]
     (keeps? (written files other change) dirs name options))
   {:proof [(l/obtain [n [f [its [is _]]]] := (written-in-place files other change))
            (l/rw [is])
@@ -292,7 +310,7 @@
 (l/deflemma written-soundly
   [[files Files] [dirs [:vec [:vec [:pair :string :nat]]]] [name :string] [change Change]]
   (l/given [sound (sound? files dirs)
-            now (l/in? (names files) dirs)]
+            now (dir-synced-names? files dirs)]
     (sound? (written files name change) (cons (names (written files name change)) dirs)))
   {:proof [(l/rw [(And/left (names-after-writing files name change))])
            (l/obtain [n [f [its [is _]]]] := (written-in-place files name change))
@@ -308,7 +326,7 @@
   "A file opened to be written anew has nothing."
   [[files Files] [dirs [:vec [:vec [:pair :string :nat]]]] [name :string]]
   (l/given [sound (sound? files dirs)
-            now (l/in? (names files) dirs)]
+            now (dir-synced-names? files dirs)]
     (being-written? (written files name (instead [])) name []))
   {:proof [(l/have sound-now := (written-soundly files dirs name (instead []) sound now _ List/first-is-in name))
            (l/obtain [n [f [its [is _]]]] := (written-in-place files name (instead [])))
@@ -360,14 +378,14 @@
 
 (l/deflemma synced-in-place
   [[files Files] [name :string] [n :nat] [f File]]
-  (l/given [its (= (List/lookup name (names files)) (l/some-val n))
-            there (= (List/lookup n (numbered files)) (l/some-val f))]
+  (l/given [its [(= (List/lookup name (names files)) (l/some-val n)) "(List/lookup name (names files)) resolves to n"]
+            there [(= (List/lookup n (numbered files)) (l/some-val f)) "(List/lookup n (numbered files)) resolves to f"]]
     (= (synced files name) (with-file files n (file-synced f))))
   {:proof [(l/simp [synced number-of its there])]})
 
 (l/deflemma nothing-to-sync
   [[files Files] [name :string]]
-  (l/given [none (= (List/lookup name (names files)) l/none-val)]
+  (l/given [none [(= (List/lookup name (names files)) l/none-val) "(List/lookup name (names files)) is absent"]]
     (= (synced files name) files))
   {:proof [(l/simp [synced number-of none])]})
 
@@ -388,7 +406,7 @@
   "To sync another file changes nothing here, whether it works or not."
   [[files Files] [dirs [:vec [:vec [:pair :string :nat]]]] [name :string] [other :string] [options [:vec [:maybe [:vec :char]]]] [reached [:vec :bool]]]
   (l/given [kept (keeps? files dirs name options)
-            another (not= other name)]
+            another (distinct-paths? other name)]
     (and (keeps? (synced files other) dirs name options)
          (keeps? (sync-failed files other reached) dirs name options)))
   {:proof [(l/rcases (Option/nothing-or-something (List/lookup other (names files))) [none [n its]])
@@ -434,8 +452,8 @@
 (l/deflemma the-names-then
   "After a rename the name `to` means what `from` did, `from` nothing, and the others the same."
   [[files Files] [from :string] [to :string] [name :string] [n :nat]]
-  (l/given [its (= (List/lookup from (names files)) (l/some-val n))
-            differ (not= from to)]
+  (l/given [its [(= (List/lookup from (names files)) (l/some-val n)) "(List/lookup from (names files)) resolves to n"]
+            differ (distinct-paths? from to)]
     (= (List/lookup name (names (renamed files from to)))
        (cond
          (= name to) (l/some-val n)
@@ -458,11 +476,11 @@
 (l/deflemma renamed-beside
   [[files Files] [dirs [:vec [:vec [:pair :string :nat]]]] [name :string] [from :string] [to :string] [options [:vec [:maybe [:vec :char]]]] [n :nat]]
   (l/given [kept (keeps? files dirs name options)
-            its (= (List/lookup from (names files)) (l/some-val n))
-            differ (not= from to)
-            one (not= from name)
-            two (not= to name)
-            now (l/in? (names files) dirs)]
+            its [(= (List/lookup from (names files)) (l/some-val n)) "(List/lookup from (names files)) resolves to n"]
+            differ (distinct-paths? from to)
+            one (distinct-paths? from name)
+            two (distinct-paths? to name)
+            now (dir-synced-names? files dirs)]
     (keeps? (renamed files from to) (cons (names (renamed files from to)) dirs) name options))
   {:proof [(l/have look := (fn [x] (the-names-then files from to x n its differ)))
            (l/obtain [files-are [next-is _]] := (nothing-but-the-names files from to))
@@ -487,7 +505,7 @@
   [[files Files] [dirs [:vec [:vec [:pair :string :nat]]]] [from :string] [to :string] [before [:vec [:maybe [:vec :char]]]] [after [:vec :char]]]
   (l/given [kept (keeps? files dirs to before)
             new (keeps? files [(names files)] from [(l/some-val after)])
-            differ (not= from to)]
+            differ (distinct-paths? from to)]
     (keeps? (renamed files from to) (cons (names (renamed files from to)) dirs) to
             (conj before (l/some-val after))))
   {:proof [(l/obtain [n [means-n [only-n settled-n]]] := (it-has-it files from after new))
@@ -509,7 +527,7 @@
 (l/deflemma renamed-to-it
   [[files Files] [from :string] [to :string] [data [:vec :char]]]
   (l/given [new (keeps? files [(names files)] from [(l/some-val data)])
-            differ (not= from to)]
+            differ (distinct-paths? from to)]
     (keeps? (renamed files from to) [(names (renamed files from to))] to [(l/some-val data)]))
   {:proof [(l/have none (keeps? files [] to []) :by [(l/simp [keeps?])])
            (l/exact (one-or-the-other files [] from to [] data none new differ))]})
@@ -517,8 +535,8 @@
 (l/deflemma renamed-soundly
   [[files Files] [dirs [:vec [:vec [:pair :string :nat]]]] [from :string] [to :string]]
   (l/given [sound (sound? files dirs)
-            differ (not= from to)
-            now (l/in? (names files) dirs)]
+            differ (distinct-paths? from to)
+            now (dir-synced-names? files dirs)]
     (sound? (renamed files from to) (cons (names (renamed files from to)) dirs)))
   {:proof [(l/obtain [_ [next-is _]] := (nothing-but-the-names files from to))
            (l/intro dir in-dirs)
@@ -536,8 +554,8 @@
 (l/deflemma removed-beside
   [[files Files] [dirs [:vec [:vec [:pair :string :nat]]]] [name :string] [other :string] [options [:vec [:maybe [:vec :char]]]]]
   (l/given [kept (keeps? files dirs name options)
-            another (not= other name)
-            now (l/in? (names files) dirs)]
+            another (distinct-paths? other name)
+            now (dir-synced-names? files dirs)]
     (keeps? (removed files other) (cons (names (removed files other)) dirs) name options))
   {:proof [(l/have look := (the-names-without files other))
            (l/obtain [_ [_ [_ [files-are [next-is _]]]]] := (nothing-but-the-names files other other))
@@ -559,7 +577,7 @@
 (l/deflemma removed-soundly
   [[files Files] [dirs [:vec [:vec [:pair :string :nat]]]] [name :string]]
   (l/given [sound (sound? files dirs)
-            now (l/in? (names files) dirs)]
+            now (dir-synced-names? files dirs)]
     (sound? (removed files name) (cons (names (removed files name)) dirs)))
   {:proof [(l/have look := (the-names-without files name))
            (l/obtain [_ [_ [_ [_ [next-is _]]]]] := (nothing-but-the-names files name name))
@@ -657,7 +675,7 @@
 (l/deflemma of-fewer-moments
   [[files Files] [dirs [:vec [:vec [:pair :string :nat]]]] [fewer [:vec [:vec [:pair :string :nat]]]] [name :string] [options [:vec [:maybe [:vec :char]]]]]
   (l/given [kept (keeps? files dirs name options)
-            among (l/forall [dir :in fewer] (l/in? dir dirs))]
+            among [(l/forall [dir :in fewer] (l/in? dir dirs)) "every dir in fewer satisfies (l/in? dir dirs)"]]
     (keeps? files fewer name options))
   {:proof [(l/exact (fn [dir in-fewer] (kept dir (among dir in-fewer))))]})
 
@@ -684,6 +702,12 @@
 
 (def disk (atom nil))
 (l/defschema disk [] Disk)
+
+(l/defprop same-synced-names?
+  "Updated filesystem `new` preserves the synced directory entries of disk `d`."
+  [[new Files] [d Disk]]
+  (= (synced-names new) (synced-names (:files d)))
+  {:transparent true})
 
 (defn no-luck [] {:works false :amount 0 :reached []})
 (l/defschema no-luck [] Fate)
@@ -832,7 +856,9 @@
   [[d Disk] [data [:vec :char]]]
   (being-written? (:files d) (:opened d) data))
 
-(l/defprop sound-disk? [[d Disk]]
+(l/defprop sound-disk?
+  "Every file state in the disk model is consistent with the recorded sync/crash moments."
+  [[d Disk]]
   (sound? (:files d) (moments d)))
 
 (l/defprop others-stay?
@@ -854,8 +880,8 @@
   [[d Disk] [e Disk] [f Disk] [a [:vec :string]] [b [:vec :string]] [but [:vec :string]]]
   (l/given [first (others-stay? d e a)
             then (others-stay? e f b)
-            a-among (l/forall [name :in a] (l/in? name but))
-            b-among (l/forall [name :in b] (l/in? name but))]
+            a-among [(l/forall [name :in a] (l/in? name but)) "every name in a satisfies (l/in? name but)"]
+            b-among [(l/forall [name :in b] (l/in? name but)) "every name in b satisfies (l/in? name but)"]]
     (others-stay? d f but))
   {:proof [(l/obtain [dir-a [sound-a stay-a]] := first)
            (l/obtain [dir-b [sound-b stay-b]] := then)
@@ -869,8 +895,8 @@
 (l/deflemma in-the-new-names-too
   [[files Files] [new Files] [dirs [:vec [:vec [:pair :string :nat]]]] [name :string] [options [:vec [:maybe [:vec :char]]]]]
   (l/given [kept (keeps? new dirs name options)
-            now (l/in? (names files) dirs)
-            same (= (List/lookup name (names new)) (List/lookup name (names files)))]
+            now (dir-synced-names? files dirs)
+            same [(= (List/lookup name (names new)) (List/lookup name (names files))) "(List/lookup name (names new)) equals (List/lookup name (names files))"]]
     (keeps? new (cons (names new) dirs) name options))
   {:proof [(l/intro dir in-dirs)
            (l/rcases (Iff/mp List/mem-cons in-dirs) [is-new was])
@@ -882,7 +908,7 @@
 
 (l/deflemma another-name-means-the-same
   [[files Files] [name :string] [other :string]]
-  (l/given [another (not= other name)]
+  (l/given [another (distinct-paths? other name)]
     (= (List/lookup name (names (created files other))) (List/lookup name (names files))))
   {:proof [(l/rcases (Option/nothing-or-something (List/lookup other (names files))) [new [n there]])
            [(l/obtain [g [names-are _]] := (made-anew files other new))
@@ -892,8 +918,8 @@
 
 (l/deflemma what-the-directory-can-be
   [[d Disk] [new Files] [dir [:vec [:pair :string :nat]]]]
-  (l/given [same (= (synced-names new) (synced-names (:files d)))
-            can (l/in? dir (moments (renaming d new)))]
+  (l/given [same (same-synced-names? new d)
+            can [(l/in? dir (moments (renaming d new))) "dir is present in (moments (renaming d new))"]]
     (l/in? dir (cons (names new) (moments d))))
   {:proof [(l/simp [moments directories renaming same] :at can)
            (l/simp [moments directories])
@@ -902,14 +928,14 @@
 (l/deflemma the-directory-changes
   "What has to be shown when files are made or named: it stays so in the directory as it is then."
   [[d Disk] [new Files] [but [:vec :string]]]
-  (l/given [same (= (synced-names new) (synced-names (:files d)))
-            sound (l/=> (sound? (:files d) (moments d))
-                        (sound? new (cons (names new) (moments d))))
-            stay (l/forall [dirs [:vec [:vec [:pair :string :nat]]] name :string options [:vec [:maybe [:vec :char]]]]
+  (l/given [same (same-synced-names? new d)
+            sound [(l/=> (sound? (:files d) (moments d))
+                        (sound? new (cons (names new) (moments d)))) "conditional precondition: when (sound? (:files d) (moments d)), (sound? new (cons (names new) (moments d)))"]
+            stay [(l/forall [dirs [:vec [:vec [:pair :string :nat]]] name :string options [:vec [:maybe [:vec :char]]]]
                    (l/=> (not (l/in? name but))
                          (l/in? (names (:files d)) dirs)
                          (keeps? (:files d) dirs name options)
-                         (keeps? new (cons (names new) dirs) name options)))]
+                         (keeps? new (cons (names new) dirs) name options))) "universally quantified invariant holds for all dirs"]]
     (others-stay? d (renaming d new) but))
   {:proof [(l/refine [l/rfl ?_ ?_])
            [(l/intro was dir can)
@@ -932,7 +958,7 @@
            [(l/rw [(it-is-there-already files name n there)])]]})
 
 (l/deflemma not-this-one [[name :string] [path :string]]
-  (l/given [out (not (l/in? name [path]))]
+  (l/given [out [(not (l/in? name [path])) "name is not in [path]"]]
     (not= path name))
   {:proof [(l/intro is) (l/exact (out (by (l/simp [is]))))]})
 
@@ -987,13 +1013,13 @@
 (l/deflemma the-names-stay
   "What changes in the open file only changes nothing for the others."
   [[d Disk] [new Files]]
-  (l/given [same (= (names new) (names (:files d)))
-            synced-same (= (synced-names new) (synced-names (:files d)))
-            next-same (= (next-number new) (next-number (:files d)))
-            stay (l/forall [dirs [:vec [:vec [:pair :string :nat]]] name :string options [:vec [:maybe [:vec :char]]]]
+  (l/given [same [(= (names new) (names (:files d))) "(names new) equals (names (:files d))"]
+            synced-same (same-synced-names? new d)
+            next-same [(= (next-number new) (next-number (:files d))) "(next-number new) equals (next-number (:files d))"]
+            stay [(l/forall [dirs [:vec [:vec [:pair :string :nat]]] name :string options [:vec [:maybe [:vec :char]]]]
                    (l/=> (not (l/in? name [(:opened d)]))
                          (keeps? (:files d) dirs name options)
-                         (keeps? new dirs name options)))]
+                         (keeps? new dirs name options))) "universally quantified invariant holds for all dirs"]]
     (others-stay? d (assoc d :files new) [(:opened d)]))
   {:proof [(l/simp :only [others-stay? sound-disk? on-disk? here? moments directories same synced-same])
            (l/refine [(by l/trivial) ?_ ?_])
@@ -1049,14 +1075,14 @@
 ;; ---------------------------------------------------------------------------
 
 (l/deflemma neither-of-them [[name :string] [from :string] [to :string]]
-  (l/given [out (not (l/in? name [from to]))]
+  (l/given [out [(not (l/in? name [from to])) "name is not in [from to]"]]
     (and (not= from name) (not= to name)))
   {:proof [(l/exact [(by (l/intro is) (l/exact (out (by (l/simp [is])))))
                      (by (l/intro is) (l/exact (out (by (l/simp [is])))))])]})
 
 (l/deflemma renamed-beside-the-others
   [[d Disk] [from :string] [to :string]]
-  (l/given [differ (not= from to)]
+  (l/given [differ (distinct-paths? from to)]
     (others-stay? d (renaming d (renamed (:files d) from to)) [from to]))
   {:proof [(l/obtain [_ [_ [synced-same _]]] := (nothing-but-the-names (:files d) from to))
            (l/refine (the-directory-changes d _ [from to] synced-same
@@ -1084,7 +1110,7 @@
   [[d Disk] [from :string] [to :string] [before [:vec [:maybe [:vec :char]]]] [data [:vec :char]]]
   (l/given [kept (on-disk? d to before)
             new (here? d from [(l/some-val data)])
-            differ (not= from to)]
+            differ (distinct-paths? from to)]
     (and (on-disk? (renaming d (renamed (:files d) from to)) to (conj before (l/some-val data)))
          (here? (renaming d (renamed (:files d) from to)) to [(l/some-val data)])))
   {:proof [(l/obtain [_ [_ [synced-same _]]] := (nothing-but-the-names (:files d) from to))
@@ -1153,7 +1179,7 @@
 
 (l/deflemma what-is-taken
   [[n :i64] [fate Fate]]
-  (l/given [some-left (<= 1 n)]
+  (l/given [some-left [(<= 1 n) "n is at least 1"]]
     (l/exists [m :nat]
       (and (= (taken n fate) m) (<= 1 m) (<= (l/int m) (l/int n)))))
   {:proof [(l/simp :only [taken])
@@ -1172,8 +1198,8 @@
 
 (l/deflemma two-parts-together
   [[s :string] [i :nat] [j :nat] [k :nat]]
-  (l/given [a (<= i j)
-            b (<= j k)]
+  (l/given [a [(<= i j) "i is at most j"]
+            b [(<= j k) "j is at most k"]]
     (= (str (subs s i j) (subs s j k)) (subs s i k)))
   {:proof [(l/have whole (= (- k i) (+ (- j i) (- k j))) :by [l/omega])
            (l/have there (= (+ i (- j i)) j) :by [l/omega])
@@ -1181,8 +1207,8 @@
 
 (l/deflemma then-the-rest
   [[had [:vec :char]] [s :string] [i :nat] [j :nat] [k :nat]]
-  (l/given [a (<= i j)
-            b (<= j k)]
+  (l/given [a [(<= i j) "i is at most j"]
+            b [(<= j k) "j is at most k"]]
     (= (into (into had (vec (subs s i j))) (vec (subs s j k)))
        (into had (vec (subs s i k)))))
   {:proof [(l/rw [(<- (two-parts-together s i j k a b))])
@@ -1193,9 +1219,9 @@
   Nothing else changes."
   [[depth :nat] [w :world] [fd :i64] [data :string] [from :nat] [path :string] [had [:vec :char]]]
   (l/given [open (open? (l/deref-in w disk) had)
-            inside (<= from (count data))
-            enough (< (- (l/int (count data)) (l/int from)) (l/int depth))
-            small (< (count data) 2147483648)]
+            inside [(<= from (count data)) "from is at most length of data"]
+            enough [(< (- (l/int (count data)) (l/int from)) (l/int depth)) "length of data - from is strictly less than depth"]
+            small (fits-i32-bytes? data)]
     (l/exists [e Disk to :nat]
       (and (<= from to)
            (<= to (count data))
@@ -1245,7 +1271,7 @@
   "The same of the whole of the data."
   [[w :world] [fd :i64] [data :string] [path :string] [had [:vec :char]]]
   (l/given [open (open? (l/deref-in w disk) had)
-            small (< (count data) 2147483648)]
+            small (fits-i32-bytes? data)]
     (l/exists [e Disk]
       (and (= (l/after w (durable/write-from! fd data 0 path)) (l/reset-in w disk e))
            (= (:opened e) (:opened (l/deref-in w disk)))
@@ -1287,7 +1313,7 @@
 
 (l/deflemma opening
   [[w :world] [path :string] [add :i64]]
-  (l/given [works (= (:works (next-fate (l/deref-in w disk))) true)]
+  (l/given [works [(= (:works (next-fate (l/deref-in w disk))) true) "(next-fate (l/deref-in w disk)).works holds"]]
     (and (= (l/result w (open-write path add)) 3)
          (= (l/after w (open-write path add))
             (l/reset-in w disk (after-open (later (l/deref-in w disk)) path add)))))
@@ -1295,7 +1321,7 @@
 
 (l/deflemma opening-fails
   [[w :world] [path :string] [add :i64]]
-  (l/given [fails (not (= (:works (next-fate (l/deref-in w disk))) true))]
+  (l/given [fails [(not (= (:works (next-fate (l/deref-in w disk))) true)) "(next-fate (l/deref-in w disk)).works differs from true"]]
     (and (= (l/result w (open-write path add)) -5)
          (= (l/after w (open-write path add)) (l/reset-in w disk (later (l/deref-in w disk))))))
   {:proof [(l/simp [open-write fails])]})
@@ -1320,7 +1346,7 @@
   [[w :world] [dh DbDiskHandle] [path :string] [add? :bool] [data :string] [had [:vec :char]]]
   (l/given [sound (sound-disk? (l/deref-in w disk))
             ready (ready-for? (l/deref-in w disk) path add? had)
-            small (< (count data) 2147483648)]
+            small (fits-i32-bytes? data)]
     (l/exists [e Disk]
       (and (= (l/after w (durable/write-to! dh path add? data)) (l/reset-in w disk e))
            (others-stay? (l/deref-in w disk) e [path])
@@ -1451,6 +1477,12 @@
   (not= (str path ".new") path)
   {:proof [l/simp]})
 
+(l/defprop in-dir?
+  "The directory or parent path `dir` matches the simulated disk `d`'s root directory."
+  [[dir :string] [d Disk]]
+  (= dir (:dir d))
+  {:transparent true})
+
 (l/defthm replacing
   "Whatever call fails, and whenever the process dies or the power goes: after `replace!` the
   file at `path` has what it had, or all of `data`, and it has `data` when it returned. The
@@ -1458,8 +1490,9 @@
   [[w :world] [dh DbDiskHandle] [path :string] [data :string] [before [:vec [:maybe [:vec :char]]]]]
   (l/given [sound (sound-disk? (l/deref-in w disk))
             kept (on-disk? (l/deref-in w disk) path before)
-            its-dir (= (durable/parent-dir path) (:dir (l/deref-in w disk)))
-            small (< (count data) 2147483648)]
+            its-dir (in-dir? (durable/parent-dir path) (l/deref-in w disk))
+            small [(< (count data) 2147483648)
+                   "payload byte length fits in a 32-bit POSIX write count"]]
     (l/exists [e Disk]
       (and (= (l/after w (durable/replace! dh path data)) (l/reset-in w disk e))
            (others-stay? (l/deref-in w disk) e [(str path ".new") path])

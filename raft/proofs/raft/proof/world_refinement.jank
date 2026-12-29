@@ -93,6 +93,7 @@
 (l/defstruct-model RefNet
   [[:kind :keyword]
    [:wire RefWireHandle]
+   [:closed? [:maybe [:atom :bool]]]
    [:addresses [:map :i32 [:pair :string :i32]]]
    [:dyn-addrs [:maybe [:atom [:map :i32 [:pair :string :i32]]]]]
    [:verify-hostname :bool]
@@ -169,7 +170,9 @@
 (l/defschema raft.wire/frame-size-ok? [[n :i32]] :bool)
 (l/defschema raft.wire/valid-msg-type? [[msg :any]] :bool)
 (l/defschema raft.transport/tls-live-ctxs [] [:map :i32 [:maybe TlsCtxPair]])
+(l/defschema raft.transport/net-closed? [[net RefNet]] :bool)
 (l/defschema raft.transport/active-client-ctx [[net RefNet]] :i32)
+(l/defschema raft.transport/peer-address-with [[net RefNet] [dm [:map :i32 [:pair :string :i32]]] [to :i32]] [:maybe [:pair :string :i32]])
 (l/defschema raft.transport/peer-address [[net RefNet] [to :i32]] [:maybe [:pair :string :i32]])
 (l/defschema raft.transport/backoff-delay-ms [[fails :i32]] :i32)
 (l/defschema raft.transport/record-backoff! [[net RefNet] [pair [:vec :i32]]] :nil)
@@ -177,6 +180,7 @@
 (l/defschema raft.transport/backoff-ready? [[net RefNet] [pair [:vec :i32]]] :bool)
 (l/defschema raft.transport/enqueue! [[net RefNet] [to :i32] [msg :any]] [:map :i32 [:vec :any]])
 (l/defschema raft.transport/memory-send! [[net RefNet] [from :i32] [to :i32] [msg :any]] :bool)
+(l/defschema raft.transport/auth-ok-with? [[net RefNet] [dm [:map :i32 [:pair :string :i32]]] [msg :any]] :bool)
 (l/defschema raft.transport/auth-ok? [[net RefNet] [msg :any]] :bool)
 (l/defschema raft.transport/safe-read-msg [[data :string]] [:maybe :any])
 (l/defschema raft.transport/send! [[net RefNet] [from :i32] [to :i32] [msg :any]] :bool)
@@ -189,7 +193,7 @@
 
 (l/deflemma other-key-preserved
   [[m [:map :any :any]] [k :keyword] [other :keyword] [v :any]]
-  (l/given [differ (not= k other)]
+  (l/given [differ [(not= k other) "k is distinct from other"]]
     (= (get (assoc m k v) other) (get m other)))
   {:proof [(l/induction m :ih ih
              [] [(l/simp [assoc get differ])]
@@ -202,7 +206,7 @@
   [[s :any] [k :keyword] [v :any]]
   (l/given [state (disk/node-state? s)
             real (disk/jank-value? v)
-            beside (not= k :log)]
+            beside [(not= k :log) "k is distinct from :log"]]
     (disk/node-state? (assoc s k v)))
   {:proof [(l/obtain [fields log] := state)
            (l/refine [(disk/a-field-put s k v fields real) ?_])
@@ -292,9 +296,9 @@
 
 (l/deflemma append-keeps-heaps
   [[w :world] [store Store] [frame :string]]
-  (l/given [the-store (= (:store/path store) (l/deref-in w disk/log-path))
+  (l/given [the-store [(= (:store/path store) (l/deref-in w disk/log-path)) "store.store/path equals disk/log-path in w"]
             files-atom (disk/holds-files? w store)
-            nonneg (<= 0 (:bytes (l/deref-in w (:store/files store))))]
+            nonneg [(<= 0 (:bytes (l/deref-in w (:store/files store)))) "store.store/files in w.bytes is non-negative"]]
     (and (non-storage-heaps-same? w (l/after w (storage/append! store frame)))
          (= (:next (l/deref-in (l/after w (storage/append! store frame)) (:store/files store)))
             (:next (l/deref-in w (:store/files store))))
@@ -328,8 +332,8 @@
 
 (l/deflemma write-step-keeps-heaps
   [[w :world] [disk-h DiskHandle] [path :string] [files Files] [r :any]]
-  (l/given [the-store (= path (l/deref-in w disk/log-path))
-            nonneg (l/implies (= (:kind r) :change) (<= 0 (:next-bytes files)))]
+  (l/given [the-store [(= path (l/deref-in w disk/log-path)) "path equals disk/log-path in w"]
+            nonneg [(l/implies (= (:kind r) :change) (<= 0 (:next-bytes files))) "conditional precondition: when (= (:kind r) :change), (<= 0 (:next-bytes files))"]]
     (non-storage-heaps-same? w (l/after w (storage/write-step! disk-h path files r))))
   {:effects #{:throw :uncaught :try}
    :proof [(l/if [enc (l/exception-is-ok (bin/encode-frame r))]
@@ -371,7 +375,7 @@
 
 (l/deflemma put-in-place-keeps-heaps
   [[w :world] [disk-h DiskHandle] [path :string]]
-  (l/given [the-store (= path (l/deref-in w disk/log-path))]
+  (l/given [the-store [(= path (l/deref-in w disk/log-path)) "path equals disk/log-path in w"]]
     (non-storage-heaps-same? w (l/after w (raft.durable/put-in-place! disk-h path))))
   {:effects #{:throw :uncaught :try}
    :proof [(l/have heq (= (disk/with-disk w (l/deref-in w disk/disk) (l/deref-in w disk/calls-left)) w)
@@ -384,9 +388,9 @@
 
 (l/deflemma go-on-keeps-heaps
   [[w :world] [store Store] [state :any] [most Int]]
-  (l/given [the-store (= (:store/path store) (l/deref-in w disk/log-path))
-            nonneg-nb (l/implies (not (= (:next (l/deref-in w (:store/files store))) nil))
-                                 (<= 0 (:next-bytes (l/deref-in w (:store/files store)))))]
+  (l/given [the-store [(= (:store/path store) (l/deref-in w disk/log-path)) "store.store/path equals disk/log-path in w"]
+            nonneg-nb [(l/implies (not (= (:next (l/deref-in w (:store/files store))) nil))
+                                 (<= 0 (:next-bytes (l/deref-in w (:store/files store))))) "conditional precondition: when (not (= (:next (l/deref-in w (:store/files store))) nil)), (<= 0 (:next-bytes (l/deref-in w (:store/files store))))"]]
     (non-storage-heaps-same? w (l/after w (storage/go-on! store state most))))
   {:effects #{:throw :uncaught :try}
    :proof [(l/have nb1 (l/implies
@@ -445,74 +449,70 @@
               (l/simp [storage/go-on! hit2])
               (l/exact hws)]) ]})
 
-(l/deflemma write-keeps-heaps
-  [[w :world] [store Store] [r :any] [now :any] [state :any]]
-  (l/given [the-store (= (:store/path store) (l/deref-in w disk/log-path))
+(l/deflemma write-frame-keeps-heaps
+  [[w :world] [store Store] [frame :string] [now :any] [state :any]]
+  (l/given [the-store [(= (:store/path store) (l/deref-in w disk/log-path)) "store.store/path equals disk/log-path in w"]
             files-atom (disk/holds-files? w store)
-            nonneg-b (<= 0 (:bytes (l/deref-in w (:store/files store))))
-            nonneg-nb (l/implies (not (= (:next (l/deref-in w (:store/files store))) nil))
-                                 (<= 0 (:next-bytes (l/deref-in w (:store/files store)))))]
-    (non-storage-heaps-same? w (l/after w (storage/write! store r now state))))
+            nonneg-b [(<= 0 (:bytes (l/deref-in w (:store/files store)))) "store.store/files in w.bytes is non-negative"]
+            nonneg-nb [(l/implies (not (= (:next (l/deref-in w (:store/files store))) nil))
+                                 (<= 0 (:next-bytes (l/deref-in w (:store/files store))))) "conditional precondition: when (not (= (:next (l/deref-in w (:store/files store))) nil)), (<= 0 (:next-bytes (l/deref-in w (:store/files store))))"]]
+    (non-storage-heaps-same? w (l/after w (storage/write-frame! store frame now state))))
   {:effects #{:throw :uncaught :try}
-   :proof [(l/if [enc (l/exception-is-ok (bin/encode-frame r))]
-             [(l/obtain [frame hframe] := (l/gave enc))
-              (l/obtain [ha hnext hnb] := (append-keeps-heaps w store frame the-store files-atom nonneg-b))
-              (l/if [ok1 (l/returns? w (storage/append! store frame))]
-                [(l/obtain [v1 w1 hit1 _] := (l/returned ok1))
-                 (l/rw [hit1] :at [ha hnext hnb])
-                 (l/simp :at [ha hnext hnb])
-                 (l/have nb1 (l/implies (not (= (:next (l/deref-in w1 (:store/files store))) nil))
-                                        (<= 0 (:next-bytes (l/deref-in w1 (:store/files store)))))
-                   :by [(l/intro hnil)
-                        (l/have hnn (not (= (:next (l/deref-in w (:store/files store))) nil))
-                          :by [(l/simp :at hnil) (l/simp) (l/rw [hnext] :at hnil) (l/exact hnil)])
-                        (l/have h0 := (nonneg-nb hnn))
-                        (l/simp :at h0)
-                        (l/simp)
-                        (l/rw [hnb])
-                        (l/exact h0)])
-                 (l/have ts1 (= (:store/path store) (l/deref-in w1 disk/log-path))
-                   :by [(l/simp [non-storage-heaps-same?] :at ha) (l/rw [(And/left ha)]) (l/exact the-store)])
-                 (l/if [rep (= (storage/replacing? (l/deref-in w1 (:store/files store)) (:raft.limits/long-file-bytes store)) true)]
-                   [(l/simp :at rep)
-                    (l/have hgo := (go-on-keeps-heaps
-                                     w1 store state
-                                     (max (:raft.limits/part-bytes store) (*' 2 (count frame)))
-                                     ts1 nb1))
-                    (l/if [ok2 (l/returns? w1 (storage/go-on!
-                                                store state
-                                                (max (:raft.limits/part-bytes store) (*' 2 (count frame)))))]
-                      [(l/obtain [v2 w2 hit2 _] := (l/returned ok2))
-                       (l/rw [hit2] :at hgo)
-                       (l/simp :at hgo)
-                       (l/have h12 := (non-storage-heaps-trans w w1 w2 ha hgo))
-                       (l/unfold storage/write!)
-                       (l/simp [hframe hit1 rep hit2])
-                       l/split
-                       [(l/simp [h12])]
-                       [l/grind]
-                       [(l/simp [h12])]]
-                      [(l/obtain [e2 w2 hit2] := (l/threw ok2))
-                       (l/rw [hit2] :at hgo)
-                       (l/simp :at hgo)
-                       (l/unfold storage/write!)
-                       (l/simp [hframe hit1 rep hit2])
-                       (l/exact (non-storage-heaps-trans w w1 w2 ha hgo))])]
-                   [(l/simp :at rep)
-                    (l/unfold storage/write!)
-                    (l/simp [hframe hit1 rep])
-                    (l/exact ha)])]
-                [(l/obtain [e1 w1 hit1] := (l/threw ok1))
-                 (l/rw [hit1] :at ha)
-                 (l/simp :at ha)
-                 (l/simp [storage/write! hframe hit1])
+   :proof [(l/obtain [ha hnext hnb] := (append-keeps-heaps w store frame the-store files-atom nonneg-b))
+           (l/if [ok1 (l/returns? w (storage/append! store frame))]
+             [(l/obtain [v1 w1 hit1 _] := (l/returned ok1))
+              (l/rw [hit1] :at [ha hnext hnb])
+              (l/simp :at [ha hnext hnb])
+              (l/have nb1 (l/implies (not (= (:next (l/deref-in w1 (:store/files store))) nil))
+                                     (<= 0 (:next-bytes (l/deref-in w1 (:store/files store)))))
+                :by [(l/intro hnil)
+                     (l/have hnn (not (= (:next (l/deref-in w (:store/files store))) nil))
+                       :by [(l/simp :at hnil) (l/simp) (l/rw [hnext] :at hnil) (l/exact hnil)])
+                     (l/have h0 := (nonneg-nb hnn))
+                     (l/simp :at h0)
+                     (l/simp)
+                     (l/rw [hnb])
+                     (l/exact h0)])
+              (l/have ts1 (= (:store/path store) (l/deref-in w1 disk/log-path))
+                :by [(l/simp [non-storage-heaps-same?] :at ha) (l/rw [(And/left ha)]) (l/exact the-store)])
+              (l/if [rep (= (storage/replacing? (l/deref-in w1 (:store/files store)) (:raft.limits/long-file-bytes store)) true)]
+                [(l/simp :at rep)
+                 (l/have hgo := (go-on-keeps-heaps
+                                  w1 store state
+                                  (max (:raft.limits/part-bytes store) (*' 2 (count frame)))
+                                  ts1 nb1))
+                 (l/if [ok2 (l/returns? w1 (storage/go-on!
+                                             store state
+                                             (max (:raft.limits/part-bytes store) (*' 2 (count frame)))))]
+                   [(l/obtain [v2 w2 hit2 _] := (l/returned ok2))
+                    (l/rw [hit2] :at hgo)
+                    (l/simp :at hgo)
+                    (l/have h12 := (non-storage-heaps-trans w w1 w2 ha hgo))
+                    (l/unfold storage/write-frame!)
+                    (l/simp [hit1 rep hit2])
+                    l/split
+                    [(l/simp [h12])]
+                    [l/grind]
+                    [(l/simp [h12])]]
+                   [(l/obtain [e2 w2 hit2] := (l/threw ok2))
+                    (l/rw [hit2] :at hgo)
+                    (l/simp :at hgo)
+                    (l/unfold storage/write-frame!)
+                    (l/simp [hit1 rep hit2])
+                    (l/exact (non-storage-heaps-trans w w1 w2 ha hgo))])]
+                [(l/simp :at rep)
+                 (l/unfold storage/write-frame!)
+                 (l/simp [hit1 rep])
                  (l/exact ha)])]
-             [(l/obtain [e hframe] := (l/failed enc))
-              (l/simp [storage/write! hframe non-storage-heaps-same?])]) ]})
+             [(l/obtain [e1 w1 hit1] := (l/threw ok1))
+              (l/rw [hit1] :at ha)
+              (l/simp :at ha)
+              (l/simp [storage/write-frame! hit1])
+              (l/exact ha)]) ]})
 
 (l/deflemma deref-reset-other
   [[w :world] [a [:atom :any]] [b [:atom :any]] [v :any]]
-  (l/given [neq (not= b a)]
+  (l/given [neq [(not= b a) "b is distinct from a"]]
     (= (l/deref-in (l/reset-in w a v) b) (l/deref-in w b)))
   {:proof [(l/have hne (not= a b) :by [(l/intro h) (l/rw [h] :at neq) (l/exact (neq rfl))])
            (l/cases a) (l/cases b)
@@ -521,7 +521,7 @@
 
 (l/deflemma save-keeps-non-saved-heaps
   [[w :world] [store Store] [before :any] [state :any] [st-atom [:atom :any]]]
-  (l/given [distinct-atoms (not= st-atom (:store/saved store))
+  (l/given [distinct-atoms [(not= st-atom (:store/saved store)) "st-atom is distinct from store.store/saved"]
             open (disk/holds? w store before)]
     (let [w2 (l/after w (storage/save! store state))]
       (and (= (l/deref-in w2 st-atom) (l/deref-in w st-atom))
@@ -556,36 +556,60 @@
                  (l/simp [same])]
                 [(l/simp [disk/same?] :at same)
                  (l/simp [same])
-                 (l/have hw := (write-keeps-heaps
-                                 (l/reset-in w (:store/saved store) nil)
-                                 store
-                                 (storage/record (l/deref-in w (:store/saved store)) state)
-                                 (storage/read-record (l/deref-in w (:store/saved store))
-                                                      (storage/record (l/deref-in w (:store/saved store)) state))
-                                 state
-                                 the-store files-atom0 nonneg-b nonneg-nb))
-                 (l/if [ok (l/returns? (l/reset-in w (:store/saved store) nil)
-                                       (storage/write! store
-                                                       (storage/record (l/deref-in w (:store/saved store)) state)
-                                                       (storage/read-record (l/deref-in w (:store/saved store))
-                                                                            (storage/record (l/deref-in w (:store/saved store)) state))
-                                                       state))]
-                   [(l/obtain [v w1 hit _] := (l/returned ok))
-                    (l/rw [hit] :at hw)
-                    (l/simp [non-storage-heaps-same?] :at hw)
-                    (l/obtain [_ hheap hq hs hp] := hw)
-                    (l/have hd0 := (deref-reset-other w (:store/saved store) st-atom nil distinct-atoms))
-                    (l/have hd1 := (deref-reset-other w1 (:store/saved store) st-atom v distinct-atoms))
-                    (l/have hd2 := (deref-reset-other w (:store/saved store) st-atom v distinct-atoms))
-                    (l/simp :at [hit hd0 hd1 hd2])
-                    (l/simp [hit hd1 hheap hq hs hp hd0 hd2])]
-                   [(l/obtain [e w1 hit] := (l/threw ok))
-                    (l/rw [hit] :at hw)
-                    (l/simp [non-storage-heaps-same?] :at hw)
-                    (l/obtain [_ hheap hq hs hp] := hw)
-                    (l/have hd0 := (deref-reset-other w (:store/saved store) st-atom nil distinct-atoms))
-                    (l/simp :at [hit hd0])
-                    (l/simp [hit hheap hq hs hp hd0])])])]) ]})
+                 (l/if [enc (l/exception-is-ok (bin/encode-frame (storage/record (l/deref-in w (:store/saved store)) state)))]
+                   [(l/obtain [frame hframe] := (l/gave enc))
+                    (l/have hw := (write-frame-keeps-heaps
+                                    (l/reset-in w (:store/saved store) nil)
+                                    store
+                                    frame
+                                    (storage/read-record (l/deref-in w (:store/saved store))
+                                                         (storage/record (l/deref-in w (:store/saved store)) state))
+                                    state
+                                    the-store files-atom0 nonneg-b nonneg-nb))
+                    (l/if [ok (l/returns? (l/reset-in w (:store/saved store) nil)
+                                          (storage/write-frame! store
+                                                                frame
+                                                                (storage/read-record (l/deref-in w (:store/saved store))
+                                                                                     (storage/record (l/deref-in w (:store/saved store)) state))
+                                                                state))]
+                      [(l/obtain [v w1 hit _] := (l/returned ok))
+                       (l/rw [hit] :at hw)
+                       (l/simp [non-storage-heaps-same?] :at hw)
+                       (l/obtain [_ hheap hq hs hp] := hw)
+                       (l/have hd0 := (deref-reset-other w (:store/saved store) st-atom nil distinct-atoms))
+                       (l/have hd1 := (deref-reset-other w1 (:store/saved store) st-atom v distinct-atoms))
+                       (l/have hd2 := (deref-reset-other w (:store/saved store) st-atom v distinct-atoms))
+                       (l/simp :at [hframe hit hd0 hd1 hd2])
+                       (l/simp [hframe hit hd1 hheap hq hs hp hd0 hd2])]
+                      [(l/obtain [e w1 hit] := (l/threw ok))
+                       (l/rw [hit] :at hw)
+                       (l/simp [non-storage-heaps-same?] :at hw)
+                       (l/obtain [_ hheap hq hs hp] := hw)
+                       (l/have hd0 := (deref-reset-other w (:store/saved store) st-atom nil distinct-atoms))
+                       (l/simp :at [hframe hit hd0])
+                       (l/simp [hframe hit hheap hq hs hp hd0])])]
+                   [(l/obtain [err hframe] := (l/failed enc))
+                    (l/simp :at hframe)
+                    (l/simp [hframe])])])]) ]})
+
+(l/defprop store-backed-server?
+  "Server `srv` is backed by live open `store` (with a distinct `:store/saved` atom),
+  holds a valid `node-state?`, and `server/persist!` returns without I/O error."
+  [[w :world] [srv IoServer] [store Store] [before :any]]
+  (and (= (:store srv) store)
+       (not= (:state srv) (:store/saved store))
+       (disk/holds? w store before)
+       (disk/node-state? (l/deref-in w (:state srv)))
+       (l/returns? w (server/persist! srv))))
+
+(l/defprop mem-net-ready?
+  "Server `srv` uses an unscheduled `:memory` transport whose `:queues` and `:sent` atoms are live in `w`."
+  [[w :world] [srv IoServer]]
+  (and (= (:kind (:net srv)) :memory)
+       (= (:drop-every (:opts (:net srv))) nil)
+       (= (:duplicate-every (:opts (:net srv))) nil)
+       (l/in-world? w (:queues (:net srv)))
+       (l/in-world? w (:sent (:net srv)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Theorem 1: Real `raft.server/persist!` refines `world/persist-model`
@@ -601,11 +625,7 @@
   2. In-memory `(:state srv)` is untouched.
   3. Concrete network heaps (`:queues`, `:sent`, `:partition`) are untouched."
   [[w :world] [srv IoServer] [store Store] [before :any]]
-  (l/given [its-store (= (:store srv) store)
-            distinct-atoms (not= (:state srv) (:store/saved store))
-            open (disk/holds? w store before)
-            valid-st (disk/node-state? (l/deref-in w (:state srv)))
-            saved (l/returns? w (server/persist! srv))]
+  (l/given [backed (store-backed-server? w srv store before)]
     (let [w2 (l/after w (server/persist! srv))]
       (l/exists [now :any]
         (and (disk/same? now (core/restarted (l/deref-in w (:state srv))))
@@ -615,7 +635,9 @@
              (= (l/heap w2 :i32) (l/heap w :i32))
              (= (l/heap w2 [:set [:vec :i32]]) (l/heap w [:set [:vec :i32]]))))))
   {:effects #{:throw :uncaught :try}
-   :proof [(l/obtain [_ _ done _] :=
+   :proof [(l/unfold store-backed-server? :at backed)
+           (l/obtain [its-store distinct-atoms open valid-st saved] := backed)
+           (l/obtain [_ _ done _] :=
                      (disk/saving w store before before (core/restarted (l/deref-in w (:state srv)))
                                   open (restarted-is-node-state _ valid-st)))
            (l/if [back (l/returns? w (storage/save! store (core/restarted (l/deref-in w (:state srv)))))]
@@ -674,13 +696,9 @@
   3. When unpartitioned, appends `(envelope-of srv to msg)` to `to`'s queue
      and leaves every other peer `other != to`'s queue unchanged."
   [[w :world] [srv IoServer] [store Store] [disk-st :any] [to :i32] [other :i32] [msg :any]]
-  (l/given [is-mem (= (:kind (:net srv)) :memory)
-            no-drop (= (:drop-every (:opts (:net srv))) nil)
-            no-dup (= (:duplicate-every (:opts (:net srv))) nil)
-            q-live (l/in-world? w (:queues (:net srv)))
-            s-live (l/in-world? w (:sent (:net srv)))
+  (l/given [net-ok (mem-net-ready? w srv)
             open (disk/holds? w store disk-st)
-            apart (not= other to)]
+            apart [(not= other to) "other is a distinct peer to verify queue isolation"]]
     (let [w2 (l/after w (server/send! srv to msg))
           part (l/deref-in w (:partition (:net srv)))
           blocked (or (contains? part [(:id srv) to])
@@ -696,7 +714,9 @@
                       (envelope-of srv to msg)))))))
   {:effects #{:throw :uncaught}
    :proof
-   [(l/have hopen1 := (inc-counter-keeps-store w store disk-st (:metrics srv) :rpcs-sent open))
+   [(l/unfold mem-net-ready? :at net-ok)
+    (l/obtain [is-mem no-drop no-dup q-live s-live] := net-ok)
+    (l/have hopen1 := (inc-counter-keeps-store w store disk-st (:metrics srv) :rpcs-sent open))
     (l/obtain [mst mq ms mp] := (inc-counter-keeps-non-metric-heaps w (:metrics srv) :rpcs-sent))
     (l/simp [server/send! transport/send! transport/memory-send! transport/enqueue!
              envelope-of is-mem no-drop no-dup q-live s-live])
@@ -740,11 +760,12 @@
   2. Real `bin/decode-frame-checked` on `raw` yields `{:ok true :val (envelope-of srv to msg)}`.
   3. Real `bin/decode-frame` on `raw` returns `(envelope-of srv to msg)` verbatim."
   [[w :world] [srv IoServer] [store Store] [disk-st :any] [to :i32] [msg :any]]
-  (l/given [is-wire (= (:kind (:net srv)) :wire)
-            is-cap (= (:wire (:net srv)) capture-wire)
+  (l/given [is-wire [(= (:kind (:net srv)) :wire) "network is configured for raw PeerWire transport"]
+            is-cap [(= (:wire (:net srv)) capture-wire) "PeerWire handle captures emitted frames in wire-log"]
             open (disk/holds? w store disk-st)
-            real-env (bytes/real? (envelope-of srv to msg) (bin/max-levels))
-            enc-ok (l/exception-is-ok (bin/encode-frame (envelope-of srv to msg)))]
+            real-env (bytes/real-value? (envelope-of srv to msg) (bin/max-levels))
+            enc-ok [(l/exception-is-ok (bin/encode-frame (envelope-of srv to msg)))
+                    "binary TLV frame encoding succeeds within the size limit"]]
     (let [w2 (l/after w (server/send! srv to msg))
           raw (l/exception-value (bin/encode-frame (envelope-of srv to msg)) "")]
       (and (= (l/deref-in w2 (:state srv)) (l/deref-in w (:state srv)))
@@ -798,17 +819,9 @@
   2. The message enqueued on the concrete network (if unpartitioned) is
      `(envelope-of srv to msg)`, carrying the state that was just persisted."
   [[w :world] [srv IoServer] [store Store] [before :any] [to :i32] [other :i32] [msg :any]]
-  (l/given [its-store (= (:store srv) store)
-            distinct-atoms (not= (:state srv) (:store/saved store))
-            is-mem (= (:kind (:net srv)) :memory)
-            no-drop (= (:drop-every (:opts (:net srv))) nil)
-            no-dup (= (:duplicate-every (:opts (:net srv))) nil)
-            q-live (l/in-world? w (:queues (:net srv)))
-            s-live (l/in-world? w (:sent (:net srv)))
-            open (disk/holds? w store before)
-            valid-st (disk/node-state? (l/deref-in w (:state srv)))
-            saved (l/returns? w (server/persist! srv))
-            apart (not= other to)]
+  (l/given [backed (store-backed-server? w srv store before)
+            net-ok (mem-net-ready? w srv)
+            apart [(not= other to) "other is a distinct peer to verify queue isolation"]]
     (let [w1 (l/after w (server/persist! srv))
           w2 (l/after w (persist-then-send! srv to msg))
           part (l/deref-in w (:partition (:net srv)))
@@ -826,16 +839,23 @@
                         (envelope-of srv to msg))))))))
   {:effects #{:throw :uncaught :try}
    :proof
-   [(l/obtain [now same holds1 st1 hq1 hs1 hp1] :=
-              (real-persist-refines-world-persist w srv store before its-store distinct-atoms open valid-st saved))
+   [(l/have backed2 := backed)
+    (l/unfold store-backed-server? :at backed2)
+    (l/obtain [_ _ _ _ saved] := backed2)
+    (l/unfold mem-net-ready? :at net-ok)
+    (l/obtain [is-mem no-drop no-dup q-live s-live] := net-ok)
+    (l/obtain [now same holds1 st1 hq1 hs1 hp1] :=
+              (real-persist-refines-world-persist w srv store before backed))
     (l/have q1-live (l/in-world? (l/after w (server/persist! srv)) (:queues (:net srv)))
       :by [(l/rw [hq1]) (l/exact q-live)])
     (l/have s1-live (l/in-world? (l/after w (server/persist! srv)) (:sent (:net srv)))
       :by [(l/rw [hs1]) (l/exact s-live)])
+    (l/have net1-ok (mem-net-ready? (l/after w (server/persist! srv)) srv)
+      :by [(l/exact [is-mem no-drop no-dup q1-live s1-live])])
     (l/obtain [st2 holds2 _ q2] :=
               (real-memory-send-refines-world-send
                 (l/after w (server/persist! srv)) srv store now to other msg
-                is-mem no-drop no-dup q1-live s1-live holds1 apart))
+                net1-ok holds1 apart))
     (l/have step-eq (= (l/after w (persist-then-send! srv to msg))
                        (l/after (l/after w (server/persist! srv)) (server/send! srv to msg)))
       :by [(l/obtain [v w1 hit _] := (l/returned saved))

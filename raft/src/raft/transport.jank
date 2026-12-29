@@ -30,6 +30,9 @@
   [wire opts]
   {:kind :wire
    :wire wire
+   :closed? nil
+   :addresses {}
+   :dyn-addrs nil
    :queues (atom {})
    :sent (atom 0)
    :opts opts
@@ -41,6 +44,9 @@
   ([opts]
    {:kind :memory
     :wire noop-wire
+    :closed? nil
+    :addresses {}
+    :dyn-addrs nil
     :queues (atom {})
     :sent (atom 0)
     :opts opts
@@ -58,19 +64,20 @@
   [server-ctx client-ctx listeners-ok]
   (and (> server-ctx 0) (> client-ctx 0) listeners-ok))
 
+(defn peer-address-with
+  "Pure helper for `peer-address`, given an already-dereferenced dynamic address map `dm`."
+  [net dm to]
+  (cond
+    (contains? dm to) (get dm to)
+    (contains? (:addresses net) to) (get (:addresses net) to)
+    :else nil))
+
 (defn peer-address
   "Resolve `[host port]` for peer `to`, checking dynamic `:dyn-addrs` overrides before static `:addresses`."
   [net to]
-  (let [dyn (:dyn-addrs net)]
-    (if (some? dyn)
-      (let [dm (deref dyn)]
-        (cond
-          (contains? dm to) (get dm to)
-          (contains? (:addresses net) to) (get (:addresses net) to)
-          :else nil))
-      (if (contains? (:addresses net) to)
-        (get (:addresses net) to)
-        nil))))
+  (let [dyn (:dyn-addrs net)
+        dm (if (some? dyn) (deref dyn) {})]
+    (peer-address-with net dm to)))
 
 (defn set-peer-address!
   "Register or update peer `id`'s `[host port]` dynamically without restarting `net`."
@@ -93,6 +100,7 @@
        (throw (ex-info "raft tcp-network failed to bind listener" {:listeners listeners})))
      {:kind :tcp
       :wire noop-wire
+      :closed? (atom false)
       :addresses addresses
       :dyn-addrs (atom {})
       :listeners (atom listeners)
@@ -104,28 +112,40 @@
 
 (def ^:private tls-live-ctxs (atom {}))
 
+(defn net-closed?
+  "Specular Raft D-3 fix: whether `net` has already been closed via `close-network!`."
+  [net]
+  (if-let [c (:closed? net)]
+    (deref c)
+    false))
+
 (defn active-server-ctx
   "Resolve the current live server SSL_CTX handle for `net`, supporting
   zero-downtime hot-reload via `reload-tls!`."
   [net]
-  (let [base (:server-ctx net)
-        rec (get (deref tls-live-ctxs) base)]
-    (if (nil? rec) base (:server-ctx rec))))
+  (if (net-closed? net)
+    -1
+    (let [base (:server-ctx net)
+          rec (get (deref tls-live-ctxs) base)]
+      (if (nil? rec) base (:server-ctx rec)))))
 
 (defn active-client-ctx
   "Resolve the current live client SSL_CTX handle for `net`, supporting
   zero-downtime hot-reload via `reload-tls!`."
   [net]
-  (let [base (:server-ctx net)
-        rec (get (deref tls-live-ctxs) base)]
-    (if (nil? rec) (:client-ctx net) (:client-ctx rec))))
+  (if (net-closed? net)
+    -1
+    (let [base (:server-ctx net)
+          rec (get (deref tls-live-ctxs) base)]
+      (if (nil? rec) (:client-ctx net) (:client-ctx rec)))))
 
 (defn reload-tls!
   "Zero-downtime mTLS certificate hot-reload on a live `tls-network`.
   Validates both replacement SSL_CTX handles BEFORE swapping; on failure
   leaves live contexts untouched with zero handle leaks."
   [net cert key ca]
-  (if (not= (:kind net) :tls)
+  (if (or (not= (:kind net) :tls)
+          (net-closed? net))
     false
     (let [base (:server-ctx net)
           old-s (active-server-ctx net)
@@ -164,6 +184,7 @@
     (swap! tls-live-ctxs assoc sctx {:server-ctx sctx :client-ctx cctx})
     {:kind :tls
      :wire noop-wire
+     :closed? (atom false)
      :addresses addresses
      :dyn-addrs (atom {})
      :verify-hostname (boolean (:verify-hostname opts))
@@ -286,10 +307,23 @@
     :else
     (memory-send! net from to msg)))
 
-(defn auth-ok? [net msg]
+(defn auth-ok-with?
+  "Pure helper for `auth-ok?`, given an already-dereferenced dynamic address map `dm`."
+  [net dm msg]
   (and (map? msg)
        (wire/valid-msg-type? msg)
-       (or (nil? (:token net)) (= (:token net) (:auth msg)))))
+       (int? (:from msg))
+       (> (:from msg) 0)
+       (int? (:to msg))
+       (> (:to msg) 0)
+       (or (nil? (:token net)) (= (:token net) (:auth msg)))
+       (or (empty? (:addresses net))
+           (some? (peer-address-with net dm (:from msg))))))
+
+(defn auth-ok? [net msg]
+  (let [dyn (:dyn-addrs net)
+        dm (if (some? dyn) (deref dyn) {})]
+    (auth-ok-with? net dm msg)))
 
 (defn safe-read-msg [data]
   (if (not (wire/frame-size-ok? (count data)))
@@ -298,15 +332,17 @@
       (if (map? v) v nil))))
 
 (defn take! [net id]
-  (if (or (= (:kind net) :tcp) (= (:kind net) :tls))
-    (let [msgs (filter (fn [m] (auth-ok? net m))
-                       (get (deref (:inbox net)) id []))]
-      (swap! (:inbox net) assoc id [])
-      msgs)
-    (let [qs (deref (:queues net))
-          msgs (filter (fn [m] (auth-ok? net m)) (get qs id []))]
-      (swap! (:queues net) assoc id [])
-      msgs)))
+  (let [dyn (:dyn-addrs net)
+        dm (if (some? dyn) (deref dyn) {})]
+    (if (or (= (:kind net) :tcp) (= (:kind net) :tls))
+      (let [msgs (filterv (fn [m] (and (auth-ok-with? net dm m) (= (:to m) id)))
+                          (get (deref (:inbox net)) id []))]
+        (swap! (:inbox net) assoc id [])
+        msgs)
+      (let [qs (deref (:queues net))
+            msgs (filterv (fn [m] (and (auth-ok-with? net dm m) (= (:to m) id))) (get qs id []))]
+        (swap! (:queues net) assoc id [])
+        msgs))))
 
 (defn pending? [net id]
   (if (or (= (:kind net) :tcp) (= (:kind net) :tls))
@@ -406,10 +442,13 @@
         (when (and lfd (pos? lfd))
           (tcp/close! lfd)))
       (reset! (:listeners net) {})
-      (when tls?
-        (let [cur-s (active-server-ctx net)
-              cur-c (active-client-ctx net)]
-          (swap! tls-live-ctxs dissoc (:server-ctx net))
-          (tls/free-ctx! cur-s)
-          (tls/free-ctx! cur-c)))))
+      (when (not (net-closed? net))
+        (let [cur-s (if tls? (active-server-ctx net) -1)
+              cur-c (if tls? (active-client-ctx net) -1)]
+          (when-let [c (:closed? net)]
+            (reset! c true))
+          (when tls?
+            (swap! tls-live-ctxs dissoc (:server-ctx net))
+            (when (tls/should-free-ctx? cur-s) (tls/free-ctx! cur-s))
+            (when (tls/should-free-ctx? cur-c) (tls/free-ctx! cur-c)))))))
   nil)

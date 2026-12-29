@@ -11,7 +11,7 @@
             [raft.rpc :as rpc]
             [raft.sm :as sm]
             [raft.proof.env :as env]
-            [raft.proof.model :refer [Entry Message PreVoteState RaftState]]
+            [raft.proof.model :as m :refer [Entry Message PreVoteState RaftState]]
             [raft.proof.prod-features-safety :as pfs :refer [ReadIndexResult]]
             [raft.proof.ops-safety :as os]
             [raft.proof.env-demo :as ed]
@@ -42,7 +42,7 @@
 (l/deflemma all-members-mem
   "proto/all-members? implies every id in ids belongs to peers."
   [[peers [:vec :i32]] [ids [:vec :i32]]]
-  (l/given [hall (= (proto/all-members? peers ids) true)]
+  (l/given [hall [(= (proto/all-members? peers ids) true) "(proto/all-members? peers ids) holds"]]
     (l/forall [x :in ids] (l/in? x peers))
     {:proof
      [(l/unfold proto/all-members? :at hall)
@@ -85,7 +85,7 @@
 (l/deflemma add-vote-nodup
   "core/add-vote preserves Nodup."
   [[vs [:vec :i32]] [v :i32]]
-  (l/given [nd (l/nodup? vs)]
+  (l/given [nd [(l/nodup? vs) "vs has no duplicate elements"]]
     (l/nodup? (core/add-vote vs v))
     {:proof
      [(l/unfold core/add-vote)
@@ -147,10 +147,10 @@
 (l/deflemma majority-quorums-intersect
   "Two majorities of the same peer list always share a common member."
   [[peers [:vec :i32]] [q1 [:vec :i32]] [q2 [:vec :i32]]]
-  (l/given [sub1 (l/forall [x :in q1] (l/in? x peers))
-            sub2 (l/forall [x :in q2] (l/in? x peers))
-            m1 (= (core/majority? peers q1) true)
-            m2 (= (core/majority? peers q2) true)]
+  (l/given [sub1 [(l/forall [x :in q1] (l/in? x peers)) "every x in q1 satisfies (l/in? x peers)"]
+            sub2 [(l/forall [x :in q2] (l/in? x peers)) "every x in q2 satisfies (l/in? x peers)"]
+            m1 [(= (core/majority? peers q1) true) "(core/majority? peers q1) holds"]
+            m2 [(= (core/majority? peers q2) true) "(core/majority? peers q2) holds"]]
     (l/exists [x :in q1] (l/in? x q2))
     {:proof
      [(l/unfold core/majority? core/quorum :at [m1 m2])
@@ -191,6 +191,13 @@
 ;; THEOREM 1 (Raft §6.4): Deposed Leader ReadIndex Exclusion
 ;; ===========================================================================
 
+(l/defprop quorum-at-or-above?
+  "Quorum `q2` is a majority subset of `peers` whose members all persisted at least term `t2`."
+  [[peers [:vec :i32]] [q2 [:vec :i32]] [t2 :nat] [node-term [:fn :i32 :nat]]]
+  (and (l/forall [p :in q2] (l/in? p peers))
+       (= (core/majority? peers q2) true)
+       (l/forall [p :in q2] (<= t2 (node-term p)))))
+
 (l/defthm raft-deposed-leader-readindex-exclusion
   "Split-Brain Stale Read Exclusion (Ongaro PhD §6.4):
   Once a newer leader in term t2 > t1 has been elected by a majority quorum
@@ -199,15 +206,16 @@
   a heartbeat quorum `acks` of peers still at `term(p) <= t1`!"
   [[old-leader RaftState] [acks [:vec :i32]] [q2 [:vec :i32]] [t2 :nat]
    [node-term [:fn :i32 :nat]]]
-  (l/given [h-older (< (:current-term old-leader) t2)
-            h-q2-sub (l/forall [p :in q2] (l/in? p (:peers old-leader)))
-            h-q2-maj (= (core/majority? (:peers old-leader) q2) true)
-            h-q2-terms (l/forall [p :in q2] (<= t2 (node-term p)))
-            h-acks-stale (l/forall [p :in (core/add-vote acks (:id old-leader))]
-                           (<= (node-term p) (:current-term old-leader)))]
+  (l/given [h-older [(< (:current-term old-leader) t2) "a newer term t2 strictly supersedes the deposed leader's term"]
+            h-q2 (quorum-at-or-above? (:peers old-leader) q2 t2 node-term)
+            h-acks-stale [(l/forall [p :in (core/add-vote acks (:id old-leader))]
+                            (<= (node-term p) (:current-term old-leader)))
+                          "every peer that acked the old leader's heartbeat was still at or below old-leader's term"]]
     (= (:ok (proto/confirm-read-index old-leader acks)) false)
     {:proof
-     [(l/unfold proto/confirm-read-index)
+     [(l/unfold quorum-at-or-above? :at h-q2)
+      (l/obtain [h-q2-sub h-q2-maj h-q2-terms] := h-q2)
+      (l/unfold proto/confirm-read-index)
       (l/if [hcond (and (= (proto/read-index-ready? old-leader) true)
                         (= (core/member? (:peers old-leader) (:id old-leader)) true)
                         (= (core/majority? (:peers old-leader)
@@ -254,9 +262,9 @@
   they answered: a peer answers only then, and an answer is counted only for the
   check it answers, which was sent after the read was asked for."
   [[peer RaftState] [w ReadWait] [msg ReadCheckMsg] [term-then [:fn :i32 :nat]]]
-  (l/given [hacks (l/forall [p :in (:acks w)] (= (term-then p) (:term w)))
-            hanswer (= (rpc/read-check-answer? peer msg) true)
-            hpeer (= (term-then (:from msg)) (:current-term peer))]
+  (l/given [hacks [(l/forall [p :in (:acks w)] (= (term-then p) (:term w))) "prior recorded acks came from peers in the wait's term"]
+            hanswer [(= (rpc/read-check-answer? peer msg) true) "peer actually produced a valid read-check answer for msg"]
+            hpeer [(= (term-then (:from msg)) (:current-term peer)) "term-then records the answering peer's term at reply time"]]
     (l/forall [p :in (:acks (rpc/add-read-ack w msg))] (= (term-then p) (:term w)))
     {:proof
      [(l/unfold rpc/read-check-answer? :at hanswer)
@@ -277,13 +285,11 @@
   newer term `t2` when it was asked (`term-then`), and a majority wasn't."
   [[leader RaftState] [w ReadWait] [now :i64] [q2 [:vec :i32]] [t2 :nat]
    [term-then [:fn :i32 :nat]]]
-  (l/given [hop (= (:op w) :read-index)
-            hok (= (rpc/wait-outcome leader w now) :ok)
-            hacks (l/forall [p :in (:acks w)] (= (term-then p) (:term w)))
-            hself (= (term-then (:id leader)) (:current-term leader))
-            h-q2-sub (l/forall [p :in q2] (l/in? p (:peers leader)))
-            h-q2-maj (= (core/majority? (:peers leader) q2) true)
-            h-q2-terms (l/forall [p :in q2] (<= t2 (term-then p)))]
+  (l/given [hop [(= (:op w) :read-index) "the pending RPC wait is a linearizable ReadIndex request"]
+            hok [(= (rpc/wait-outcome leader w now) :ok) "raft.rpc confirmed the ReadIndex wait as ok"]
+            hacks [(l/forall [p :in (:acks w)] (= (term-then p) (:term w))) "each recorded ack came from a peer in the wait's term"]
+            hself [(= (term-then (:id leader)) (:current-term leader)) "term-then records the leader's own current term"]
+            h-q2 (quorum-at-or-above? (:peers leader) q2 t2 term-then)]
     (<= t2 (:term w))
     {:uses [raft-deposed-leader-readindex-exclusion]
      :proof
@@ -301,7 +307,7 @@
                  l/omega]
                 [(l/rw [heq hself]) (l/exact (Nat/le-refl _))]])
          (l/have hno := (raft-deposed-leader-readindex-exclusion leader (:acks w) q2 t2 term-then
-                          (by l/omega) h-q2-sub h-q2-maj h-q2-terms hstale))
+                          (by l/omega) h-q2 hstale))
          (l/simp [hread] :at hno)])]}))
 
 (l/defmutant read-wait-assumes-all-peers-acked
@@ -321,7 +327,7 @@
   whose log entry term differs from `:current-term` — even if replicated on
   every server in the cluster."
   [[state RaftState] [cand Int]]
-  (l/given [hprior (not= (:term (core/entry-at (:log state) cand)) (:current-term state))]
+  (l/given [hprior [(not= (:term (core/entry-at (:log state) cand)) (:current-term state)) "candidate log entry is from a prior (non-current) term"]]
     (and (= (core/commit-index-next (:commit-index state)
                                     (:current-term state)
                                     cand
@@ -340,7 +346,7 @@
   "An entry that isn't committed changes nothing in the store, whatever `apply-command`
   does: no read sees it."
   [[state RaftState] [e Entry] [apply-command [:fn :any :any :any]]]
-  (l/given [later (< (:commit-index state) (:index e))]
+  (l/given [later [(< (:commit-index state) (:index e)) "appended entry lies strictly beyond :commit-index (uncommitted)"]]
     (= (sm/committed-store (assoc state :log (conj (:log state) e)) apply-command)
        (sm/committed-store state apply-command))
     {:proof
@@ -399,8 +405,8 @@
 (l/deflemma a-leader-after-an-answer
   "What a leader has once a peer answered that it holds everything up to `has`."
   [[s RaftState] [from :i32] [has Int]]
-  (l/given [leads (= (:role s) :leader)
-            a-peer (= (core/member? (:peers s) from) true)]
+  (l/given [leads [(= (:role s) :leader) "s holds role :leader"]
+            a-peer [(= (core/member? (:peers s) from) true) "from is a member of s.peers"]]
     (let [after (core/append-response-state s (:current-term s) true from has)]
       (and (= (:role after) :leader)
            (= (:peers after) (:peers s))
@@ -426,12 +432,13 @@
   "Once a follower answers that it holds everything up to an index, the leader goes on
   after it, whatever else it knew or an old rejection made it think."
   [[s RaftState] [from :i32] [has Int]]
-  (l/given [leads (= (:role s) :leader)
-            a-peer (= (core/member? (:peers s) from) true)]
+  (l/given [leads [(m/is-leader? s) "condition (m/is-leader? s) holds"]
+            a-peer [(= (core/member? (:peers s) from) true) "answering node is a voting member in the leader's configuration"]]
     (< (l/int has)
        (l/int (core/next-index (core/append-response-state s (:current-term s) true from has) from)))
     {:proof
-     [(l/obtain [_ _ _ next _ _ _] := (a-leader-after-an-answer s from has leads a-peer))
+     [(l/unfold m/is-leader? :at leads)
+      (l/obtain [_ _ _ next _ _ _] := (a-leader-after-an-answer s from has leads a-peer))
       (l/rw [core/next-index next get-assoc-self])
       l/omega]}))
 
@@ -453,10 +460,10 @@
 (l/deflemma an-answer-heard-before-changes-nothing
   "The leader sends from `upto` on, and is told again of what is before that."
   [[s RaftState] [from :i32] [has Int] [before [:map :i32 :i64]] [upto Int]]
-  (l/given [leads (= (:role s) :leader)
-            a-peer (= (core/member? (:peers s) from) true)
-            known (<= (l/int has) (l/int (get (:match s) from 0)))
-            far (<= (inc has) upto)]
+  (l/given [leads [(= (:role s) :leader) "s holds role :leader"]
+            a-peer [(= (core/member? (:peers s) from) true) "from is a member of s.peers"]
+            known [(<= (l/int has) (l/int (get (:match s) from 0))) "has is at most s.match[from]"]
+            far [(<= (inc has) upto) "(inc has) is at most upto"]]
     (let [sent (assoc s :next (assoc before from upto))]
       (= (core/append-response-state sent (:current-term s) true from has) sent))
     {:proof
@@ -474,9 +481,9 @@
   3. `:commit-index` NEVER regresses;
   4. Delivering the exact same AppendEntriesResponse twice is strictly idempotent."
   [[state RaftState] [from :i32] [match-index Int]]
-  (l/given [hlead (= (:role state) :leader)
-            hmem (= (core/member? (:peers state) from) true)
-            hnomax (< (l/int match-index) 2147483647)]
+  (l/given [hlead [(m/is-leader? state) "condition (m/is-leader? state) holds"]
+            hmem [(= (core/member? (:peers state) from) true) "answering node is a voting member in the leader's configuration"]
+            hnomax [(< (l/int match-index) 2147483647) "match-index + 1 does not overflow 32-bit bound used in next-index arithmetic"]]
     (let [s1 (core/append-response-state state (:current-term state) true from match-index)
           s2 (core/append-response-state s1 (:current-term state) true from match-index)]
       (and (<= (l/int (get (:match state) from 0)) (l/int (get (:match s1) from 0)))
@@ -484,7 +491,8 @@
            (<= (l/int (:commit-index state)) (l/int (:commit-index s1)))
            (= s2 s1)))
     {:proof
-     [(l/obtain [leads peers term next known more later]
+     [(l/unfold m/is-leader? :at hlead)
+      (l/obtain [leads peers term next known more later]
                 := (a-leader-after-an-answer state from match-index hlead hmem))
       (l/have grows (<= (l/int (core/next-index state from))
                         (l/int (max (core/next-index state from) (inc match-index))))
@@ -522,8 +530,9 @@
   2. `core/append-entries-state` NEVER regresses `:commit-index` or `:current-term`
      on ANY message, and delivering a duplicate heartbeat/prefix is idempotent."
   [[state RaftState] [msg Message] [e Entry]]
-  (l/given [hmatch (and (not= (:index (core/entry-at (:log state) (:index e))) -1)
-                        (= (:term (core/entry-at (:log state) (:index e))) (:term e)))]
+  (l/given [hmatch [(and (not= (:index (core/entry-at (:log state) (:index e))) -1)
+                         (= (:term (core/entry-at (:log state) (:index e))) (:term e)))
+                    "incoming entry already matches an existing log entry at the same index and term"]]
     (and (= (core/merge-entry (:log state) e) (:log state))
          (<= (:current-term state) (:current-term (core/append-entries-state state msg)))
          (<= (l/int (:commit-index state))
@@ -599,7 +608,7 @@
 (l/deflemma get-other-after-assoc
   "Putting a value at one key leaves what a lookup finds at another."
   [[m [:map :i32 :i64]] [k :i32] [v Int] [other :i32] [d Int]]
-  (l/given [differ (not= k other)]
+  (l/given [differ [(not= k other) "k is distinct from other"]]
     (= (get (assoc m k v) other d) (get m other d))
     {:proof
    [(l/have differ2 (not= other k) := (fn [h] (differ (Eq/symm h))))
@@ -618,7 +627,7 @@
   "An append answer of a node that is not a member leaves every member's match
   value, so what the leader may commit."
   [[state RaftState] [outsider :i32] [term :nat] [mi Int]]
-  (l/given [not-member (= (core/member? (:peers state) outsider) false)]
+  (l/given [not-member [(= (core/member? (:peers state) outsider) false) "outsider is not a member of state.peers"]]
     (= (core/commit-candidate (:peers state) (:match (core/append-response-state state term true outsider mi)))
        (core/commit-candidate (:peers state) (:match state)))
     {:proof
@@ -656,7 +665,7 @@
   {:proof
    [(l/refine
       [(by (l/intro hnm)
-           (l/simp [core/start-election proto/start-pre-vote proto/empty-pre-vote
+           (l/simp [core/start-election proto/start-pre-vote proto/start-pre-vote-round proto/empty-pre-vote
                     ops/handle-timeout-now ops/timeout-now-accepted? hnm]))
        (by (l/intro hno)
            (l/refine
@@ -755,12 +764,13 @@
   candidate STILL grants PreVote to any valid up-to-date candidate at term >=
   current-term, preventing permanent election deadlock during membership changes."
   [[state RaftState] [msg Message]]
-  (l/given [not-leader (not= (:role state) :leader)
-            fresh-term (>= (:term msg) (:current-term state))
-            valid-cand (and (not= (:candidate-id msg) 0) (not= (:candidate-id msg) -1))
-            up-to-date (= (core/up-to-date? state (:last-log-term msg) (:last-log-index msg)) true)]
+  (l/given [not-leader [(not= (:role state) :leader) "active leaders refuse PreVotes; this covers followers and candidates"]
+            fresh-term [(>= (:term msg) (:current-term state)) "candidate proposes a term at least as new as the voter's term"]
+            valid-cand [(m/valid-raft-id? (:candidate-id msg)) "condition (m/valid-raft-id? (:candidate-id msg)) holds"]
+            up-to-date [(= (core/up-to-date? state (:last-log-term msg) (:last-log-index msg)) true) "candidate's log is at least as up-to-date as the voter's log"]]
     (= (:granted (:reply (proto/handle-pre-vote state msg))) true))
-  {:proof [(l/simp [proto/handle-pre-vote proto/pre-vote-grant-condition? proto/reply-pre-vote
+  {:proof [(l/unfold m/valid-raft-id? :at valid-cand)
+           (l/simp [proto/handle-pre-vote proto/pre-vote-grant-condition? proto/reply-pre-vote
                     not-leader fresh-term valid-cand up-to-date])]})
 
 (l/defmutant prevote-deadlocks-joining-nodes
@@ -809,10 +819,10 @@
   long as the follower and the leader both have entries past what the leader
   knows they share, the next index moves."
   [[s RaftState] [from :i32] [there Int]]
-  (l/given [shared (<= 0 (l/int (get (:match s) from 0)))
-            follower-has-more (< (l/int (get (:match s) from 0)) (l/int there))
-            leader-has-more (< (l/int (get (:match s) from 0)) (l/int (core/last-index (:log s))))
-            next-is-an-index (<= 1 (l/int (core/next-index s from)))]
+  (l/given [shared [(<= 0 (l/int (get (:match s) from 0))) "known matched prefix index is non-negative"]
+            follower-has-more [(< (l/int (get (:match s) from 0)) (l/int there)) "follower reported a conflict index beyond the shared matched prefix"]
+            leader-has-more [(< (l/int (get (:match s) from 0)) (l/int (core/last-index (:log s)))) "leader holds entries beyond the shared matched prefix"]
+            next-is-an-index [(<= 1 (l/int (core/next-index s from))) "leader's next-index for a follower is always at least 1"]]
     (not= (core/next-after-reject s from there) (core/next-index s from))
     {:proof [(l/unfold core/next-after-reject)
              (l/grind-with Int/max-def Int/min-def)]}))

@@ -90,8 +90,8 @@
   "Whenever `ask-once!` returns nil (timeout or failed link), it hangs up and clears `:link`
   to nil so no late reply on the old socket can ever be read for a later request."
   [[w :world] [conn ClientConn] [request :any] [ms :i64]]
-  (l/given [back (l/returns? w (client/ask-once! conn request ms))
-            no-reply (= (l/result w (client/ask-once! conn request ms)) nil)]
+  (l/given [back [(l/returns? w (client/ask-once! conn request ms)) "ask-once! returned without throwing"]
+            no-reply [(= (l/result w (client/ask-once! conn request ms)) nil) "no reply arrived before timeout or link failure"]]
     (= (l/deref-in (l/after w (client/ask-once! conn request ms)) (:link conn)) nil))
   {:effects #{:throw :uncaught :try}
    :proof [(l/if [got (l/returns? w (client/wait-for-reply! conn request ms))]
@@ -120,8 +120,8 @@
 
 (l/deflemma mod-bounds
   [[a :i64] [b :i64]]
-  (l/given [ha (<= 0 a)
-            hb (< 0 b)]
+  (l/given [ha [(<= 0 a) "a is non-negative"]
+            hb [(< 0 b) "b is strictly positive"]]
     (and (<= 0 (mod a b))
          (< (mod a b) b)))
   {:proof [(l/simp [mod])
@@ -268,7 +268,7 @@
   nil (e.g., after an off-list dead leader failed to connect), `:round` strictly advances
   instead of resetting back to the first address."
   [[w :world] [conn ClientConn] [address [:maybe [:pair :string :i32]]]]
-  (l/given [round-live (l/in-world? w (:round conn))]
+  (l/given [round-live [(l/in-world? w (:round conn)) "client round-robin counter atom is allocated in world w"]]
     (and (= (l/deref-in (l/after w (client/turn-to! conn address)) (:link conn)) nil)
          (l/=> (= address nil)
                (= (l/deref-in (l/after w (client/turn-to! conn address)) (:round conn))
@@ -340,13 +340,19 @@
   [:pair :string :i32])
 
 (l/defthm pick-read-address-routes-followers-and-falls-back
-  "Follower read routing honors `:leader` (always returns `leader`), routes `:follower`
-  to a non-leader whenever at least one follower exists in `all` (and falls back cleanly
-  to `leader` on a single-node cluster), and stays within `all` for `:any`."
-  [[leader [:pair :string :i32]] [f1 [:pair :string :i32]] [f2 [:pair :string :i32]] [round :i64]]
-  (l/given [d1 (not= f1 leader)
-            d2 (not= f2 leader)]
-    (and (= (client/pick-read-address [leader f1 f2] leader :leader round) leader)
+  "Proofs D-8 strengthened follower read routing over arbitrary address lists `all`:
+  - `:leader` always returns `leader` (for any `all`).
+  - `:any` selects `(nth all (mod (max 0 round) (count all)))` for any non-empty `all`.
+  - `:follower` routes to a non-leader whenever at least one follower exists in `all`
+    (and falls back cleanly to `leader` on a single-node cluster)."
+  [[all [:vec [:pair :string :i32]]] [leader [:pair :string :i32]]
+   [f1 [:pair :string :i32]] [f2 [:pair :string :i32]] [round :i64]]
+  (l/given [nonempty [(not (empty? all)) "cluster address list is non-empty"]
+            d1 [(not= f1 leader) "f1 is a follower distinct from leader"]
+            d2 [(not= f2 leader) "f2 is a follower distinct from leader"]]
+    (and (= (client/pick-read-address all leader :leader round) leader)
+         (= (client/pick-read-address all leader :any round)
+            (nth all (l/nat (mod (max 0 round) (count all)))))
          (= (client/pick-read-address [leader] leader :follower round) leader)
          (not= (client/pick-read-address [leader f1 f2] leader :follower round) leader)
          (or (= (client/pick-read-address [leader f1 f2] leader :follower round) f1)
@@ -354,7 +360,8 @@
   {:proof [(l/have h0 (<= 0 (mod (max 0 round) 2)) :by [(l/simp [mod Int/floor-mod-is-mod]) l/omega])
            (l/have h1 (< (mod (max 0 round) 2) 2) :by [(l/simp [mod Int/floor-mod-is-mod]) l/omega])
            (l/refine
-             [(by (l/simp [client/pick-read-address]))
+             [(by (l/simp [client/pick-read-address nonempty]))
+              (by (l/simp [client/pick-read-address nonempty]))
               (by (l/simp [client/pick-read-address]))
               (by (l/simp [client/pick-read-address d1 d2])
                   (l/if [z (= (l/nat (mod (max 0 round) 2)) 0)]
@@ -366,6 +373,12 @@
                     [(l/simp [z])]
                     [(l/have o (= (l/nat (mod (max 0 round) 2)) 1) :by [l/omega])
                      (l/simp [o])]))])]} )
+
+(l/defmutant pick-read-any-ignores-round-robin
+  "Proofs D-8 mutant: routing `:any` straight to `leader` defeats round-robin read distribution."
+  client/pick-read-address
+  {(nth all (mod (max 0 round) (count all))) leader}
+  {:noticed-by [pick-read-address-routes-followers-and-falls-back]})
 
 (l/defmutant follower-read-routing-ignores-followers
   "Always returning `leader` in `:follower` mode prevents read offloading to followers."

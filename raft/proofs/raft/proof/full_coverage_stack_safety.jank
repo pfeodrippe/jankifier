@@ -193,6 +193,7 @@
 (l/defstruct-model FcsNet
   [[:kind :keyword]
    [:wire PeerWireHandle]
+   [:closed? [:maybe [:atom :bool]]]
    [:addresses [:map :i32 [:pair :string :i32]]]
    [:dyn-addrs [:maybe [:atom [:map :i32 [:pair :string :i32]]]]]
    [:verify-hostname :bool]
@@ -245,16 +246,19 @@
 
 ;; TLS schemas
 (l/defschema raft.tls/listen! [[port :i32]] :i32)
+(l/defschema raft.tls/should-free-ctx? [[ctx :i32]] :bool)
 
 ;; Transport schemas (ALL remaining uncovered functions!)
 (l/defschema raft.transport/valid-listener-fd? [[fd :i32]] :bool)
 (l/defschema raft.transport/valid-tls-handles? [[sctx :i32] [cctx :i32] [ok :bool]] :bool)
+(l/defschema raft.transport/peer-address-with [[net FcsNet] [dm [:map :i32 [:pair :string :i32]]] [to :i32]] [:maybe [:pair :string :i32]])
 (l/defschema raft.transport/peer-address [[net FcsNet] [to :i32]] [:maybe [:pair :string :i32]])
 (l/defschema raft.transport/set-peer-address! [[net FcsNet] [id :i32] [addr [:pair :string :i32]]] :nil)
 (l/defschema raft.transport/wire-network [[wire PeerWireHandle] [opts FcsNetOpts]] FcsNet)
 (l/defschema raft.transport/memory-network [[opts FcsNetOpts]] FcsNet)
 (l/defschema raft.transport/tcp-network [[addresses [:map :i32 [:pair :string :i32]]] [opts FcsNetOpts]] FcsNet)
 (l/defschema raft.transport/tls-live-ctxs [] [:map :i32 [:maybe TlsCtxPair]])
+(l/defschema raft.transport/net-closed? [[net FcsNet]] :bool)
 (l/defschema raft.transport/active-server-ctx [[net FcsNet]] :i32)
 (l/defschema raft.transport/active-client-ctx [[net FcsNet]] :i32)
 (l/defschema raft.transport/reload-tls! [[net FcsNet] [cert :string] [key :string] [ca :string]] :bool)
@@ -265,6 +269,7 @@
 (l/defschema raft.transport/record-backoff! [[net FcsNet] [pair [:vec :i32]]] :nil)
 (l/defschema raft.transport/evict-client! [[net FcsNet] [pair [:vec :i32]] [fd [:maybe :i32]] [tls? :bool]] :nil)
 (l/defschema raft.transport/backoff-ready? [[net FcsNet] [pair [:vec :i32]]] :bool)
+(l/defschema raft.transport/auth-ok-with? [[net FcsNet] [dm [:map :i32 [:pair :string :i32]]] [msg FcsMsg]] :bool)
 (l/defschema raft.transport/auth-ok? [[net FcsNet] [msg FcsMsg]] :bool)
 (l/defschema raft.transport/safe-read-msg [[data :string]] [:maybe FcsMsg])
 (l/defschema raft.transport/send! [[net FcsNet] [from :i32] [to :i32] [msg FcsMsg]] :bool)
@@ -324,9 +329,13 @@
               p (transport/poll! net)
               rel (transport/reload-tls! net "v2.pem" "v2.key" "ca.pem")]
           (transport/close-network! net)
-          (and (= ok true) (= p 0) (= rel true) (= (deref fcs-open-fds) 0)
-               (= (deref fcs-open-ctxs) 0)
-               (> (deref fcs-sent-bytes) 0)))
+          ;; Specular Raft D-3: second close-network! is idempotent (zero double-free!)
+          (transport/close-network! net)
+          (let [rel-after (transport/reload-tls! net "v3.pem" "v3.key" "ca.pem")]
+            (and (= ok true) (= p 0) (= rel true) (= rel-after false)
+                 (= (deref fcs-open-fds) 0)
+                 (= (deref fcs-open-ctxs) 0)
+                 (> (deref fcs-sent-bytes) 0))))
       (run-fcs-transport-rollback!))))
 (l/defschema run-fcs-transport-op! [[op :i32]] :bool)
 
@@ -341,7 +350,7 @@
      RPC, polls, and closes with ZERO FD leaks and ZERO SSL_CTX leaks.
   3. Partial listener bind failure on port 9602 rolls back port 9601 with ZERO FD leaks."
   [[op :i32]]
-  (l/given [h0 (or (= op 0) (= op 1) (= op 2) (= op 3))]
+  (l/given [h0 [(or (= op 0) (= op 1) (= op 2) (= op 3)) "case index selects one of the 4 transport lifecycle scenarios"]]
     (= (run-fcs-transport-op! op) true)
     {:effects #{:try :throw :uncaught}
      :proof
@@ -399,6 +408,6 @@
 
 (l/defmutant peer-address-ignores-dynamic-table
   "Ignoring `:dyn-addrs` prevents newly added peers from being dialed without a restart."
-  transport/peer-address
+  transport/peer-address-with
   {(contains? dm to) false}
   {:noticed-by [fcs-dynamic-peer-address-override-safety]})

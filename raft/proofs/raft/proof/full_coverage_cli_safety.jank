@@ -393,6 +393,7 @@
 (l/defstruct-model FccPreVote
   [[:active :bool]
    [:next-term :i32]
+   [:round :i32]
    [:votes [:vec :i32]]])
 
 (l/defstruct-model FccBackoff
@@ -412,6 +413,7 @@
 (l/defstruct-model FccNet
   [[:kind :keyword]
    [:wire PeerWireHandle]
+   [:closed? [:maybe [:atom :bool]]]
    [:addresses [:map :i32 [:pair :string :i32]]]
    [:dyn-addrs [:maybe [:atom [:map :i32 [:pair :string :i32]]]]]
    [:verify-hostname :bool]
@@ -555,9 +557,14 @@
 (l/defschema raft.sm/decode-key [[cmd :i32]] :i32)
 (l/defschema raft.sm/decode-val [[cmd :i32]] :i32)
 (l/defschema raft.protocol/empty-pre-vote [] FccPreVote)
+(l/defschema raft.protocol/clear-pre-vote [[pv FccPreVote]] FccPreVote)
+(l/defschema raft.protocol/pre-vote-request-round [[state FccState] [to :i32] [round :i32]] FccMsg)
 (l/defschema raft.protocol/pre-vote-request [[state FccState] [to :i32]] FccMsg)
-(l/defschema raft.protocol/reply-pre-vote [[from :i32] [to :i32] [term :i32] [granted :bool]] FccMsg)
+(l/defschema raft.protocol/reply-pre-vote
+  ([[from :i32] [to :i32] [term :i32] [granted :bool]] FccMsg)
+  ([[from :i32] [to :i32] [term :i32] [granted :bool] [round :i32]] FccMsg))
 (l/defschema raft.protocol/handle-pre-vote [[state FccState] [msg FccMsg]] FccHandleRes)
+(l/defschema raft.protocol/start-pre-vote-round [[state FccState] [round :i32]] FccPreVote)
 (l/defschema raft.protocol/start-pre-vote [[state FccState]] FccPreVote)
 (l/defschema raft.protocol/pre-vote-won? [[state FccState] [pv FccPreVote]] :bool)
 (l/defschema raft.protocol/record-pre-vote [[state FccState] [pv FccPreVote] [msg FccMsg]] FccPreVote)
@@ -656,8 +663,11 @@
 (l/defschema raft.tcp/close! [[fd :i32]] :i32)
 
 (l/defschema raft.tls/listen! [[port :i32]] :i32)
+(l/defschema raft.tls/should-free-ctx? [[ctx :i32]] :bool)
 
 (l/defschema raft.transport/tls-live-ctxs [] [:map :i32 [:maybe TlsCtxPair]])
+(l/defschema raft.transport/net-closed? [[net FccNet]] :bool)
+(l/defschema raft.transport/peer-address-with [[net FccNet] [dm [:map :i32 [:pair :string :i32]]] [to :i32]] [:maybe [:pair :string :i32]])
 (l/defschema raft.transport/peer-address [[net FccNet] [to :i32]] [:maybe [:pair :string :i32]])
 (l/defschema raft.transport/set-peer-address! [[net FccNet] [id :i32] [addr [:pair :string :i32]]] :nil)
 (l/defschema raft.transport/active-server-ctx [[net FccNet]] :i32)
@@ -673,6 +683,7 @@
 (l/defschema raft.transport/record-backoff! [[net FccNet] [pair [:vec :i32]]] :nil)
 (l/defschema raft.transport/evict-client! [[net FccNet] [pair [:vec :i32]] [fd [:maybe :i32]] [tls? :bool]] :nil)
 (l/defschema raft.transport/backoff-ready? [[net FccNet] [pair [:vec :i32]]] :bool)
+(l/defschema raft.transport/auth-ok-with? [[net FccNet] [dm [:map :i32 [:pair :string :i32]]] [msg FccMsg]] :bool)
 (l/defschema raft.transport/auth-ok? [[net FccNet] [msg FccMsg]] :bool)
 (l/defschema raft.transport/safe-read-msg [[raw :string]] [:maybe FccMsg])
 (l/defschema raft.transport/send! [[net FccNet] [from :i32] [to :i32] [msg FccMsg]] :bool)
@@ -716,6 +727,8 @@
 (l/defschema raft.server/broadcast-append! [[srv FccServer]] :nil)
 (l/defschema raft.server/start-election! [[srv FccServer] [now :i64]] :nil)
 (l/defschema raft.protocol/pre-election-retry-ms [[election-timeout :i64] [id :i32]] :i64)
+(l/defschema raft.protocol/id-digit64 [[id :i64] [slot :i64]] :i64)
+(l/defschema raft.protocol/next-election-deadline-for-term [[now :i64] [election-timeout :i64] [id :i32] [term :i32]] :i64)
 (l/defschema raft.protocol/next-election-deadline [[now :i64] [election-timeout :i64] [id :i32]] :i64)
 (l/defschema raft.server/reset-deadline! [[srv FccServer]] :nil)
 (l/defschema raft.server/hears-leader? [[srv FccServer]] :bool)
@@ -735,6 +748,7 @@
 (l/defschema raft.server/tick! [[srv FccServer]] :nil)
 (l/defschema raft.server/handle! [[srv FccServer] [msg FccMsg]] :nil)
 (l/defschema raft.server/handle-ext! [[srv FccServer] [msg FccMsg]] :nil)
+(l/defschema raft.server/sender-allowed? [[s FccState] [learners [:vec :i32]] [has-addr? :bool] [msg FccMsg]] :bool)
 (l/defschema raft.server/receive! [[srv FccServer]] :nat)
 (l/defschema raft.server/submit! [[srv FccServer] [cmd :i32]] :bool)
 (l/defschema raft.server/submit-client! [[srv FccServer] [cid :i32] [rid :i32] [cmd :i32]] :bool)
@@ -792,6 +806,7 @@
 (l/defschema raft.rpc/start-put! [[srv FccServer] [rs FccRpcState] [fd :i32] [req FccRpcReq] [now :i64]] FccRpcReply)
 (l/defschema raft.rpc/start-read-index! [[srv FccServer] [rs FccRpcState] [fd :i32] [now :i64]] FccRpcReply)
 (l/defschema raft.rpc/finish-waits! [[l LinksHandle] [srv FccServer] [rs FccRpcState]] :nat)
+(l/defschema raft.rpc/valid-rpc-request? [[req FccRpcReq]] :bool)
 (l/defschema raft.rpc/handle-rpc-request! [[srv FccServer] [rs FccRpcState] [fd :i32] [req FccRpcReq]] FccRpcReply)
 (l/defschema raft.rpc/start-rpc-server!
   ([[port :i32]] FccRpcSrv)

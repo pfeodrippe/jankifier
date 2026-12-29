@@ -41,12 +41,29 @@
   (doseq [entry entries]
     (txn/apply! engine (:index entry) (txn/in-command (:command entry)))))
 
+(defn persisted-node-addrs
+  "Specular DB D-1 fix: reconstruct all persisted dynamic peer addresses from BOTH
+  `:snapshot-store` (`:contents`) AND all post-snapshot non-config entries in `(:log state)`.
+  Because `core/restarted` resets `:commit-index` to `:snapshot-index` on crash/restart,
+  folding the persisted log recovers committed dynamic peer addresses before compaction so
+  restarted nodes can reach active `:peers` and elect a leader."
+  [state]
+  (let [base (:contents (:snapshot-store state))
+        snap-idx (:snapshot-index state)
+        post (filter (fn [e] (and (> (:index e) snap-idx)
+                                  (not (core/config-entry? e))))
+                     (:log state))]
+    (reduce (fn [acc e] (requests/apply-node-addr-cmd acc (:command e)))
+            (or base {})
+            post)))
+
 (defn sync-committed-node-addrs!
-  "Specular D-2a fix: sync all durably committed dynamic peer addresses from Raft's
-  `:snapshot-store` + committed log (`server/contents`) into `live-nodes` and `transport`,
-  surviving log compaction, process restarts, and `InstallSnapshot`."
+  "Specular D-2a & DB D-1 fix: sync all durably persisted dynamic peer addresses from
+  Raft's `:snapshot-store` + persisted log (`persisted-node-addrs`) into `live-nodes` and
+  `transport`, surviving log compaction, process restarts (even before compaction), and
+  `InstallSnapshot`."
   [node]
-  (when-let [addrs (server/contents (:server node))]
+  (let [addrs (persisted-node-addrs (deref (:state (:server node))))]
     (doseq [[nid addr] addrs]
       (requests/register-node-addr! node nid addr)))
   nil)

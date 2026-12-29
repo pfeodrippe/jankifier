@@ -69,16 +69,24 @@
                 [(l/simp [here get])]
                 [(l/simp [here get]) (l/exact ih)])])]})
 
+(l/defprop unhandshaken-tls-link?
+  "TLS connection `link` exists in `tls-conns` as `c` and has not yet completed its handshake."
+  [[w :world] [link :i32] [c TlsLink]]
+  (and (= (get (l/deref-in w tls/tls-conns) link) (l/some-val c))
+       (= (:handshaken c) false)))
+
 (l/defthm nobody-is-heard-before-their-certificate-is-checked
   "While OpenSSL doesn't say that a handshake is done, and the other side's certificate right,
   nothing comes from the link, and nothing goes out on it."
   [[w :world] [ctx-id :i64] [link :i32] [c TlsLink]]
-  (l/given [there (= (get (l/deref-in w tls/tls-conns) link) (l/some-val c))
-            before (= (:handshaken c) false)
-            not-done (not= (l/deref-in w encrypted/handshake-says) 1)]
+  (l/given [pending (unhandshaken-tls-link? w link c)
+            not-done [(not= (l/deref-in w encrypted/handshake-says) 1)
+                      "OpenSSL handshake has not yet returned 1 (success)"]]
     (and (= (l/result w (links/next-frame! (links/->TlsLinks ctx-id) link)) "")
          (= (l/deref-in (l/after w (links/next-frame! (links/->TlsLinks ctx-id) link)) wire) (l/deref-in w wire))))
-  {:proof [(l/if [failed (= (:failed c) true)]
+  {:proof [(l/unfold unhandshaken-tls-link? :at pending)
+           (l/obtain [there before] := pending)
+           (l/if [failed (= (:failed c) true)]
              [(l/simp [links/next-frame! links/TlsLinks-Links-next-frame! tls/poll! there before failed])]
              [(l/if [goes-on (= (l/deref-in w encrypted/handshake-says) 0)]
                 [(l/simp [links/next-frame! links/TlsLinks-Links-next-frame! tls/poll! there before failed goes-on encrypted/handshake-model
@@ -89,11 +97,13 @@
 (l/defthm who-has-no-right-certificate-is-hung-up-on
   "OpenSSL refused the certificate, or there was none."
   [[w :world] [ctx-id :i64] [link :i32] [c TlsLink]]
-  (l/given [there (= (get (l/deref-in w tls/tls-conns) link) (l/some-val c))
-            before (= (:handshaken c) false)
-            refused (< (l/deref-in w encrypted/handshake-says) 0)]
+  (l/given [pending (unhandshaken-tls-link? w link c)
+            refused [(< (l/deref-in w encrypted/handshake-says) 0)
+                     "OpenSSL handshake returned a negative error/verification failure"]]
     (= (l/result (l/after w (links/next-frame! (links/->TlsLinks ctx-id) link)) (links/gone? (links/->TlsLinks ctx-id) link)) true))
-  {:proof [(l/have not-done (not= (l/deref-in w encrypted/handshake-says) 1) := (fn [is] (by (l/simp [is] :at refused))))
+  {:proof [(l/unfold unhandshaken-tls-link? :at pending)
+           (l/obtain [there before] := pending)
+           (l/have not-done (not= (l/deref-in w encrypted/handshake-says) 1) := (fn [is] (by (l/simp [is] :at refused))))
            (l/have over (not= (l/deref-in w encrypted/handshake-says) 0) := (fn [is] (by (l/simp [is] :at refused))))
            (l/if [failed (= (:failed c) true)]
              [(l/simp [links/next-frame! links/TlsLinks-Links-next-frame! links/gone? links/TlsLinks-Links-gone? tls/failed? tls/poll! there before failed])]
@@ -137,9 +147,10 @@
 (l/defthm forgotten-certificates-are-freed-once
   "Forgetting them frees both contexts, and doing it once more changes nothing."
   [[w :world] [ctx-id :i64] [pair LinksCtxPair]]
-  (l/given [there (= (get (l/deref-in w links/tls-contexts) ctx-id) (l/some-val pair))
-            server (< 0 (:server-ctx pair))
-            client (< 0 (:client-ctx pair))]
+  (l/given [there [(= (get (l/deref-in w links/tls-contexts) ctx-id) (l/some-val pair))
+                   "context pair is currently registered under ctx-id"]
+            server [(< 0 (:server-ctx pair)) "server SSL_CTX handle is valid and positive"]
+            client [(< 0 (:client-ctx pair)) "client SSL_CTX handle is valid and positive"]]
     (and (= (l/deref-in (l/after w (links/forget-certificates! (links/->TlsLinks ctx-id))) contexts) (dec (dec (l/deref-in w contexts))))
          (= (l/after (l/after w (links/forget-certificates! (links/->TlsLinks ctx-id))) (links/forget-certificates! (links/->TlsLinks ctx-id)))
             (l/after w (links/forget-certificates! (links/->TlsLinks ctx-id))))))
@@ -230,7 +241,7 @@
 (l/deflemma accept-one-keeps-the-limit
   "Accepting at most one connection keeps silent guests at every door at most 256."
   [[w :world] [door :i64] [l LinksHandle] [listener :i32]]
-  (l/given [before (<= (guests/silent-at (l/deref-in w guests/silent-guests) door) 256)]
+  (l/given [before [(<= (guests/silent-at (l/deref-in w guests/silent-guests) door) 256) "(guests/silent-at (l/deref-in w guests/silent-guests) door) is at most 256"]]
     (<= (guests/silent-at (l/deref-in (l/after w (links/accept-one! l listener)) guests/silent-guests) door) 256))
   {:proof [(l/cases l
              (:PlainLinks)
@@ -267,9 +278,10 @@
 (l/defthm letting-in-keeps-the-limit
   "However many knock, and at whichever door, there are never more than 256 who said nothing."
   [[w :world] [door :i64] [l LinksHandle] [listener :i32]]
-  (l/given [before (<= (guests/silent-at (l/deref-in w guests/silent-guests) door) 256)]
+  (l/given [before (guest-proofs/guests-within-cap? w door)]
     (<= (guests/silent-at (l/deref-in (l/after w (links/let-in! l listener)) guests/silent-guests) door) 256))
-  {:proof [(l/unfold links/let-in!)
+  {:proof [(l/unfold guest-proofs/guests-within-cap? :at before)
+           (l/unfold links/let-in!)
            (l/then l/split (l/rename is))
            (l/all-goals
              (l/have kept := (l/loop-keeps
@@ -300,8 +312,9 @@
 (l/defthm whoever-says-nothing-is-hung-up-on
   "Or whose link broke."
   [[w :world] [l LinksHandle] [link :i32]]
-  (l/given [bad (or (= (l/result w (links/failed? l link)) true)
-                    (= (l/result w (guests/silent-too-long? (l/int link) (l/deref-in w clock))) true))]
+  (l/given [bad [(or (= (l/result w (links/failed? l link)) true)
+                     (= (l/result w (guests/silent-too-long? (l/int link) (l/deref-in w clock))) true))
+                 "link either failed at transport level or exceeded the silent-guest timeout"]]
     (= (l/result w (links/gone? l link)) true))
   {:proof [(l/cases l
              (:PlainLinks)

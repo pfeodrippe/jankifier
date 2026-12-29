@@ -26,7 +26,7 @@ Follow these strictly on every change.
 ## 3. One canonical DSL syntax — zero fallbacks
 
 - **Signatures are ALWAYS vector pairs:** `[[x :nat] [xs [:vec :i32]]]` in `defschema`, `defthm`, `deflemma`, `defprop`, `defspec`, `defclaim`, and `try-prove`.
-  - Keep the input vector strictly for typed inputs `[[x T] ...]` — hypothesis/proposition pairs `[h (pred x)]` inside `[[...]]` are **refused** by `validate-sig`. Put preconditions in a lexical `(l/given [h1 (pred1 x) _ (pred2 x)] concl {:proof [...]})` block wrapping both conclusion and `:proof` (normal `let`-style bindings, `_` when unnamed, zero symbols coming from nowhere, zero top-level `l/intro`; use `l/simp*` and 1-arg `(l/by-cases pred)` to avoid manual hypothesis boilerplate).
+  - Keep the input vector strictly for typed inputs `[[x T] ...]` (plus polymorphic `[T :type]` / `[P :prop]` binders in `defprop`/`defspec`/`forall`; note `l/in-world?` requires concrete atom types because `JankState` uses monomorphized per-type heap fields) — hypothesis/proposition pairs `[h (pred x)]` inside `[[...]]` are **refused** by `validate-sig`. Put preconditions in a lexical `(l/given [h1 [pred1 "why needed"] h2 (my-documented-prop x)] concl {:proof [...]})` block wrapping both conclusion and `:proof` (normal `let`-style bindings, `_` when unnamed, zero symbols coming from nowhere, zero top-level `l/intro`; use `l/simp*` and 1-arg `(l/by-cases pred)` to avoid manual hypothesis boilerplate).
   - Flat signatures (`[x :nat]`) and hypothesis pairs inside `[[...]]` are both **refused**.
   - Inner expression binders (`l/forall`, `l/exists`, `l/obtain`, `l/given`, `let`, `loop`) stay flat like Clojure's `let`.
 - **Options are ALWAYS one optional trailing map:** `{:proof [...] :by ... :uses [...] :trust ...}` (omitted when `l/auto` closes the goal).
@@ -41,6 +41,12 @@ Follow these strictly on every change.
 
 ## 4. Soundness, axioms, and non-vacuity
 
+- **NEVER narrow a theorem's hypothesis or weaken its postcondition to appease a buggy implementation.** If a proof will not close for arbitrary valid inputs (e.g., node IDs `> 70`, concurrent commit versions `> read-v + 1`, arbitrary plain strings including magic prefixes, same-path DB recreation), **fix the implementation** — never add artificial domain restrictions or drop conjuncts so Lean passes. Every clause promised in a theorem's docstring MUST appear in its conclusion, and validators/guards MUST be proved in both directions (accept AND reject).
+- **Zero-loophole precondition auditability (enforced at macro-expansion time across ALL forms):**
+  - Every `l/given` precondition in EVERY form (`defthm`, `deflemma`, `defsearch`, `defclaim`, nested `l/given`, `prove!`, `try-prove`, `defprop`) MUST explain why it is needed: either inline as `[h [pred "brief phrase why this precondition is needed"]]` (for 1–2 one-off uses) or by calling a documented `l/defprop` (`[h (my-documented-prop x)]`) whose docstring is automatically surfaced in `:givens` and audit output.
+  - Every `l/defprop` MUST include a non-blank docstring at definition time.
+  - Bare top-level `(l/=> P Q)` / `(l/implies P Q)` is **refused** on `defthm`/`deflemma`/`defsearch`/`defclaim`/`try-prove` (peeling outer `let`/`l/given`/`l/forall`); inner `(l/=> ...)` inside `(and ...)` for total case-split specifications remains allowed.
+  - **When the same precondition (or bundle) recurs 3+ times, abstract it into a reusable, documented `l/defprop`** instead of duplicating inline strings. Add `{:transparent true}` on lightweight precondition `l/defprop`s (`distinct-ids?`, `fits-i32-len?`, `next-id-fits?`, etc.) so `l/omega`, `l/simp`, `l/rw`, and `l/grind` see through the abstraction automatically while `:givens` and `l/explain` preserve the readable predicate name and docstring.
 - **Standard Lean axioms only** (`[propext, Classical.choice, Quot.sound]`, zero `sorry`) by default.
   - `native_decide` / `bv_decide` are rejected by default (`:reason :axiom-violation`) and allowed only under explicit `{:trust #{:native}}`, which is recorded in `:assumptions`.
 - **Every major proof suite must include mutation / negative tests** (`:error` on buggy mutants or counterexample witnesses) to prove theorems are non-vacuous.

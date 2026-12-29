@@ -13,6 +13,7 @@
   `(:new (:requests node))` and respond as soon as Raft commits & applies them."
   (:require [clojure.string :as str]
             [db.engine :as engine]
+            [db.lease :as lease]
             [db.ranges :as ranges]
             [db.requests :as requests]
             [db.txn :as txn]
@@ -29,19 +30,69 @@ extern \"C\" long raft_tcp_raw_recv_status();")
 ;; Pure HTTP query & JSON helpers (Lean-provable)
 ;; ---------------------------------------------------------------------------
 
-(defn json-escape-char [c]
-  (cond
-    (= c \") "\\\""
-    (= c \\) "\\\\"
-    (= c \newline) "\\n"
-    (= c \return) "\\r"
-    (= c \tab) "\\t"
-    :else (str c)))
+(defn hex-char
+  "Lowercase hexadecimal character for `n` in `[0, 15]`."
+  [n]
+  (nth (vec "0123456789abcdef") n))
+
+(defn json-escape-char
+  "Specular DB D-7 fix: escape quotes, backslashes, and ALL C0 control bytes (`< 32`)
+  as valid RFC 8259 JSON escape sequences (`\\b`, `\\f`, `\\n`, `\\r`, `\\t`, `\\u00XX`)."
+  [c]
+  (let [code (int c)]
+    (cond
+      (= c \") "\\\""
+      (= c \\) "\\\\"
+      (= c \newline) "\\n"
+      (= c \return) "\\r"
+      (= c \tab) "\\t"
+      (= code 8) "\\b"
+      (= code 12) "\\f"
+      (< code 32) (let [hi (str (hex-char (quot code 16)))
+                        lo (str (hex-char (mod code 16)))]
+                    (str "\\u00" hi lo))
+      :else (str c))))
 
 (defn json-str
   "Encode string `s` as a safely escaped JSON string literal."
   [s]
   (str "\"" (reduce (fn [acc c] (str acc (json-escape-char c))) "" (vec s)) "\""))
+
+(defn hex-digit
+  "Value of hexadecimal ASCII char `c` in `[0, 15]`, or `-1` if not a hex digit."
+  [c]
+  (let [code (int c)]
+    (cond
+      (and (>= code 48) (<= code 57)) (- code 48)
+      (and (>= code 65) (<= code 70)) (+ 10 (- code 65))
+      (and (>= code 97) (<= code 102)) (+ 10 (- code 97))
+      :else -1)))
+
+(defn percent-decode-at
+  "Pure recursive helper for `percent-decode` over character vector `cs`."
+  [cs i acc]
+  (let [n (count cs)]
+    (if (>= i n)
+      acc
+      (let [c (nth cs i)]
+        (cond
+          (= c \+)
+          (percent-decode-at cs (+ i 1) (str acc " "))
+
+          (and (= c \%) (< (+ i 2) n))
+          (let [hi (hex-digit (nth cs (+ i 1)))
+                lo (hex-digit (nth cs (+ i 2)))]
+            (if (and (>= hi 0) (>= lo 0))
+              (percent-decode-at cs (+ i 3) (str acc (str (char (+' (*' 16 hi) lo)))))
+              (percent-decode-at cs (+ i 1) (str acc (str c)))))
+
+          :else
+          (percent-decode-at cs (+ i 1) (str acc (str c))))))))
+
+(defn percent-decode
+  "Specular DB D-6 fix: decode URL query percent-escapes (`%XX`) and `+` -> space."
+  [s]
+  (percent-decode-at (vec s) 0 ""))
 
 (defn split-path-query
   "Split `target` (e.g. `\"/kv?key=a&limit=5\"`) into `{:path \"/kv\" :query \"key=a&limit=5\"}`."
@@ -52,15 +103,16 @@ extern \"C\" long raft_tcp_raw_recv_status();")
       {:path (subs target 0 idx) :query (subs target (inc idx))})))
 
 (defn parse-query
-  "Parse `\"k1=v1&k2=v2\"` into a string map."
+  "Parse `\"k1=v1&k2=v2\"` into a percent-decoded string map (Specular DB D-6 fix)."
   [q]
   (if (empty? q)
     {}
     (reduce (fn [m pair]
               (let [eq (str/index-of pair "=")]
                 (if (nil? eq)
-                  (assoc m pair "")
-                  (assoc m (subs pair 0 eq) (subs pair (inc eq))))))
+                  (assoc m (percent-decode pair) "")
+                  (assoc m (percent-decode (subs pair 0 eq))
+                         (percent-decode (subs pair (inc eq)))))))
             {}
             (str/split q #"&"))))
 
@@ -69,32 +121,122 @@ extern \"C\" long raft_tcp_raw_recv_status();")
   []
   921600)
 
-(defn parse-content-length
-  "Parse `Content-Length` header value (case-insensitive) from HTTP header block `head`.
-  Returns `0` when absent, non-negative integer when valid, or `-1` when malformed."
-  [head]
-  (let [lines (str/split head #"\r\n")]
-    (reduce (fn [found line]
-              (if (not= found 0)
-                found
-                (let [colon (str/index-of line ":")]
-                  (if (nil? colon)
-                    found
-                    (let [hname (str/lower-case (str/trim (subs line 0 colon)))]
-                      (if (= hname "content-length")
-                        (let [raw-val (str/trim (subs line (inc colon)))
-                              n (parse-long raw-val)]
-                          (if (and (int? n) (>= n 0)) n -1))
-                        found))))))
+(defn parse-nonneg-digits
+  "Parse a non-empty ASCII decimal string into a non-negative integer, or `-1` if invalid."
+  [s]
+  (if (empty? s)
+    -1
+    (reduce (fn [acc c]
+              (let [code (int c)]
+                (if (or (< acc 0) (< code 48) (> code 57) (> acc 922337203685477580))
+                  -1
+                  (+' (*' acc 10) (- code 48)))))
             0
-            (rest lines))))
+            (vec s))))
+
+(defn index-of-char-at
+  "Index of first occurrence of character `target` in `cs` starting at `i`, or `nil`."
+  [cs target i]
+  (cond
+    (>= i (count cs)) nil
+    (= (nth cs i) target) i
+    :else (index-of-char-at cs target (+ i 1))))
+
+(defn index-of-char
+  "Index of first occurrence of character `target` in string `s`, or `nil`."
+  [s target]
+  (index-of-char-at (vec s) target 0))
+
+(defn ascii-lower-char
+  "Lowercase an ASCII letter character, leaving all other characters unchanged."
+  [c]
+  (let [code (int c)]
+    (if (and (>= code 65) (<= code 90))
+      (char (+' code 32))
+      c)))
+
+(defn ascii-lower
+  "Lowercase ASCII characters in string `s`."
+  [s]
+  (reduce (fn [acc c] (str acc (str (ascii-lower-char c)))) "" (vec s)))
+
+(defn ascii-ws?
+  "Whether character `c` is HTTP optional whitespace (SP or HTAB)."
+  [c]
+  (or (= c \space) (= c \tab)))
+
+(defn trim-start-idx
+  "First non-whitespace index in `cs` starting from `i`."
+  [cs i]
+  (if (and (< i (count cs)) (ascii-ws? (nth cs i)))
+    (trim-start-idx cs (+ i 1))
+    i))
+
+(defn trim-end-idx
+  "Exclusive end index after dropping trailing whitespace from `cs` down to `start`."
+  [cs start end]
+  (if (and (> end start) (ascii-ws? (nth cs (- end 1))))
+    (trim-end-idx cs start (- end 1))
+    end))
+
+(defn ascii-trim
+  "Trim leading and trailing HTTP whitespace (SP/HTAB) from string `s`."
+  [s]
+  (let [cs (vec s)
+        start (trim-start-idx cs 0)
+        end (trim-end-idx cs start (count cs))]
+    (subs s start end)))
+
+(defn parse-content-length-lines
+  "Specular DB D-4 & D-9 fix: parse HTTP framing headers from header lines (excluding
+  the request line). Uses `nil` (never `0`) to track absence of `Content-Length`:
+  - Returns `-2` whenever ANY `Transfer-Encoding` header is present (unsupported chunked
+    encoding must be rejected with 501, NEVER treated as an empty-body delete!).
+  - Returns `-1` on malformed or duplicate `Content-Length` headers (even when the first
+    was `Content-Length: 0`).
+  - Returns `>= 0` for a single valid `Content-Length`, or `0` when absent."
+  [lines]
+  (let [res (reduce (fn [acc line]
+                      (let [colon (index-of-char line \:)]
+                        (if (nil? colon)
+                          acc
+                          (let [hname (ascii-lower (ascii-trim (subs line 0 colon)))]
+                            (cond
+                              (= hname "transfer-encoding")
+                              (assoc acc :te? true)
+
+                              (= hname "content-length")
+                              (if (some? (:cl acc))
+                                (assoc acc :bad? true)
+                                (let [n (parse-nonneg-digits (ascii-trim (subs line (+ colon 1))))]
+                                  (if (>= n 0)
+                                    (assoc acc :cl n)
+                                    (assoc acc :bad? true))))
+
+                              :else acc)))))
+                    {:cl nil :te? false :bad? false}
+                    lines)]
+    (cond
+      (:te? res) -2
+      (:bad? res) -1
+      (some? (:cl res)) (:cl res)
+      :else 0)))
+
+(defn parse-content-length
+  "Parse `Content-Length` and reject `Transfer-Encoding` / duplicate `Content-Length`
+  from HTTP header block `head` (Specular DB D-4 & D-9 fix)."
+  [head]
+  (parse-content-length-lines (vec (rest (str/split head #"\r\n")))))
 
 (defn frame-http-body
   "Pure HTTP/1.1 body framing decision given accumulated `buf`, parsed `head`,
-  `body-start` offset, and parsed Content-Length `cl` (Specular D-8b fix).
+  `body-start` offset, and parsed Content-Length `cl` (Specular D-8b & DB D-4/D-9 fix).
   Never dispatches until full `cl` bytes have arrived."
   [buf head body-start cl]
   (cond
+    (= cl -2)
+    {:status :not-implemented :head head :body ""}
+
     (< cl 0)
     {:status :bad-request :head head :body ""}
 
@@ -106,6 +248,29 @@ extern \"C\" long raft_tcp_raw_recv_status();")
 
     :else
     {:status :complete :head head :body (subs buf body-start (+' body-start cl))}))
+
+(defn parse-opt-pos-int
+  "Specular DB D-8 fix: parse an optional positive-integer query parameter.
+  Returns `{:ok true :val nil}` when absent/empty, `{:ok true :val n}` when valid `n > 0`,
+  or `{:ok false :val nil}` when present and malformed/non-positive."
+  [raw]
+  (if (or (nil? raw) (empty? raw))
+    {:ok true :val nil}
+    (let [n (parse-nonneg-digits raw)]
+      (if (> n 0)
+        {:ok true :val n}
+        {:ok false :val nil}))))
+
+(defn parse-opt-nonneg-int
+  "Specular DB D-8 fix: parse an optional non-negative-integer query parameter,
+  defaulting to `default-val` when absent/empty and rejecting malformed strings."
+  [raw default-val]
+  (if (or (nil? raw) (empty? raw))
+    {:ok true :val default-val}
+    (let [n (parse-nonneg-digits raw)]
+      (if (>= n 0)
+        {:ok true :val n}
+        {:ok false :val nil}))))
 
 (defn frame-http-request
   "Pure HTTP/1.1 request framing over accumulated buffer `buf` (Specular D-8b fix).
@@ -156,14 +321,14 @@ extern \"C\" long raft_tcp_raw_recv_status();")
       (json-response 400 "Bad Request" "{\"ok\":false,\"error\":\"missing-key\"}")
       (let [eng (deref (:engine node))
             ver (engine/applied eng)
-            val (txn/read! eng k ver)]
-        (if (nil? val)
+            raw (txn/read! eng k ver)]
+        (if (nil? raw)
           (json-response 404 "Not Found"
                          (str "{\"ok\":false,\"error\":\"not-found\",\"key\":" (json-str k)
                               ",\"version\":" ver "}"))
           (json-response 200 "OK"
                          (str "{\"ok\":true,\"key\":" (json-str k)
-                              ",\"value\":" (json-str val)
+                              ",\"value\":" (json-str (lease/unescape-plain raw))
                               ",\"version\":" ver "}")))))))
 
 (defn render-kv-pairs-json [pairs]
@@ -176,20 +341,26 @@ extern \"C\" long raft_tcp_raw_recv_status();")
   (let [from (or (get params "from") "")
         end-raw (get params "end")
         end (when (and (some? end-raw) (not (empty? end-raw))) end-raw)
-        limit (when-let [l (get params "limit")] (when (seq l) (parse-long l)))
-        reverse? (= (get params "reverse") "true")
-        keys-only? (= (get params "keys_only") "true")
-        eng (deref (:engine node))
-        ver (engine/applied eng)
-        res (requests/scan! node {:version ver :from from :end end
-                                  :limit limit :reverse? reverse? :keys-only? keys-only?})]
-    (if (:ok res)
-      (json-response 200 "OK"
-                     (str "{\"ok\":true,\"version\":" ver
-                          ",\"found\":" (render-kv-pairs-json (:found res))
-                          ",\"next\":" (if (nil? (:next res)) "null" (json-str (:next res))) "}"))
-      (json-response 400 "Bad Request"
-                     (str "{\"ok\":false,\"error\":" (json-str (name (:error res))) "}")))))
+        lim-parsed (parse-opt-pos-int (get params "limit"))]
+    (if-not (:ok lim-parsed)
+      (json-response 400 "Bad Request" "{\"ok\":false,\"error\":\"bad-request\"}")
+      (let [limit (:val lim-parsed)
+            reverse? (= (get params "reverse") "true")
+            keys-only? (= (get params "keys_only") "true")
+            eng (deref (:engine node))
+            ver (engine/applied eng)
+            res (requests/scan! node {:version ver :from from :end end
+                                      :limit limit :reverse? reverse? :keys-only? keys-only?})]
+        (if (:ok res)
+          (let [pairs (if keys-only?
+                        (:found res)
+                        (mapv (fn [[k v]] [k (lease/unescape-plain v)]) (:found res)))]
+            (json-response 200 "OK"
+                           (str "{\"ok\":true,\"version\":" ver
+                                ",\"found\":" (render-kv-pairs-json pairs)
+                                ",\"next\":" (if (nil? (:next res)) "null" (json-str (:next res))) "}")))
+          (json-response 400 "Bad Request"
+                         (str "{\"ok\":false,\"error\":" (json-str (name (:error res))) "}")))))))
 
 (defn render-events-json [events]
   (str "["
@@ -203,17 +374,21 @@ extern \"C\" long raft_tcp_raw_recv_status();")
        "]"))
 
 (defn handle-watch [node params]
-  (let [from-v (if-let [fv (get params "from_version")] (if (seq fv) (parse-long fv) 0) 0)
-        prefix (or (get params "prefix") "")
-        limit (when-let [l (get params "limit")] (when (seq l) (parse-long l)))
-        res (requests/watch! node {:from-version from-v :prefix prefix :limit limit})]
-    (if (:ok res)
-      (json-response 200 "OK"
-                     (str "{\"ok\":true,\"next_version\":" (:next-version res)
-                          ",\"has_more\":" (if (:has-more? res) "true" "false")
-                          ",\"events\":" (render-events-json (:events res)) "}"))
-      (json-response 400 "Bad Request"
-                     (str "{\"ok\":false,\"error\":" (json-str (name (:error res))) "}")))))
+  (let [fv-parsed (parse-opt-nonneg-int (get params "from_version") 0)
+        lim-parsed (parse-opt-pos-int (get params "limit"))]
+    (if (or (not (:ok fv-parsed)) (not (:ok lim-parsed)))
+      (json-response 400 "Bad Request" "{\"ok\":false,\"error\":\"bad-request\"}")
+      (let [from-v (:val fv-parsed)
+            prefix (or (get params "prefix") "")
+            limit (:val lim-parsed)
+            res (requests/watch! node {:from-version from-v :prefix prefix :limit limit})]
+        (if (:ok res)
+          (json-response 200 "OK"
+                         (str "{\"ok\":true,\"next_version\":" (:next-version res)
+                              ",\"has_more\":" (if (:has-more? res) "true" "false")
+                              ",\"events\":" (render-events-json (:events res)) "}"))
+          (json-response 400 "Bad Request"
+                         (str "{\"ok\":false,\"error\":" (json-str (name (:error res))) "}")))))))
 
 (defn http-boot-prefix
   "Specular D-3 fix: per-startup client-id prefix incorporating `:http-boot` so restarting
@@ -248,12 +423,13 @@ extern \"C\" long raft_tcp_raw_recv_status();")
     (let [eng (deref (:engine node))
           seq-num (swap! (:http-seq http-srv) inc)
           cname (str (http-boot-prefix (:http-boot http-srv)) (:id (:server node)) "-" seq-num)
+          stored-val (if (= value "") "" (lease/escape-plain value))
           txn-map {:client cname
                    :request 1
                    :seen (engine/applied eng)
                    :keys []
                    :ranges []
-                   :writes {key value}}
+                   :writes {key stored-val}}
           ;; Queue into db.requests' batching pipeline with fd=-1 (HTTP tracks reply in :http-waits)
           _ (swap! (:new (:requests node)) conj {:fd -1 :txn txn-map})
           deadline (+' ((:clock (:server node))) (requests/patience))]
@@ -378,6 +554,12 @@ extern \"C\" long raft_tcp_raw_recv_status();")
                              (do
                                (swap! b-atom dissoc cfd)
                                (send-http-close! cfd (json-response 413 "Payload Too Large" "{\"ok\":false,\"error\":\"too-large\"}"))
+                               acc)
+
+                             :not-implemented
+                             (do
+                               (swap! b-atom dissoc cfd)
+                               (send-http-close! cfd (json-response 501 "Not Implemented" "{\"ok\":false,\"error\":\"unsupported-transfer-encoding\"}"))
                                acc)
 
                              :bad-request

@@ -94,6 +94,26 @@
     (l/rw [(l/bor-8 (+ (* (+ (* (l/int b0) 256) (l/int b1)) 256) (l/int b2)) (l/int b3) (by l/omega) (by l/omega) (by l/omega) (by l/omega))])
     l/omega]})
 
+(l/defprop aligned-stack?
+  "AAPCS64 stack pointer `sp` is 16-byte aligned with room for a 16-byte callee-saved frame."
+  [[sp :nat]]
+  (and (<= 16 sp) (= (mod sp 16) 0)))
+
+(l/defprop live-slice?
+  "Memory slice `m` is currently live (not yet freed)."
+  [[m MemSlice]]
+  (= (:alive? m) true))
+
+(l/defprop live-u32-bytes?
+  "Memory slice `m` is live with 4 valid unsigned bytes (`0..255`) in bounds at `[off, off+4)`."
+  [[m MemSlice] [off :nat]]
+  (and (= (:alive? m) true)
+       (<= (+ off 4) (:len m))
+       (and (<= 0 (nth (:bytes m) off)) (<= (nth (:bytes m) off) 255))
+       (and (<= 0 (nth (:bytes m) (+ off 1))) (<= (nth (:bytes m) (+ off 1)) 255))
+       (and (<= 0 (nth (:bytes m) (+ off 2))) (<= (nth (:bytes m) (+ off 2)) 255))
+       (and (<= 0 (nth (:bytes m) (+ off 3))) (<= (nth (:bytes m) (+ off 3)) 255))))
+
 (l/defthm isa-full-arm64-mem-load-u32-be-matches-real-bin-and-abi
   "MEMORY-BACKED ARM64 LOAD + AAPCS64 ABI VERIFICATION (∀ live byte slice m, off+4 <= len,
   ∀ x19..x22, ∀ 16-byte aligned sp >= 16):
@@ -103,14 +123,8 @@
   (`x19..x22`), `sp`, and empty stack."
   [[m MemSlice] [off :nat]
    [x19 :u32] [x20 :u32] [x21 :u32] [x22 :u32] [sp :nat]]
-  (l/given [halive (= (:alive? m) true)
-            hbound (<= (+ off 4) (:len m))
-            hb0 (and (<= 0 (nth (:bytes m) off)) (<= (nth (:bytes m) off) 255))
-            hb1 (and (<= 0 (nth (:bytes m) (+ off 1))) (<= (nth (:bytes m) (+ off 1)) 255))
-            hb2 (and (<= 0 (nth (:bytes m) (+ off 2))) (<= (nth (:bytes m) (+ off 2)) 255))
-            hb3 (and (<= 0 (nth (:bytes m) (+ off 3))) (<= (nth (:bytes m) (+ off 3)) 255))
-            hsp-ge (<= 16 sp)
-            hsp-al (= (mod sp 16) 0)]
+  (l/given [hbytes (live-u32-bytes? m off)
+            hsp (aligned-stack? sp)]
     (let [res (isaf/af-run (isaf/a64-load-u32-be-prog off)
                            (isaf/af-init 0 0 0 0 x19 x20 x21 x22 sp m))
           bs  (:bytes m)]
@@ -129,7 +143,11 @@
            (= (:mem res) m)))
     {:uses [pack-u32-left-assoc-u8]
      :proof
-     [(l/have h0 (not (>= off (:len m))) :by [l/omega])
+     [(l/unfold live-u32-bytes? :at hbytes)
+      (l/obtain [halive hbound hb0 hb1 hb2 hb3] := hbytes)
+      (l/unfold aligned-stack? :at hsp)
+      (l/obtain [hsp-ge hsp-al] := hsp)
+      (l/have h0 (not (>= off (:len m))) :by [l/omega])
       (l/have h1 (not (>= (+ off 1) (:len m))) :by [l/omega])
       (l/have h2 (not (>= (+ off 2) (:len m))) :by [l/omega])
       (l/have h3 (not (>= (+ off 3) (:len m))) :by [l/omega])
@@ -155,8 +173,7 @@
   `x19..x22`, `sp`, `stack = []`, `mem`, and `fault = :none`."
   [[s [:* cpp/raft_cpp.Crc32BitStep]] [crc :u32]
    [x19 :u32] [x20 :u32] [x21 :u32] [x22 :u32] [sp :nat] [m MemSlice]]
-  (l/given [hsp-ge (<= 16 sp)
-            hsp-al (= (mod sp 16) 0)]
+  (l/given [hsp (aligned-stack? sp)]
     (let [res (isaf/af-run (isaf/a64-abi-crc32-prog)
                            (isaf/af-init crc 0 0 0 x19 x20 x21 x22 sp m))]
       (and (= (:fault res) :none)
@@ -170,7 +187,9 @@
            (= (:stack res) [])
            (= (:mem res) m)))
     {:proof
-     [(l/have hsp-sub (= (mod (- sp 16) 16) 0) :by [l/omega])
+     [(l/unfold aligned-stack? :at hsp)
+      (l/obtain [hsp-ge hsp-al] := hsp)
+      (l/have hsp-sub (= (mod (- sp 16) 16) 0) :by [l/omega])
       (l/simp [isaf/af-run isaf/af-step isaf/af-init isaf/af-get isaf/af-set
                isaf/af-cond-holds? isaf/a64-abi-crc32-prog cs/cpp-crc32-spec-step
                hsp-ge hsp-al hsp-sub])
@@ -192,7 +211,7 @@
   SysV AMD64 callee-saved `rbx/rbp/r12`, `rsp`, `stack = []`, `mem`, and `fault = :none`."
   [[s [:* cpp/raft_cpp.Crc32BitStep]] [crc :u32]
    [rbx :u32] [rbp :u32] [r12 :u32] [rsp :nat] [m MemSlice]]
-  (l/given [hrsp (<= 16 rsp)]
+  (l/given [hrsp [(<= 16 rsp) "stack pointer has room for two 8-byte SysV callee-saved pushes"]]
     (let [res (isaf/xf-run (isaf/x64-abi-crc32-prog)
                            (isaf/xf-init crc 0 0 0 rbx rbp r12 rsp m))]
       (and (= (:fault res) :none)
@@ -228,10 +247,10 @@
   3. x86-64 `MOV [mem], src` on a read-only live slice faults `:ro` without mutating `mem` or `rbx`.
   4. ARM64 `STP` with misaligned `sp` (`sp mod 16 != 0`) faults `:unaligned`."
   [[m MemSlice] [off :nat] [v :u32] [x19 :u32] [rbx :u32] [sp :nat]]
-  (l/given [halive (= (:alive? m) true)
-            hro (= (:mutable? m) false)
-            hoob (>= off (:len m))
-            hmis (not= (mod sp 16) 0)]
+  (l/given [halive (live-slice? m)
+            hro [(= (:mutable? m) false) "slice is marked read-only to test :ro write fault"]
+            hoob [(>= off (:len m)) "offset is out of bounds to test :oob read fault"]
+            hmis [(not= (mod sp 16) 0) "stack pointer is misaligned to test :unaligned STP fault"]]
     (let [r-uaf (isaf/af-step (isaf/af-init 0 0 0 0 x19 0 0 0 64 (mem/mem-free m))
                               (isaf/af-ldrb 0 off))
           r-oob (isaf/af-step (isaf/af-init 0 0 0 0 x19 0 0 0 64 m)
@@ -249,7 +268,8 @@
            (= (:rbx r-ro) rbx)
            (= (:fault r-sp) :unaligned)))
     {:proof
-     [(l/simp [isaf/af-step isaf/af-init isaf/xf-step isaf/xf-init
+     [(l/unfold live-slice? :at halive)
+      (l/simp [isaf/af-step isaf/af-init isaf/xf-step isaf/xf-init
                mem/mem-free mem/mem-read-u8 mem/mem-write-u8
                halive hro hoob hmis])]}))
 
@@ -288,14 +308,15 @@
   "NEGATIVE MUTANT: clobbering callee-saved `x19` without `LDP` restore fails
   the AAPCS64 callee-saved register preservation contract."
   [[x19 :u32] [x20 :u32] [sp :nat] [m MemSlice]]
-  (l/given [hsp-ge (<= 16 sp)
-            hsp-al (= (mod sp 16) 0)]
+  (l/given [hsp (aligned-stack? sp)]
     (= (:x19 (isaf/af-run (mutant-a64-clobber-x19-prog)
                           (isaf/af-init 0 0 0 0 x19 x20 0 0 sp m)))
        x19)
     {:expect :error
      :proof
-     [(l/simp [isaf/af-run isaf/af-step isaf/af-init isaf/af-get isaf/af-set
+     [(l/unfold aligned-stack? :at hsp)
+      (l/obtain [hsp-ge hsp-al] := hsp)
+      (l/simp [isaf/af-run isaf/af-step isaf/af-init isaf/af-get isaf/af-set
                mutant-a64-clobber-x19-prog hsp-ge hsp-al])
       l/omega]}))
 
@@ -303,14 +324,15 @@
 (l/defthm isa-full-mutant-ro-store-succeeds-fails
   "NEGATIVE MUTANT: x86-64 store to a read-only `MemSlice` cannot return `:fault = :none`."
   [[m MemSlice] [off :nat] [v :u32]]
-  (l/given [halive (= (:alive? m) true)
-            hro (= (:mutable? m) false)]
+  (l/given [halive (live-slice? m)
+            hro [(= (:mutable? m) false) "slice is read-only"]]
     (= (:fault (isaf/xf-step (isaf/xf-init v 0 0 0 0 0 0 64 m)
                              (isaf/xf-mov-store-b 1 off)))
        :none)
     {:expect :error
      :proof
-     [(l/simp [isaf/xf-step isaf/xf-init mem/mem-write-u8 halive hro])]}))
+     [(l/unfold live-slice? :at halive)
+      (l/simp [isaf/xf-step isaf/xf-init mem/mem-write-u8 halive hro])]}))
 
 ;; ---------------------------------------------------------------------------
 ;; Live Jank Execution Conformance Check

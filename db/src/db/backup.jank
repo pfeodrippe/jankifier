@@ -26,27 +26,30 @@
   nil)
 
 (defn source-path
-  "Metadata file recording the source SST directory `:of` that produced a backup."
+  "Metadata file recording the source SST directory `:of` and unique `:incarnation` that produced a backup."
   [dir]
   (str dir "/backup.source"))
 
 (defn read-saved-source
-  "Read the saved `:of` source directory from `dir/backup.source`, or nil if absent/corrupt."
+  "Read the saved `{:of ... :incarnation ...}` source identity from `dir/backup.source`, or nil if absent/corrupt."
   [d dir]
   (let [p (source-path dir)]
     (when (durable/file-exists? d p)
       (let [raw (durable/read-file d p)]
         (when (pos? (count raw))
-          (let [dec (bin/decode-frame-checked raw)]
-            (when (:ok dec)
-              (:of (:val dec)))))))))
+          (let [dec (bin/decode-frame-checked raw)
+                v (:val dec)]
+            (when (and (:ok dec) (map? v) (string? (:of v)) (string? (:incarnation v)))
+              {:of (:of v) :incarnation (:incarnation v)})))))))
 
 (defn write-saved-source!
-  "Atomically persist `{:of of}` in `dir/backup.source`."
-  [d dir of]
-  (when (some? of)
-    (durable/replace! d (source-path dir) (bin/encode-frame {:of of})))
-  nil)
+  "Atomically persist `{:of of :incarnation incarnation}` in `dir/backup.source` (Specular DB D-3 fix)."
+  ([d dir of]
+   (write-saved-source! d dir of nil))
+  ([d dir of incarnation]
+   (when (and (some? of) (some? incarnation))
+     (durable/replace! d (source-path dir) (bin/encode-frame {:of of :incarnation incarnation})))
+   nil))
 
 (defn backup!
   "Copy the data of the node that `conn` is connected to into the directory `dir`, which is
@@ -65,24 +68,33 @@
                              r
                              (recur))))
            of (:of first-reply)
+           inc-tok (:incarnation first-reply)
            seeded (assoc (copy/new-copy d dir least)
                          :of of
                          :told (:told first-reply))]
        (copy/copy-all! seeded ask!)
-       (write-saved-source! d dir of))
-     (let [engine (engine/open! dir opts)]
+       (write-saved-source! d dir of inc-tok))
+     (let [engine (engine/open-read-only! dir opts)]
        (check! engine)
        (engine/applied engine)))))
 
+(defn same-source?
+  "Specular D-6 & DB D-3 fix: SST reuse is allowed ONLY when BOTH the source directory
+  `:of` AND its unique persisted `:incarnation` token are non-nil and match."
+  [saved-of of saved-inc inc]
+  (and (some? saved-of) (some? of) (= saved-of of)
+       (some? saved-inc) (some? inc) (= saved-inc inc)))
+
 (defn existing-run-bytes
   "Inspect immutable `.rows` files already present in `dir` matching `runs` (`[[id at size newest] ...]`).
-  Specular D-6 fix: ONLY reuse existing `.rows` files when `saved-of` matches the source
-  directory `of` (guaranteeing immutable SST run identity); otherwise return `{}` so all
-  runs are copied cleanly from the new source."
+  Specular D-6 & DB D-3 fix: ONLY reuse existing `.rows` files when BOTH `saved-of == of` AND
+  `saved-inc == inc` (both non-nil), preventing silent SST reuse after DB recreation at the same path."
   ([d dir runs]
-   (existing-run-bytes d dir runs nil nil))
+   (existing-run-bytes d dir runs nil nil nil nil))
   ([d dir runs saved-of of]
-   (if (and (some? saved-of) (some? of) (= saved-of of))
+   (existing-run-bytes d dir runs saved-of of nil nil))
+  ([d dir runs saved-of of saved-inc inc]
+   (if (same-source? saved-of of saved-inc inc)
      (reduce (fn [have [id at size _]]
                (let [path (engine/run-path dir id)
                      expected (+' at size)]
@@ -95,14 +107,15 @@
      {})))
 
 (defn verify-backup!
-  "Verify every manifest and every SST block CRC in backup directory `dir`.
+  "Verify every manifest and every SST block CRC in backup directory `dir` strictly
+  read-only (Specular DB D-11 fix: never deletes files in `dir`).
   Returns `{:ok true :version v :runs n :blocks m}` or throws on any corruption."
   ([dir] (verify-backup! dir {}))
   ([dir opts]
    (let [d (or (:db.io/disk opts) disk/os-disk)]
      (when-not (durable/file-exists? d (engine/files-path dir))
        (throw (ex-info (str "db: " dir " has no backup manifest") {:dir dir})))
-     (let [engine (engine/open! dir opts)
+     (let [engine (engine/open-read-only! dir opts)
            runs (:runs (deref (:state engine)))
            blocks (reduce +' 0 (map (fn [r] (count (:index r))) runs))]
        (check! engine)
@@ -113,9 +126,9 @@
 
 (defn incremental-backup!
   "Incrementally copy data up to at least version `least` into `dir` (creating it if needed).
-  Immutable `.rows` files already present in `dir` with matching exact byte length and intact
-  index blocks are reused with zero network transfer; only new SSTs are copied, then every
-  block is verified via `check!`."
+  Immutable `.rows` files already present in `dir` from the SAME source directory and
+  incarnation with matching exact byte length are reused with zero network transfer; only
+  new SSTs are copied, then every block is verified via `check!`."
   ([conn least dir] (incremental-backup! conn least dir {}))
   ([conn least dir opts]
    (let [d (or (:db.io/disk opts) disk/os-disk)
@@ -128,14 +141,15 @@
                              (recur))))
            told (:told first-reply)
            of (:of first-reply)
-           saved-of (read-saved-source d dir)
-           reused (existing-run-bytes d dir (:runs told) saved-of of)
+           inc-tok (:incarnation first-reply)
+           saved (read-saved-source d dir)
+           reused (existing-run-bytes d dir (:runs told) (:of saved) of (:incarnation saved) inc-tok)
            seeded (assoc (copy/new-copy d dir least)
                          :of of
                          :told told
                          :have reused)]
        (copy/copy-all! seeded ask!)
-       (write-saved-source! d dir of)
+       (write-saved-source! d dir of inc-tok)
        (let [engine (engine/open! dir opts)]
          (check! engine)
          {:version (engine/applied engine)
@@ -179,7 +193,7 @@
    (let [d (or (:db.io/disk opts) disk/os-disk)]
      (restore-guards! d from dir)
      (durable/make-dir! d dir)
-     (let [backup (engine/open! from opts)]
+     (let [backup (engine/open-read-only! from opts)]
        (copy/copy-all! (copy/new-copy d (copy/new-dir! d dir) (engine/flushed backup))
                        (fn [question] (copy/answer! backup question))))
      (let [{:keys [version state]} (prepare-restore! (copy/use-new-dir! dir opts) id)]

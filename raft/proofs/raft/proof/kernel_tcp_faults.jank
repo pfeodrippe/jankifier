@@ -117,20 +117,31 @@
 ;; 3. Universal Linux Kernel TCP Safety & Liveness Theorems
 ;; ---------------------------------------------------------------------------
 
+(l/defprop has-unacked-tx?
+  "Socket has unacknowledged bytes queued in SO_SNDBUF, which suppresses SO_KEEPALIVE probes."
+  [[txq :nat]]
+  (< 0 txq))
+
+(l/defprop past-keepalive-window?
+  "Elapsed stall duration reaches or exceeds the 11000 ms SO_KEEPALIVE abort window."
+  [[dt :nat]]
+  (<= 11000 dt))
+
 (l/defthm keepalive-only-hangs-forever-on-clogged-half-open
   "CONSTRUCTIVE LINUX KERNEL BUG PROOF (reproducing the exact Determinismo HVF finding):
   With `SO_KEEPALIVE` ONLY (`user-timeout-ms = 0`, even with `keepalive-ms = 11000`),
   a half-open socket with unacked bytes (`tx-queue > 0`) NEVER closes for ANY elapsed
   time `dt : nat` — `closed?` remains `false` forever!"
   [[cap :nat] [txq :nat] [dt :nat]]
-  (l/given [htxq (< 0 txq)]
+  (l/given [htxq (has-unacked-tx? txq)]
     (let [sock {:sndbuf-cap cap :tx-queue txq :unacked-ms 0 :idle-ms 0
                 :keepalive-ms (raft-keepalive-limit-ms) :user-timeout-ms 0
                 :half-open? true :closed? false :err-code 0}
           sock' (kernel-tcp-advance-ms sock dt)]
       (= (:closed? sock') false)))
   {:proof
-   [(l/simp [kernel-tcp-advance-ms raft-keepalive-limit-ms htxq])]})
+   [(l/unfold has-unacked-tx? :at htxq)
+    (l/simp [kernel-tcp-advance-ms raft-keepalive-limit-ms htxq])]})
 
 (l/defthm raft-tcp-user-timeout-aborts-clogged-half-open-within-5000ms
   "BOUNDED TX ABORT WITH REAL `raft.tcp/user-timeout-ms` (`5000 ms`):
@@ -138,25 +149,27 @@
   and ANY `dt >= 5000`, the Linux kernel ALWAYS aborts the stalled socket with
   `closed? = true` and `err-code = -110 (-ETIMEDOUT)`."
   [[cap :nat] [txq :nat] [dt :nat]]
-  (l/given [htxq (< 0 txq)
-            hdt  (<= 5000 dt)]
+  (l/given [htxq (has-unacked-tx? txq)
+            hdt  [(<= 5000 dt) "elapsed time reaches or exceeds raft.tcp's 5000 ms TCP_USER_TIMEOUT"]]
     (let [s' (kernel-tcp-advance-ms (raft-configured-socket cap txq true) dt)]
       (and (= (:closed? s') true)
            (= (:err-code s') -110))))
   {:proof
-   [(l/simp [kernel-tcp-advance-ms raft-configured-socket tcp/user-timeout-ms htxq hdt])]})
+   [(l/unfold has-unacked-tx? :at htxq)
+    (l/simp [kernel-tcp-advance-ms raft-configured-socket tcp/user-timeout-ms htxq hdt])]})
 
 (l/defthm raft-tcp-keepalive-aborts-idle-half-open-within-11000ms
   "BOUNDED IDLE ABORT WITH `SO_KEEPALIVE` (`11000 ms`):
   For ANY `raft.tcp`-configured idle (`tx-queue = 0`) half-open socket and ANY
   `dt >= 11000`, `SO_KEEPALIVE` ALWAYS aborts with `closed? = true, err-code = -110`."
   [[cap :nat] [dt :nat]]
-  (l/given [hdt (<= 11000 dt)]
+  (l/given [hdt (past-keepalive-window? dt)]
     (let [s' (kernel-tcp-advance-ms (raft-configured-socket cap 0 true) dt)]
       (and (= (:closed? s') true)
            (= (:err-code s') -110))))
   {:proof
-   [(l/simp [kernel-tcp-advance-ms raft-configured-socket raft-keepalive-limit-ms hdt])]})
+   [(l/unfold past-keepalive-window? :at hdt)
+    (l/simp [kernel-tcp-advance-ms raft-configured-socket raft-keepalive-limit-ms hdt])]})
 
 (l/defthm raft-tcp-both-timers-bound-all-half-open-sockets
   "COMPLETE HALF-OPEN LIVENESS BOUND (∀ cap, ∀ txq : nat, ∀ dt >= 11000):
@@ -164,7 +177,7 @@
   half-open `raft.tcp` socket — whether clogged (`txq > 0`) OR idle (`txq = 0`) —
   ALWAYS aborts within `<= 11000 ms` with `-ETIMEDOUT`."
   [[cap :nat] [txq :nat] [dt :nat]]
-  (l/given [hdt (<= 11000 dt)]
+  (l/given [hdt (past-keepalive-window? dt)]
     (let [s' (kernel-tcp-advance-ms (raft-configured-socket cap txq true) dt)]
       (and (= (:closed? s') true)
            (= (:err-code s') -110))))
@@ -172,7 +185,7 @@
           raft-tcp-keepalive-aborts-idle-half-open-within-11000ms]
    :proof
    [(l/if [hpos (< 0 txq)]
-      [(l/exact (raft-tcp-user-timeout-aborts-clogged-half-open-within-5000ms cap txq dt hpos (by l/omega)))]
+      [(l/exact (raft-tcp-user-timeout-aborts-clogged-half-open-within-5000ms cap txq dt hpos (by (l/unfold past-keepalive-window? :at hdt) l/omega)))]
       [(l/have hzero (= txq 0) :by [l/omega])
        (l/rw [hzero])
        (l/exact (raft-tcp-keepalive-aborts-idle-half-open-within-11000ms cap dt hdt))])]} )
@@ -185,7 +198,7 @@
   3. Progress on writable buffer: if `n > 0`, `tx-queue < sndbuf-cap`, and `count(pending) > 0`,
      then `se-wrote n` strictly shrinks `count(pending)`."
   [[st TcpStreamState] [ev SendEvent] [n :nat]]
-  (l/given [hcap (<= (:tx-queue st) (:sndbuf-cap st))]
+  (l/given [hcap [(<= (:tx-queue st) (:sndbuf-cap st)) "kernel tx-queue initially respects SO_SNDBUF capacity invariant"]]
     (let [st' (tcp-send-step st ev)]
       (and (= (vec (concat (:sent st') (:pending st')))
               (vec (concat (:sent st) (:pending st))))
