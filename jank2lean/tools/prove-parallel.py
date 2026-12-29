@@ -181,7 +181,22 @@ def main():
             results[name] = (rc, dt, full_out, owned_out)
             print(f"[shard {name}] exit={rc} seconds={dt:.1f}", flush=True)
             if rc != 0:
-                tail = full_out.splitlines()[-40:]
+                lines = full_out.splitlines()
+                fail_blocks = []
+                i = 0
+                while i < len(lines):
+                    if lines[i].startswith("FAIL in ") or lines[i].startswith("ERROR in "):
+                        fail_blocks.extend(lines[i:min(len(lines), i + 20)])
+                        fail_blocks.append("---")
+                        i += 20
+                    else:
+                        i += 1
+                if fail_blocks:
+                    print(f"--- [shard {name}] failures (exit={rc}) ---", flush=True)
+                    for line in fail_blocks[:120]:
+                        print(f"  {line}", flush=True)
+                    print(f"--- end [shard {name}] failures ---", flush=True)
+                tail = lines[-40:]
                 print(f"--- [shard {name}] tail (exit={rc}) ---", flush=True)
                 for line in tail:
                     print(f"  {line}", flush=True)
