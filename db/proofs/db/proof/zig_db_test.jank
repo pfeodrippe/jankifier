@@ -1,0 +1,328 @@
+(ns db.proof.zig-db-test
+  "Phase L.4 + L.5 verification for `db`:
+  - Mechanically lowers production `db` hot modules (`db.bloom`, `db.rows`,
+    `db.ranges`, `db.watch`, `db.lease`, `db.http-kv`, `db.txn`) directly to
+    zero-GC Zig 0.17 via `jank2lean.zig`.
+  - Runs live batched Zig differential conformance (`zig/verify-diff-batch!`),
+    `-O ReleaseFast` benchmarks (`zig/bench-diff!`), C-ABI static library builds
+    (`zig/build-c-lib!`), and standalone executable builds (`zig/build-exe!`).
+  - Parses the raw emitted `.zig` text via `jank2lean.zig-verify` and proves
+    universal Lean 4 equivalence (`∀ x, zig_fn(x) = jank_fn(x)`), transports
+    existing `db` Lean 4 theorems directly onto the parsed Zig functions, and
+    verifies non-vacuity via raw `.zig` source-level mutation tests."
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is]]
+            [db.bloom :as bloom]
+            [db.http-kv :as http-kv]
+            [db.lease :as lease]
+            [db.proof.bloom :as pb :refer [Bloom]]
+            [db.proof.ergonomics :as pe :refer [ClAcc HttpFrame ParsedOptInt ScanPage WatchEvent WatchResult]]
+            [db.proof.rows :as pr :refer [Blocks Row Shared]]
+            [db.ranges :as ranges]
+            [db.rows :as rows]
+            [db.txn :as txn]
+            [db.watch :as watch]
+            [jank2lean :as l :refer [by]]
+            [jank2lean.zig :as zig]
+            [jank2lean.zig-verify :as zv]
+            [lean.int :as Int]))
+
+(l/defstruct-model PathQuery
+  [[:path :string]
+   [:query :string]])
+
+(l/defschema db.http-kv/json-str [[s :string]] :string)
+(l/defschema db.http-kv/split-path-query [[target :string]] PathQuery)
+(l/defschema db.txn/max-size [] :i64)
+(l/defschema db.txn/user-key [[key :string]] :string)
+(l/defschema db.txn/client-key [[client :string]] :string)
+(l/defschema db.txn/end-key [[end [:maybe :string]]] :string)
+
+;; ---------------------------------------------------------------------------
+;; 1. Formal Zig -> Lean 4 Equivalence Proofs on Production `db` Functions
+;; ---------------------------------------------------------------------------
+
+(l/deflemma bloom-hash2-fold-in-range
+  "Rolling polynomial hash modulo `2^31 - 1` stays in `[0, 2147483646]` for any character list,
+  proving Zig's `+% 1` in `db.bloom/hash2` never overflows signed 32-bit or 64-bit integers."
+  [[cs [:vec :char]] [acc :i64]]
+  (l/given [hlo [(<= 0 acc) "initial hash accumulator is non-negative"]
+            hhi [(<= acc 2147483646) "initial hash accumulator is below 2^31 - 1"]]
+    (and (<= 0 (reduce (fn [h c] (bloom/hash-step h c 131)) acc cs))
+         (<= (reduce (fn [h c] (bloom/hash-step h c 131)) acc cs) 2147483646)))
+  {:proof [(l/induction cs :generalizing [acc] :ih ih
+             [] [(l/simp) l/omega]
+             [c & more]
+             [(l/simp)
+              (l/have hs-lo (<= 0 (bloom/hash-step acc c 131))
+                :by [(l/simp [bloom/hash-step l/jank-mod Int/fmod-eq-emod]) l/omega])
+              (l/have hs-hi (<= (bloom/hash-step acc c 131) 2147483646)
+                :by [(l/simp [bloom/hash-step l/jank-mod Int/fmod-eq-emod]) l/omega])
+              (l/exact (ih (bloom/hash-step acc c 131) (by l/omega) hs-lo hs-hi))])]})
+
+(zv/defzig-equiv zig-bloom-put-equiv
+  "Parsed emitted Zig `db.bloom/put` equals jank `db.bloom/put` for ALL Bloom filters and keys."
+  bloom/put
+  {:mirror-name zig-bloom-put
+   :uses [bloom-hash2-fold-in-range]
+   :after-simp
+   [(l/have hb := (bloom-hash2-fold-in-range (vec key) 17 (by l/omega) (by l/omega) (by l/omega)))
+    (l/simp [bloom/hash-step] :at hb)
+    (l/rw [(l/add-of-fits _ 1 (by l/omega))])]} )
+
+(zv/defzig-equiv zig-bloom-may-contain-equiv
+  "Parsed emitted Zig `db.bloom/may-contain?` equals jank `db.bloom/may-contain?` for ALL Bloom filters and keys."
+  bloom/may-contain?
+  {:mirror-name zig-bloom-may-contain?
+   :uses [bloom-hash2-fold-in-range]
+   :after-simp
+   [(l/have hb := (bloom-hash2-fold-in-range (vec key) 17 (by l/omega) (by l/omega) (by l/omega)))
+    (l/simp [bloom/hash-step] :at hb)
+    (l/rw [(l/add-of-fits _ 1 (by l/omega))])]} )
+
+(zv/defzig-equiv zig-rows-before-equiv
+  "Parsed emitted Zig `db.rows/before?` equals jank `db.rows/before?` for ALL rows `a, b`."
+  rows/before?
+  {:mirror-name zig-rows-before?})
+
+(zv/defzig-equiv zig-rows-hidden-equiv
+  "Parsed emitted Zig `db.rows/hidden?` equals jank `db.rows/hidden?` for ALL rows and versions."
+  rows/hidden?
+  {:mirror-name zig-rows-hidden?})
+
+(zv/defzig-equiv zig-rows-deleted-by-equiv
+  "Parsed emitted Zig `db.rows/deleted-by?` equals jank `db.rows/deleted-by?` for ALL rows and versions."
+  rows/deleted-by?
+  {:mirror-name zig-rows-deleted-by?})
+
+(zv/defzig-equiv zig-lease-grant-expiry-equiv
+  "Parsed emitted Zig `db.lease/grant-expiry` equals jank `db.lease/grant-expiry` for ALL versions and TTLs."
+  lease/grant-expiry
+  {:mirror-name zig-lease-grant-expiry})
+
+(zv/defzig-equiv zig-lease-renew-expiry-equiv
+  "Parsed emitted Zig `db.lease/renew-expiry` equals jank `db.lease/renew-expiry` for ALL versions and TTLs."
+  lease/renew-expiry
+  {:mirror-name zig-lease-renew-expiry})
+
+(zv/defzig-equiv zig-lease-escape-plain-equiv
+  "Parsed emitted Zig `db.lease/escape-plain` equals jank `db.lease/escape-plain` for ALL strings."
+  lease/escape-plain
+  {:mirror-name zig-lease-escape-plain})
+
+(zv/defzig-equiv zig-watch-version-too-old-equiv
+  "Parsed emitted Zig `db.watch/version-too-old?` equals jank `db.watch/version-too-old?` for ALL versions."
+  watch/version-too-old?
+  {:mirror-name zig-watch-version-too-old?})
+
+(zv/defzig-equiv zig-http-kv-route-kind-equiv
+  "Parsed emitted Zig `db.http-kv/kv-route-kind` equals jank `db.http-kv/kv-route-kind` for ALL methods and paths."
+  http-kv/kv-route-kind
+  {:mirror-name zig-http-kv-route-kind
+   :proof [(l/simp [zig-http-kv-route-kind http-kv/kv-route-kind])]})
+
+;; ---------------------------------------------------------------------------
+;; 2. Direct Lean 4 Theorem Transport Onto Parsed Production `db` Zig Code
+;; ---------------------------------------------------------------------------
+
+(l/defthm zig-bloom-zero-false-negatives
+  "Transports `db.proof.bloom/bloom-put-zero-false-negatives` directly onto the parsed Zig Bloom filter."
+  [[bf Bloom] [key :string]]
+  (= (zig-bloom-may-contain? (zig-bloom-put bf key) key) true)
+  {:proof [(l/rw [(zig-bloom-put-equiv bf key) (zig-bloom-may-contain-equiv (bloom/put bf key) key)])
+           (l/exact (pb/bloom-put-zero-false-negatives bf key))]})
+
+(l/defthm zig-rows-irreflexive
+  "Transports `db.proof.rows/a-row-is-not-before-itself` directly onto the parsed Zig row comparator."
+  [[a Row]]
+  (= (zig-rows-before? a a) false)
+  {:proof [(l/rw [(zig-rows-before-equiv a a)])
+           (l/exact (pr/a-row-is-not-before-itself a))]})
+
+(l/defthm zig-watch-version-too-old-transported
+  "Transports `db.proof.ergonomics/watch-version-too-old-matches-tombstone-gc` onto the parsed Zig watch guard."
+  [[from-v :i64] [oldest :i64] [key :string]]
+  (and (l/=> (and (< 0 oldest) (< from-v oldest))
+             (= (zig-watch-version-too-old? from-v oldest) true))
+       (l/=> (or (<= oldest 0) (<= oldest from-v))
+             (= (zig-watch-version-too-old? from-v oldest) false))
+       (l/=> (< 0 oldest)
+             (and (= (zig-rows-deleted-by? {:key key :version oldest :value ""} oldest) true)
+                  (= (zig-watch-version-too-old? (-' oldest 1) oldest) true))))
+  {:proof [(l/obtain [h1 h2 h3] := (pe/watch-version-too-old-matches-tombstone-gc from-v (by l/omega) oldest (by l/omega) key))
+           (l/rw [(zig-watch-version-too-old-equiv from-v (by l/omega) oldest (by l/omega))
+                  (zig-rows-deleted-by-equiv {:key key :version oldest :value ""} oldest (by l/omega))])
+           (l/refine [h1
+                      h2
+                      (fn [hpos]
+                        (by (l/rw [(zig-watch-version-too-old-equiv (-' oldest 1) (by l/omega) oldest (by l/omega))])
+                            (l/exact (h3 hpos))))])]})
+
+(l/defthm zig-http-kv-router-transported
+  "Transports `db.proof.ergonomics/http-kv-router-is-sound` directly onto the parsed Zig HTTP KV router."
+  [[method :string] [path :string]]
+  (and (= (zig-http-kv-route-kind method "/metrics") :obs)
+       (= (zig-http-kv-route-kind method "/healthz") :obs)
+       (= (zig-http-kv-route-kind method "/readyz") :obs)
+       (= (zig-http-kv-route-kind "GET" "/kv") :kv-get)
+       (= (zig-http-kv-route-kind "POST" "/kv") :kv-put)
+       (= (zig-http-kv-route-kind "PUT" "/kv") :kv-put)
+       (= (zig-http-kv-route-kind "DELETE" "/kv") :kv-delete)
+       (= (zig-http-kv-route-kind "GET" "/scan") :scan)
+       (= (zig-http-kv-route-kind "GET" "/watch") :watch)
+       (l/=> (and (not= path "/metrics") (not= path "/healthz") (not= path "/readyz")
+                  (not= path "/kv") (not= path "/scan") (not= path "/watch"))
+             (= (zig-http-kv-route-kind method path) :not-found)))
+  {:proof [(l/simp :only [zig-http-kv-route-kind-equiv])
+           (l/exact (pe/http-kv-router-is-sound method path))]})
+
+;; ---------------------------------------------------------------------------
+;; 3. Raw `.zig` Source-Level Mutation Tests (Non-Vacuity)
+;; ---------------------------------------------------------------------------
+
+(zv/defzig-equiv zig-mutant-rows-before-flips-version-cmp
+  "Mutating `<` to `<=` on row comparison inside emitted `.zig` must be caught by Lean 4."
+  rows/before?
+  {:mutate (fn [src] (str/replace src " < " " <= "))
+   :expect :error})
+
+(zv/defzig-equiv zig-mutant-watch-too-old-drops-pos-guard
+  "Mutating `(oldest > 0)` to `(oldest >= 0)` inside emitted `.zig` must be caught by Lean 4."
+  watch/version-too-old?
+  {:mutate (fn [src] (str/replace src "(oldest > 0)" "(oldest >= 0)"))
+   :expect :error})
+
+;; ---------------------------------------------------------------------------
+;; 4. Static Effect / Zero-Alloc Checks & Live Batched Zig Conformance
+;; ---------------------------------------------------------------------------
+
+(deftest db-zig-static-zero-alloc-checks
+  (let [e-h1    (zig/emit-zig ['db.bloom/hash1])
+        e-mc    (zig/emit-zig ['db.bloom/may-contain?])
+        e-bef   (zig/emit-zig ['db.rows/before?])
+        e-new   (zig/emit-zig ['db.rows/newest])
+        e-route (zig/emit-zig ['db.http-kv/kv-route-kind])
+        e-frame (zig/emit-zig ['db.http-kv/frame-http-body])
+        e-lease (zig/emit-zig ['db.lease/grant-expiry 'db.lease/renew-expiry] {:export-c? true})]
+    (is (not (contains? (:alloc-fns e-h1) "db.bloom/hash1")))
+    (is (not (contains? (:alloc-fns e-mc) "db.bloom/may-contain?")))
+    (is (not (contains? (:alloc-fns e-bef) "db.rows/before?")))
+    (is (not (contains? (:alloc-fns e-new) "db.rows/newest")))
+    (is (not (contains? (:alloc-fns e-route) "db.http-kv/kv-route-kind")))
+    (is (not (contains? (:alloc-fns e-frame) "db.http-kv/frame-http-body")))
+    (is (str/includes? (:zig e-lease) "export fn c_db_lease__grant_expiry("))
+    (is (str/includes? (:zig e-lease) "export fn c_db_lease__renew_expiry("))))
+
+(deftest db-zig-differential-conformance-and-builds
+  (when (zig/zig-available?)
+    (let [r-a1 {:key "a" :version 5 :value "v5"}
+          r-a2 {:key "a" :version 2 :value "v2"}
+          r-b1 {:key "b" :version 4 :value ""}
+          r-c1 {:key "c" :version 3 :value "vc"}
+          rs1 [r-a1 r-a2 r-c1]
+          rs2 [r-b1]
+          bf (bloom/from-rows 64 [r-a1 r-b1])
+          w-rows [{:key "ka" :version 2 :value "one"}
+                  {:key "ka" :version 4 :value "P1:L1:plain"}
+                  {:key "kb" :version 4 :value ""}
+                  {:key "kc" :version 5 :value "five"}
+                  {:key "c1" :version 6 :value "client-row"}]
+          suite
+          [['db.bloom/hash1 [[""] ["user/1"] ["a/b/c/d"]]]
+           ['db.bloom/hash2 [[""] ["user/1"] ["a/b/c/d"]]]
+           ['db.bloom/bit-pos [[4096 "user/1" 0] [4096 "user/1" 2] [0 "k" 1]]]
+           ['db.bloom/empty-filter [[]]]
+           ['db.bloom/empty-filter [[64] [0]]]
+           ['db.bloom/put [[bf "z"] [bf "a"]]]
+           ['db.bloom/from-rows [[[r-a1 r-b1 r-c1]]]]
+           ['db.bloom/from-rows [[64 [r-a1 r-b1 r-c1]]]]
+           ['db.bloom/may-contain? [[bf "a"] [bf "b"] [bf "absent"]]]
+           ['db.bloom/may-contain-in? [[{1 bf} 1 "a"] [{1 bf} 1 "absent"] [{1 bf} 9 "any"]]]
+           ['db.rows/before? [[r-a1 r-a2] [r-a2 r-a1] [r-a1 r-b1] [r-a1 r-a1]]]
+           ['db.rows/first-from [[rs1 {:key "a" :version 3 :value ""}] [rs1 {:key "b" :version 1 :value ""}]]]
+           ['db.rows/newest [[rs1 "a" 5] [rs1 "a" 3] [rs1 "a" 1] [rs1 "z" 9]]]
+           ['db.rows/merged [[rs1 rs2] [[] rs1] [rs2 []]]]
+           ['db.rows/without-old [[[] [r-a1 r-a2 r-b1 r-c1] nil 4 true]
+                                  [[] [r-a1 r-a2 r-b1 r-c1] nil 4 false]]]
+           ['db.rows/visible [[[] [r-a1 r-a2 r-b1 r-c1] nil 5]
+                              [[] [r-a1 r-a2 r-b1 r-c1] nil 3]]]
+           ['db.rows/in-blocks [[[r-a1 r-a2 r-b1 r-c1] 40] [[r-a1 r-b1] 1000]]]
+           ['db.ranges/shape-scan-page
+            [[[["a" "1"] ["b" "2"] ["c" "3"]] nil false false]
+             [[["a" "1"] ["b" "2"] ["c" "3"]] 2 false false]
+             [[["a" "1"] ["b" "2"] ["c" "3"]] 2 true false]
+             [[["a" "1"] ["b" "2"] ["c" "3"]] nil false true]]]
+           ['db.watch/changes-since
+            [[w-rows 1 "" 10]
+             [w-rows 1 "" 1]
+             [w-rows 2 "a" 10]
+             [w-rows 4 "" 10]]]
+           ['db.watch/version-too-old? [[0 0] [0 1] [4 5] [5 5] [6 5]]]
+           ['db.lease/escape-plain [["hello"] ["L1:abc"] ["L2:xyz"] ["P1:nested"]]]
+           ['db.lease/unescape-plain [["hello"] ["P1:L1:abc"] ["P1:P1:x"]]]
+           ['db.lease/grant-expiry [[10 5] [10 0] [10 -3]]]
+           ['db.lease/renew-expiry [[20 10 5] [12 10 5]]]
+           ['db.lease/client-row-expired? [[0 10 5] [5 10 5] [6 10 5] [5 10 0]]]
+           ['db.lease/safe-retention [[2 10] [50 10] [0 0]]]
+           ['db.http-kv/kv-route-kind [["GET" "/metrics"] ["POST" "/kv"] ["DELETE" "/kv"] ["GET" "/scan"] ["GET" "/nope"]]]
+           ['db.http-kv/json-str [["plain"] ["a\"b\\c\n\t\u0001"]]]
+           ['db.http-kv/percent-decode [["a%2Fb+c%20d"] ["%ZZ"] ["plain"]]]
+           ['db.http-kv/split-path-query [["/kv?key=a&v=1"] ["/healthz"]]]
+           ['db.http-kv/parse-content-length-lines
+            [[["Transfer-Encoding: chunked"]]
+             [["Content-Length: 0" "Content-Length: 5"]]
+             [["Content-Length: 42"]]
+             [["Host: localhost"]]]]
+           ['db.http-kv/frame-http-body
+            [["HEAD\r\n\r\nhello" "HEAD" 9 5]
+             ["HEAD\r\n\r\nhe" "HEAD" 9 5]
+             ["HEAD\r\n\r\n" "HEAD" 9 -2]
+             ["HEAD\r\n\r\n" "HEAD" 9 9999999]]]
+           ['db.http-kv/parse-opt-pos-int [[nil] [""] ["12"] ["0"] ["bad"]]]
+           ['db.http-kv/parse-opt-nonneg-int [[nil 7] ["0" 7] ["15" 7] ["bad" 7]]]
+           ['db.txn/end-key [[nil] ["user/9"]]]]
+          rb (zig/verify-diff-batch! suite)]
+      (is (:ok? rb) (str "db batched Zig diff test failed:\n" (:out rb)))
+      (is (= (count suite) (:suites rb)))
+      ;; Build real C-ABI static lib for pure scalar lease/watch/txn primitives
+      (let [lib-r (zig/build-c-lib! ['db.lease/grant-expiry
+                                     'db.lease/renew-expiry
+                                     'db.lease/client-row-expired?
+                                     'db.watch/version-too-old?]
+                                    {:name "db_zig_cabi"})]
+        (is (:ok? lib-r) (str "db build-c-lib! failed: " (:out lib-r)))
+        (is (> (:lib-bytes lib-r) 0)))
+      ;; Build & run standalone zero-GC Zig executable exercising Bloom + Rows + Watch
+      (let [main-zig
+            (str "pub fn main() !void {\n"
+                 "    var buf: [262144]u8 = undefined;\n"
+                 "    var pool = TigerPool.init(&buf);\n"
+                 "    const alloc = pool.allocator();\n"
+                 "    const rs = [_]Row{\n"
+                 "        .{ .key = \"ka\", .version = 5, .value = \"v5\" },\n"
+                 "        .{ .key = \"kb\", .version = 4, .value = \"\" },\n"
+                 "        .{ .key = \"kc\", .version = 3, .value = \"v3\" },\n"
+                 "    };\n"
+                 "    const bf = try db_bloom__from_rows__2(alloc, 128, &rs);\n"
+                 "    if (!db_bloom__may_contain_p(bf, \"ka\")) return error.BloomFalseNegative;\n"
+                 "    if (!db_bloom__may_contain_p(bf, \"kc\")) return error.BloomFalseNegative;\n"
+                 "    const w = try db_watch__changes_since(alloc, &rs, 2, \"\", 10);\n"
+                 "    if (w.events.len != 3 or w.next_version != 5 or w.has_more_p) return error.WatchMismatch;\n"
+                 "}\n")
+            exe-r (zig/build-exe! ['db.bloom/from-rows 'db.bloom/may-contain? 'db.watch/changes-since]
+                                  main-zig
+                                  {:name "db_zig_standalone"})]
+        (is (:ok? exe-r) (str "db build-exe! failed:\n" (:out exe-r)))))))
+
+(deftest db-zig-releasefast-benchmarks
+  (when (zig/zig-available?)
+    (let [rs-a [{:key "a" :version 9 :value "v9"} {:key "c" :version 7 :value "v7"}
+                {:key "e" :version 5 :value "v5"} {:key "g" :version 3 :value "v3"}]
+          rs-b [{:key "b" :version 8 :value "v8"} {:key "d" :version 6 :value "v6"}
+                {:key "f" :version 4 :value "v4"} {:key "h" :version 2 :value "v2"}]
+          b-merge (zig/bench-diff! 'db.rows/merged [rs-a rs-b] 50000 {:jank-iters 1000})
+          b-bloom (zig/bench-diff! 'db.bloom/from-rows [64 rs-a] 20000 {:jank-iters 500})]
+      (is (:ok? b-merge) (str "db.rows/merged bench failed: " (:out b-merge)))
+      (is (> (:speedup b-merge) 5.0) (str "Expected >5x speedup on db.rows/merged, got " (:speedup b-merge)))
+      (is (:ok? b-bloom) (str "db.bloom/from-rows bench failed: " (:out b-bloom)))
+      (is (> (:speedup b-bloom) 5.0) (str "Expected >5x speedup on db.bloom/from-rows, got " (:speedup b-bloom))))))

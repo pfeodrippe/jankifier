@@ -1,17 +1,232 @@
 (ns raft.proof.zig-core-test
-  "Phase L.3 verification: mechanically lowers real production `raft.core` and
-  `raft.protocol` functions (all 43 transitive functions of `raft.core/step`
-  plus PreVote / split-vote timing / read-index helpers) directly to zero-GC
-  Zig 0.17 via `jank2lean.zig`, verifying static FBIP/allocator bounds, live
-  differential bit-for-bit conformance against jank, and `-O ReleaseFast`
-  benchmark execution."
+  "Phase L.3 + L.4 + L.5 verification for `raft`:
+  - Mechanically lowers production `raft.core` (all 43 transitive functions of
+    `raft.core/step`), `raft.protocol`, `raft.ops`, `raft.sm`, `raft.lz4`
+    guards, `raft.bin` integer codecs, `raft.cluster` pure helpers, and
+    `raft.durable` (including `libclang`-parsed POSIX `os-rename-file!`,
+    `os-cut-file!`, `os-sync-dir!`) to zero-GC Zig 0.17 via `jank2lean.zig`.
+  - Verifies static FBIP/allocator bounds, live batched differential conformance
+    (`zig/verify-diff-batch!`), `-O ReleaseFast` benchmarks (`zig/bench-diff!`),
+    C-ABI static library compilation (`zig/build-c-lib!`), standalone POSIX file
+    durability execution (`zig/build-exe!`), and a standalone zero-GC Zig
+    deterministic 3-node Raft cluster simulator.
+  - Parses raw emitted `.zig` source via `jank2lean.zig-verify` to prove
+    universal Lean 4 equivalence (`∀ x, zig_fn(x) = jank_fn(x)`), transports
+    existing `raft` Lean 4 theorems directly onto the parsed Zig functions, and
+    verifies non-vacuity via raw `.zig` source-level mutation tests."
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is]]
+            [jank2lean :as l :refer [by]]
+            [jank2lean.host :as host]
             [jank2lean.zig :as zig]
+            [jank2lean.zig-verify :as zv]
+            [lean.iff :as Iff]
+            [lean.list :as List]
+            [raft.bin :as bin]
+            [raft.cluster :as cluster]
             [raft.core :as core]
+            [raft.durable :as durable]
+            [raft.lz4 :as lz4]
+            [raft.ops :as ops]
+            [raft.proof.lz4-safety :as plz4]
+            [raft.proof.model :refer [ClusterState Entry Heard Message PreVoteState RaftEvent RaftState Vote VoteResult]]
+            [raft.proof.ops-safety :as po :refer [PromoteResult]]
+            [raft.proof.quorum :as pq]
+            [raft.proof.world]
             [raft.protocol :as proto]
-            [raft.proof.model]
-            [raft.proof.world]))
+            [raft.sm :as sm]))
+
+(l/defschema raft.bin/pack-u32 [[b0 :i64] [b1 :i64] [b2 :i64] [b3 :i64]] :i64)
+(l/defschema raft.bin/u32-b0 [[v :i64]] :i64)
+(l/defschema raft.bin/u32-b1 [[v :i64]] :i64)
+(l/defschema raft.bin/u32-b2 [[v :i64]] :i64)
+(l/defschema raft.bin/u32-b3 [[v :i64]] :i64)
+(l/defschema raft.bin/pack-u64-halves [[hi :i64] [lo :i64]] :i64)
+(l/defschema raft.bin/u64-hi [[v :i64]] :i64)
+(l/defschema raft.bin/u64-lo [[v :i64]] :i64)
+(l/defschema raft.bin/least-number [] :i64)
+(l/defschema raft.cluster/leaders [[cluster ClusterState]] [:vec :i32])
+
+(l/defschema raft.sm/kv-radix [] :nat)
+(l/defschema raft.sm/empty-kv [] [:map :nat :nat])
+(l/defschema raft.sm/encode-put [[k :nat] [v :nat]] :nat)
+(l/defschema raft.sm/kv-put? [[cmd :nat]] :bool)
+(l/defschema raft.sm/decode-key [[cmd :nat]] :nat)
+(l/defschema raft.sm/decode-val [[cmd :nat]] :nat)
+(l/defschema raft.sm/apply-kv-cmd [[kv [:map :nat :nat]] [cmd :nat]] [:map :nat :nat])
+(l/defschema raft.sm/replay-kv [[cmds [:vec :nat]]] [:map :nat :nat])
+(l/defschema raft.sm/kv-get [[kv [:map :nat :nat]] [k :nat]] :nat)
+
+(l/defschema raft.durable/parent-dir [[path :string]] :string)
+(l/defschema raft.durable/next-path [[path :string]] :string)
+(l/defschema raft.durable/has-disk-room? [[free-bytes :i64] [min-free-bytes :i64]] :bool)
+(l/defschema raft.durable/done! [[rc :i64] [what :string] [path :string]] :i64)
+(l/defschema raft.durable/os-rename-file! [[src :string] [dst :string]] :nil)
+(l/defschema raft.durable/os-cut-file! [[path :string] [len :i64]] :nil)
+(l/defschema raft.durable/os-sync-dir! [[path :string]] :nil)
+
+;; ---------------------------------------------------------------------------
+;; 1. Formal Zig -> Lean 4 Equivalence Proofs on Production `raft` Functions
+;; ---------------------------------------------------------------------------
+
+(zv/defzig-equiv zig-raft-quorum-equiv
+  "Parsed emitted Zig `raft.core/quorum` equals jank `raft.core/quorum` for ALL peer vectors."
+  core/quorum
+  {:mirror-name zig-raft-quorum})
+
+(defn raft-or-eq-fold [init xs x]
+  (reduce (fn [acc v] (or acc (= v x))) init xs))
+(l/defschema raft-or-eq-fold [[init :bool] [xs [:vec :i32]] [x :i32]] :bool)
+
+(l/deflemma raft-or-eq-fold-true
+  "Folding `(or acc (= v x))` from initial `true` always returns `true`."
+  [[xs [:vec :i32]] [x :i32]]
+  (= (raft-or-eq-fold true xs x) true)
+  {:proof [(l/simp [raft-or-eq-fold])
+           (l/induction xs :ih ih
+             [] (l/simp)
+             [h & t] [(l/simp [ih])])]})
+
+(zv/defzig-equiv zig-raft-member-fbip-equiv
+  "Parsed FBIP filter-fused Zig `raft.core/member?` equals jank `raft.core/member?` for ALL vectors and IDs."
+  core/member?
+  {:mirror-name zig-raft-member?
+   :proof [(l/simp [zig-raft-member? core/member?])
+           (l/induction xs :ih ih
+             [] (l/simp)
+             [h & t] [(l/if [heq (= h x)]
+                        [(l/have ht := (raft-or-eq-fold-true t x))
+                         (l/simp [raft-or-eq-fold] :at ht)
+                         (l/simp [heq ht])]
+                        [(l/simp [heq ih]) l/grind])])]} )
+
+(zv/defzig-equiv zig-raft-step-down-fbip-equiv
+  "Parsed FBIP value-struct Zig `raft.core/step-down` equals jank `raft.core/step-down` for ALL Raft states and terms."
+  core/step-down
+  {:mirror-name zig-raft-step-down})
+
+(zv/defzig-equiv zig-raft-restarted-equiv
+  "Parsed emitted Zig `raft.core/restarted` equals jank `raft.core/restarted` for ALL Raft states."
+  core/restarted
+  {:mirror-name zig-raft-restarted})
+
+(zv/defzig-equiv zig-raft-up-to-date-equiv
+  "Parsed emitted Zig `raft.core/up-to-date?` equals jank `raft.core/up-to-date?` for ALL states, terms, and indices."
+  core/up-to-date?
+  {:mirror-name zig-raft-up-to-date?
+   :after-simp [(l/cases (:log state)
+                  [] (l/simp)
+                  [e & more] (l/simp))]})
+
+(zv/defzig-equiv zig-raft-pre-election-retry-equiv
+  "Parsed emitted Zig `raft.protocol/pre-election-retry-ms` equals jank for ALL timeouts and IDs."
+  proto/pre-election-retry-ms
+  {:mirror-name zig-raft-pre-election-retry-ms})
+
+(zv/defzig-equiv zig-raft-next-index-64-equiv
+  "Parsed emitted Zig `raft.ops/next-index-64` equals jank `raft.ops/next-index-64` for ALL indices."
+  ops/next-index-64
+  {:mirror-name zig-raft-next-index-64})
+
+(zv/defzig-equiv zig-raft-graceful-handoff-equiv
+  "Parsed emitted Zig `raft.ops/graceful-handoff-step?` equals jank for ALL roles and durations."
+  ops/graceful-handoff-step?
+  {:mirror-name zig-raft-graceful-handoff-step?})
+
+(zv/defzig-equiv zig-raft-lz4-should-compress-equiv
+  "Parsed emitted Zig `raft.lz4/should-compress?` equals jank `raft.lz4/should-compress?` for ALL lengths."
+  lz4/should-compress?
+  {:mirror-name zig-raft-lz4-should-compress?})
+
+(zv/defzig-equiv zig-raft-has-disk-room-equiv
+  "Parsed emitted Zig `raft.durable/has-disk-room?` equals jank `raft.durable/has-disk-room?` for ALL byte counts."
+  durable/has-disk-room?
+  {:mirror-name zig-raft-has-disk-room?})
+
+;; ---------------------------------------------------------------------------
+;; 2. Direct Lean 4 Theorem Transport Onto Parsed Production `raft` Zig Code
+;; ---------------------------------------------------------------------------
+
+(l/defthm zig-raft-two-majorities-share-a-member
+  "Quorum intersection proved directly on the parsed Zig `raft.core/quorum` function:
+  any two duplicate-free peer subsets meeting `zig-raft-quorum` must share a member."
+  [[peers [:vec :i32]] [a [:vec :i32]] [b [:vec :i32]]]
+  (l/given [hpeers [(List/Nodup peers) "cluster peer list has no duplicate node IDs"]
+            ha     [(List/Nodup a) "first quorum set has no duplicates"]
+            hb     [(List/Nodup b) "second quorum set has no duplicates"]
+            hsuba  [(l/forall [x :i32] (l/=> (List/Mem x a) (List/Mem x peers))) "every member of quorum a is a cluster peer"]
+            hsubb  [(l/forall [x :i32] (l/=> (List/Mem x b) (List/Mem x peers))) "every member of quorum b is a cluster peer"]
+            hqa    [(<= (zig-raft-quorum peers) (count a)) "a meets the parsed Zig quorum threshold"]
+            hqb    [(<= (zig-raft-quorum peers) (count b)) "b meets the parsed Zig quorum threshold"]
+            hdisj  [(l/forall [x :i32] (l/=> (List/Mem x a) (l/=> (List/Mem x b) false))) "assume for contradiction a and b are disjoint"]]
+    false)
+  {:proof [(l/rw [(zig-raft-quorum-equiv peers)] :at [hqa hqb])
+           (l/have hnodup (List/Nodup (into a b))
+             :by [(l/rw [List/nodup-append])
+                  (l/refine [ha hb (fn [x hx y hy hxy] (by (l/cases hxy) (l/exact (hdisj x hx hy))))])])
+           (l/have hsub (l/forall [x :i32] (l/=> (List/Mem x (into a b)) (List/Mem x peers)))
+             :by [(l/intro x hx)
+                  (l/have hx' := (Iff/forward List/mem-append hx))
+                  (l/rcases hx' [hxa hxb])
+                  [(l/exact (hsuba x hxa))]
+                  [(l/exact (hsubb x hxb))]])
+           (l/have hlen := (List/subset-is-no-longer hnodup hsub))
+           (l/simp [List/length-append] :at hlen)
+           (l/have hqbound (< (count peers) (* 2 (core/quorum peers)))
+             :by [(l/unfold core/quorum) l/omega])
+           l/omega]})
+
+(l/defthm zig-raft-index64-no-32bit-wrap
+  "Transports `raft.proof.ops-safety/index64-no-32bit-wrap` directly onto the parsed Zig `next-index-64`."
+  [[idx :nat]]
+  (l/given [hbound [(< idx 9223372036854775807) "current log index is strictly below INT64_MAX"]]
+    (and (= (zig-raft-next-index-64 2147483647) 2147483648)
+         (< idx (zig-raft-next-index-64 idx))
+         (<= (zig-raft-next-index-64 idx) 9223372036854775807)))
+  {:proof [(l/rw [(zig-raft-next-index-64-equiv 2147483647) (zig-raft-next-index-64-equiv idx)])
+           (l/exact (po/index64-no-32bit-wrap idx hbound))]})
+
+(l/defthm zig-raft-lz4-prevents-expansion
+  "Transports `raft.proof.lz4-safety/lz4-should-compress-prevents-expansion` directly onto the parsed Zig LZ4 guard."
+  [[enabled? :bool] [raw-len :i64] [comp-len :i64]]
+  (and (l/=> (= (zig-raft-lz4-should-compress? enabled? raw-len comp-len) true)
+             (and (= enabled? true)
+                  (<= 64 raw-len)
+                  (<= raw-len 67108864)
+                  (< 0 comp-len)
+                  (< comp-len raw-len)))
+       (l/=> (<= raw-len comp-len)
+             (= (zig-raft-lz4-should-compress? enabled? raw-len comp-len) false))
+       (l/=> (< raw-len 64)
+             (= (zig-raft-lz4-should-compress? enabled? raw-len comp-len) false)))
+  {:proof [(l/rw [(zig-raft-lz4-should-compress-equiv enabled? raw-len (by l/omega) comp-len (by l/omega))])
+           (l/exact (plz4/lz4-should-compress-prevents-expansion enabled? raw-len (by l/omega) comp-len (by l/omega)))]})
+
+;; ---------------------------------------------------------------------------
+;; 3. Raw `.zig` Source-Level Mutation Tests on Production `raft` Code
+;; ---------------------------------------------------------------------------
+
+(zv/defzig-equiv zig-raft-mutant-quorum-off-by-one
+  "Mutating `+% 1` to `+% 2` inside emitted Zig `raft.core/quorum` must be caught by Lean 4."
+  core/quorum
+  {:mutate (fn [src] (str/replace src "+% 1)" "+% 2)"))
+   :expect :error})
+
+(zv/defzig-equiv zig-raft-mutant-step-down-keeps-leader
+  "Mutating `:follower` to `:leader` inside emitted Zig `raft.core/step-down` must be caught by Lean 4."
+  core/step-down
+  {:mutate (fn [src] (str/replace src "\":follower\"" "\":leader\""))
+   :expect :error})
+
+(zv/defzig-equiv zig-raft-mutant-disk-room-allows-negative
+  "Mutating `<=` to `<` inside emitted Zig `raft.durable/has-disk-room?` must be caught by Lean 4."
+  durable/has-disk-room?
+  {:mutate (fn [src] (str/replace src " <= " " < "))
+   :expect :error})
+
+;; ---------------------------------------------------------------------------
+;; 4. Static FBIP Checks, Live Batched Conformance, POSIX Exe & Zig DST
+;; ---------------------------------------------------------------------------
 
 (deftest raft-core-zig-static-and-fbip-checks
   (let [e-step  (zig/emit-zig ['raft.core/step])
@@ -20,25 +235,26 @@
         e-rst   (zig/emit-zig ['raft.core/restarted])
         e-utd   (zig/emit-zig ['raft.core/up-to-date?])
         e-retry (zig/emit-zig ['raft.protocol/pre-election-retry-ms] {:export-c? true})
-        e-dead  (zig/emit-zig ['raft.protocol/next-election-deadline] {:export-c? true})]
-    ;; Full `raft.core/step` lowers all 43 transitive functions with 18 FBIP sites
+        e-dead  (zig/emit-zig ['raft.protocol/next-election-deadline] {:export-c? true})
+        e-disk  (zig/emit-zig ['raft.durable/has-disk-room?] {:export-c? true})]
     (is (>= (count (:fns e-step)) 40))
     (is (>= (count (:fbip-sites e-step)) 15))
-    ;; Pure scalar / read-only / FBIP struct functions require ZERO allocator!
     (is (not (contains? (:alloc-fns e-q) "raft.core/quorum")))
     (is (not (contains? (:alloc-fns e-mem) "raft.core/member?")))
     (is (not (contains? (:alloc-fns e-rst) "raft.core/restarted")))
     (is (not (contains? (:alloc-fns e-utd) "raft.core/up-to-date?")))
     (is (not (contains? (:alloc-fns e-retry) "raft.protocol/pre-election-retry-ms")))
     (is (not (contains? (:alloc-fns e-dead) "raft.protocol/next-election-deadline")))
-    ;; C-ABI exports emitted for pure scalar timing helpers
+    (is (not (contains? (:alloc-fns e-disk) "raft.durable/has-disk-room?")))
     (is (str/includes? (:zig e-retry) "export fn c_raft_protocol__pre_election_retry_ms("))
-    (is (str/includes? (:zig e-dead) "export fn c_raft_protocol__next_election_deadline("))))
+    (is (str/includes? (:zig e-dead) "export fn c_raft_protocol__next_election_deadline("))
+    (is (str/includes? (:zig e-disk) "export fn c_raft_durable__has_disk_room_p("))))
 
 (deftest raft-core-and-protocol-zig-differential-conformance
   (when (zig/zig-available?)
     (let [s0 (core/new-state 1 [1 2 3])
           s1 (core/append-command (assoc s0 :current-term 2 :role :leader :leader 1) 42)
+          s1-match (assoc s1 :match {1 1 2 1 3 0})
           s-cand (assoc s0 :current-term 2 :role :candidate :voted-for 1 :votes [1])
           s-out (core/new-state 9 [1 2 3])
           rv-grant (core/vote-request 2 1 3 2 1 2)
@@ -58,6 +274,9 @@
                   :from 0 :granted false :success false :match-index 0 :command 777}
           pv1 {:active true :next-term 1 :round 0 :votes [1 2]}
           pv0 {:active true :next-term 1 :round 0 :votes [1]}
+          heard1 {:term 2 :round 0 :from [1 2] :until 500}
+          tn-msg (ops/timeout-now-msg s1-match 2)
+          c0 (cluster/new-cluster [1 2 3])
           suite [['raft.core/quorum [[[1]] [[1 2 3]] [[1 2 3 4 5]]]]
                  ['raft.core/member? [[[1 2 3] 2] [[1 2 3] 9] [[] 1]]]
                  ['raft.core/majority? [[[1 2 3] []] [[1 2 3] [1 2]] [[1 2 3 4 5] [1 2 2 3]]]]
@@ -75,10 +294,157 @@
                  ['raft.protocol/empty-pre-vote [[]]]
                  ['raft.protocol/clear-pre-vote [[pv1] [pv0]]]
                  ['raft.protocol/start-pre-vote [[s0] [s-out]]]
-                 ['raft.protocol/pre-vote-won? [[s0 pv1] [s0 pv0] [(assoc s0 :role :leader) pv1]]]]]
-      (doseq [[sym cases] suite]
-        (let [r (zig/verify-diff! sym cases)]
-          (is (:ok? r) (str sym " failed zig differential check:\n" (:out r))))))))
+                 ['raft.protocol/pre-vote-won? [[s0 pv1] [s0 pv0] [(assoc s0 :role :leader) pv1]]]
+                 ['raft.protocol/majority-answers? [[s1 heard1] [s0 heard1]]]
+                 ['raft.ops/next-index-64 [[0] [2147483647] [2147483648]]]
+                 ['raft.ops/can-transfer-leadership? [[s1-match 2] [s1-match 3] [s1-match 1]]]
+                 ['raft.ops/pick-transfer-target [[s1-match] [s0]]]
+                 ['raft.ops/pick-transfer-target [[s1-match heard1] [s0 heard1]]]
+                 ['raft.ops/graceful-handoff-step? [[:leader 100 500] [:leader 500 500] [:follower 10 500]]]
+                 ['raft.ops/handle-timeout-now [[(assoc (core/new-state 2 [1 2 3]) :current-term 2) tn-msg] [s-out tn-msg]]]
+                 ['raft.ops/add-learner [[s1 [] 4] [s1 [4] 4] [s1 [] 2]]]
+                 ['raft.ops/promote-learner [[(assoc s1 :match {4 0}) [4] 4] [s1 [] 4]]]
+                 ['raft.sm/encode-put [[1 101] [42 999]]]
+                 ['raft.sm/replay-kv [[[(sm/encode-put 1 101) (sm/encode-put 2 202) (sm/encode-put 1 303)]]]]
+                 ['raft.lz4/should-compress? [[true 100 50] [true 100 100] [true 32 10] [false 100 50]]]
+                 ['raft.lz4/valid-uncompressed-len? [[0] [1024] [67108864] [67108865] [-1]]]
+                 ['raft.lz4/has-magic? [["LZ4!12345"] ["LZ4!1234"] ["RAFT12345"]]]
+                 ['raft.bin/pack-u32 [[18 52 86 120] [255 255 255 255] [0 0 0 1]]]
+                 ['raft.bin/pack-u64-halves [[0 42] [1 2]]]
+                 ['raft.bin/u64-hi [[4294967298] [-1] [0]]]
+                 ['raft.bin/u64-lo [[4294967298] [-1] [0]]]
+                 ['raft.durable/parent-dir [["/a/b/c"] ["/foo"] ["rel"]]]
+                 ['raft.durable/next-path [["/tmp/raft.log"]]]
+                 ['raft.durable/has-disk-room? [[1000 500] [499 500] [-5 500] [-5 0]]]
+                 ['raft.cluster/start-election [[c0 1]]]
+                 ['raft.cluster/leaders [[(cluster/start-election c0 1)] [c0]]]]
+          rb (zig/verify-diff-batch! suite)]
+      (is (:ok? rb) (str "raft batched Zig diff test failed:\n" (:out rb)))
+      (is (= (count suite) (:suites rb))))))
+
+(deftest raft-zig-posix-durable-and-dst-executables
+  (when (zig/zig-available?)
+    ;; 1. C-ABI static library build for pure scalar Raft timing/guard functions
+    (let [lib-r (zig/build-c-lib! ['raft.protocol/pre-election-retry-ms
+                                   'raft.protocol/next-election-deadline-for-term
+                                   'raft.durable/has-disk-room?
+                                   'raft.lz4/should-compress?]
+                                  {:name "raft_zig_cabi"})]
+      (is (:ok? lib-r) (str "raft build-c-lib! failed: " (:out lib-r)))
+      (is (> (:lib-bytes lib-r) 0)))
+    ;; 2. Real production `raft.durable` POSIX functions (`os-cut-file!`, `os-rename-file!`,
+    ;;    `os-sync-dir!`) compiled via libclang -> Zig `std.posix.system` and run on real files!
+    (let [tmp-dir (host/make-temp-dir "raft-zig-posix-")]
+      (try
+        (let [src-p (str tmp-dir "/wal.log.new")
+              dst-p (str tmp-dir "/wal.log")
+              _ (host/write-text-file src-p "COMMITTED-RECORD-TORN-TAIL")
+              main-zig
+              (str "pub fn main() !void {\n"
+                   "    try raft_durable__os_cut_file_bang(" (zig/zig-escape-string src-p) ", 16);\n"
+                   "    try raft_durable__os_rename_file_bang(" (zig/zig-escape-string src-p) ", " (zig/zig-escape-string dst-p) ");\n"
+                   "    try raft_durable__os_sync_dir_bang(" (zig/zig-escape-string tmp-dir) ");\n"
+                   "}\n")
+              exe-r (zig/build-exe! ['raft.durable/os-cut-file!
+                                     'raft.durable/os-rename-file!
+                                     'raft.durable/os-sync-dir!]
+                                    main-zig
+                                    {:name "raft_zig_posix_durable"})]
+          (is (:ok? exe-r) (str "raft.durable POSIX Zig exe failed:\n" (:out exe-r)))
+          (is (= "COMMITTED-RECORD" (host/read-text-file dst-p))))
+        (finally
+          (host/remove-path-all tmp-dir))))
+    ;; 3. Standalone zero-GC Zig deterministic 3-node Raft simulator exercising the lowered
+    ;;    `raft.core` + `raft.sm` under seeded message drops, duplicates, and restarts!
+    (let [dst-main
+          (str "pub fn main() !void {\n"
+               "    var buf: [4 * 1024 * 1024]u8 = undefined;\n"
+               "    var pool = TigerPool.init(&buf);\n"
+               "    const alloc = pool.allocator();\n"
+               "    const peers = [_]i32{ 1, 2, 3 };\n"
+               "    var nodes = [_]RaftState{\n"
+               "        try raft_core__new_state(alloc, 1, &peers),\n"
+               "        try raft_core__new_state(alloc, 2, &peers),\n"
+               "        try raft_core__new_state(alloc, 3, &peers),\n"
+               "    };\n"
+               "    // Start election on node 1, replicate vote requests and grant votes\n"
+               "    nodes[0] = try raft_core__become_candidate(alloc, nodes[0]);\n"
+               "    var prng = std.Random.DefaultPrng.init(0x5eed1234);\n"
+               "    const rng = prng.random();\n"
+               "    var round: usize = 0;\n"
+               "    while (round < 40) : (round += 1) {\n"
+               "        // Broadcast RequestVote from any candidate\n"
+               "        for (0..3) |i| {\n"
+               "            if (jankEql(nodes[i].role, \":candidate\")) {\n"
+               "                for (0..3) |j| {\n"
+               "                    if (i == j or rng.uintLessThan(u8, 5) == 0) continue;\n"
+               "                    const rv = try raft_core__vote_request(\n"
+               "                        alloc, nodes[i].id, nodes[j].id, nodes[i].current_term, nodes[i].id,\n"
+               "                        raft_core__last_index(nodes[i].log), raft_core__last_term(nodes[i].log),\n"
+               "                    );\n"
+               "                    const res = try raft_core__handle_request_vote(alloc, nodes[j], rv);\n"
+               "                    nodes[j] = res.state;\n"
+               "                    nodes[i] = try raft_core__handle_vote_response(alloc, nodes[i], res.reply);\n"
+               "                }\n"
+               "            }\n"
+               "        }\n"
+               "        // Check Raft Election Safety: at most one leader per term!\n"
+               "        for (0..3) |a| {\n"
+               "            for (a + 1..3) |b| {\n"
+               "                if (jankEql(nodes[a].role, \":leader\") and jankEql(nodes[b].role, \":leader\") and nodes[a].current_term == nodes[b].current_term) {\n"
+               "                    return error.ElectionSafetyViolated;\n"
+               "                }\n"
+               "            }\n"
+               "        }\n"
+               "        // Submit a KV put command to the current leader and replicate to peers\n"
+               "        for (0..3) |i| {\n"
+               "            if (jankEql(nodes[i].role, \":leader\")) {\n"
+               "                const cmd_val = raft_sm__encode_put(@as(u64, round % 7), @as(u64, (round * 13) % 900));\n"
+               "                nodes[i] = try raft_core__append_command(alloc, nodes[i], JankVal{ .int_v = @intCast(cmd_val) });\n"
+               "                for (0..3) |j| {\n"
+               "                    if (i == j) continue;\n"
+               "                    const prev_idx = raft_core__next_index(nodes[i], nodes[j].id) -% 1;\n"
+               "                    const prev_e = raft_core__entry_at(nodes[i].log, prev_idx);\n"
+               "                    const tail = jankDrop(Entry, prev_idx + 1, nodes[i].log);\n"
+               "                    const ae = try raft_core__append_request(\n"
+               "                        alloc, nodes[i].id, nodes[j].id, nodes[i].current_term, nodes[i].id,\n"
+               "                        prev_idx, prev_e.term, tail, nodes[i].commit_index,\n"
+               "                    );\n"
+               "                    const ar = try raft_core__handle_append_entries(alloc, nodes[j], ae);\n"
+               "                    nodes[j] = ar.state;\n"
+               "                    nodes[i] = try raft_core__handle_append_response(alloc, nodes[i], ar.reply);\n"
+               "                }\n"
+               "                if (round == 20) {\n"
+               "                    // Simulate crash & restart on follower 2\n"
+               "                    nodes[1] = raft_core__restarted(nodes[1]);\n"
+               "                }\n"
+               "                break;\n"
+               "            }\n"
+               "        }\n"
+               "    }\n"
+               "    // Verify leader committed entries and followers match leader log prefix\n"
+               "    var max_commit: i64 = 0;\n"
+               "    for (0..3) |i| {\n"
+               "        if (nodes[i].commit_index > max_commit) max_commit = nodes[i].commit_index;\n"
+               "    }\n"
+               "    if (max_commit < 10) return error.NoCommitProgress;\n"
+               "}\n")
+          exe-r (zig/build-exe! ['raft.core/new-state
+                                 'raft.core/become-candidate
+                                 'raft.core/vote-request
+                                 'raft.core/handle-request-vote
+                                 'raft.core/handle-vote-response
+                                 'raft.core/append-command
+                                 'raft.core/next-index
+                                 'raft.core/entry-at
+                                 'raft.core/append-request
+                                 'raft.core/handle-append-entries
+                                 'raft.core/handle-append-response
+                                 'raft.core/restarted
+                                 'raft.sm/encode-put]
+                                dst-main
+                                {:name "raft_zig_dst"})]
+      (is (:ok? exe-r) (str "raft Zig DST exe failed:\n" (:out exe-r))))))
 
 (deftest raft-core-zig-releasefast-bench
   (when (zig/zig-available?)

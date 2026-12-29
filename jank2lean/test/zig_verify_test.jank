@@ -1,0 +1,291 @@
+(ns zig-verify-test
+  "Phase L.5 verification suite for `jank2lean.zig-verify`:
+  - Independent Zig-subset lexer + recursive-descent parser reading ONLY raw
+    emitted `.zig` source text (never Clojure AST / Analyzer IR)
+  - Universal Lean 4 equivalence proofs `∀ x, zig_fn(x) = jank_fn(x)` across
+    scalar arithmetic, bitwise ops, `case`/keyword switches, FBIP value-struct
+    `assoc`, FBIP zero-alloc filter fusion (`for` + early `break`), FBIP
+    `std.ArrayList` loops, and recursive `union(enum)` ADTs (standard Lean
+    axioms only, zero `sorry`)
+  - Direct Lean 4 theorem transport onto the parsed Zig functions
+  - Raw `.zig` source-level mutation tests (`:mutate` + `:expect :error`)
+    proving non-vacuity of the Zig -> Lean verification loop
+  - Backend-agnostic compiled Zig binary certification (`zig build-obj
+    -O ReleaseFast -fomit-frame-pointer` -> pure-jank Mach-O64 ARM64 &
+    ELF64 x86-64 slicing -> Lean-proved `jank2lean.bin-ingest` decoders +
+    universal `∀ crc : u32` Lean 4 machine-code proofs)."
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is]]
+            [jank2lean :as l :refer [<- by ?_]]
+            [jank2lean.bin-ingest :as bi]
+            [jank2lean.zig :as zig]
+            [jank2lean.zig-verify :as zv]
+            [zig-codegen-test :as zc :refer [ZEntry ZNode ZExpr]]))
+
+;; ---------------------------------------------------------------------------
+;; 1. Universal Zig -> Lean 4 Equivalence Proofs (Standard Lean Axioms Only)
+;; ---------------------------------------------------------------------------
+
+(zv/defzig-equiv zig-wrap-add-equiv
+  "Parsed emitted Zig `z-wrap-add` (`+%` on `i32`) equals jank `z-wrap-add` for ALL `a, b : i32`."
+  zc/z-wrap-add
+  {:mirror-name zig-wrap-add})
+
+(zv/defzig-equiv zig-retry-ms-equiv
+  "Parsed emitted Zig `z-retry-ms` (`+%`, `*%`, `jankMod`) equals jank `z-retry-ms` for ALL `i64` inputs."
+  zc/z-retry-ms
+  {:mirror-name zig-retry-ms})
+
+(zv/defzig-equiv zig-crc-step-equiv
+  "Parsed emitted Zig `z-crc-step` (bitwise `&`, `>>`, `^`, `if`) equals jank `z-crc-step` for ALL `crc : u32`."
+  zc/z-crc-step
+  {:mirror-name zig-crc-step})
+
+(zv/defzig-equiv zig-int-case-equiv
+  "Parsed emitted Zig `switch` for `z-int-case` equals jank `z-int-case` for ALL `k : i32`."
+  zc/z-int-case
+  {:mirror-name zig-int-case})
+
+(zv/defzig-equiv zig-kw-role-code-equiv
+  "Parsed emitted Zig keyword `if (jankEql(...))` chain for `z-kw-role-code` equals jank for ALL keywords."
+  zc/z-kw-role-code
+  {:mirror-name zig-kw-role-code})
+
+(zv/defzig-equiv zig-quorum-equiv
+  "Parsed emitted Zig `z-quorum` equals jank `z-quorum` for ALL peer vectors."
+  zc/z-quorum
+  {:mirror-name zig-quorum})
+
+;; FBIP Pass 1: Value-struct `var __s: ZNode = st; __s.term = ...; __s.role = ...; __s.votes = ...;`
+(zv/defzig-equiv zig-step-down-equiv
+  "Parsed FBIP value-struct Zig `z-step-down` equals jank `z-step-down` for ALL `ZNode` states and terms."
+  zc/z-step-down
+  {:mirror-name zig-step-down})
+
+(zv/defzig-equiv zig-up-to-date-equiv
+  "Parsed emitted Zig `z-up-to-date?` (with struct field access + `jankPeek` `orelse`) equals jank for ALL states."
+  zc/z-up-to-date?
+  {:mirror-name zig-up-to-date?
+   :after-simp [(l/cases (:log st)
+                  [] (l/simp)
+                  [e & rest] (l/simp))]})
+
+(defn or-eq-fold [init xs x]
+  (reduce (fn [acc v] (or acc (= v x))) init xs))
+(l/defschema or-eq-fold [[init :bool] [xs [:vec :i32]] [x :i32]] :bool)
+
+(l/deflemma or-eq-fold-true-stays-true
+  "Folding `(or acc (= v x))` from initial `true` always returns `true`."
+  [[xs [:vec :i32]] [x :i32]]
+  (= (or-eq-fold true xs x) true)
+  {:proof [(l/simp [or-eq-fold])
+           (l/induction xs :ih ih
+             [] (l/simp)
+             [h & t] [(l/simp [ih])])]})
+
+;; FBIP Pass 2: Zero-alloc filter fusion `for (xs) |__v| { if (jankEql(__v, x)) break :blk true; } break :blk false;`
+(zv/defzig-equiv zig-member-fbip-equiv
+  "Parsed FBIP filter-fused Zig `for`-loop `z-member?` equals jank `(pos? (count (filter ...)))` for ALL vectors `xs` and `x`."
+  zc/z-member?
+  {:mirror-name zig-member?
+   :proof [(l/simp [zig-member? zc/z-member?])
+           (l/induction xs :ih ih
+             [] (l/simp)
+             [h & t] [(l/if [heq (= h x)]
+                        [(l/have ht := (or-eq-fold-true-stays-true t x))
+                         (l/simp [or-eq-fold] :at ht)
+                         (l/simp [heq ht])]
+                        [(l/simp [heq ih]) l/grind])])]} )
+
+;; Recursive `union(enum)` ADT + exhaustive `switch`
+(zv/defzig-equiv zig-eval-adt-equiv
+  "Parsed recursive Zig `union(enum)` + `switch` `z-eval` equals jank `z-eval` for ALL `ZExpr` trees."
+  zc/z-eval
+  {:mirror-name zig-eval
+   :proof [(l/induction e :ih [iha ihb]
+             (:zlit v) (l/simp [zig-eval zc/z-eval])
+             (:zadd a b) (l/simp [zig-eval zc/z-eval iha ihb])
+             (:zneg x) (l/simp [zig-eval zc/z-eval iha]))]})
+
+;; ---------------------------------------------------------------------------
+;; 2. Direct Theorem Transport Onto the Parsed Zig Code
+;; ---------------------------------------------------------------------------
+
+(l/defthm zig-step-down-transported-always-follower
+  "Transports `zc/z-step-down-always-follower` directly onto the parsed Zig function `zig-step-down`."
+  [[st ZNode] [new-term :nat]]
+  (let [st' (zig-step-down st new-term)]
+    (and (= (:term st') new-term)
+         (= (:role st') :follower)
+         (= (count (:votes st')) 0)))
+  {:proof [(l/rw [(zig-step-down-equiv st new-term)])
+           (l/exact (zc/z-step-down-always-follower st new-term))]})
+
+;; ---------------------------------------------------------------------------
+;; 3. Raw `.zig` Source-Level Mutation Tests (Proving Non-Vacuity!)
+;; ---------------------------------------------------------------------------
+
+(zv/defzig-equiv zig-mutant-add-becomes-sub
+  "Mutating `+%` -> `-%` directly inside the emitted `.zig` text is caught by Lean 4."
+  zc/z-wrap-add
+  {:mutate (fn [src] (str/replace src "(a +% b)" "(a -% b)"))
+   :expect :error})
+
+(zv/defzig-equiv zig-mutant-step-down-wrong-role
+  "Mutating `\".role = \\\":follower\\\"\"` -> `\".role = \\\":leader\\\"\"` inside emitted `.zig` is caught by Lean 4."
+  zc/z-step-down
+  {:mutate (fn [src] (str/replace src "\":follower\"" "\":leader\""))
+   :expect :error})
+
+(zv/defzig-equiv zig-mutant-filter-fusion-inverted
+  "Mutating `break :blk_1 true;` -> `break :blk_1 false;` inside emitted FBIP Zig loop is caught by Lean 4."
+  zc/z-member?
+  {:mutate (fn [src] (str/replace src "break :blk_1 true;" "break :blk_1 false;"))
+   :proof [(l/simp [zc/z-member?])]
+   :expect :error})
+
+;; ---------------------------------------------------------------------------
+;; 4. Backend-Agnostic Compiled Zig Binary / ISA Certification (ARM64 + x86-64)
+;; ---------------------------------------------------------------------------
+
+;; Exact ARM64 Mach-O64 & x86-64 ELF64 bytes emitted by Zig 0.17 `-O ReleaseFast -fomit-frame-pointer`
+;; for `c_zig_codegen_test__z_crc_step(crc: u32) u32`:
+;;   ARM64:  lsr w8, w0, #1; movz w9, #0x8320; movk w9, #0xedb8, lsl #16;
+;;           eor w9, w8, w9; tst w0, #1; csel w0, w8, w9, eq; ret
+;;   x86-64: mov ecx, edi; shr ecx, 1; mov eax, ecx; xor eax, 0xedb88320;
+;;           test dil, 1; cmove eax, ecx; ret
+(defn zig-crc-a64-bytes []
+  [8 124 1 83
+   9 100 144 82
+   9 183 189 114
+   9 1 9 74
+   31 0 0 114
+   0 1 137 26
+   192 3 95 214])
+(l/defschema zig-crc-a64-bytes [] [:vec :u8])
+
+(defn zig-crc-x64-bytes []
+  [137 249
+   209 233
+   137 200
+   53 32 131 184 237
+   64 246 199 1
+   15 68 193
+   195])
+(l/defschema zig-crc-x64-bytes [] [:vec :u8])
+
+(defn zig-a64-crc-poly [lo hi]
+  (bit-or (bit-and lo 65535)
+          (bit-and (bit-shift-left hi 16) 4294967295)))
+(l/defschema zig-a64-crc-poly [[lo :u32] [hi :u32]] :u32)
+
+(l/deflemma zig-a64-crc-poly-exact
+  "ARM64 `movz #0x8320; movk #0xedb8 lsl 16` builds `0xedb88320`."
+  []
+  (= (zig-a64-crc-poly 33568 60856) 3988292384)
+  {:proof [(l/unfold zig-a64-crc-poly) l/decide-kernel]})
+
+(defn zig-x64-crc-poly [b0 b1 b2 b3]
+  (bit-or (bit-or b0 (bit-shift-left b1 8))
+          (bit-or (bit-shift-left b2 16)
+                  (bit-and (bit-shift-left b3 24) 4294967295))))
+(l/defschema zig-x64-crc-poly [[b0 :u32] [b1 :u32] [b2 :u32] [b3 :u32]] :u32)
+
+(l/deflemma zig-x64-crc-poly-exact
+  "x86-64 immediate bytes `[32 131 184 237]` assemble to `0xedb88320`."
+  []
+  (= (zig-x64-crc-poly 32 131 184 237) 3988292384)
+  {:proof [(l/unfold zig-x64-crc-poly) l/decide-kernel]})
+
+(l/defthm zig-crc-arm64-binary-universal-equiv
+  "For ALL 2^32 unsigned 32-bit inputs `crc : u32`, executing the REAL Zig 0.17
+  `-O ReleaseFast` ARM64 Mach-O64 machine code through `bin-ingest`'s Lean-proved
+  ARM64 decoder halts without faulting and returns `(zc/z-crc-step crc)`."
+  [[crc :u32]]
+  (let [st (bi/a64-exec-bytes (zig-crc-a64-bytes) crc 0 0 0)]
+    (and (= (:halted st) true)
+         (= (:faulted st) false)
+         (= (:w0 st) (zc/z-crc-step crc))))
+  {:uses [zig-a64-crc-poly-exact]
+   :proof
+   [(l/have hdec (= (bi/decode-a64-bytes (zig-crc-a64-bytes))
+                    [(bi/ad-lsr-imm 8 0 1)
+                     (bi/ad-movz 9 33568 0)
+                     (bi/ad-movk 9 60856 1)
+                     (bi/ad-eor-lsl 9 8 9 0)
+                     (bi/ad-tst-bit0 0)
+                     (bi/ad-csel-eq 0 8 9)
+                     (bi/ad-ret)])
+      :by [l/decide-kernel])
+    (l/simp [bi/a64-exec-bytes hdec])
+    (l/simp [bi/ad-init bi/ad-step bi/ad-get bi/ad-set zc/z-crc-step])
+    (l/have hpoly := zig-a64-crc-poly-exact)
+    (l/unfold zig-a64-crc-poly :at hpoly)
+    (l/simp :at hpoly)
+    (l/rw [hpoly])
+    (l/have hshr := (l/shr-i64-nonneg crc (by l/omega) (by l/omega) (l/nat 1) (by l/omega)))
+    (l/simp :at hshr)
+    (l/rw [(l/ushr-1 crc (by l/omega) (by l/omega)) hshr (l/band-one crc (by l/omega) (by l/omega))])
+    (l/if [heven (= (mod (l/int crc) 2) 0)]
+      [(l/simp [heven])]
+      [(l/have hodd (= (mod (l/int crc) 2) 1) :by [l/omega])
+       (l/simp [hodd])])]} )
+
+(l/defthm zig-crc-x86-64-binary-universal-equiv
+  "For ALL 2^32 unsigned 32-bit inputs `crc : u32`, executing the REAL Zig 0.17
+  `-O ReleaseFast` x86-64 ELF64 machine code through `bin-ingest`'s Lean-proved
+  x86-64 decoder halts without faulting and returns `(zc/z-crc-step crc)`."
+  [[crc :u32]]
+  (let [st (bi/x64-exec-bytes (zig-crc-x64-bytes) crc 0 0 0)]
+    (and (= (:halted st) true)
+         (= (:faulted st) false)
+         (= (:eax st) (zc/z-crc-step crc))))
+  {:uses [zig-x64-crc-poly-exact]
+   :proof
+   [(l/have hdec (= (bi/decode-x64-bytes (zig-crc-x64-bytes))
+                    [(bi/xd-mov-rr 1 7)
+                     (bi/xd-shr1 1)
+                     (bi/xd-mov-rr 0 1)
+                     (bi/xd-xor-eax-imm32 32 131 184 237)
+                     (bi/xd-test-b-imm 7 1)
+                     (bi/xd-cmove-rr 0 1)
+                     (bi/xd-ret)])
+      :by [l/decide-kernel])
+    (l/simp [bi/x64-exec-bytes hdec])
+    (l/simp [bi/xd-init bi/xd-step bi/xd-get bi/xd-set zc/z-crc-step])
+    (l/have hpoly := zig-x64-crc-poly-exact)
+    (l/unfold zig-x64-crc-poly :at hpoly)
+    (l/simp :at hpoly)
+    (l/rw [hpoly])
+    (l/have hshr := (l/shr-i64-nonneg crc (by l/omega) (by l/omega) (l/nat 1) (by l/omega)))
+    (l/simp :at hshr)
+    (l/rw [(l/ushr-1 crc (by l/omega) (by l/omega)) hshr (l/band-one crc (by l/omega) (by l/omega))])
+    (l/if [heven (= (mod (l/int crc) 2) 0)]
+      [(l/simp [heven])]
+      [(l/have hodd (= (mod (l/int crc) 2) 1) :by [l/omega])
+       (l/simp [hodd])])]} )
+
+;; ---------------------------------------------------------------------------
+;; 5. Live Compilation Verification: Real `zig build-obj` Bytes Match Proved Bytes
+;; ---------------------------------------------------------------------------
+
+(deftest zig-live-binary-isa-certification
+  (when (zig/zig-available?)
+    (let [r (zv/verify-zig-binary!
+              {:fn-sym 'zig-codegen-test/z-crc-step
+               :targets [:macho-a64 :elf-x64]
+               :cases [0 1 2 3 255 256 305419896 3988292384 4294967295]
+               :expected {:a64 (zig-crc-a64-bytes)
+                          :x64 (zig-crc-x64-bytes)}})]
+      (is (:ok? r))
+      (is (= 9 (:checked r)))
+      (is (= (zig-crc-a64-bytes) (:a64-bytes r)))
+      (is (= (zig-crc-x64-bytes) (:x64-bytes r))))))
+
+(deftest zig-parser-independent-smoke
+  (let [emitted (zig/emit-zig ['zig-codegen-test/z-step-down 'zig-codegen-test/z-member?])
+        parsed (zv/parse-zig-source (:zig emitted))]
+    (is (contains? (:structs parsed) "ZNode"))
+    (is (contains? (:structs parsed) "ZEntry"))
+    (is (contains? (:fns parsed) "zig_codegen_test__z_step_down"))
+    (is (contains? (:fns parsed) "zig_codegen_test__z_member_p"))))

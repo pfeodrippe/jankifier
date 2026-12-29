@@ -354,6 +354,8 @@
 (defn cpp-const-int [form]
   (when (integer? form) form))
 
+(defonce cpp-synth-ignore-models (atom false))
+
 (declare ensure-cpp-fn-synthesized! active-cpp-profile)
 
 (defn cpp-fn-ast->jank
@@ -502,7 +504,7 @@
             macos-send (when (= (active-cpp-profile) :macos)
                          (get macos-posix-send-models cname))]
         (cond
-          (get (deref cpp-fn-models) cname)
+          (and (not (deref cpp-synth-ignore-models)) (get (deref cpp-fn-models) cname))
             (cons (symbol (get (deref cpp-fn-models) cname)) cargs)
           macos-send
             (cons (symbol macos-send) cargs)
@@ -511,7 +513,7 @@
           (get builtin-posix-models cname)
             (cons (symbol (get builtin-posix-models cname)) cargs)
           (get by-name cname)
-            (let [ckey (ensure-cpp-fn-synthesized! cname by-name)]
+            (let [ckey (ensure-cpp-fn-synthesized! cname by-name (deref cpp-synth-ignore-models))]
               (if ckey
                 (cons (symbol ckey) cargs)
                 (throw (ex-info (str "cannot synthesize C++ callee " cname) {:callee cname}))))
@@ -542,50 +544,58 @@
         (swap! cpp-raw-fns-cache assoc profile {:raw raw :by-name by-name})
         by-name))))
 
-(defn ensure-cpp-fn-synthesized! [cname by-name]
-  (let [profile (active-cpp-profile)]
-    (or (get (deref cpp-fn-synth-cache) [profile cname])
-        (when-let [f (get by-name cname)]
-          (let [canon (:cpp-name f)]
-            (or (get (deref cpp-fn-synth-cache) [profile canon])
-                (if (nil? (:body f))
-                  (do
-                    (swap! cpp-fn-unread-why assoc cname (:why f) canon (:why f))
-                    nil)
-                  (try
-                    (ensure-posix-loaded!)
-                    (let [prefix (if (= profile :posix) "__cpp_fn_" (str "__cpp_fn_" (name profile) "_"))
-                          synth-name (str prefix (str/replace canon #"[^A-Za-z0-9_]" "_"))
-                          synth-sym (symbol synth-name)
-                          synth-key (str "jank2lean.posix/" synth-name)
-                          params (mapv (fn [[p _]] (symbol (name p))) (:args f))
-                          param-schema (mapv (fn [[p t]] [(symbol (name p)) (cpp-fn-schema-type t)]) (:args f))
-                          ret-schema (cpp-fn-schema-type (:ret f))]
-                      ;; Reserve key before recursing into body to prevent cycles.
-                      (swap! cpp-fn-synth-cache assoc [profile cname] synth-key [profile canon] synth-key)
-                      (let [raw-body (cpp-fn-ast->jank (second (:body f)) by-name)
-                            ;; Enforce C++ fixed-width parameter truncation at function entry (TCB D-3).
-                            wrap-bindings
-                            (vec (mapcat (fn [[p t]]
-                                           (when (contains? #{:u8 :i8 :u16 :i16 :u32 :i32 :u64} t)
-                                             (let [ps (symbol (name p))]
-                                               [ps (list (cpp-wrap-sym-for t) ps)])))
-                                         (:args f)))
-                            body-form (if (seq wrap-bindings)
-                                        (list 'let wrap-bindings raw-body)
-                                        raw-body)
-                            defn-form (list 'defn synth-sym params body-form)
-                            defn-src (pr-str defn-form)]
-                        (binding [*ns* (find-ns 'jank2lean.posix)]
-                          (eval defn-form))
-                        (register-macro-def! synth-key defn-src)
-                        (schema/register! synth-sym "jank2lean.posix" param-schema ret-schema)
-                        synth-key))
-                    (catch jank.runtime.object_ref e
-                      (let [msg (or (ex-message e) (str e))]
-                        (swap! cpp-fn-synth-cache dissoc [profile cname] [profile canon])
-                        (swap! cpp-fn-unread-why assoc cname msg canon msg)
-                        nil))))))))))
+(defn ensure-cpp-fn-synthesized!
+  ([cname by-name] (ensure-cpp-fn-synthesized! cname by-name false))
+  ([cname by-name raw-only?]
+   (let [profile (active-cpp-profile)
+         ckey-fn (fn [n] (if raw-only? [profile :raw n] [profile n]))]
+     (or (get (deref cpp-fn-synth-cache) (ckey-fn cname))
+         (when-let [f (get by-name cname)]
+           (let [canon (:cpp-name f)]
+             (or (get (deref cpp-fn-synth-cache) (ckey-fn canon))
+                 (if (nil? (:body f))
+                   (do
+                     (swap! cpp-fn-unread-why assoc cname (:why f) canon (:why f))
+                     nil)
+                   (let [prev-ignore (deref cpp-synth-ignore-models)]
+                     (reset! cpp-synth-ignore-models (boolean raw-only?))
+                     (try
+                       (ensure-posix-loaded!)
+                       (let [base-prefix (if (= profile :posix) "__cpp_fn_" (str "__cpp_fn_" (name profile) "_"))
+                             prefix (if raw-only? (str base-prefix "raw_") base-prefix)
+                             synth-name (str prefix (str/replace canon #"[^A-Za-z0-9_]" "_"))
+                             synth-sym (symbol synth-name)
+                             synth-key (str "jank2lean.posix/" synth-name)
+                             params (mapv (fn [[p _]] (symbol (name p))) (:args f))
+                             param-schema (mapv (fn [[p t]] [(symbol (name p)) (cpp-fn-schema-type t)]) (:args f))
+                             ret-schema (cpp-fn-schema-type (:ret f))]
+                         ;; Reserve key before recursing into body to prevent cycles.
+                         (swap! cpp-fn-synth-cache assoc (ckey-fn cname) synth-key (ckey-fn canon) synth-key)
+                         (let [raw-body (cpp-fn-ast->jank (second (:body f)) by-name)
+                               ;; Enforce C++ fixed-width parameter truncation at function entry (TCB D-3).
+                               wrap-bindings
+                               (vec (mapcat (fn [[p t]]
+                                              (when (contains? #{:u8 :i8 :u16 :i16 :u32 :i32 :u64} t)
+                                                (let [ps (symbol (name p))]
+                                                  [ps (list (cpp-wrap-sym-for t) ps)])))
+                                            (:args f)))
+                               body-form (if (seq wrap-bindings)
+                                           (list 'let wrap-bindings raw-body)
+                                           raw-body)
+                               defn-form (list 'defn synth-sym params body-form)
+                               defn-src (pr-str defn-form)]
+                           (binding [*ns* (find-ns 'jank2lean.posix)]
+                             (eval defn-form))
+                           (register-macro-def! synth-key defn-src)
+                           (schema/register! synth-sym "jank2lean.posix" param-schema ret-schema)
+                           synth-key))
+                       (catch jank.runtime.object_ref e
+                         (let [msg (or (ex-message e) (str e))]
+                           (swap! cpp-fn-synth-cache dissoc (ckey-fn cname) (ckey-fn canon))
+                           (swap! cpp-fn-unread-why assoc cname msg canon msg)
+                           nil))
+                       (finally
+                         (reset! cpp-synth-ignore-models prev-ignore))))))))))))
 
 (defn user-cpp-op? [s]
   (and (string? s)

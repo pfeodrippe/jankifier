@@ -112,7 +112,10 @@
   [:ad-movk     [rd :u32] [imm16 :u32] [hw :u32]]
   [:ad-and-reg  [rd :u32] [rn :u32] [rm :u32] [sh :u32]]
   [:ad-orr-lsl  [rd :u32] [rn :u32] [rm :u32] [sh :u32]]
+  [:ad-eor-lsl  [rd :u32] [rn :u32] [rm :u32] [sh :u32]]
   [:ad-eor-lsr  [rd :u32] [rn :u32] [rm :u32] [sh :u32]]
+  [:ad-tst-bit0 [rn :u32]]
+  [:ad-csel-eq  [rd :u32] [rn :u32] [rm :u32]]
   [:ad-ret]
   [:ad-invalid  [word :u32]])
 
@@ -168,9 +171,21 @@
       (= op10 168)
       (ad-orr-lsl rd rn rm imm6)
 
+      ;; EOR (shifted register, 32-bit, LSL): bits[31:22] = 0100101000 (0x128 = 296)
+      (= op10 296)
+      (ad-eor-lsl rd rn rm imm6)
+
       ;; EOR (shifted register, 32-bit, LSR): bits[31:22] = 0100101001 (0x129 = 297)
       (= op10 297)
       (ad-eor-lsr rd rn rm imm6)
+
+      ;; ANDS WZR, Wn, #1 (TST Wn, #1): bits[31:22] = 0111001000 (0x1C8 = 456), rd=31, immr=0, imms=0
+      (and (= op10 456) (= rd 31) (= (mod b2 64) 0) (= imm6 0))
+      (ad-tst-bit0 rn)
+
+      ;; CSEL Wd, Wn, Wm, EQ: bits[31:21] = 00011010100 (b3=26, b2/32=4), cond=EQ (0), op2=0
+      (and (= b3 26) (= (quot b2 32) 4) (= (quot b1 4) 0))
+      (ad-csel-eq rd rn rm)
 
       :else
       (ad-invalid b3))))
@@ -205,10 +220,10 @@
 (l/defstruct-model A64DecState
   [[:w0 :u32] [:w1 :u32] [:w2 :u32] [:w3 :u32]
    [:w8 :u32] [:w9 :u32]
-   [:halted :bool] [:faulted :bool]])
+   [:zf :bool] [:halted :bool] [:faulted :bool]])
 
 (defn ad-init [w0 w1 w2 w3]
-  {:w0 w0 :w1 w1 :w2 w2 :w3 w3 :w8 0 :w9 0 :halted false :faulted false})
+  {:w0 w0 :w1 w1 :w2 w2 :w3 w3 :w8 0 :w9 0 :zf false :halted false :faulted false})
 (l/defschema ad-init [[w0 :u32] [w1 :u32] [w2 :u32] [w3 :u32]] A64DecState)
 
 (defn ad-get [st r]
@@ -254,8 +269,16 @@
         (let [rhs (if (= sh 0) (ad-get st rm)
                       (bit-and (bit-shift-left (ad-get st rm) sh) 4294967295))]
           (ad-set st rd (bit-or (ad-get st rn) rhs)))]
+      [:ad-eor-lsl [rd rn rm sh]
+        (let [rhs (if (= sh 0) (ad-get st rm)
+                      (bit-and (bit-shift-left (ad-get st rm) sh) 4294967295))]
+          (ad-set st rd (bit-xor (ad-get st rn) rhs)))]
       [:ad-eor-lsr [rd rn rm sh]
         (ad-set st rd (bit-xor (unsigned-bit-shift-right (ad-get st rm) sh) (ad-get st rn)))]
+      [:ad-tst-bit0 [rn]
+        (assoc st :zf (= (bit-and (ad-get st rn) 1) 0))]
+      [:ad-csel-eq [rd rn rm]
+        (ad-set st rd (if (:zf st) (ad-get st rn) (ad-get st rm)))]
       [:ad-ret
         (assoc st :halted true)]
       [:ad-invalid [_]
@@ -281,6 +304,9 @@
   [:xd-neg       [dst :u32]]
   [:xd-or-rr     [dst :u32] [src :u32]]
   [:xd-xor-rr    [dst :u32] [src :u32]]
+  [:xd-xor-eax-imm32 [b0 :u32] [b1 :u32] [b2 :u32] [b3 :u32]]
+  [:xd-test-b-imm [src :u32] [imm :u32]]
+  [:xd-cmove-rr  [dst :u32] [src :u32]]
   [:xd-lea-disp  [dst :u32] [base :u32] [disp :u32]]
   [:xd-lea-add   [dst :u32] [base :u32] [idx :u32]]
   [:xd-ret]
@@ -329,6 +355,28 @@
       (and (= op 49) (= md 3)) ;; 0x31 /r: XOR r/m32, r32
       {:ins (xd-xor-rr rm reg) :size 2}
 
+      (= op 53) ;; 0x35 id: XOR eax, imm32
+      {:ins (xd-xor-eax-imm32 (byte-at bs (+ off 1))
+                              (byte-at bs (+ off 2))
+                              (byte-at bs (+ off 3))
+                              (byte-at bs (+ off 4)))
+       :size 5}
+
+      ;; 0x40 0xF6 /0 ib: REX TEST r/m8 (e.g. dil/sil), imm8
+      (and (= op 64) (= b1 246) (= (quot (byte-at bs (+ off 2)) 64) 3)
+           (= (mod (quot (byte-at bs (+ off 2)) 8) 8) 0))
+      {:ins (xd-test-b-imm (mod (byte-at bs (+ off 2)) 8) (byte-at bs (+ off 3))) :size 4}
+
+      ;; 0xF6 /0 ib: TEST r/m8, imm8
+      (and (= op 246) (= md 3) (= reg 0))
+      {:ins (xd-test-b-imm rm (byte-at bs (+ off 2))) :size 3}
+
+      ;; 0x0F 0x44 /r: CMOVE r32, r/m32
+      (and (= op 15) (= b1 68) (= (quot (byte-at bs (+ off 2)) 64) 3))
+      {:ins (xd-cmove-rr (mod (quot (byte-at bs (+ off 2)) 8) 8)
+                         (mod (byte-at bs (+ off 2)) 8))
+       :size 3}
+
       ;; 0x8D /r mod=01 (disp8): LEA r32, [r/m + disp8]
       (and (= op 141) (= md 1) (not= rm 4))
       {:ins (xd-lea-disp reg rm (byte-at bs (+ off 2))) :size 3}
@@ -373,10 +421,10 @@
 
 (l/defstruct-model X64DecState
   [[:eax :u32] [:ecx :u32] [:edx :u32] [:esi :u32] [:edi :u32]
-   [:halted :bool] [:faulted :bool]])
+   [:zf :bool] [:halted :bool] [:faulted :bool]])
 
 (defn xd-init [edi esi edx ecx]
-  {:eax 0 :ecx ecx :edx edx :esi esi :edi edi :halted false :faulted false})
+  {:eax 0 :ecx ecx :edx edx :esi esi :edi edi :zf false :halted false :faulted false})
 (l/defschema xd-init [[edi :u32] [esi :u32] [edx :u32] [ecx :u32]] X64DecState)
 
 (defn xd-get [st r]
@@ -421,6 +469,15 @@
         (xd-set st dst (bit-or (xd-get st dst) (xd-get st src)))]
       [:xd-xor-rr [dst src]
         (xd-set st dst (bit-xor (xd-get st dst) (xd-get st src)))]
+      [:xd-xor-eax-imm32 [b0 b1 b2 b3]
+        (let [imm (bit-or (bit-or b0 (bit-shift-left b1 8))
+                          (bit-or (bit-shift-left b2 16)
+                                  (bit-and (bit-shift-left b3 24) 4294967295)))]
+          (xd-set st 0 (bit-xor (xd-get st 0) imm)))]
+      [:xd-test-b-imm [src imm]
+        (assoc st :zf (= (bit-and (xd-get st src) imm) 0))]
+      [:xd-cmove-rr [dst src]
+        (if (:zf st) (xd-set st dst (xd-get st src)) st)]
       [:xd-lea-disp [dst base disp]
         (let [s (llvm/u32-add-exact (xd-get st base) disp)]
           (xd-set st dst (if (< s 4294967296) s (- s 4294967296))))]

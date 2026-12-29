@@ -10,7 +10,35 @@
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is]]
             [jank2lean :as l]
+            [jank2lean.host :as host]
             [jank2lean.zig :as zig]))
+
+(cpp/raw "#include <fcntl.h>
+#include <unistd.h>
+#include <cstdio>
+
+extern \"C\" int zig_posix_atomic_save(const char* tmp_path, const char* final_path, const char* data, int len) {
+  int fd = open(tmp_path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+  if (fd < 0) return -1;
+  int w = (int)write(fd, data, len);
+  if (w != len) {
+    close(fd);
+    return -2;
+  }
+  if (fsync(fd) != 0) {
+    close(fd);
+    return -3;
+  }
+  close(fd);
+  if (rename(tmp_path, final_path) != 0) return -4;
+  return 0;
+}
+
+extern \"C\" int zig_opaque_unparsed_fn(int x) {
+  static int counter = 0;
+  counter += x;
+  return counter;
+}")
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Arithmetic, Wrapping i32 vs 64-bit, Bitwise, Control Flow
@@ -272,6 +300,60 @@
 (l/defschema z-utf8-len [] :i64)
 
 ;; ---------------------------------------------------------------------------
+;; 4c. Phase L.4: Multi-arity, Pairs, Byte Loops, apply str, POSIX & C-ABI/Exe
+;; ---------------------------------------------------------------------------
+
+(defn z-scale
+  ([x] (z-scale x 2))
+  ([x factor] (*' x factor)))
+(l/defschema z-scale
+  ([[x :i64]] :i64)
+  ([[x :i64] [factor :i64]] :i64))
+
+(defn z-divmod-pair [a b]
+  [(quot a b) (mod a b)])
+(l/defschema z-divmod-pair [[a :i64] [b :i64]] [:pair :i64 :i64])
+
+(defn z-sum-pair [a b]
+  (let [[q r] (z-divmod-pair a b)]
+    (+' (*' q 100) r)))
+(l/defschema z-sum-pair [[a :i64] [b :i64]] :i64)
+
+(defn z-rolling-hash [s]
+  (reduce (fn [h c] (mod (+' (*' h 31) (int c)) 2147483647)) 5381 (vec s)))
+(l/defschema z-rolling-hash [[s :string]] :i64)
+
+(defn z-join-tagged [xs]
+  (apply str (mapv (fn [x] (str "[" x "]")) xs)))
+(l/defschema z-join-tagged [[xs [:vec :string]]] :string)
+
+(defn z-parent-dir [path]
+  (let [idx (str/last-index-of path "/")]
+    (cond
+      (nil? idx) "."
+      (zero? idx) "/"
+      :else (subs path 0 idx))))
+(l/defschema z-parent-dir [[path :string]] :string)
+
+(defn z-range-sum [lo hi]
+  (reduce (fn [acc x] (+' acc x)) 0 (range lo hi)))
+(l/defschema z-range-sum [[lo :i64] [hi :i64]] :i64)
+
+(defn z-save-atomic! [tmp-path final-path data]
+  (cpp/zig_posix_atomic_save tmp-path final-path data (count data)))
+(l/defschema z-save-atomic! [[tmp-path :string] [final-path :string] [data :string]] :i64)
+
+;; Proof model for an opaque C++ function (has `static` local -> libclang refuses body):
+;; `jank2lean.zig` MUST refuse to lower this instead of silently substituting the model!
+(defn z-opaque-model [x] x)
+(l/defschema z-opaque-model [[x :i64]] :i64)
+(l/defcpp-model "zig_opaque_unparsed_fn" z-opaque-model)
+
+(defn z-calls-opaque [x]
+  (cpp/zig_opaque_unparsed_fn x))
+(l/defschema z-calls-opaque [[x :i64]] :i64)
+
+;; ---------------------------------------------------------------------------
 ;; 5. Static Emitter, FBIP Analysis & Live Zig Differential Conformance Tests
 ;; ---------------------------------------------------------------------------
 
@@ -374,10 +456,61 @@
            ['zig-codegen-test/z-opt-depth
             [[(zopt-leaf 1)] [(zopt-wrap nil)] [(zopt-wrap (zopt-leaf 2))] [(zopt-wrap (zopt-wrap (zopt-leaf 3)))]]]
            ['zig-codegen-test/z-utf8-len
-            [[]]]]]
-      (doseq [[sym cases] suite]
-        (let [r (zig/verify-diff! sym cases)]
-          (is (:ok? r) (str sym " failed zig diff test:\n" (:out r))))))))
+            [[]]]
+           ;; Phase L.4: multi-arity, pairs, zero-alloc string byte loops, apply str, last-index-of, range
+           ['zig-codegen-test/z-scale
+            [[5] [0] [-7]]]
+           ['zig-codegen-test/z-scale
+            [[5 3] [0 9] [-7 4]]]
+           ['zig-codegen-test/z-divmod-pair
+            [[17 5] [0 3] [100 7]]]
+           ['zig-codegen-test/z-sum-pair
+            [[17 5] [42 10] [99 7]]]
+           ['zig-codegen-test/z-rolling-hash
+            [[""] ["a"] ["user/42"] ["hello-world"]]]
+           ['zig-codegen-test/z-join-tagged
+            [[[]] [["a" "b" "cd"]]]]
+           ['zig-codegen-test/z-parent-dir
+            [["/a/b/c"] ["/foo"] ["bar"] [""]]]
+           ['zig-codegen-test/z-range-sum
+            [[0 0] [0 5] [3 8] [-2 3]]]]]
+      (let [r1 (zig/verify-diff! 'zig-codegen-test/z-wrap-add [[1 2] [2147483647 1]])
+            rb (zig/verify-diff-batch! suite)]
+        (is (:ok? r1) (str "single verify-diff! failed:\n" (:out r1)))
+        (is (:ok? rb) (str "batched zig diff test failed:\n" (:out rb)))
+        (is (= (count suite) (:suites rb)))))))
+
+(deftest zig-posix-clib-exe-and-no-model-fallback
+  ;; 1. Zero-alloc rolling hash over string bytes (`(vec s)`) needs NO Allocator!
+  (let [e-hash (zig/emit-zig ['zig-codegen-test/z-rolling-hash])]
+    (is (not (contains? (:alloc-fns e-hash) "zig-codegen-test/z-rolling-hash"))))
+  ;; 2. Opaque C++ function with a `l/defcpp-model` MUST be refused (zero silent model fallback!)
+  (let [refused? (try
+                   (zig/emit-zig ['zig-codegen-test/z-calls-opaque])
+                   false
+                   (catch cpp/jank.runtime.object_ref _ true))]
+    (is (true? refused?)))
+  ;; 3. Real libclang-parsed POSIX C++ -> Zig `std.posix.system` standalone binary + C-ABI static lib!
+  (when (zig/zig-available?)
+    (let [lib-r (zig/build-c-lib! ['zig-codegen-test/z-crc-step 'zig-codegen-test/z-scale]
+                                  {:name "zig_test_cabi"})]
+      (is (:ok? lib-r) (str "build-c-lib! failed: " (:out lib-r)))
+      (is (> (:lib-bytes lib-r) 0)))
+    (let [tmp-dir (host/make-temp-dir "jank2lean-zig-posix-")]
+      (try
+        (let [tmp-p (str tmp-dir "/cfg.tmp")
+              fin-p (str tmp-dir "/cfg.live")
+              main-zig (str "pub fn main() !void {\n"
+                            "    const rc = zig_codegen_test__z_save_atomic_bang("
+                            (zig/zig-escape-string tmp-p) ", "
+                            (zig/zig-escape-string fin-p) ", \"zig-durable-payload\");\n"
+                            "    if (rc != 0) return error.PosixSaveFailed;\n"
+                            "}\n")
+              exe-r (zig/build-exe! ['zig-codegen-test/z-save-atomic!] main-zig {:name "zig_posix_save"})]
+          (is (:ok? exe-r) (str "build-exe! POSIX save failed:\n" (:out exe-r) "\nZIG:\n" (:zig exe-r)))
+          (is (= "zig-durable-payload" (host/read-text-file fin-p))))
+        (finally
+          (host/remove-path-all tmp-dir))))))
 
 (deftest zig-releasefast-bench-smoke
   (when (zig/zig-available?)
