@@ -67,6 +67,9 @@
         - [ ] we implemented a raft one in cljn with an in-process lean (as a dyn lib), building jank2lean
     - [ ] we ask for it to be proved, but how to guarantee that we are verifying with the right theorems ? how the user can write itself non-negotiable theorems (to be proved or disproved) that are writable in a manner that really shows that what's being tested is what's being tested, e.g. something like "the system under these and that conditions, assuming whatever, respects snapshot isolated consistency for YYYY", and are not only vacuous or misleading ? in the same vein, how can we mechanically enforce that refinements are really proved and the human are not being vacuous/misleading?
       - kind of PDD (Proof-driven design) ?
+      - [ ] proved refinement
+        - [ ] we write a high level theorem
+        - [ ] machine proofs it and write proved refinements until the code and all the chain proved
       - [ ] args documentation for lemmas (e.g. when I see run-dyn-cluster-inv in nrepl, I see it as a var, no args at all), just like we have for defn
       - [x] check some other syntax for l/induction and similar that (that are similar to a case/cond)
       - [ ] learn schemas from unit tests or whatever other sources (malli-like schemas)
