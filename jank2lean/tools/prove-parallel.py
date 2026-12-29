@@ -186,14 +186,20 @@ def main():
                 i = 0
                 while i < len(lines):
                     if lines[i].startswith("FAIL in ") or lines[i].startswith("ERROR in "):
-                        fail_blocks.extend(lines[i:min(len(lines), i + 20)])
+                        j = i + 1
+                        while j < len(lines) and (j - i) < 120:
+                            if lines[j].lstrip().startswith("actual:"):
+                                j += 1
+                                break
+                            j += 1
+                        fail_blocks.extend(lines[i:j])
                         fail_blocks.append("---")
-                        i += 20
+                        i = j
                     else:
                         i += 1
                 if fail_blocks:
                     print(f"--- [shard {name}] failures (exit={rc}) ---", flush=True)
-                    for line in fail_blocks[:120]:
+                    for line in fail_blocks[:200]:
                         print(f"  {line}", flush=True)
                     print(f"--- end [shard {name}] failures ---", flush=True)
                 tail = lines[-40:]
