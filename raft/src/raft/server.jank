@@ -1,6 +1,7 @@
 (ns raft.server
   (:refer-clojure :exclude [run!])
-  (:require [raft.core :as core]
+  (:require [jankifier.core :refer [defcprotocol defcstruct]]
+            [raft.core :as core]
             [raft.cluster :as cluster]
             [raft.protocol :as protocol]
             [raft.ops :as ops]
@@ -9,6 +10,29 @@
             [raft.tcp :as tcp]
             [raft.transport :as transport]
             [raft.storage :as storage]))
+
+(defcprotocol ServerIO
+  "Server durability and peer-RPC I/O boundary."
+  (io-send!    :void [[this ServerIO] [id :i32] [state :any] [net :any] [metrics :any] [to :i32] [msg :any]])
+  (io-persist! :void [[this ServerIO] [id :i32] [state :any] [store :any] [metrics :any]]))
+
+(defcstruct LiveServerIO
+  "Production `ServerIO` backed by real `raft.storage/save!` and `raft.transport/send!`."
+  []
+  ServerIO
+  (io-send! :void [[this LiveServerIO] [id :i32] [state :any] [net :any] [metrics :any] [to :i32] [msg :any]]
+    (metrics/inc-counter! metrics :rpcs-sent)
+    (transport/send! net id to msg)
+    nil)
+  (io-persist! :void [[this LiveServerIO] [id :i32] [state :any] [store :any] [metrics :any]]
+    (when store
+      (when (storage/save! store (core/restarted (deref state)))
+        (metrics/inc-counter! metrics :wal-fsyncs)))
+    nil))
+
+(def live-server-io
+  "Default production `ServerIO` handle."
+  (LiveServerIO))
 
 (defn default-clock
   "Monotonic millisecond clock for election, heartbeat, CheckQuorum, and wait timers."
@@ -48,20 +72,16 @@
      ;; for a node that doesn't lead: when it may ask the next time to be elected
      :next-heartbeat (atom (clock))
      :raft.limits/max-room (or (:raft.limits/max-room opts) (cluster/max-room))
-     :raft.io/observer (or (:raft.io/observer opts) metrics/stdout-observer)}))
+     :raft.io/observer (or (:raft.io/observer opts) metrics/stdout-observer)
+     :raft.io/io live-server-io}))
 
 (defn persist!
   "The server's state is on the disk when this returns."
   [server]
-  (when-let [store (:store server)]
-    (when (storage/save! store (core/restarted (deref (:state server))))
-      (metrics/inc-counter! (:metrics server) :wal-fsyncs)))
-  nil)
+  (io-persist! (:raft.io/io server) (:id server) (:state server) (:store server) (:metrics server)))
 
 (defn send! [server to msg]
-  (metrics/inc-counter! (:metrics server) :rpcs-sent)
-  (transport/send! (:net server) (:id server) to msg)
-  nil)
+  (io-send! (:raft.io/io server) (:id server) (:state server) (:net server) (:metrics server) to msg))
 
 ;; ---------------------------------------------------------------------------
 ;; Entries for a peer: some at a time, and the next when it answered

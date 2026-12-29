@@ -1161,19 +1161,6 @@
   [raw model]
   `(swap! jank2lean.runtime/cpp-raw-models assoc ~raw ~model))
 
-(defmacro defmodel
-  "Translate var `v` as `model` in every proof: wherever the translator meets
-  a call to `v`, it uses `model`'s definition instead. Use it for code that
-  has no Lean meaning (I/O, clocks, C++ calls): the model says what the call
-  does to the modeled world, e.g. a send! that appends to a modeled network.
-  The model is an assumption about `v`; test it against `v` on live jank.
-
-    (l/defmodel raft.server/send! my.world/send-model)"
-  [v model]
-  `(swap! jank2lean.runtime/var-models assoc
-          (jank2lean.runtime/var-key (var ~v))
-          (jank2lean.runtime/var-key (var ~model))))
-
 (defmacro defcpp-model
   "Map a raw C++ syscall call `cpp-name` (e.g. \"raft_open_write\") to a formal
   jank model function `model` (pure or stateful over modeled world atoms) so
@@ -1257,11 +1244,6 @@
   :checked n}. The domain is the bound: none-found is not a proof."
   [stmt domains]
   `(jank2lean.runtime/search-runtime! '~stmt ~domains ~(str *ns*)))
-
-(defn models
-  "The registered var models: {\"ns/var\" \"ns/model\"}."
-  []
-  (deref runtime/var-models))
 
 (defmacro prove-partial!
   "Like `prove-except!`, but model every function as a partial `Except` result.
@@ -2932,16 +2914,33 @@
   "Model one or more `jankifier.core/defcprotocol` protocols and their
   `defcstruct` implementations as a closed Lean 4 `inductive` ADT `adt-name`,
   registering every implementing struct's `->Struct` constructor, every real
-  method `defn` schema/source, and `l/defmodel` dispatchers for every protocol
+  method `defn` schema/source, and closed-dispatch dispatchers for every protocol
   method and predicate (`Proto?`).
+
+  Optional 4th arg `arg-type-overrides` maps `:method-name` -> `{:param-name SchemaType}`
+  (and optional `:_ret` for return type) to refine `:any` protocol parameters to
+  their exact Lean/Zig schema types.
 
     (l/model-cprotocols! Disk [raft.durable/Disk])
     (l/model-cprotocols! StoreObj [Readable Writable])
-    (l/model-cprotocols! Disk [raft.durable/Disk] [raft.durable/OsDisk])"
+    (l/model-cprotocols! Disk [raft.durable/Disk] [raft.durable/OsDisk])
+    (l/model-cprotocols! WorldIO [raft.server/ServerIO] [WorldServerIO]
+      {:io-send! {:state [:atom RaftState] :msg Message}})"
   ([adt-name proto-syms]
-   `(model-cprotocols! ~adt-name ~proto-syms nil))
+   `(model-cprotocols! ~adt-name ~proto-syms nil nil))
   ([adt-name proto-syms impl-syms]
+   `(model-cprotocols! ~adt-name ~proto-syms ~impl-syms nil))
+  ([adt-name proto-syms impl-syms arg-type-overrides]
    (let [ns-str (str *ns*)
+         ov-map (or arg-type-overrides {})
+         param-ty (fn [mname pname raw-t]
+                    (let [mov (get ov-map (keyword (str mname)))
+                          ov (clojure.core/when mov (get mov (keyword (str pname))))]
+                      (if (some? ov) ov (cproto-lean-type raw-t))))
+         ret-ty-of (fn [mname raw-t]
+                     (let [mov (get ov-map (keyword (str mname)))
+                           ov (clojure.core/when mov (get mov :_ret))]
+                       (if (some? ov) ov (cproto-lean-type raw-t))))
          protos (mapv (fn [ps]
                         (let [v (resolve ps)
                               d (clojure.core/when v (:jankifier/protocol (meta v)))]
@@ -2994,17 +2993,18 @@
                    (let [fn-sym (:fn m)
                          fn-ns (namespace fn-sym)
                          fn-nm (symbol (name fn-sym))
+                         mname (:name m)
                          this-sym (or (:this m) 'this)
-                         margs (mapv (fn [a] [(:name a) (cproto-lean-type (:type a))]) (:args m))
+                         margs (mapv (fn [a] [(:name a) (param-ty mname (:name a) (:type a))]) (:args m))
                          schema-params (vec (concat flds [[this-sym adt-name]] margs))
-                         ret-ty (cproto-lean-type (:ret m))
+                         ret-ty (ret-ty-of mname (:ret m))
                          defn-params (mapv first schema-params)
                          defn-form `(~'defn ~fn-nm ~defn-params ~@(:body m))]
                      [`(jank2lean.runtime/register-macro-def! ~(str fn-sym) ~(pr-str defn-form))
                       `(jank2lean.schema/register! '~fn-sym ~ns-str '~schema-params '~ret-ty)]))
                  (:methods sdesc))))
            impls)
-         ;; Synthesize protocol method dispatchers + defmodels + schemas.
+         ;; Synthesize closed-dispatch protocol method dispatchers + schemas.
          dispatch-forms
          (mapcat
            (fn [p]
@@ -3037,11 +3037,11 @@
                              target-sym (symbol p-ns (str mname))
                              disp-sym (symbol (str "cproto-" adt-name "-" p-name "-" mname))
                              this-sym (or (:this pm) 'this)
-                             extra-params (mapv (fn [a] [(:name a) (cproto-lean-type (:type a))]) (:args pm))
+                             extra-params (mapv (fn [a] [(:name a) (param-ty mname (:name a) (:type a))]) (:args pm))
                              schema-params (into [[this-sym adt-name]] extra-params)
                              all-arg-syms (mapv first schema-params)
                              extra-syms (mapv first extra-params)
-                             ret-ty (cproto-lean-type (:ret pm))
+                             ret-ty (ret-ty-of mname (:ret pm))
                              clauses
                              (mapv (fn [sdesc]
                                      (let [ckw (keyword (str (:name sdesc)))
@@ -3065,7 +3065,6 @@
                           `(jank2lean.runtime/register-macro-def! ~(str ns-str "/" disp-sym) ~(pr-str disp-defn))
                           `(jank2lean.schema/register! '~disp-sym ~ns-str '~schema-params '~ret-ty)
                           `(jank2lean.schema/register! '~target-sym ~ns-str '~schema-params '~ret-ty)
-                          `(swap! jank2lean.runtime/var-models assoc ~(str target-sym) ~(str ns-str "/" disp-sym))
                           `(swap! jank2lean.runtime/cprotocol-dispatchers assoc ~(str target-sym) ~(str ns-str "/" disp-sym))]))
                      (:methods p))]
                (concat
@@ -3073,7 +3072,6 @@
                   `(jank2lean.runtime/register-macro-def! ~(str ns-str "/" pred-sym) ~(pr-str pred-defn))
                   `(jank2lean.schema/register! '~pred-sym ~ns-str '~[['this adt-name]] :bool)
                   `(jank2lean.schema/register! '~pred-target ~ns-str '~[['this adt-name]] :bool)
-                  `(swap! jank2lean.runtime/var-models assoc ~(str pred-target) ~(str ns-str "/" pred-sym))
                   `(swap! jank2lean.runtime/cprotocol-dispatchers assoc ~(str pred-target) ~(str ns-str "/" pred-sym))]
                  m-forms)))
            protos)]

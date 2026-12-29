@@ -1,16 +1,12 @@
 (ns raft.proof.world
-  "The world raft.server runs in, as a model for proofs. raft.server is
-  translated as it is — including reset-deadline!, room, note-asked!, and
-  note-answer!; ONLY its two genuine I/O boundaries are modeled (l/defmodel),
-  and both are formally refined against the real storage/transport/bin stack in
-  raft.proof.world-refinement:
-
-  - send! and persist! append to one ordered event log, so statements can
-    talk about the order of disk writes and messages.
-
-  A server is a Server value whose fields hold atoms (heap references in the
-  model), built by model-server from a node state."
-  (:require [jank2lean :as l]
+  "The world raft.server runs in for distributed consensus proofs. Every
+  `raft.server` function (including `send!`, `persist!`, `reset-deadline!`,
+  `room`, `note-asked!`, and `note-answer!`) is translated verbatim with ZERO
+  `l/defmodel`: `Server` injects `WorldServerIO` via the real `raft.server/ServerIO`
+  `defcprotocol`, and `raft.proof.world-refinement` formally proves that the
+  production `raft.server/LiveServerIO` refines `WorldServerIO`."
+  (:require [jankifier.core :refer [defcstruct]]
+            [jank2lean :as l]
             [raft.core :as core]
             [raft.cluster :as cluster]
             [raft.metrics :as metrics]
@@ -26,10 +22,56 @@
   [[:up-to :i64]
    [:until :i64]])
 
+;; One event per I/O action, in order. A :send carries its message; a
+;; :persist carries none. Both record the node's in-memory state at the time.
+(l/defstruct-model WorldEvent
+  [[:kind :keyword]
+   [:node :i32]
+   [:msgs [:vec Message]]
+   [:state RaftState]])
+
+(def events (atom []))
+(l/defschema events [] [:vec WorldEvent])
+
+(defn default-round []
+  (:round (core/append-request 0 0 0 0 0 0 [] 0)))
+(l/defschema default-round [] :nat)
+
+(defcstruct WorldServerIO
+  "Event-trace `ServerIO` for `raft.proof.world` (formally refined against
+  `raft.server/LiveServerIO` in `raft.proof.world-refinement`)."
+  []
+  server/ServerIO
+  (io-send! :void [[this WorldServerIO] [id :i32] [state :any] [net :any] [metrics :any] [to :i32] [msg :any]]
+    ;; Consensus safety proofs in raft.proof.world are independent of CheckQuorum
+    ;; `:round` tags (which core/cluster never read); round tagging, echoing, and
+    ;; stale-round rejection are proved directly in raft.proof.cut-off and
+    ;; raft.proof.limited-sends.
+    (swap! events conj {:kind :send :node id :msgs [(assoc msg :round (default-round))] :state (deref state)})
+    nil)
+  (io-persist! :void [[this WorldServerIO] [id :i32] [state :any] [store :any] [metrics :any]]
+    (swap! events conj {:kind :persist :node id :msgs [] :state (deref state)})
+    nil))
+
+(def world-server-io (WorldServerIO))
+
+(l/model-cprotocols! WorldIO
+  [server/ServerIO]
+  [WorldServerIO]
+  {:io-send! {:state [:atom RaftState]
+              :metrics [:maybe [:atom [:map :keyword :i32]]]
+              :msg Message}
+   :io-persist! {:state [:atom RaftState]
+                 :metrics [:maybe [:atom [:map :keyword :i32]]]}})
+
+(l/defschema world-server-io [] WorldIO)
+
 (l/defstruct-model Server
   [[:id :i32]
    [:peers [:vec :i32]]
+   [:net :any]
    [:clock [:fn :nil :i64]]
+   [:store :any]
    [:apply [:fn :any :any :any]]
    [:state [:atom RaftState]]
    [:pre-vote [:atom PreVoteState]]
@@ -42,18 +84,8 @@
    [:heard [:atom Heard]]
    [:alive [:atom :bool]]
    [:raft.limits/max-room :i64]
-   [:raft.io/observer ObserverHandle]])
-
-;; One event per I/O action, in order. A :send carries its message; a
-;; :persist carries none. Both record the node's in-memory state at the time.
-(l/defstruct-model WorldEvent
-  [[:kind :keyword]
-   [:node :i32]
-   [:msgs [:vec Message]]
-   [:state RaftState]])
-
-(def events (atom []))
-(l/defschema events [] [:vec WorldEvent])
+   [:raft.io/observer ObserverHandle]
+   [:raft.io/io WorldIO]])
 
 (defn event [kind server msgs]
   {:kind kind
@@ -62,26 +94,8 @@
    :state (deref (:state server))})
 (l/defschema event [[kind :keyword] [server Server] [msgs [:vec Message]]] WorldEvent)
 
-(defn default-round []
-  (:round (core/append-request 0 0 0 0 0 0 [] 0)))
-(l/defschema default-round [] :nat)
-
-(defn send-model [server to msg]
-  ;; Consensus safety proofs in raft.proof.world are independent of CheckQuorum
-  ;; `:round` tags (which core/cluster never read); round tagging, echoing, and
-  ;; stale-round rejection are proved directly in raft.proof.cut-off and
-  ;; raft.proof.limited-sends.
-  (swap! events conj (event :send server [(assoc msg :round (default-round))]))
-  nil)
-(l/defschema send-model [[server Server] [to :i32] [msg Message]] :nil)
-
-(defn persist-model [server]
-  (swap! events conj (event :persist server []))
-  nil)
-(l/defschema persist-model [[server Server]] :nil)
-
-(l/defmodel server/send! send-model)
-(l/defmodel server/persist! persist-model)
+(l/defschema raft.server/send! [[server Server] [to :i32] [msg Message]] :nil)
+(l/defschema raft.server/persist! [[server Server]] :nil)
 (l/defschema raft.server/reset-deadline! [[server Server]] :i64)
 (l/defschema raft.server/answer-ms [] :i64)
 (l/defschema raft.server/owes-answer? [[server Server] [peer :i32]] :bool)
@@ -126,13 +140,13 @@
 (l/defschema idle [] Waits)
 
 (defn model-server
-  "A server around the node state st, as new-server builds it (without the
-  transport, clock and disk, which the models above stand for, and without
-  counters)."
+  "A server around the node state st, built with `WorldServerIO`."
   [st]
   {:id (:id st)
    :peers (:peers st)
+   :net nil
    :clock time-zero
+   :store nil
    :apply apply-command
    :state (atom st)
    :pre-vote (atom (protocol/empty-pre-vote))
@@ -145,7 +159,8 @@
    :heard (atom (protocol/nobody-heard))
    :alive (atom true)
    :raft.limits/max-room (cluster/max-room)
-   :raft.io/observer metrics/stdout-observer})
+   :raft.io/observer metrics/stdout-observer
+   :raft.io/io world-server-io})
 (l/defschema model-server [[st RaftState]] Server)
 
 (l/defschema raft.server/should-reset-deadline? [[old-term :nat] [msg-term :nat]] :bool)

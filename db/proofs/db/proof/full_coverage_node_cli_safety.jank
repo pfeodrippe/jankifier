@@ -28,11 +28,10 @@
             [db.proof.reading :as pread :refer [Engine]]
             [db.proof.restoring :as prest]
             [db.proof.full-coverage-requests-http-safety :as prh
-             :refer [HttpKvSrv NodeTlsFiles ReqNet ReqNetOpts ReqNode ReqReadWait ReqRpc ReqState]]
+             :refer [DbIO DbServer HttpKvSrv NodeTlsFiles ReqNet ReqNetOpts ReqNode ReqReadWait ReqRpc ReqState]]
             [db.proof.full-coverage-client-backup-safety :as pcb
              :refer [BackupIncRes DbDiskHandle FullClientConn Store StoreFiles StoreOpts]]
             [raft.proof.model :refer [Entry Message RaftState]]
-            [raft.proof.world :refer [Server]]
             [jank2lean :as l :refer [by ?_]]
             [lean.core :as lean]
             [lean.list :as List]
@@ -94,9 +93,14 @@
 (l/defschema raft.transport/active-server-ctx [[net ReqNet]] :i32)
 (l/defschema raft.transport/active-client-ctx [[net ReqNet]] :i32)
 (l/defschema raft.transport/peer-address-with [[net ReqNet] [dm [:map :i32 [:vec :any]]] [to :i32]] [:maybe [:vec :any]])
+(l/defschema raft.transport/peer-address [[net ReqNet] [to :i32]] [:maybe [:vec :any]])
 (l/defschema raft.transport/auth-ok-with? [[net ReqNet] [dm [:map :i32 [:vec :any]]] [msg :any]] :bool)
 (l/defschema raft.transport/auth-ok? [[net ReqNet] [msg :any]] :bool)
+(l/defschema raft.transport/backoff-ready? [[net ReqNet] [pair [:vec :i32]]] :bool)
+(l/defschema raft.transport/evict-client! [[net ReqNet] [pair [:vec :i32]] [fd [:maybe :i32]] [tls? :bool]] :nil)
 (l/defschema raft.transport/enqueue! [[net ReqNet] [to :i32] [msg :any]] [:map :i32 [:vec :any]])
+(l/defschema raft.transport/memory-send! [[net ReqNet] [from :i32] [to :i32] [msg :any]] :bool)
+(l/defschema raft.transport/send! [[net ReqNet] [from :i32] [to :i32] [msg :any]] :bool)
 (l/defschema raft.transport/safe-read-msg [[data :string]] [:maybe :any])
 (l/defschema raft.transport/tcp-network
   ([[addrs [:map :i32 [:vec :any]]]] ReqNet)
@@ -116,11 +120,11 @@
 (l/defschema raft.http-obs/start-http-server! [[port :i32]] HttpKvSrv)
 (l/defschema raft.http-obs/open-links [[hs HttpKvSrv]] [:vec :i32])
 (l/defschema raft.http-obs/close-http-server! [[hs HttpKvSrv]] :nil)
-(l/defschema raft.http-obs/render-http-response-with [[raw :string] [srv Server] [extra :string]] :string)
-(l/defschema raft.http-obs/render-http-response [[raw :string] [srv Server]] :string)
+(l/defschema raft.http-obs/render-http-response-with [[raw :string] [srv DbServer] [extra :string]] :string)
+(l/defschema raft.http-obs/render-http-response [[raw :string] [srv DbServer]] :string)
 (l/defschema raft.metrics/role->code [[role :keyword]] :i32)
 (l/defschema raft.metrics/new-metrics [[node-id :i32]] [:atom [:map :keyword :i32]])
-(l/defschema raft.metrics/render-prometheus [[server Server]] :string)
+(l/defschema raft.metrics/render-prometheus [[server DbServer]] :string)
 (l/defschema raft.metrics/log-event! [[level :keyword] [node-id :i32] [event :keyword] [fields :any]] :nil)
 (l/defschema raft.tcp/listen! [[port :i32]] :i32)
 (l/defschema raft.tcp/bound-tx-timeout! [[fd :i32]] :nil)
@@ -137,10 +141,10 @@
 (l/defschema raft.rpc/add-read-ack [[w ReqReadWait] [msg :any]] ReqReadWait)
 (l/defschema raft.rpc/read-check-answer? [[state RaftState] [msg :any]] :bool)
 (l/defschema raft.rpc/wait-done? [[state RaftState] [w ReqReadWait]] :bool)
-(l/defschema raft.rpc/send-read-check! [[srv Server] [seq :i64]] :nil)
+(l/defschema raft.rpc/send-read-check! [[srv DbServer] [seq :i64]] :nil)
 (l/defschema raft.rpc/wait-outcome [[state RaftState] [w ReqReadWait] [now-ms :i64]] :keyword)
 (l/defschema raft.rpc/record-leader-hint! [[rpc-state ReqRpc] [cur-term :i32] [msg :any]] :i32)
-(l/defschema raft.rpc/handle-read-msg! [[srv Server] [rpc-state ReqRpc] [msg :any]] :nil)
+(l/defschema raft.rpc/handle-read-msg! [[srv DbServer] [rpc-state ReqRpc] [msg :any]] :nil)
 (l/defschema raft.storage/state [[store Store]] :any)
 (l/defschema raft.storage/written [[store Store]] :i64)
 (l/defschema raft.storage/check-room! [[path :string] [bytes :i64] [frame :string]] :nil)
@@ -161,20 +165,19 @@
 (l/defschema raft.storage/change [[old :any] [new :any]] :any)
 (l/defschema raft.storage/record [[old :any] [new :any]] :any)
 (l/defschema raft.sm/apply-kv-cmd [[store :any] [cmd :any]] :any)
+(l/defschema raft.server/live-server-io [] DbIO)
 (l/defschema raft.server/first-state [[id :i32] [peers [:vec :i32]] [opts ServerOpts]] RaftState)
-(l/defschema raft.server/new-server [[id :i32] [peers [:vec :i32]] [net ReqNet] [opts ServerOpts]] Server)
-(l/defschema raft.server/committed-after [[srv Server] [after :i64]] [:vec Entry])
-(l/defschema raft.server/behind? [[srv Server] [index :i64]] :bool)
-(l/defschema raft.server/send! [[srv Server] [to :i32] [msg :any]] :nil)
+(l/defschema raft.server/new-server [[id :i32] [peers [:vec :i32]] [net ReqNet] [opts ServerOpts]] DbServer)
+(l/defschema raft.server/committed-after [[srv DbServer] [after :i64]] [:vec Entry])
+(l/defschema raft.server/behind? [[srv DbServer] [index :i64]] :bool)
+(l/defschema raft.server/send! [[srv DbServer] [to :i32] [msg :any]] :nil)
 (l/defschema raft.cluster/max-log-bytes [] :i64)
 (l/defschema raft.cluster/max-room [] :i64)
-(l/defschema raft.cluster/end-of-the-rest
-  ([[entries [:vec Entry]]] :i64)
-  ([[entries [:vec Entry]] [max-bytes :i64]] :i64))
+(l/defschema raft.cluster/end-of-the-rest [[entries [:vec Entry]] [max-bytes :i64]] :i64)
 (l/defschema raft.links/certificates! [[files [:maybe CertificateFiles]]] LinksHandle)
 (l/defschema raft.links/reload-certificates! [[l LinksHandle] [files [:maybe CertificateFiles]]] :bool)
 (l/defschema raft.metrics/stdout-observer [] ObserverHandle)
-(l/defschema raft.metrics/snapshot-metrics [[server Server]] [:map :keyword :i32])
+(l/defschema raft.metrics/snapshot-metrics [[server DbServer]] [:map :keyword :i32])
 
 ;; db.copy + db.node helpers + 16 remaining db.node functions
 (l/defschema db.copy/send! [[node ReqNode] [to :i32] [msg :any]] :nil)
@@ -189,7 +192,6 @@
 (l/defschema db.node/most-kept [] :i64)
 (l/defschema db.node/all-have [[state RaftState] [learners [:vec :i32]] [most :i64]] :i64)
 (l/defschema db.node/log-end
-  ([[state RaftState] [learners [:vec :i32]] [done :i64]] :i64)
   ([[state RaftState] [learners [:vec :i32]] [done :i64] [far :i64]] :i64)
   ([[state RaftState] [learners [:vec :i32]] [done :i64] [far :i64] [kept :i64] [most :i64]] :i64))
 (l/defschema db.node/long-log? [[node ReqNode]] :bool)

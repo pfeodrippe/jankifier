@@ -176,6 +176,10 @@ Compile the same statically-typed, effect-tracked Analyzer IR that `jank2lean` p
   - Mechanically lower 100% of `raft` (`raft.cli/run-node!` + `raft.sim` custom DST) and 100% of `db` (`db.cli/-main` + `db.simulate` custom DST) into standalone native Zig binaries and verify live multi-node TCP/HTTP/disk cluster runs, full Zig DST runs, and extended `jank2lean.zig-verify` Lean 4 proofs for stateful/protocol lowering.
 - [ ] **L.7 — Idiomatic In-Place Zig Maps & Full Unique-Owner FBIP (`AutoHashMapUnmanaged` / `StringHashMapUnmanaged`):**
   - Upgrade `[:map K V]` lowering in `jank2lean.zig` from flat copy-on-write `[]const JankEntry(K, V)` slices to idiomatic pre-allocated Zig hash maps (`std.AutoHashMapUnmanaged` / `std.StringHashMapUnmanaged`, with small-map inline fast path) using static linearity / unique-owner FBIP analysis so single-owner `assoc`/`dissoc`/`into`/`swap!` loops mutate in place with `O(1)` lookup/update and zero slice copying, cloning into the upfront `TigerPool` only when a map is genuinely shared across live bindings.
+- [ ] **L.8 — Per-Namespace Zig Module Emission & Incremental Builds:**
+  - Split `jank2lean.zig` output from a single monolithic `.zig` file (~16,000 lines for `db_node`) into per-namespace `.zig` modules with explicit `@import` edges and a Zig build cache directory so incremental edits recompile only touched namespaces in seconds instead of rebuilding the whole program (~2 minutes).
+- [ ] **L.9 — Per-Tick / Per-Request Arena Lifecycle for Long-Running Zig Servers:**
+  - Separate long-lived server state from per-tick / per-request scratch allocation in `jank2lean.zig` (scoped scratch `TigerPool` reset at loop/tick/request boundaries while retaining durable/atom state), so long-running production Zig servers (`raft_node`, `db_node`) run indefinitely at constant memory without exhausting a fixed arena.
 
 ---
 
@@ -227,5 +231,8 @@ Close the remaining proof-coverage gap in `db` without adding a single `l/defunk
   - Split the monolithic 22,027-line `jank2lean/src/jank2lean/runtime.jank` into 11 acyclic modules (zero circular dependencies): TCB core (`prelude.jank`, `lean_core.jank`, `slicing.jank`, `expr.jank`, `ir_common.jank`, `ir_pure.jank`, `ir_state.jank`, thin `runtime.jank` facade) cleanly separated from ~3,100 lines of kernel-checked Non-TCB proof automation/reporting (`posix_auto.jank`, `tactics.jank`, `audit.jank`).
   - Consolidated shared IR lowering helpers (`ir-case-arm-key`, `ir-cpp-call-ret-type`, `ir-clean-fn-env`, `ir-recur-arg-types`) into single sources of truth across pure, pure-except, stateful, and stateful-except passes.
   - Preserved full API compatibility across `jank2lean` (597 theorems, 85/85 tests), `hitchhikers-guide` (92/92), `raft` (707 theorems, 584/584 coverage, 22/22 `raft_node` + `raft_dst`), and `db` (416 theorems, 435/435 coverage, 17/17 `zig-db-test`).
-- [ ] **O.3 — Shrink Legacy Axiomatic Models (`raft` 254 + `db` 16 `l/defcpp-model`s → `jank2lean.posix` auto-translation):**
+- [ ] **O.3 — Delete `l/defmodel` & Consolidate Duplicate Domain Struct Schemas (`Server`, `Net`, `Node`):**
+  - Permanently remove `l/defmodel` / `var-models` from `jank2lean` (replace the final 2 Raft I/O uses with a real `defcprotocol ServerIO` + `LiveServerIO`/`WorldServerIO`) and enforce strict compile-time errors on undeclared struct field reads in `jank2lean.zig`.
+  - Collapse all duplicate partial `Server` (14 copies), `Net`, and `Node` `l/defstruct-model` definitions across `raft/proofs/` and `db/proofs/` into single canonical struct definitions shared by both Lean 4 proofs and Zig lowering.
+- [ ] **O.4 — Shrink Legacy Axiomatic Models (`raft` 254 + `db` 16 `l/defcpp-model`s → `jank2lean.posix` auto-translation):**
   - Migrate legacy hand-written `l/defcpp-model` stubs in `raft/proofs/` and `db/proofs/` onto Phase K's automatic `libclang` + `jank2lean.posix` translation so the axiomatic model surface shrinks steadily toward zero, and expand `jank2lean.zig-verify` coverage beyond pure kernels to stateful/protocol Zig lowering.

@@ -31,7 +31,7 @@
             [db.proof.reading :as pread :refer [Engine State]]
             [db.proof.transactions :as ptxn :refer [Answer Txn]]
             [db.proof.zig-db-test :as pzig :refer [PathQuery]]
-            [db.proof.full-coverage-core-safety :as pcore]
+            [db.proof.full-coverage-core-safety :as pcore :refer [CopyBackoff]]
             [db.proof.full-coverage-client-backup-safety :refer [DbDiskHandle Store]]
             [jank2lean :as l :refer [by ?_]]
             [lean.and :as And]
@@ -55,11 +55,11 @@
             [raft.transport :as transport]
             [raft.proof.link-schemas :as link-schemas :refer [LinksHandle ObserverHandle]]
             [raft.proof.links :as link-proofs]
-            [raft.proof.model :refer [Entry RaftState]]
+            [raft.proof.model :refer [Entry Heard Message PreVoteState RaftState]]
             [raft.proof.node :as rnode]
             [raft.proof.peer-links :as plain]
             [raft.proof.tls-links :as encrypted]
-            [raft.proof.world :as rworld :refer [Server]]))
+            [raft.proof.world :as rworld :refer [Asked]]))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Shared Struct Models & Schemas for the 44 Remaining Functions
@@ -96,7 +96,10 @@
 (l/defstruct-model ReqNetOpts
   [[:token [:maybe :string]]
    [:cert :string] [:key :string] [:ca :string]
-   [:verify-hostname :bool]])
+   [:verify-hostname :bool]
+   [:drop-every [:maybe :i64]]
+   [:duplicate-every [:maybe :i64]]
+   [:partition [:maybe [:atom [:set [:vec :i32]]]]]])
 (l/defstruct-model ReqNet
   [[:kind :keyword]
    [:wire PeerWireHandle]
@@ -109,13 +112,43 @@
    [:listeners [:atom [:map :i32 :i32]]]
    [:connections [:atom [:map :i32 [:maybe :i32]]]]
    [:clients [:atom [:map [:vec :i32] [:maybe :i32]]]]
-   [:backoff [:maybe [:atom [:map [:vec :i32] [:maybe ReqBackoff]]]]]
+   [:backoff [:maybe [:atom [:map [:vec :i32] [:maybe CopyBackoff]]]]]
    [:inbox [:atom [:map :i32 [:vec :any]]]]
    [:queues [:atom [:map :i32 [:vec :any]]]]
    [:sent [:atom :i32]]
    [:opts ReqNetOpts]
    [:token [:maybe :string]]
    [:partition [:atom [:set [:vec :i32]]]]])
+(l/model-cprotocols! DbIO
+  [server/ServerIO]
+  [server/LiveServerIO]
+  {:io-send! {:state [:atom RaftState]
+              :net ReqNet
+              :metrics [:maybe [:atom [:map :keyword :i32]]]}
+   :io-persist! {:state [:atom RaftState]
+                 :store [:maybe Store]
+                 :metrics [:maybe [:atom [:map :keyword :i32]]]}})
+
+(l/defstruct-model DbServer
+  [[:id :i32]
+   [:peers [:vec :i32]]
+   [:net ReqNet]
+   [:clock [:fn :nil :i64]]
+   [:store [:maybe Store]]
+   [:apply [:fn :any :any :any]]
+   [:state [:atom RaftState]]
+   [:pre-vote [:atom PreVoteState]]
+   [:metrics [:maybe [:atom [:map :keyword :i32]]]]
+   [:election-deadline [:atom :i64]]
+   [:election-timeout :i64]
+   [:next-heartbeat [:atom :i64]]
+   [:learners [:atom [:vec :i32]]]
+   [:asked [:atom [:map :i32 Asked]]]
+   [:heard [:atom Heard]]
+   [:alive [:atom :bool]]
+   [:raft.limits/max-room :i64]
+   [:raft.io/observer ObserverHandle]
+   [:raft.io/io DbIO]])
 (l/defstruct-model HttpBufEntry [[:buf :string] [:deadline :i64]])
 (l/defstruct-model HttpWaitEntry [[:cfd :i32] [:client :string] [:request :i64] [:deadline :i64]])
 (l/defstruct-model HttpKvSrv
@@ -127,7 +160,7 @@
    [:http-bufs [:atom [:map :i32 HttpBufEntry]]]
    [:http-waits [:atom [:vec HttpWaitEntry]]]])
 (l/defstruct-model ReqNode
-  [[:server Server]
+  [[:server DbServer]
    [:net [:maybe ReqNet]]
    [:store Store]
    [:dir :string]
@@ -155,11 +188,41 @@
 
 (l/defschema raft.transport/set-peer-address! [[net ReqNet] [id :i32] [addr [:vec :any]]] :nil)
 (l/defschema raft.http-obs/format-http-response [[st :i32] [reason :string] [ct :string] [body :string]] :string)
-(l/defschema raft.server/leader? [[srv Server]] :bool)
+(l/defschema raft.server/leader? [[srv DbServer]] :bool)
+(l/defschema raft.server/alive? [[srv DbServer]] :bool)
+(l/defschema raft.server/persist! [[srv DbServer]] :nil)
+(l/defschema raft.server/send! [[srv DbServer] [to :i32] [msg :any]] :nil)
+(l/defschema raft.server/note-answer! [[srv DbServer] [msg Message]] :nil)
+(l/defschema raft.server/owes-answer? [[srv DbServer] [peer :i32]] :bool)
+(l/defschema raft.server/room [[srv DbServer] [peer :i32]] :i64)
+(l/defschema raft.server/note-asked! [[srv DbServer] [peer :i32] [msg Message]] :nil)
+(l/defschema raft.server/send-entries! [[srv DbServer] [s RaftState] [peer :i32]] :nil)
+(l/defschema raft.server/reset-deadline! [[srv DbServer]] :i64)
+(l/defschema raft.server/broadcast-append! [[srv DbServer]] :nil)
+(l/defschema raft.server/handle! [[srv DbServer] [msg Message]] :nil)
+(l/defschema raft.server/broadcast-vote! [[srv DbServer]] :nil)
+(l/defschema raft.server/hears-leader? [[srv DbServer]] :bool)
+(l/defschema raft.server/start-election! [[srv DbServer] [now :i64]] :nil)
+(l/defschema raft.server/answer-pre-vote! [[srv DbServer] [msg Message]] :nil)
+(l/defschema raft.server/handle-ext! [[srv DbServer] [msg Message]] :nil)
+(l/defschema raft.server/step-aside! [[srv DbServer]] :nil)
+(l/defschema raft.server/broadcast-pre-vote! [[srv DbServer]] :nil)
+(l/defschema raft.server/start-pre-election! [[srv DbServer]] :nil)
+(l/defschema raft.server/tick-at! [[srv DbServer] [now :i64]] :nil)
+(l/defschema raft.server/broadcast-learners! [[srv DbServer]] :nil)
+(l/defschema raft.server/heartbeat-or-election! [[srv DbServer]] :nil)
+(l/defschema raft.server/tick! [[srv DbServer]] :nil)
+(l/defschema raft.server/submit-batch! [[srv DbServer] [commands [:vec :any]]] :bool)
+(l/defschema raft.server/submit! [[srv DbServer] [command :any]] :bool)
+(l/defschema raft.server/add-learner! [[srv DbServer] [peer :i32]] [:vec :i32])
+(l/defschema raft.server/promote-learner! [[srv DbServer] [peer :i32]] :bool)
+(l/defschema raft.server/transfer-leadership! [[srv DbServer] [target :i32]] :bool)
+(l/defschema raft.server/remove-peer! [[srv DbServer] [peer :i32]] :bool)
+(l/defschema raft.server/compact! [[srv DbServer] [index :i64]] :nil)
 (l/defschema raft.rpc/make-wait
   [[fd :i32] [op :keyword] [term :i32] [index :i32] [cid :i32] [rid :i32] [seq :i64] [deadline :i64]]
   ReqReadWait)
-(l/defschema raft.server/contents [[srv Server]] [:maybe [:map :any :any]])
+(l/defschema raft.server/contents [[srv DbServer]] [:maybe [:map :any :any]])
 (l/defschema raft.durable/os-free-bytes [[path :string]] :i64)
 (l/defschema raft.durable/has-disk-room? [[free-bytes :i64] [min-free-bytes :i64]] :bool)
 (l/defschema db.requests/patience [] :i64)
@@ -199,7 +262,7 @@
 (l/defschema db.requests/add-node!
   ([[node ReqNode] [id :i32]] :any)
   ([[node ReqNode] [id :i32] [addr :any]] :any))
-(l/defschema db.requests/hand-over! [[srv Server] [peer-applied [:atom [:map :i32 :i64]]]] :nil)
+(l/defschema db.requests/hand-over! [[srv DbServer] [peer-applied [:atom [:map :i32 :i64]]]] :nil)
 (l/defschema db.requests/remove-node! [[node ReqNode] [id :i32]] :any)
 (l/defschema db.requests/reply! [[node ReqNode] [fd :i32] [reply :any]] :nil)
 (l/defschema db.requests/token-ok? [[node ReqNode] [req :any]] :bool)

@@ -1083,27 +1083,55 @@
                       (partition 2 (rest args)))]
             (str "(Option.map (fun (jank_s : " opt-struct ") => " upd ") "
                  (ir-expr->lean target (dissoc env :expect)) ")"))
-        (reduce
-          (fn [acc pair]
-            (let [k (first pair)
-                  v (second pair)
-                  field (ir-field-name k)
-                  ft (when (and struct? field)
-                       (struct-field-type target field env))
-                  ft-s (when ft (schema/lean-type-name ft))
-                  ;; A map value's expected type is the map's value type,
-                  ;; never the whole map's type inherited from the context.
-                  vt (when-not ft-s (ir-map-value-type target env))
-                  v-s (cond
-                        ft-s (ir-value->lean v (dissoc env :expect :ret) ft-s)
-                        vt (ir-value->lean v (dissoc env :expect :ret) vt)
-                        :else (ir-expr->lean v (dissoc env :expect :ret)))]
-              (if (and struct? field)
-                (str "({ " acc " with " (lean-ident field) " := " v-s " })")
-                (str "(jank_assoc " acc " " (ir-key->lean k target env) " "
-                     v-s ")"))))
-          (ir-expr->lean target env)
-          (partition 2 (rest args)))))
+        (let [exp-struct (when (and struct? (:expect env) (not= struct? (:expect env))
+                                    (contains? (deref schema/structs) (:expect env)))
+                           (:expect env))
+              pairs (vec (partition 2 (rest args)))]
+          (if exp-struct
+            (let [sdef (get (deref schema/structs) struct?)
+                  ddef (get (deref schema/structs) exp-struct)
+                  smap (into {} (map (fn [[f t]] [(kw-field-name f) [f (schema/lean-type-name t)]]) (:fields sdef)))
+                  ov-map (into {} (keep (fn [[k v]] (when-let [fnm (ir-field-name k)] [fnm v])) pairs))
+                  t-s (ir-expr->lean target (dissoc env :expect :ret))
+                  fvals (mapv (fn [[df dt]]
+                                (let [fnm (kw-field-name df)
+                                      dty (schema/lean-type-name dt)]
+                                  (cond
+                                    (contains? ov-map fnm)
+                                      (ir-value->lean (get ov-map fnm) (dissoc env :expect :ret) dty)
+                                    (contains? smap fnm)
+                                      (let [[sf sty] (get smap fnm)
+                                            acc (str "(" t-s ")." (lean-ident (kw-field-name sf)))]
+                                        (cond
+                                          (= sty dty) acc
+                                          (and (option-type? dty) (= sty (option-inner dty))) (str "(some " acc ")")
+                                          (and (option-type? sty) (= dty (option-inner sty))) (str "(Option.getD " acc " " (absent->lean dty) ")")
+                                          :else acc))
+                                    (option-type? dty) "none"
+                                    :else (default-for-type dty))))
+                              (:fields ddef))]
+              (str "(" exp-struct ".mk " (join-str " " fvals) ")"))
+            (reduce
+              (fn [acc pair]
+                (let [k (first pair)
+                      v (second pair)
+                      field (ir-field-name k)
+                      ft (when (and struct? field)
+                           (struct-field-type target field env))
+                      ft-s (when ft (schema/lean-type-name ft))
+                      ;; A map value's expected type is the map's value type,
+                      ;; never the whole map's type inherited from the context.
+                      vt (when-not ft-s (ir-map-value-type target env))
+                      v-s (cond
+                            ft-s (ir-value->lean v (dissoc env :expect :ret) ft-s)
+                            vt (ir-value->lean v (dissoc env :expect :ret) vt)
+                            :else (ir-expr->lean v (dissoc env :expect :ret)))]
+                  (if (and struct? field)
+                    (str "({ " acc " with " (lean-ident field) " := " v-s " })")
+                    (str "(jank_assoc " acc " " (ir-key->lean k target env) " "
+                         v-s ")"))))
+              (ir-expr->lean target env)
+              pairs)))))
     (or (= op "dissoc") (= op "dissoc_in_place") (= op "dissoc!"))
       (reduce (fn [m k] (str "(jank_dissoc " m " " (ir-key->lean k (first args) env) ")"))
               (ir-expr->lean (first args) env)
