@@ -73,7 +73,9 @@
 
 (def ^:const MACHO64-MAGIC 4277009103)     ;; 0xFEEDFACF
 (def ^:const CPU-TYPE-ARM64 16777228)      ;; 0x0100000C
+(def ^:const LC-SYMTAB 2)                  ;; 0x02
 (def ^:const LC-SEGMENT-64 25)             ;; 0x19
+(def ^:const SHT-SYMTAB 2)
 (def ^:const EM-X86-64 62)
 (def ^:const EM-AARCH64 183)
 
@@ -356,29 +358,11 @@ typedef long ssize_t;
   (or (contains? sym-set sym)
       (contains? sym-set (str "_" sym))))
 
-(defn- parse-hex-u64 [s]
-  (let [hex (str "0123456789abcdef")]
-    (reduce (fn [acc ch]
-              (let [idx (str/index-of hex (str/lower-case (str ch)))]
-                (if idx (+' (*' acc 16) idx) acc)))
-            0
-            (seq s))))
-
-(defn- extract-fn-text-slice
-  "Locate `fn-name`'s exact byte range inside `.text` of compiled object file `obj-path`
-  using `nm -n` (so multi-function `.text` sections execute `fn-name` rather than offset 0)."
-  [obj-path text fn-name]
-  (let [nm-out (run-checked! (str "nm -n " (shell-quote obj-path)) (str "nm -n " obj-path))
-        syms (reduce (fn [acc line]
-                       (let [parts (vec (remove str/blank? (str/split (str/trim line) #"\s+")))]
-                         (if (and (= 3 (count parts))
-                                  (contains? #{"T" "t"} (nth parts 1)))
-                           (conj acc {:addr (parse-hex-u64 (nth parts 0))
-                                      :name (nth parts 2)})
-                           acc)))
-                     []
-                     (str/split-lines nm-out))
-        sorted (vec (sort-by :addr syms))
+(defn- slice-from-text-symbols
+  "Slice `fn-name`'s machine-code bytes out of `.text` given sorted section symbols
+  `[{:addr :size :name} ...]` and section base address `base-addr`."
+  [obj-path text base-addr syms fn-name]
+  (let [sorted (vec (sort-by :addr syms))
         idx (first (keep-indexed (fn [i s]
                                    (when (or (= (:name s) fn-name)
                                              (= (:name s) (str "_" fn-name)))
@@ -388,17 +372,166 @@ typedef long ssize_t;
       (throw (ex-info (str "jank2lean.bin-verify: function symbol " fn-name
                            " not found in .text of " obj-path)
                       {:obj-path obj-path :fn-name fn-name :symbols sorted}))
-      (let [base (:addr (first sorted))
-            start-addr (:addr (nth sorted idx))
-            start (-' start-addr base)
+      (let [sym (nth sorted idx)
+            start-addr (:addr sym)
+            start (-' start-addr base-addr)
+            sym-sz (or (:size sym) 0)
             next-sym (first (filter (fn [s] (> (:addr s) start-addr)) (subvec sorted (inc idx))))
-            end (if next-sym
-                  (min (count text) (-' (:addr next-sym) base))
-                  (count text))]
+            end (cond
+                  (> sym-sz 0) (min (count text) (+' start sym-sz))
+                  next-sym (min (count text) (-' (:addr next-sym) base-addr))
+                  :else (count text))]
         (if (or (< start 0) (> start (count text)) (<= end start))
           (throw (ex-info (str "jank2lean.bin-verify: invalid symbol slice for " fn-name)
                           {:fn-name fn-name :start start :end end :text-len (count text)}))
           (subvec text start end))))))
+
+(defn- extract-macho64-fn-slice
+  "Pure-jank Mach-O64 `LC_SYMTAB` symbol extractor (cross-OS, zero dependency on GNU `nm`):
+  locates `fn-name`'s exact byte range inside `(__TEXT,__text)`."
+  [obj-path text fn-name]
+  (let [hdr (host/read-bytes-range obj-path 0 32)
+        ncmds (u32-le hdr 16)
+        sizeofcmds (u32-le hdr 20)
+        cmds (host/read-bytes-range obj-path 32 sizeofcmds)
+        meta
+        (loop [idx 0
+               off 0
+               sect-num 0
+               text-sect-idx nil
+               text-vmaddr 0
+               symtab nil]
+          (if (or (>= idx ncmds) (>= off (count cmds)))
+            {:text-sect-idx text-sect-idx :text-vmaddr text-vmaddr :symtab symtab}
+            (let [cmd (u32-le cmds off)
+                  cmdsize (u32-le cmds (+' off 4))]
+              (cond
+                (= cmd LC-SEGMENT-64)
+                (let [nsects (u32-le cmds (+' off 64))
+                      found-sect
+                      (loop [s 0
+                             soff (+' off 72)]
+                        (if (>= s nsects)
+                          nil
+                          (let [sectname (cstr-at cmds soff 16)
+                                segname (cstr-at cmds (+' soff 16) 16)]
+                            (if (and (= sectname "__text") (= segname "__TEXT"))
+                              {:idx (+' sect-num s 1) :vmaddr (u64-le cmds (+' soff 32))}
+                              (recur (inc s) (+' soff 80))))))]
+                  (recur (inc idx) (+' off cmdsize) (+' sect-num nsects)
+                         (or text-sect-idx (:idx found-sect))
+                         (if (and (nil? text-sect-idx) found-sect) (:vmaddr found-sect) text-vmaddr)
+                         symtab))
+
+                (= cmd LC-SYMTAB)
+                (recur (inc idx) (+' off cmdsize) sect-num text-sect-idx text-vmaddr
+                       {:symoff (u32-le cmds (+' off 8))
+                        :nsyms (u32-le cmds (+' off 12))
+                        :stroff (u32-le cmds (+' off 16))
+                        :strsize (u32-le cmds (+' off 20))})
+
+                :else
+                (recur (inc idx) (+' off cmdsize) sect-num text-sect-idx text-vmaddr symtab)))))]
+    (when-not (and (:text-sect-idx meta) (:symtab meta))
+      (throw (ex-info (str "jank2lean.bin-verify: missing LC_SYMTAB or __text in " obj-path)
+                      {:obj-path obj-path :meta meta})))
+    (let [{:keys [text-sect-idx text-vmaddr symtab]} meta
+          {:keys [symoff nsyms stroff strsize]} symtab
+          sym-bytes (host/read-bytes-range obj-path symoff (*' nsyms 16))
+          str-bytes (host/read-bytes-range obj-path stroff strsize)
+          syms
+          (loop [i 0
+                 acc []]
+            (if (>= i nsyms)
+              acc
+              (let [off (*' i 16)
+                    n-strx (u32-le sym-bytes off)
+                    n-type (nth sym-bytes (+' off 4))
+                    n-sect (nth sym-bytes (+' off 5))
+                    n-value (u64-le sym-bytes (+' off 8))]
+                (if (and (= 0 (bit-and n-type 224))    ;; not N_STAB
+                         (= 14 (bit-and n-type 14))    ;; N_SECT
+                         (= n-sect text-sect-idx)
+                         (< n-strx strsize))
+                  (let [sname (cstr-at str-bytes n-strx (-' strsize n-strx))]
+                    (recur (inc i)
+                           (if (empty? sname)
+                             acc
+                             (conj acc {:addr n-value :size 0 :name sname}))))
+                  (recur (inc i) acc)))))]
+      (slice-from-text-symbols obj-path text text-vmaddr syms fn-name))))
+
+(defn- extract-elf64-fn-slice
+  "Pure-jank ELF64 `.symtab` symbol extractor (cross-OS, zero dependency on `nm`):
+  locates `fn-name`'s exact byte range inside `.text` using `st_value` and `st_size`."
+  [obj-path text fn-name]
+  (let [hdr (host/read-bytes-range obj-path 0 64)
+        e-shoff (u64-le hdr 40)
+        e-shentsize (u16-le hdr 58)
+        e-shnum (u16-le hdr 60)
+        e-shstrndx (u16-le hdr 62)
+        sht (host/read-bytes-range obj-path e-shoff (*' e-shnum e-shentsize))
+        str-sh-off (*' e-shstrndx e-shentsize)
+        shstrtab (host/read-bytes-range obj-path
+                                        (u64-le sht (+' str-sh-off 24))
+                                        (u64-le sht (+' str-sh-off 32)))
+        meta
+        (loop [i 0
+               text-info nil
+               symtab-info nil]
+          (if (>= i e-shnum)
+            {:text text-info :symtab symtab-info}
+            (let [sh-off (*' i e-shentsize)
+                  sh-name (u32-le sht sh-off)
+                  sh-type (u32-le sht (+' sh-off 4))
+                  sh-addr (u64-le sht (+' sh-off 16))
+                  sh-offset (u64-le sht (+' sh-off 24))
+                  sh-size (u64-le sht (+' sh-off 32))
+                  sh-link (u32-le sht (+' sh-off 40))
+                  sh-entsize (u64-le sht (+' sh-off 56))
+                  sname (cstr-at shstrtab sh-name (-' (count shstrtab) sh-name))]
+              (recur (inc i)
+                     (if (and (nil? text-info) (= sname ".text"))
+                       {:shndx i :addr sh-addr}
+                       text-info)
+                     (if (and (nil? symtab-info) (= sh-type SHT-SYMTAB))
+                       {:offset sh-offset :size sh-size :link sh-link :entsize sh-entsize}
+                       symtab-info)))))]
+    (when-not (and (:text meta) (:symtab meta))
+      (throw (ex-info (str "jank2lean.bin-verify: missing .text or .symtab in " obj-path)
+                      {:obj-path obj-path :meta meta})))
+    (let [{text-shndx :shndx text-addr :addr} (:text meta)
+          {:keys [offset size link entsize]} (:symtab meta)
+          entsz (if (> entsize 0) entsize 24)
+          nsyms (quot size entsz)
+          str-hdr-off (*' link e-shentsize)
+          strtab-off (u64-le sht (+' str-hdr-off 24))
+          strtab-sz (u64-le sht (+' str-hdr-off 32))
+          sym-bytes (host/read-bytes-range obj-path offset size)
+          str-bytes (host/read-bytes-range obj-path strtab-off strtab-sz)
+          syms
+          (loop [i 0
+                 acc []]
+            (if (>= i nsyms)
+              acc
+              (let [off (*' i entsz)
+                    st-name (u32-le sym-bytes off)
+                    st-info (nth sym-bytes (+' off 4))
+                    st-shndx (u16-le sym-bytes (+' off 6))
+                    st-value (u64-le sym-bytes (+' off 8))
+                    st-size (u64-le sym-bytes (+' off 16))
+                    st-type (bit-and st-info 15)]
+                (if (and (= st-shndx text-shndx)
+                         (> st-name 0)
+                         (< st-name strtab-sz)
+                         (contains? #{0 2} st-type))
+                  (let [sname (cstr-at str-bytes st-name (-' strtab-sz st-name))]
+                    (recur (inc i)
+                           (if (empty? sname)
+                             acc
+                             (conj acc {:addr st-value :size st-size :name sname}))))
+                  (recur (inc i) acc)))))]
+      (slice-from-text-symbols obj-path text text-addr syms fn-name))))
 
 (defn verify-aot-binary!
   "Verify a real compiled AOT binary (`:macho64`, `:elf64-a64`, or `:elf64-x64`):
@@ -480,7 +613,7 @@ typedef long ssize_t;
                           (str "clang++ Mach-O64 ARM64 " name))
             (let [img (parse-macho64 o-a64 {:read-text? true})
                   full-text (bi/macho64-extract-text img)
-                  text (if fn-name (extract-fn-text-slice o-a64 full-text fn-name) full-text)]
+                  text (if fn-name (extract-macho64-fn-slice o-a64 full-text fn-name) full-text)]
               (when-not (bi/macho64-header-ok? img)
                 (throw (ex-info (str "Lean-proved macho64-header-ok? rejected " name) {:img img})))
               (when-let [exp (:a64 expected)]
@@ -503,7 +636,7 @@ typedef long ssize_t;
                           (str "clang++ ELF64 x86-64 " name))
             (let [img (parse-elf64 o-x64 {:expected-machine EM-X86-64 :read-text? true})
                   full-text (bi/elf64-extract-text img)
-                  text (if fn-name (extract-fn-text-slice o-x64 full-text fn-name) full-text)]
+                  text (if fn-name (extract-elf64-fn-slice o-x64 full-text fn-name) full-text)]
               (when-not (bi/elf64-header-ok? img)
                 (throw (ex-info (str "Lean-proved elf64-header-ok? rejected " name) {:img img})))
               (when-let [exp (:x64 expected)]
