@@ -55,6 +55,8 @@
           - [ ] cpp one (also show overflowing catching)
           - [ ] functional programming example (map, reduce, whatever example)
           - [ ] using atom
+            - [ ] simple
+            - [ ] maybe bank transfer using spit/slurp
           - [ ] faults
             - [ ] some code that looks fine but that when has some network tricky fault, will just not work and the proof would catch it naturally
             - [ ] file system
