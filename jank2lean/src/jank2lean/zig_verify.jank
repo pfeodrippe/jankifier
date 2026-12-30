@@ -2621,11 +2621,14 @@
         :failed [{:stage :parse :error (:parse-error synth)}]}
        (let [mirrors (:mirrors synth)
              zig-proved (atom [])
+             proved-pure-thms (atom {})
              failed (atom [])
              isa-a64-proved (atom [])
              isa-x64-proved (atom [])
-             isa-skipped (atom [])]
-         ;; 1. Automatically prove `jank <=> raw .zig` for EVERY function in `:fn-order`!
+             isa-skipped (atom [])
+             isa-unproved (atom [])
+             verify-isa-strict? (boolean (:verify-isa-strict? opts))]
+         ;; 1. Automatically prove `jank <=> raw .zig` bottom-up for EVERY function in `:fn-order`!
          (doseq [f user-fns]
            (let [base-k (or (:base-key f) (:key f))
                  fkey (:key f)
@@ -2664,6 +2667,10 @@
                                 :else
                                   (list '= lhs rhs))
                      f-sub-order (zig/collect-fn-order [base-k])
+                     callee-pure-thms (vec (keep (fn [sf]
+                                                   (when (not= (:key sf) fkey)
+                                                     (get (deref proved-pure-thms) (:key sf))))
+                                                 f-sub-order))
                      f-orig-syms (vec (distinct (keep (fn [sf]
                                                         (when-not (contains? #{:global-atom :def-const} (:kind sf))
                                                           (symbol (or (:base-key sf) (:key sf)))))
@@ -2674,12 +2681,24 @@
                                                                   sz (zig/zig-fn-name sb (:argc sf) (:multi? sf))]
                                                               (:sym (get mirrors sz)))))
                                                         f-sub-order)))
-                     all-simp-syms (vec (distinct (concat f-mirror-syms f-orig-syms)))
-                     proof-steps [(list 'jank2lean/simp all-simp-syms)
+                     generic-lemmas ['jank2lean/fold-or-eq-filter-pos
+                                     'jank2lean/fold-or-eq-filter-pos-nat
+                                     'jank2lean/fold-or-if-eq-any
+                                     'jank2lean/fold-or-if-eq-mem
+                                     'jank2lean/add-foldl-mod-eq]
+                     ;; First try compositional proof (unfolding only f itself + proved callee theorems),
+                     ;; then fall back to full callee unfolding + generic lemmas + grind!
+                     self-simp-syms (vec (distinct (concat [msym target-q] callee-pure-thms generic-lemmas)))
+                     all-simp-syms (vec (distinct (concat f-mirror-syms f-orig-syms callee-pure-thms generic-lemmas)))
+                     proof-steps [(list 'jank2lean/try-step (list 'jank2lean/simp self-simp-syms))
                                   (list 'jank2lean/try-step 'jank2lean/rfl)
+                                  (list 'jank2lean/try-step (list 'jank2lean/simp all-simp-syms))
+                                  (list 'jank2lean/try-step 'jank2lean/rfl)
+                                  (list 'jank2lean/try-step 'jank2lean/omega)
                                   (list 'jank2lean/try-step 'jank2lean/grind)]
                      thm-sym (symbol (str prefix "__thm_" zfn))
                      thm-opts (cond-> {:proof proof-steps}
+                                (seq callee-pure-thms) (assoc :uses callee-pure-thms)
                                 throws? (assoc :effects #{:throw :uncaught}))
                      thm-val (binding [*ns* (find-ns (symbol target-ns))]
                                (eval (list 'jank2lean/defthm thm-sym
@@ -2690,33 +2709,42 @@
                                (deref (resolve thm-sym)))
                      res (rt/check-named! thm-val)]
                  (if (= :ok (:status res))
-                   (swap! zig-proved conj fkey)
+                   (do
+                     (swap! zig-proved conj fkey)
+                     (when-not stateful?
+                       (swap! proved-pure-thms assoc fkey (symbol target-ns (name thm-sym)))))
                    (swap! failed conj {:fn fkey :stage :lean :status (:status res) :diagnostics (:diagnostics res)}))))))
          ;; 2. Automatic universal compiled-binary ISA verification (ARM64 + x86-64)!
          (when (and verify-isa? (zig/zig-available?))
            (doseq [f user-fns]
-             (when (fn-eligible-for-auto-isa? f alloc-fns throw-fns)
-               (let [base-k (or (:base-key f) (:key f))
-                     compiled (compile-zig-kernel-bytes! base-k {:targets isa-targets})]
-                 (when-let [a64 (:a64-bytes compiled)]
-                   (let [r (verify-isa-arch-universal! f :macho-a64 a64 target-ns)]
-                     (if (= :ok (:status r))
-                       (swap! isa-a64-proved conj base-k)
-                       (swap! isa-skipped conj {:fn base-k :arch :macho-a64 :status (:status r)
-                                                :diagnostics (:diagnostics (:res r))}))))
-                 (when-let [x64 (:x64-bytes compiled)]
-                   (let [r (verify-isa-arch-universal! f :elf-x64 x64 target-ns)]
-                     (if (= :ok (:status r))
-                       (swap! isa-x64-proved conj base-k)
-                       (swap! isa-skipped conj {:fn base-k :arch :elf-x64 :status (:status r)
-                                                :diagnostics (:diagnostics (:res r))}))))))))
-         {:ok? (empty? (deref failed))
-          :total-fns (count user-fns)
-          :zig-proved (deref zig-proved)
-          :isa-a64-proved (deref isa-a64-proved)
-          :isa-x64-proved (deref isa-x64-proved)
-          :isa-skipped (deref isa-skipped)
-          :failed (deref failed)})))))
+             (let [base-k (or (:base-key f) (:key f))]
+               (if (fn-eligible-for-auto-isa? f alloc-fns throw-fns)
+                 (let [compiled (compile-zig-kernel-bytes! base-k {:targets isa-targets})]
+                   (when-let [a64 (:a64-bytes compiled)]
+                     (let [r (verify-isa-arch-universal! f :macho-a64 a64 target-ns)]
+                       (if (= :ok (:status r))
+                         (swap! isa-a64-proved conj base-k)
+                         (swap! isa-skipped conj {:fn base-k :arch :macho-a64 :status (:status r)
+                                                  :diagnostics (:diagnostics (:res r))}))))
+                   (when-let [x64 (:x64-bytes compiled)]
+                     (let [r (verify-isa-arch-universal! f :elf-x64 x64 target-ns)]
+                       (if (= :ok (:status r))
+                         (swap! isa-x64-proved conj base-k)
+                         (swap! isa-skipped conj {:fn base-k :arch :elf-x64 :status (:status r)
+                                                  :diagnostics (:diagnostics (:res r))})))))
+                 (swap! isa-unproved conj base-k)))))
+         (let [isa-ok? (if verify-isa-strict?
+                         (and (empty? (deref isa-skipped))
+                              (empty? (deref isa-unproved)))
+                         true)]
+           {:ok? (and (empty? (deref failed)) isa-ok?)
+            :total-fns (count user-fns)
+            :zig-proved (deref zig-proved)
+            :isa-a64-proved (deref isa-a64-proved)
+            :isa-x64-proved (deref isa-x64-proved)
+            :isa-skipped (deref isa-skipped)
+            :isa-unproved (deref isa-unproved)
+            :failed (deref failed)}))))))
 
 ;; Register Phase L.10 automatic verification hook into `jank2lean.zig`!
 (reset! zig/verify-build-hook verify-program!)

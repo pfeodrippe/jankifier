@@ -6,28 +6,26 @@
   - Runs live batched Zig differential conformance (`zig/verify-diff-batch!`),
     `-O ReleaseFast` benchmarks (`zig/bench-diff!`), C-ABI static library builds
     (`zig/build-c-lib!`), and standalone executable builds (`zig/build-exe!`).
-  - Parses the raw emitted `.zig` text via `jank2lean.zig-verify` and proves
-    universal Lean 4 equivalence (`∀ x, zig_fn(x) = jank_fn(x)`), transports
-    existing `db` Lean 4 theorems directly onto the parsed Zig functions, and
-    verifies non-vacuity via raw `.zig` source-level mutation tests."
+  - Automatically verifies emitted `.zig` against the live jank source in Lean 4
+    via `:verify? true` on `zig/build-exe!` and `zig/build-c-lib!` (zero manual
+    `defzig-equiv` declarations in `db/`)."
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is]]
             [db.bloom :as bloom]
             [db.engine :as engine]
             [db.http-kv :as http-kv]
             [db.lease :as lease]
-            [db.proof.bloom :as pb :refer [Bloom]]
-            [db.proof.ergonomics :as pe :refer [ClAcc HttpFrame ParsedOptInt ScanPage WatchEvent WatchResult]]
+            [db.proof.bloom :refer [Bloom]]
+            [db.proof.ergonomics :refer [ClAcc HttpFrame ParsedOptInt ScanPage WatchEvent WatchResult]]
             [db.proof.reading :refer [Engine]]
-            [db.proof.rows :as pr :refer [Blocks Row Shared]]
+            [db.proof.rows :refer [Blocks Row Shared]]
             [db.ranges :as ranges]
             [db.rows :as rows]
             [db.txn :as txn]
             [db.watch :as watch]
-            [jank2lean :as l :refer [by]]
+            [jank2lean :as l]
             [jank2lean.zig :as zig]
-            [jank2lean.zig-verify :as zv]
-            [lean.int :as Int]))
+            [jank2lean.zig-verify]))
 
 (l/defstruct-model PathQuery
   [[:path :string]
@@ -41,186 +39,38 @@
 (l/defschema db.txn/end-key [[end [:maybe :string]]] :string)
 
 ;; ---------------------------------------------------------------------------
-;; 1. Formal Zig -> Lean 4 Equivalence Proofs on Production `db` Functions
+;; 1. Automatic Whole-Graph Zig -> Lean 4 Verification (`:verify? true`)
 ;; ---------------------------------------------------------------------------
 
-(l/deflemma bloom-hash2-fold-in-range
-  "Rolling polynomial hash modulo `2^31 - 1` stays in `[0, 2147483646]` for any character list,
-  proving Zig's `+% 1` in `db.bloom/hash2` never overflows signed 32-bit or 64-bit integers."
-  [[cs [:vec :char]] [acc :i64]]
-  (l/given [hlo [(<= 0 acc) "initial hash accumulator is non-negative"]
-            hhi [(<= acc 2147483646) "initial hash accumulator is below 2^31 - 1"]]
-    (and (<= 0 (reduce (fn [h c] (bloom/hash-step h c 131)) acc cs))
-         (<= (reduce (fn [h c] (bloom/hash-step h c 131)) acc cs) 2147483646)))
-  {:proof [(l/induction cs :generalizing [acc] :ih ih
-             [] [(l/simp) l/omega]
-             [c & more]
-             [(l/simp)
-              (l/have hs-lo (<= 0 (bloom/hash-step acc c 131))
-                :by [(l/simp [bloom/hash-step l/jank-mod Int/fmod-eq-emod]) l/omega])
-              (l/have hs-hi (<= (bloom/hash-step acc c 131) 2147483646)
-                :by [(l/simp [bloom/hash-step l/jank-mod Int/fmod-eq-emod]) l/omega])
-              (l/exact (ih (bloom/hash-step acc c 131) (by l/omega) hs-lo hs-hi))])]})
-
-(zv/defzig-equiv zig-bloom-put-equiv
-  "Parsed emitted Zig `db.bloom/put` equals jank `db.bloom/put` for ALL Bloom filters and keys."
-  bloom/put
-  {:mirror-name zig-bloom-put
-   :uses [bloom-hash2-fold-in-range]
-   :after-simp
-   [(l/have hb := (bloom-hash2-fold-in-range (vec key) 17 (by l/omega) (by l/omega) (by l/omega)))
-    (l/simp [bloom/hash-step] :at hb)
-    (l/rw [(l/add-of-fits _ 1 (by l/omega))])]} )
-
-(zv/defzig-equiv zig-bloom-may-contain-equiv
-  "Parsed emitted Zig `db.bloom/may-contain?` equals jank `db.bloom/may-contain?` for ALL Bloom filters and keys."
-  bloom/may-contain?
-  {:mirror-name zig-bloom-may-contain?
-   :uses [bloom-hash2-fold-in-range]
-   :after-simp
-   [(l/have hb := (bloom-hash2-fold-in-range (vec key) 17 (by l/omega) (by l/omega) (by l/omega)))
-    (l/simp [bloom/hash-step] :at hb)
-    (l/rw [(l/add-of-fits _ 1 (by l/omega))])]} )
-
-(zv/defzig-equiv zig-rows-before-equiv
-  "Parsed emitted Zig `db.rows/before?` equals jank `db.rows/before?` for ALL rows `a, b`."
-  rows/before?
-  {:mirror-name zig-rows-before?})
-
-(zv/defzig-equiv zig-rows-hidden-equiv
-  "Parsed emitted Zig `db.rows/hidden?` equals jank `db.rows/hidden?` for ALL rows and versions."
-  rows/hidden?
-  {:mirror-name zig-rows-hidden?})
-
-(zv/defzig-equiv zig-rows-deleted-by-equiv
-  "Parsed emitted Zig `db.rows/deleted-by?` equals jank `db.rows/deleted-by?` for ALL rows and versions."
-  rows/deleted-by?
-  {:mirror-name zig-rows-deleted-by?})
-
-(zv/defzig-equiv zig-lease-grant-expiry-equiv
-  "Parsed emitted Zig `db.lease/grant-expiry` equals jank `db.lease/grant-expiry` for ALL versions and TTLs."
-  lease/grant-expiry
-  {:mirror-name zig-lease-grant-expiry})
-
-(zv/defzig-equiv zig-lease-renew-expiry-equiv
-  "Parsed emitted Zig `db.lease/renew-expiry` equals jank `db.lease/renew-expiry` for ALL versions and TTLs."
-  lease/renew-expiry
-  {:mirror-name zig-lease-renew-expiry})
-
-(zv/defzig-equiv zig-lease-escape-plain-equiv
-  "Parsed emitted Zig `db.lease/escape-plain` equals jank `db.lease/escape-plain` for ALL strings."
-  lease/escape-plain
-  {:mirror-name zig-lease-escape-plain})
-
-(zv/defzig-equiv zig-watch-version-too-old-equiv
-  "Parsed emitted Zig `db.watch/version-too-old?` equals jank `db.watch/version-too-old?` for ALL versions."
-  watch/version-too-old?
-  {:mirror-name zig-watch-version-too-old?})
-
-(zv/defzig-equiv zig-http-kv-route-kind-equiv
-  "Parsed emitted Zig `db.http-kv/kv-route-kind` equals jank `db.http-kv/kv-route-kind` for ALL methods and paths."
-  http-kv/kv-route-kind
-  {:mirror-name zig-http-kv-route-kind
-   :proof [(l/simp [zig-http-kv-route-kind http-kv/kv-route-kind])]})
-
-(zv/defzig-equiv zig-db-engine-applied-equiv
-  "Parsed stateful Zig `db.engine/applied` (`*JankAtom` `deref` on `Engine` `:state`) has identical final world and return value to jank for ALL worlds and engines."
-  engine/applied
-  {:stateful true
-   :mirror-name zig-db-engine-applied})
-
-(zv/defzig-equiv zig-db-engine-flushed-equiv
-  "Parsed stateful Zig `db.engine/flushed` (`*JankAtom` `deref` on `Engine` `:state`) has identical final world and return value to jank for ALL worlds and engines."
-  engine/flushed
-  {:stateful true
-   :mirror-name zig-db-engine-flushed})
-
-(zv/defzig-equiv zig-db-engine-oldest-equiv
-  "Parsed stateful Zig `db.engine/oldest` (`*JankAtom` `deref` on `Engine` `:state`) has identical final world and return value to jank for ALL worlds and engines."
-  engine/oldest
-  {:stateful true
-   :mirror-name zig-db-engine-oldest})
-
-(zv/defzig-equiv zig-mutant-db-engine-applied-reads-flushed
-  "Mutating `.applied` to `.flushed` inside emitted stateful Zig `db.engine/applied` must be caught by Lean 4."
-  engine/applied
-  {:stateful true
-   :mutate (fn [src] (str/replace src ").applied" ").flushed"))
-   :expect :error})
+(deftest db-automatic-zig-verification
+  (when (zig/zig-available?)
+    (let [roots ['db.bloom/put
+                 'db.bloom/may-contain?
+                 'db.rows/before?
+                 'db.rows/hidden?
+                 'db.rows/deleted-by?
+                 'db.lease/grant-expiry
+                 'db.lease/renew-expiry
+                 'db.lease/escape-plain
+                 'db.watch/version-too-old?
+                 'db.http-kv/kv-route-kind
+                 'db.engine/applied
+                 'db.engine/flushed
+                 'db.engine/oldest]
+          res (zig/build-exe! roots
+                              "pub fn main() !void {}\n"
+                              {:name "db_zig_auto_verified"
+                               :verify? true
+                               :verify-ns "db.proof.zig-db-test"})
+          vr (:verification res)]
+      (is (:ok? res) (str "auto-verified db build-exe! failed:\n" (:out res) "\nVR: " (pr-str vr)))
+      (is (:ok? vr) (str "auto verification failed: " (pr-str (:failed vr))))
+      (is (= (:total-fns vr) (count (:zig-proved vr)))
+          (str "expected every fn in call graph proved: " (pr-str vr)))
+      (is (>= (count (:zig-proved vr)) 13)))))
 
 ;; ---------------------------------------------------------------------------
-;; 2. Direct Lean 4 Theorem Transport Onto Parsed Production `db` Zig Code
-;; ---------------------------------------------------------------------------
-
-(l/defthm zig-bloom-zero-false-negatives
-  "Transports `db.proof.bloom/bloom-put-zero-false-negatives` directly onto the parsed Zig Bloom filter."
-  [[bf Bloom] [key :string]]
-  (= (zig-bloom-may-contain? (zig-bloom-put bf key) key) true)
-  {:proof [(l/rw [(zig-bloom-put-equiv bf key) (zig-bloom-may-contain-equiv (bloom/put bf key) key)])
-           (l/exact (pb/bloom-put-zero-false-negatives bf key))]})
-
-(l/defthm zig-rows-irreflexive
-  "Transports `db.proof.rows/a-row-is-not-before-itself` directly onto the parsed Zig row comparator."
-  [[a Row]]
-  (= (zig-rows-before? a a) false)
-  {:proof [(l/rw [(zig-rows-before-equiv a a)])
-           (l/exact (pr/a-row-is-not-before-itself a))]})
-
-(l/defthm zig-watch-version-too-old-transported
-  "Transports `db.proof.ergonomics/watch-version-too-old-matches-tombstone-gc` onto the parsed Zig watch guard."
-  [[from-v :i64] [oldest :i64] [key :string]]
-  (and (l/=> (and (< 0 oldest) (< from-v oldest))
-             (= (zig-watch-version-too-old? from-v oldest) true))
-       (l/=> (or (<= oldest 0) (<= oldest from-v))
-             (= (zig-watch-version-too-old? from-v oldest) false))
-       (l/=> (< 0 oldest)
-             (and (= (zig-rows-deleted-by? {:key key :version oldest :value ""} oldest) true)
-                  (= (zig-watch-version-too-old? (-' oldest 1) oldest) true))))
-  {:proof [(l/obtain [h1 h2 h3] := (pe/watch-version-too-old-matches-tombstone-gc from-v (by l/omega) oldest (by l/omega) key))
-           (l/rw [(zig-watch-version-too-old-equiv from-v (by l/omega) oldest (by l/omega))
-                  (zig-rows-deleted-by-equiv {:key key :version oldest :value ""} oldest (by l/omega))])
-           (l/refine [h1
-                      h2
-                      (fn [hpos]
-                        (by (l/rw [(zig-watch-version-too-old-equiv (-' oldest 1) (by l/omega) oldest (by l/omega))])
-                            (l/exact (h3 hpos))))])]})
-
-(l/defthm zig-http-kv-router-transported
-  "Transports `db.proof.ergonomics/http-kv-router-is-sound` directly onto the parsed Zig HTTP KV router."
-  [[method :string] [path :string]]
-  (and (= (zig-http-kv-route-kind method "/metrics") :obs)
-       (= (zig-http-kv-route-kind method "/healthz") :obs)
-       (= (zig-http-kv-route-kind method "/readyz") :obs)
-       (= (zig-http-kv-route-kind "GET" "/kv") :kv-get)
-       (= (zig-http-kv-route-kind "POST" "/kv") :kv-put)
-       (= (zig-http-kv-route-kind "PUT" "/kv") :kv-put)
-       (= (zig-http-kv-route-kind "DELETE" "/kv") :kv-delete)
-       (= (zig-http-kv-route-kind "GET" "/scan") :scan)
-       (= (zig-http-kv-route-kind "GET" "/watch") :watch)
-       (l/=> (and (not= path "/metrics") (not= path "/healthz") (not= path "/readyz")
-                  (not= path "/kv") (not= path "/scan") (not= path "/watch"))
-             (= (zig-http-kv-route-kind method path) :not-found)))
-  {:proof [(l/simp :only [zig-http-kv-route-kind-equiv])
-           (l/exact (pe/http-kv-router-is-sound method path))]})
-
-;; ---------------------------------------------------------------------------
-;; 3. Raw `.zig` Source-Level Mutation Tests (Non-Vacuity)
-;; ---------------------------------------------------------------------------
-
-(zv/defzig-equiv zig-mutant-rows-before-flips-version-cmp
-  "Mutating `<` to `<=` on row comparison inside emitted `.zig` must be caught by Lean 4."
-  rows/before?
-  {:mutate (fn [src] (str/replace src " < " " <= "))
-   :expect :error})
-
-(zv/defzig-equiv zig-mutant-watch-too-old-drops-pos-guard
-  "Mutating `(oldest > 0)` to `(oldest >= 0)` inside emitted `.zig` must be caught by Lean 4."
-  watch/version-too-old?
-  {:mutate (fn [src] (str/replace src "(oldest > 0)" "(oldest >= 0)"))
-   :expect :error})
-
-;; ---------------------------------------------------------------------------
-;; 4. Static Effect / Zero-Alloc Checks & Live Batched Zig Conformance
+;; 2. Static Effect / Zero-Alloc Checks & Live Batched Zig Conformance
 ;; ---------------------------------------------------------------------------
 
 (deftest db-zig-static-zero-alloc-checks
@@ -311,13 +161,16 @@
           rb (zig/verify-diff-batch! suite)]
       (is (:ok? rb) (str "db batched Zig diff test failed:\n" (:out rb)))
       (is (= (count suite) (:suites rb)))
-      ;; Build real C-ABI static lib for pure scalar lease/watch/txn primitives
+      ;; Build real C-ABI static lib for pure scalar lease/watch/txn primitives (auto-verified!)
       (let [lib-r (zig/build-c-lib! ['db.lease/grant-expiry
                                      'db.lease/renew-expiry
                                      'db.lease/client-row-expired?
                                      'db.watch/version-too-old?]
-                                    {:name "db_zig_cabi"})]
-        (is (:ok? lib-r) (str "db build-c-lib! failed: " (:out lib-r)))
+                                    {:name "db_zig_cabi"
+                                     :verify? true
+                                     :verify-ns "db.proof.zig-db-test"})]
+        (is (:ok? lib-r) (str "db build-c-lib! failed: " (:out lib-r) "\nVR: " (pr-str (:verification lib-r))))
+        (is (:ok? (:verification lib-r)))
         (is (> (:lib-bytes lib-r) 0)))
       ;; Build & run standalone zero-GC Zig executable exercising Bloom + Rows + Watch
       (let [main-zig

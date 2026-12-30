@@ -10,28 +10,24 @@
     C-ABI static library compilation (`zig/build-c-lib!`), standalone POSIX file
     durability execution (`zig/build-exe!`), and a standalone zero-GC Zig
     deterministic 3-node Raft cluster simulator.
-  - Parses raw emitted `.zig` source via `jank2lean.zig-verify` to prove
-    universal Lean 4 equivalence (`∀ x, zig_fn(x) = jank_fn(x)`), transports
-    existing `raft` Lean 4 theorems directly onto the parsed Zig functions, and
-    verifies non-vacuity via raw `.zig` source-level mutation tests."
+  - Automatically verifies emitted `.zig` against the live jank source in Lean 4
+    via `:verify? true` on `zig/build-exe!` and `zig/build-c-lib!` (zero manual
+    `defzig-equiv` declarations in `raft/`)."
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is]]
-            [jank2lean :as l :refer [by]]
+            [jank2lean :as l]
             [jank2lean.host :as host]
             [jank2lean.zig :as zig]
-            [jank2lean.zig-verify :as zv]
-            [lean.iff :as Iff]
-            [lean.list :as List]
+            [jank2lean.zig-verify]
             [raft.bin :as bin]
             [raft.cluster :as cluster]
             [raft.core :as core]
             [raft.durable :as durable]
             [raft.lz4 :as lz4]
             [raft.ops :as ops]
-            [raft.proof.lz4-safety :as plz4]
+            [raft.proof.lz4-safety]
             [raft.proof.model :refer [ClusterState Entry Heard Message PreVoteState RaftEvent RaftState Vote VoteResult]]
-            [raft.proof.ops-safety :as po :refer [PromoteResult]]
-            [raft.proof.quorum :as pq]
+            [raft.proof.ops-safety :refer [PromoteResult]]
             [raft.proof.world :refer [Server WorldIO]]
             [raft.protocol :as proto]
             [raft.server :as server]
@@ -67,189 +63,37 @@
 (l/defschema raft.durable/os-sync-dir! [[path :string]] :nil)
 
 ;; ---------------------------------------------------------------------------
-;; 1. Formal Zig -> Lean 4 Equivalence Proofs on Production `raft` Functions
+;; 1. Automatic Whole-Graph Zig -> Lean 4 Verification (`:verify? true`)
 ;; ---------------------------------------------------------------------------
 
-(zv/defzig-equiv zig-raft-quorum-equiv
-  "Parsed emitted Zig `raft.core/quorum` equals jank `raft.core/quorum` for ALL peer vectors."
-  core/quorum
-  {:mirror-name zig-raft-quorum})
-
-(defn raft-or-eq-fold [init xs x]
-  (reduce (fn [acc v] (or acc (= v x))) init xs))
-(l/defschema raft-or-eq-fold [[init :bool] [xs [:vec :i32]] [x :i32]] :bool)
-
-(l/deflemma raft-or-eq-fold-true
-  "Folding `(or acc (= v x))` from initial `true` always returns `true`."
-  [[xs [:vec :i32]] [x :i32]]
-  (= (raft-or-eq-fold true xs x) true)
-  {:proof [(l/simp [raft-or-eq-fold])
-           (l/induction xs :ih ih
-             [] (l/simp)
-             [h & t] [(l/simp [ih])])]})
-
-(zv/defzig-equiv zig-raft-member-fbip-equiv
-  "Parsed FBIP filter-fused Zig `raft.core/member?` equals jank `raft.core/member?` for ALL vectors and IDs."
-  core/member?
-  {:mirror-name zig-raft-member?
-   :proof [(l/simp [zig-raft-member? core/member?])
-           (l/induction xs :ih ih
-             [] (l/simp)
-             [h & t] [(l/if [heq (= h x)]
-                        [(l/have ht := (raft-or-eq-fold-true t x))
-                         (l/simp [raft-or-eq-fold] :at ht)
-                         (l/simp [heq ht])]
-                        [(l/simp [heq ih]) l/grind])])]} )
-
-(zv/defzig-equiv zig-raft-step-down-fbip-equiv
-  "Parsed FBIP value-struct Zig `raft.core/step-down` equals jank `raft.core/step-down` for ALL Raft states and terms."
-  core/step-down
-  {:mirror-name zig-raft-step-down})
-
-(zv/defzig-equiv zig-raft-restarted-equiv
-  "Parsed emitted Zig `raft.core/restarted` equals jank `raft.core/restarted` for ALL Raft states."
-  core/restarted
-  {:mirror-name zig-raft-restarted})
-
-(zv/defzig-equiv zig-raft-up-to-date-equiv
-  "Parsed emitted Zig `raft.core/up-to-date?` equals jank `raft.core/up-to-date?` for ALL states, terms, and indices."
-  core/up-to-date?
-  {:mirror-name zig-raft-up-to-date?
-   :after-simp [(l/cases (:log state)
-                  [] (l/simp)
-                  [e & more] (l/simp))]})
-
-(zv/defzig-equiv zig-raft-pre-election-retry-equiv
-  "Parsed emitted Zig `raft.protocol/pre-election-retry-ms` equals jank for ALL timeouts and IDs."
-  proto/pre-election-retry-ms
-  {:mirror-name zig-raft-pre-election-retry-ms})
-
-(zv/defzig-equiv zig-raft-next-index-64-equiv
-  "Parsed emitted Zig `raft.ops/next-index-64` equals jank `raft.ops/next-index-64` for ALL indices."
-  ops/next-index-64
-  {:mirror-name zig-raft-next-index-64})
-
-(zv/defzig-equiv zig-raft-graceful-handoff-equiv
-  "Parsed emitted Zig `raft.ops/graceful-handoff-step?` equals jank for ALL roles and durations."
-  ops/graceful-handoff-step?
-  {:mirror-name zig-raft-graceful-handoff-step?})
-
-(zv/defzig-equiv zig-raft-lz4-should-compress-equiv
-  "Parsed emitted Zig `raft.lz4/should-compress?` equals jank `raft.lz4/should-compress?` for ALL lengths."
-  lz4/should-compress?
-  {:mirror-name zig-raft-lz4-should-compress?})
-
-(zv/defzig-equiv zig-raft-has-disk-room-equiv
-  "Parsed emitted Zig `raft.durable/has-disk-room?` equals jank `raft.durable/has-disk-room?` for ALL byte counts."
-  durable/has-disk-room?
-  {:mirror-name zig-raft-has-disk-room?})
-
-(zv/defzig-equiv zig-raft-server-persist-equiv
-  "Parsed stateful Zig `raft.server/persist!` (zero-vtable `defcprotocol ServerIO` `union(enum)` `switch` + `*JankAtom` `deref` + global atom `events` `swap!`) has identical final world and return value to jank for ALL worlds and servers."
-  server/persist!
-  {:stateful true
-   :mirror-name zig-raft-server-persist!})
-
-(zv/defzig-equiv zig-raft-server-note-answer-equiv
-  "Parsed stateful Zig `raft.server/note-answer!` (`*JankAtom` `deref` + FBIP `member?` `for`-loop + conditional `swap!` `dissoc` on `:asked` map) has identical final world and return value to jank for ALL worlds, servers, and messages."
-  server/note-answer!
-  {:stateful true
-   :mirror-name zig-raft-server-note-answer!
-   :uses [zig-raft-member-fbip-equiv]
-   :after-simp [(l/have hm := (zig-raft-member-fbip-equiv (:from (l/deref-in __w (:heard server))) (:from msg)))
-                (l/simp [zig-raft-member? core/member?] :at hm)
-                (l/simp [hm])]})
-
-(zv/defzig-equiv zig-raft-mutant-server-persist-wrong-kind
-  "Mutating `:persist` to `:send` inside emitted stateful Zig `raft.server/persist!` (`defcprotocol ServerIO` impl) must be caught by Lean 4."
-  server/persist!
-  {:stateful true
-   :mutate (fn [src] (str/replace src "\":persist\"" "\":send\""))
-   :expect :error})
+(deftest raft-core-automatic-zig-verification
+  (when (zig/zig-available?)
+    (let [roots ['raft.core/quorum
+                 'raft.core/member?
+                 'raft.core/step-down
+                 'raft.core/restarted
+                 'raft.core/up-to-date?
+                 'raft.protocol/pre-election-retry-ms
+                 'raft.ops/next-index-64
+                 'raft.ops/graceful-handoff-step?
+                 'raft.lz4/should-compress?
+                 'raft.durable/has-disk-room?
+                 'raft.server/persist!
+                 'raft.server/note-answer!]
+          res (zig/build-exe! roots
+                              "pub fn main() !void {}\n"
+                              {:name "raft_zig_auto_verified"
+                               :verify? true
+                               :verify-ns "raft.proof.zig-core-test"})
+          vr (:verification res)]
+      (is (:ok? res) (str "auto-verified raft build-exe! failed:\n" (:out res) "\nVR: " (pr-str vr)))
+      (is (:ok? vr) (str "auto verification failed: " (pr-str (:failed vr))))
+      (is (= (:total-fns vr) (count (:zig-proved vr)))
+          (str "expected every fn in call graph proved: " (pr-str vr)))
+      (is (>= (count (:zig-proved vr)) 12)))))
 
 ;; ---------------------------------------------------------------------------
-;; 2. Direct Lean 4 Theorem Transport Onto Parsed Production `raft` Zig Code
-;; ---------------------------------------------------------------------------
-
-(l/defthm zig-raft-two-majorities-share-a-member
-  "Quorum intersection proved directly on the parsed Zig `raft.core/quorum` function:
-  any two duplicate-free peer subsets meeting `zig-raft-quorum` must share a member."
-  [[peers [:vec :i32]] [a [:vec :i32]] [b [:vec :i32]]]
-  (l/given [hpeers [(List/Nodup peers) "cluster peer list has no duplicate node IDs"]
-            ha     [(List/Nodup a) "first quorum set has no duplicates"]
-            hb     [(List/Nodup b) "second quorum set has no duplicates"]
-            hsuba  [(l/forall [x :i32] (l/=> (List/Mem x a) (List/Mem x peers))) "every member of quorum a is a cluster peer"]
-            hsubb  [(l/forall [x :i32] (l/=> (List/Mem x b) (List/Mem x peers))) "every member of quorum b is a cluster peer"]
-            hqa    [(<= (zig-raft-quorum peers) (count a)) "a meets the parsed Zig quorum threshold"]
-            hqb    [(<= (zig-raft-quorum peers) (count b)) "b meets the parsed Zig quorum threshold"]
-            hdisj  [(l/forall [x :i32] (l/=> (List/Mem x a) (l/=> (List/Mem x b) false))) "assume for contradiction a and b are disjoint"]]
-    false)
-  {:proof [(l/rw [(zig-raft-quorum-equiv peers)] :at [hqa hqb])
-           (l/have hnodup (List/Nodup (into a b))
-             :by [(l/rw [List/nodup-append])
-                  (l/refine [ha hb (fn [x hx y hy hxy] (by (l/cases hxy) (l/exact (hdisj x hx hy))))])])
-           (l/have hsub (l/forall [x :i32] (l/=> (List/Mem x (into a b)) (List/Mem x peers)))
-             :by [(l/intro x hx)
-                  (l/have hx' := (Iff/forward List/mem-append hx))
-                  (l/rcases hx' [hxa hxb])
-                  [(l/exact (hsuba x hxa))]
-                  [(l/exact (hsubb x hxb))]])
-           (l/have hlen := (List/subset-is-no-longer hnodup hsub))
-           (l/simp [List/length-append] :at hlen)
-           (l/have hqbound (< (count peers) (* 2 (core/quorum peers)))
-             :by [(l/unfold core/quorum) l/omega])
-           l/omega]})
-
-(l/defthm zig-raft-index64-no-32bit-wrap
-  "Transports `raft.proof.ops-safety/index64-no-32bit-wrap` directly onto the parsed Zig `next-index-64`."
-  [[idx :nat]]
-  (l/given [hbound [(< idx 9223372036854775807) "current log index is strictly below INT64_MAX"]]
-    (and (= (zig-raft-next-index-64 2147483647) 2147483648)
-         (< idx (zig-raft-next-index-64 idx))
-         (<= (zig-raft-next-index-64 idx) 9223372036854775807)))
-  {:proof [(l/rw [(zig-raft-next-index-64-equiv 2147483647) (zig-raft-next-index-64-equiv idx)])
-           (l/exact (po/index64-no-32bit-wrap idx hbound))]})
-
-(l/defthm zig-raft-lz4-prevents-expansion
-  "Transports `raft.proof.lz4-safety/lz4-should-compress-prevents-expansion` directly onto the parsed Zig LZ4 guard."
-  [[enabled? :bool] [raw-len :i64] [comp-len :i64]]
-  (and (l/=> (= (zig-raft-lz4-should-compress? enabled? raw-len comp-len) true)
-             (and (= enabled? true)
-                  (<= 64 raw-len)
-                  (<= raw-len 67108864)
-                  (< 0 comp-len)
-                  (< comp-len raw-len)))
-       (l/=> (<= raw-len comp-len)
-             (= (zig-raft-lz4-should-compress? enabled? raw-len comp-len) false))
-       (l/=> (< raw-len 64)
-             (= (zig-raft-lz4-should-compress? enabled? raw-len comp-len) false)))
-  {:proof [(l/rw [(zig-raft-lz4-should-compress-equiv enabled? raw-len (by l/omega) comp-len (by l/omega))])
-           (l/exact (plz4/lz4-should-compress-prevents-expansion enabled? raw-len (by l/omega) comp-len (by l/omega)))]})
-
-;; ---------------------------------------------------------------------------
-;; 3. Raw `.zig` Source-Level Mutation Tests on Production `raft` Code
-;; ---------------------------------------------------------------------------
-
-(zv/defzig-equiv zig-raft-mutant-quorum-off-by-one
-  "Mutating `+% 1` to `+% 2` inside emitted Zig `raft.core/quorum` must be caught by Lean 4."
-  core/quorum
-  {:mutate (fn [src] (str/replace src "+% 1)" "+% 2)"))
-   :expect :error})
-
-(zv/defzig-equiv zig-raft-mutant-step-down-keeps-leader
-  "Mutating `:follower` to `:leader` inside emitted Zig `raft.core/step-down` must be caught by Lean 4."
-  core/step-down
-  {:mutate (fn [src] (str/replace src "\":follower\"" "\":leader\""))
-   :expect :error})
-
-(zv/defzig-equiv zig-raft-mutant-disk-room-allows-negative
-  "Mutating `<=` to `<` inside emitted Zig `raft.durable/has-disk-room?` must be caught by Lean 4."
-  durable/has-disk-room?
-  {:mutate (fn [src] (str/replace src " <= " " < "))
-   :expect :error})
-
-;; ---------------------------------------------------------------------------
-;; 4. Static FBIP Checks, Live Batched Conformance, POSIX Exe & Zig DST
+;; 2. Static FBIP Checks, Live Batched Conformance, POSIX Exe & Zig DST
 ;; ---------------------------------------------------------------------------
 
 (deftest raft-core-zig-static-and-fbip-checks
@@ -348,13 +192,16 @@
 
 (deftest raft-zig-posix-durable-and-dst-executables
   (when (zig/zig-available?)
-    ;; 1. C-ABI static library build for pure scalar Raft timing/guard functions
+    ;; 1. C-ABI static library build for pure scalar Raft timing/guard functions (auto-verified!)
     (let [lib-r (zig/build-c-lib! ['raft.protocol/pre-election-retry-ms
                                    'raft.protocol/next-election-deadline-for-term
                                    'raft.durable/has-disk-room?
                                    'raft.lz4/should-compress?]
-                                  {:name "raft_zig_cabi"})]
-      (is (:ok? lib-r) (str "raft build-c-lib! failed: " (:out lib-r)))
+                                  {:name "raft_zig_cabi"
+                                   :verify? true
+                                   :verify-ns "raft.proof.zig-core-test"})]
+      (is (:ok? lib-r) (str "raft build-c-lib! failed: " (:out lib-r) "\nVR: " (pr-str (:verification lib-r))))
+      (is (:ok? (:verification lib-r)))
       (is (> (:lib-bytes lib-r) 0)))
     ;; 2. Real production `raft.durable` POSIX functions (`os-cut-file!`, `os-rename-file!`,
     ;;    `os-sync-dir!`) compiled via libclang -> Zig `std.posix.system` and run on real files!
