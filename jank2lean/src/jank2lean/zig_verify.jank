@@ -36,7 +36,7 @@
 ;; ---------------------------------------------------------------------------
 
 (def ^:private zig-kw-set
-  #{"pub" "export" "fn" "const" "var" "return" "if" "else" "switch" "while"
+  #{"pub" "export" "extern" "fn" "const" "var" "return" "if" "else" "switch" "while"
     "for" "break" "continue" "try" "catch" "orelse" "and" "or" "struct"
     "union" "enum" "true" "false" "null" "void" "inline" "comptime"
     "threadlocal" "undefined" "anytype" "error" "defer"})
@@ -771,8 +771,10 @@
               exp? (is-tok? toks i :kw "export")
               k (if (or pub? exp?) (inc i) i)]
           (cond
-            ;; Skip `threadlocal var ...;` or top-level global atom `var __g_... = ...;`
-            (or (is-tok? toks i :kw "threadlocal") (is-tok? toks k :kw "var"))
+            ;; Skip `threadlocal var ...;`, `extern "C" fn ...;`, or top-level global atom `var __g_... = ...;`
+            (or (is-tok? toks i :kw "threadlocal")
+                (is-tok? toks k :kw "extern")
+                (is-tok? toks k :kw "var"))
             (let [semi (loop [m i] (if (or (>= m n) (is-tok? toks m :op ";")) (inc m) (recur (inc m))))]
               (recur semi structs adts fns fn-order))
 
@@ -923,12 +925,17 @@
         (symbol (second zt)))
       nil)))
 
+(defn- unquote-zig-ident [s]
+  (if (and (str/starts-with? s "@\"") (str/ends-with? s "\""))
+    (subs s 2 (dec (count s)))
+    s))
+
 (defn- build-struct-field-kw-map
   "Build `{zig-struct-name {zig-field-name :orig-kw}}` from `jank2lean.schema/structs`."
   []
   (reduce (fn [acc [sname sdef]]
             (let [zsn (zig/zig-ident sname)
-                  fmap (into {} (map (fn [[fk ft]] [(zig/zig-field-name fk) {:kw fk :type ft}])
+                  fmap (into {} (map (fn [[fk ft]] [(unquote-zig-ident (zig/zig-field-name fk)) {:kw fk :type ft}])
                                      (:fields sdef)))]
               (assoc acc zsn {:orig sname :fields fmap})))
           {}
@@ -1455,6 +1462,23 @@
                       (case (:stmt st)
                         :const
                         (let [nm (:name st)
+                              init-e (:init st)
+                              g-name (when (and (= (:op init-e) :addr) (= (:op (:expr init-e)) :var))
+                                       (:name (:expr init-e)))
+                              g-sym (when g-name (get (:global-atoms c) g-name))]
+                          (if g-sym
+                            [acc (-> c
+                                     (assoc-in [:local-types nm] (get (:local-types c) g-name))
+                                     (assoc-in [:local-syms nm] g-sym))]
+                            (let [ty (refine-ztype-with-init (ztype->schema-hint (:type st)) (zexpr-schema-hint init-e c))
+                                  init-j (zexpr->jank init-e c ty)
+                                  sym (symbol nm)]
+                              [(conj acc [:bind sym init-j])
+                               (-> c
+                                   (assoc-in [:local-types nm] ty)
+                                   (assoc-in [:local-syms nm] sym))])))
+                        :var
+                        (let [nm (:name st)
                               ty (refine-ztype-with-init (ztype->schema-hint (:type st)) (zexpr-schema-hint (:init st) c))
                               init-j (zexpr->jank (:init st) c ty)
                               sym (symbol nm)]
@@ -1604,6 +1628,16 @@
       (= cn "jankDiscard") (zexpr->jank a0 ctx nil)
       (= cn "jankToVal") (zexpr->jank a1 ctx (zexpr-schema-hint a1 ctx))
       (= cn "jankFromVal") (zexpr->jank a1 ctx t0)
+      (= cn "JankCStrTmp.init") (zexpr->jank a0 ctx :string)
+      (= cn "jankFromCStr") (zexpr->jank a0 ctx :string)
+      (= cn "jankToJankCStr") (zexpr->jank a0 ctx :string)
+      (= cn "jankToCStr") (zexpr->jank a1 ctx :string)
+      (and (= (:op (:callee e)) :field) (= (:field (:callee e)) "ptr") (empty? args))
+        (zexpr->jank (:target (:callee e)) ctx :string)
+      (get (:cpp-ffi-map ctx) cn)
+      (let [{:keys [cpp-nm params]} (get (:cpp-ffi-map ctx) cn)
+            jargs (mapv (fn [a p] (zexpr->jank a ctx (:schema-t p))) args params)]
+        (cons (symbol (str "cpp/" cpp-nm)) jargs))
       (= cn "jankIndexOf") (list 'clojure.string/index-of (zexpr->jank a0 ctx :string) (zexpr->jank a1 ctx :string))
       (= cn "jankLastIndexOf") (list 'clojure.string/last-index-of (zexpr->jank a0 ctx :string) (zexpr->jank a1 ctx :string))
       (= cn "jankStrBlank") (list 'clojure.string/blank? (zexpr->jank a0 ctx :string))
@@ -1883,6 +1917,11 @@
          ;; Match parsed Zig functions to original jank schemas ONLY for type signatures
          ;; (parameter names/types & return type — the BODY is parsed 100% from `zig-src`!)
          fn-order (zig/collect-fn-order [target-k])
+         cpp-ffi (zig/collect-cpp-ffi-units fn-order {})
+         cpp-ffi-map (into {} (map (fn [[cpp-nm sig]]
+                                     [(str "__jank_zig_ffi_" (zig/zig-ident cpp-nm))
+                                      (assoc sig :cpp-nm cpp-nm)])
+                                   (:fns cpp-ffi)))
          by-zfn (into {} (map (fn [f]
                                 [(zig/zig-fn-name (or (:base-key f) (:key f)) (:argc f) (:multi? f))
                                  f])
@@ -1918,10 +1957,14 @@
                          msym (if (and root-mirror-name (= zfn-name root-zfn))
                                 (symbol (name root-mirror-name))
                                 (symbol (str prefix "__" zfn-name)))
-                         mkey (str target-ns "/" msym)]
+                         mns (if (= zfn-name root-zfn)
+                               target-ns
+                               (or (:ns orig-f) target-ns))
+                         mkey (str mns "/" msym)]
                      (assoc acc zfn-name
                             {:sym (symbol mkey)
                              :short-sym msym
+                             :ns mns
                              :key mkey
                              :params params
                              :ret ret-t
@@ -1932,7 +1975,7 @@
          fn-ret-types (into {} (map (fn [[zn mi]] [zn (:ret mi)]) mirror-info))]
      ;; Translate and define each parsed Zig function in topological order
      (doseq [zfn-name (:fn-order parsed)]
-       (let [{:keys [short-sym key params ret needs-alloc? zfn]} (get mirror-info zfn-name)
+       (let [{:keys [sym short-sym ns key params ret needs-alloc? zfn]} (get mirror-info zfn-name)
              stmts (:stmts zfn)
              ret-stmt (last stmts)
              _ (when-not (and ret-stmt (= (:stmt ret-stmt) :return))
@@ -1942,6 +1985,7 @@
              ctx {:local-types (merge global-atom-types (into {} (map (fn [[zp _] [_ pt]] [zp pt]) zparams params)))
                   :local-syms (into {} (map (fn [[zp _] [ps _]] [zp ps]) zparams params))
                   :global-atoms global-atoms-map
+                  :cpp-ffi-map cpp-ffi-map
                   :arraylist-vars {}
                   :structs structs-map
                   :adts adts-map
@@ -1951,10 +1995,10 @@
              param-syms (mapv first params)
              defn-form (list 'defn short-sym param-syms body-j)
              defn-src (pr-str defn-form)]
-         (binding [*ns* (find-ns (symbol target-ns))]
+         (binding [*ns* (find-ns (symbol ns))]
            (eval defn-form))
          (rt/register-macro-def! key defn-src)
-         (schema/register! short-sym target-ns params ret)))
+         (schema/register! sym target-ns params ret)))
      ;; Locate root target's mirror
      (let [root-mi (get mirror-info root-zfn)]
        (when-not root-mi
