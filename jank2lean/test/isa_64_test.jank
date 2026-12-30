@@ -100,7 +100,7 @@
         (when-not (= 0 (:exit r))
           (throw (ex-info (str "zig build-obj failed: " (:out r)) {:out (:out r)})))
         (if (= target "aarch64-macos")
-          (:text-bytes (bv/parse-macho64 obj-p {:read-text? true}))
+          (:text-bytes (bv/parse-macho64 obj-p {:read-text? true :resolve-local-bl? true}))
           (:text-bytes (bv/parse-elf64 obj-p {:expected-machine bv/EM-X86-64 :read-text? true}))))
       (finally
         (host/remove-path-all dir)))))
@@ -114,6 +114,14 @@
 (defn spec-caller-add10 [x y]
   (isa64/wrap64 (+' (isa64/wrap64 (+' x y)) 10)))
 (l/defschema spec-caller-add10 [[x :i64] [y :i64]] :i64)
+
+(defn spec-loop-step [acc i]
+  (bit-xor (isa64/wrap64 (+' acc i)) 7))
+(l/defschema spec-loop-step [[acc :i64] [i :i64]] :i64)
+
+(defn spec-loop-hash [init n]
+  (reduce (fn [acc k] (spec-loop-step acc (-' n k))) init (range n)))
+(l/defschema spec-loop-hash [[init :i64] [n :nat]] :i64)
 
 (deftest compiled-struct-memory-branch-and-bl-call-universal-proofs
   (when (zig/zig-available?)
@@ -212,7 +220,7 @@
                                          (jank2lean/have hnlt (not (< k 0)) :by [jank2lean/omega])
                                          (jank2lean/simp [jank2lean.isa-64/x64-init jank2lean.isa-64/x64-run jank2lean.isa-64/x64-step-at jank2lean.isa-64/x64-find-entry
                                                           jank2lean.isa-64/x64-step-entry jank2lean.isa-64/x64-get jank2lean.isa-64/x64-set jank2lean.isa-64/x64-ret-val
-                                                          jank2lean.isa-64/x64-cond-holds? jank2lean.isa-64/x64-set-logic-flags
+                                                          jank2lean.isa-64/x64-cond-holds? jank2lean.isa-64/x64-set-logic-flags jank2lean.isa-64/x64-set-add-flags
                                                           jank2lean.isa-64/x64-alu-eval
                                                           jank2lean/get-def jank2lean/assoc-def jank2lean/get-assoc
                                                           jank2lean/range-def jank2lean/list-range-succ hbk hne hnlt])
@@ -225,7 +233,7 @@
                                         [(jank2lean/if [hk0 (= k 0)]
                                            [(jank2lean/simp [jank2lean.isa-64/x64-init jank2lean.isa-64/x64-run jank2lean.isa-64/x64-step-at jank2lean.isa-64/x64-find-entry
                                                              jank2lean.isa-64/x64-step-entry jank2lean.isa-64/x64-get jank2lean.isa-64/x64-set jank2lean.isa-64/x64-ret-val
-                                                             jank2lean.isa-64/x64-cond-holds? jank2lean.isa-64/x64-set-logic-flags
+                                                             jank2lean.isa-64/x64-cond-holds? jank2lean.isa-64/x64-set-logic-flags jank2lean.isa-64/x64-set-add-flags
                                                              jank2lean.isa-64/x64-alu-eval
                                                              jank2lean/get-def jank2lean/assoc-def jank2lean/get-assoc
                                                              jank2lean/range-def jank2lean/list-range-succ hbk hk0])
@@ -235,7 +243,7 @@
                                             (jank2lean/have hlt (< k 0) :by [jank2lean/omega])
                                             (jank2lean/simp [jank2lean.isa-64/x64-init jank2lean.isa-64/x64-run jank2lean.isa-64/x64-step-at jank2lean.isa-64/x64-find-entry
                                                              jank2lean.isa-64/x64-step-entry jank2lean.isa-64/x64-get jank2lean.isa-64/x64-set jank2lean.isa-64/x64-ret-val
-                                                             jank2lean.isa-64/x64-cond-holds? jank2lean.isa-64/x64-set-logic-flags
+                                                             jank2lean.isa-64/x64-cond-holds? jank2lean.isa-64/x64-set-logic-flags jank2lean.isa-64/x64-set-add-flags
                                                              jank2lean.isa-64/x64-alu-eval
                                                              jank2lean/get-def jank2lean/assoc-def jank2lean/get-assoc
                                                              jank2lean/range-def jank2lean/list-range-succ hbk hne hlt])
@@ -247,7 +255,7 @@
           (is (= :ok (:status ra)) (str "ARM64 struct/branch proof failed: " (pr-str ra)))
           (is (= :ok (:status rx)) (str "x86-64 struct/branch proof failed: " (pr-str rx))))))
 
-    ;; B. Multi-function `CALL` + `PUSH`/`POP`/`RET` (x86-64 with in-section rel32 CALL!)
+    ;; B. Multi-function `BL`/`CALL` + stack frames (`STP`/`LDP`/`RET` ARM64 + `PUSH`/`POP`/`RET` x86-64!)
     (let [call-zig
           (str "noinline fn helper_add(x: i64, y: i64) callconv(.c) i64 {\n"
                "    return x +% y;\n"
@@ -255,16 +263,46 @@
                "export fn caller_fn(x: i64, y: i64) callconv(.c) i64 {\n"
                "    return helper_add(x, y) +% 10;\n"
                "}\n")
+          a64-bs (compile-raw-zig-text-section! call-zig "aarch64-macos")
           x64-bs (compile-raw-zig-text-section! call-zig "x86_64-linux-musl")
+          a64-dec (isa64/decode-a64-all a64-bs)
           x64-dec (isa64/decode-x64-all x64-bs)
+          a64-forms (mapv isa64/a64-instr->form a64-dec)
           x64-forms (mapv isa64/x64-entry->form x64-dec)]
+      (is (not-any? #(= (:__tag %) :a64-invalid) a64-dec) (str "ARM64 call decode failed: " (pr-str a64-dec)))
+      (is (some #(= (:__tag %) :a64-bl) a64-dec) "expected real ARM64 BL instruction!")
       (is (not-any? #(= (:__tag (:instr %)) :x64-invalid) x64-dec) (str "x86-64 call decode failed: " (pr-str x64-dec)))
       (is (some #(= (:__tag (:instr %)) :x64-call) x64-dec) "expected real x86-64 CALL instruction!")
       (binding [*ns* (find-ns 'isa-64-test)]
+        (eval (list 'defn '__call_a64_bytes [] (vec a64-bs)))
         (eval (list 'defn '__call_x64_bytes [] (vec x64-bs))))
+      (jank2lean.runtime/register-macro-def! "isa-64-test/__call_a64_bytes" (pr-str (list 'defn '__call_a64_bytes [] (vec a64-bs))))
       (jank2lean.runtime/register-macro-def! "isa-64-test/__call_x64_bytes" (pr-str (list 'defn '__call_x64_bytes [] (vec x64-bs))))
+      (jank2lean.schema/register! 'isa-64-test/__call_a64_bytes "isa-64-test" [] [:vec :u8])
       (jank2lean.schema/register! 'isa-64-test/__call_x64_bytes "isa-64-test" [] [:vec :u8])
-      (let [thm
+      (let [thm-a64
+            (binding [*ns* (find-ns 'isa-64-test)]
+              (eval (list 'jank2lean/defthm '__call_a64_univ
+                          "Universal ARM64 STP + BL (Mach-O64 reloc resolved) + callee + LDP + RET equivalence for ALL x, y."
+                          '[[x :i64] [y :i64]]
+                          '(let [st (jank2lean.isa-64/a64-exec (isa-64-test/__call_a64_bytes) 8 x y 0 0 {})]
+                             (and (= (:halted st) true)
+                                  (= (:faulted st) false)
+                                  (= (jank2lean.isa-64/a64-ret-val st) (isa-64-test/spec-caller-add10 x y))))
+                          {:proof [(list 'jank2lean/have '__hdec (list '= '(jank2lean.isa-64/decode-a64-all (isa-64-test/__call_a64_bytes)) a64-forms) :by ['jank2lean/decide-kernel])
+                                   '(jank2lean/simp [jank2lean.isa-64/a64-exec __hdec])
+                                   '(jank2lean/simp [jank2lean.isa-64/a64-init jank2lean.isa-64/a64-run jank2lean.isa-64/a64-step-at jank2lean.isa-64/a64-step-one
+                                                     jank2lean.isa-64/a64-get jank2lean.isa-64/a64-set jank2lean.isa-64/a64-ret-val jank2lean.isa-64/a64-apply-shift
+                                                     jank2lean/get-def jank2lean/assoc-def jank2lean/get-assoc
+                                                     jank2lean/range-def jank2lean/list-range-succ])
+                                   '(jank2lean/try-step (jank2lean/simp-all jank2lean.isa-64/wrap64
+                                                                            isa-64-test/spec-caller-add10
+                                                                            jank2lean/bor-zero-eq-wrap64 jank2lean/wrap64-of-fits))
+                                   '(jank2lean/try-step (jank2lean/simp [jank2lean/jank-wrap64]))
+                                   '(jank2lean/try-step jank2lean/omega)
+                                   '(jank2lean/try-step jank2lean/grind)]}))
+              (deref (resolve '__call_a64_univ)))
+            thm-x64
             (binding [*ns* (find-ns 'isa-64-test)]
               (eval (list 'jank2lean/defthm '__call_x64_univ
                           "Universal x86-64 PUSH + CALL rel32 + callee + POP + RET equivalence for ALL x, y."
@@ -277,7 +315,7 @@
                                    '(jank2lean/simp [jank2lean.isa-64/x64-exec __hdec])
                                    '(jank2lean/simp [jank2lean.isa-64/x64-init jank2lean.isa-64/x64-run jank2lean.isa-64/x64-step-at jank2lean.isa-64/x64-find-entry
                                                      jank2lean.isa-64/x64-step-entry jank2lean.isa-64/x64-get jank2lean.isa-64/x64-set jank2lean.isa-64/x64-ret-val
-                                                     jank2lean.isa-64/x64-alu-eval
+                                                     jank2lean.isa-64/x64-set-add-flags jank2lean.isa-64/x64-alu-eval
                                                      jank2lean/get-def jank2lean/assoc-def jank2lean/get-assoc
                                                      jank2lean/range-def jank2lean/list-range-succ])
                                    '(jank2lean/try-step (jank2lean/simp-all jank2lean.isa-64/wrap64
@@ -287,10 +325,72 @@
                                    '(jank2lean/try-step jank2lean/omega)
                                    '(jank2lean/try-step jank2lean/grind)]}))
               (deref (resolve '__call_x64_univ)))
-            res (jank2lean.runtime/check-named! thm)]
-        (is (= :ok (:status res)) (str "x86-64 CALL/RET proof failed: " (pr-str res)))))
+            ra (jank2lean.runtime/check-named! thm-a64)
+            rx (jank2lean.runtime/check-named! thm-x64)]
+        (is (= :ok (:status ra)) (str "ARM64 BL/STP/LDP/RET proof failed: " (pr-str ra)))
+        (is (= :ok (:status rx)) (str "x86-64 CALL/RET proof failed: " (pr-str rx)))))
 
-    ;; C. Raw Machine-Code Byte Mutation Test (corrupting ARM64 `csel ... lt` -> `gt` MUST fail in Lean 4!)
+    ;; C. Real `-O ReleaseFast` Backward-Branch Loop (`b.hi -3` ARM64 + `jne`/`jg` x86-64!)
+    (let [loop-zig
+          (str "export fn loop_hash(init: i64, n: i64) callconv(.c) i64 {\n"
+               "    var acc: i64 = init;\n"
+               "    var i: i64 = n;\n"
+               "    while (i > 0) : (i -= 1) {\n"
+               "        acc = (acc +% i) ^ 7;\n"
+               "    }\n"
+               "    return acc;\n"
+               "}\n")
+          a64-bs (compile-raw-zig-text-section! loop-zig "aarch64-macos")
+          x64-bs (compile-raw-zig-text-section! loop-zig "x86_64-linux-musl")
+          a64-dec (isa64/decode-a64-all a64-bs)
+          x64-dec (isa64/decode-x64-all x64-bs)
+          a64-forms (mapv isa64/a64-instr->form a64-dec)]
+      (is (not-any? #(= (:__tag %) :a64-invalid) a64-dec) (str "ARM64 loop decode failed: " (pr-str a64-dec)))
+      (is (not-any? #(= (:__tag (:instr %)) :x64-invalid) x64-dec) (str "x86-64 loop decode failed: " (pr-str x64-dec)))
+      ;; Live machine-code execution across 0, 1, 3, 8, 17 iterations on BOTH ARM64 and x86-64
+      (doseq [[init n] [[0 0] [42 1] [100 3] [-7 8] [12345 17]]]
+        (let [want (spec-loop-hash init n)
+              ra (isa64/a64-exec a64-bs (+ (* 4 n) 5) init n 0 0 {})
+              rx (isa64/x64-exec x64-bs (+ (* 8 n) 20) init n 0 0 {})]
+          (is (and (:halted ra) (not (:faulted ra)) (= (isa64/a64-ret-val ra) want))
+              (str "ARM64 loop mismatch at " [init n] ": " (isa64/a64-ret-val ra) " vs " want))
+          (is (and (:halted rx) (not (:faulted rx)) (= (isa64/x64-ret-val rx) want))
+              (str "x86-64 loop mismatch at " [init n] ": " (isa64/x64-ret-val rx) " vs " want))))
+      ;; Universal Lean 4 proof over ALL `init : i64` across a real 3-iteration backward loop (`b.hi -3`)!
+      (binding [*ns* (find-ns 'isa-64-test)]
+        (eval (list 'defn '__loop_a64_bytes [] (vec a64-bs))))
+      (jank2lean.runtime/register-macro-def! "isa-64-test/__loop_a64_bytes" (pr-str (list 'defn '__loop_a64_bytes [] (vec a64-bs))))
+      (jank2lean.schema/register! 'isa-64-test/__loop_a64_bytes "isa-64-test" [] [:vec :u8])
+      (let [thm-loop
+            (binding [*ns* (find-ns 'isa-64-test)]
+              (eval (list 'jank2lean/defthm '__loop_a64_univ
+                          "Universal ARM64 -O ReleaseFast backward-branch loop equivalence for ALL init : i64 (n = 3 iterations)."
+                          '[[init :i64]]
+                          '(let [st (jank2lean.isa-64/a64-exec (isa-64-test/__loop_a64_bytes) 16 init 3 0 0 {})]
+                             (and (= (:halted st) true)
+                                  (= (:faulted st) false)
+                                  (= (jank2lean.isa-64/a64-ret-val st) (isa-64-test/spec-loop-hash init 3))))
+                          {:proof [(list 'jank2lean/have '__hdec (list '= '(jank2lean.isa-64/decode-a64-all (isa-64-test/__loop_a64_bytes)) a64-forms) :by ['jank2lean/decide-kernel])
+                                   '(jank2lean/simp [jank2lean.isa-64/a64-exec __hdec])
+                                   '(jank2lean/simp [jank2lean.isa-64/a64-init jank2lean.isa-64/a64-run jank2lean.isa-64/a64-step-at jank2lean.isa-64/a64-step-one
+                                                     jank2lean.isa-64/a64-get jank2lean.isa-64/a64-set jank2lean.isa-64/a64-ret-val jank2lean.isa-64/a64-apply-shift
+                                                     jank2lean.isa-64/a64-cond-holds? jank2lean.isa-64/a64-set-sub-flags jank2lean.isa-64/u64-lt
+                                                     jank2lean.isa-64/wrap64 jank2lean/bor-zero-eq-wrap64 jank2lean/wrap64-of-fits
+                                                     jank2lean/get-def jank2lean/assoc-def jank2lean/get-assoc
+                                                     jank2lean/range-def jank2lean/list-range-succ])
+                                   '(jank2lean/try-step (jank2lean/simp-all jank2lean.isa-64/wrap64
+                                                                            isa-64-test/spec-loop-hash isa-64-test/spec-loop-step
+                                                                            jank2lean/range-def jank2lean/list-range-succ
+                                                                            jank2lean/bor-zero-eq-wrap64 jank2lean/wrap64-of-fits
+                                                                            jank2lean/wrap64-idem jank2lean/wrap64-bxor))
+                                   '(jank2lean/try-step jank2lean/rfl)
+                                   '(jank2lean/try-step jank2lean/omega)
+                                   '(jank2lean/try-step jank2lean/grind)]}))
+              (deref (resolve '__loop_a64_univ)))
+            rl (jank2lean.runtime/check-named! thm-loop)]
+        (is (= :ok (:status rl)) (str "ARM64 backward-branch loop proof failed: " (pr-str rl)))))
+
+    ;; D. Raw Machine-Code Byte Mutation Test (corrupting ARM64 `csel ... lt` -> `gt` MUST fail in Lean 4!)
     (let [compiled (zv/compile-zig-kernel-bytes! 'isa-64-test/i64-clamp {:targets [:macho-a64]})
           orig-bs (:a64-bytes compiled)
           ;; Flip condition code bits in instruction 1 (byte 5: `b0` -> `c0`, LT -> GT!)

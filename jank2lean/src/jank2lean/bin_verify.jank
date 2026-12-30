@@ -106,12 +106,17 @@
              (loop [idx 0
                     off 0
                     first-seg nil
-                    text-info nil]
+                    text-info nil
+                    symtab-info nil]
                (if (or (>= idx ncmds) (>= off (count cmds)))
-                 {:first-seg first-seg :text text-info}
+                 {:first-seg first-seg :text text-info :symtab symtab-info}
                  (let [cmd (u32-le cmds off)
                        cmdsize (u32-le cmds (+' off 4))
                        first-seg' (if (and (nil? first-seg) (= cmd LC-SEGMENT-64)) cmd first-seg)
+                       symtab-info' (if (and (= cmd LC-SYMTAB) (nil? symtab-info))
+                                      {:symoff (u32-le cmds (+' off 8))
+                                       :nsyms  (u32-le cmds (+' off 12))}
+                                      symtab-info)
                        text-info'
                        (if (and (= cmd LC-SEGMENT-64) (nil? text-info))
                          (let [nsects (u32-le cmds (+' off 64))]
@@ -121,23 +126,62 @@
                                nil
                                (let [sectname (cstr-at cmds soff 16)
                                      segname (cstr-at cmds (+' soff 16) 16)
+                                     sec-addr (u64-le cmds (+' soff 32))
                                      sec-size (u64-le cmds (+' soff 40))
-                                     sec-foff (u32-le cmds (+' soff 48))]
+                                     sec-foff (u32-le cmds (+' soff 48))
+                                     sec-reloff (u32-le cmds (+' soff 56))
+                                     sec-nreloc (u32-le cmds (+' soff 60))]
                                  (if (and (= sectname "__text") (= segname "__TEXT"))
-                                   {:text-off sec-foff :text-sz sec-size}
+                                   {:text-addr sec-addr :text-off sec-foff :text-sz sec-size
+                                    :reloff sec-reloff :nreloc sec-nreloc}
                                    (recur (inc s) (+' soff 80)))))))
                          text-info)]
-                   (recur (inc idx) (+' off cmdsize) first-seg' text-info'))))]
+                   (recur (inc idx) (+' off cmdsize) first-seg' text-info' symtab-info'))))]
          (when-not (and (:text found) (> (:text-sz (:text found)) 0))
            (throw (ex-info (str "Missing non-empty __TEXT,__text section in " path)
                            {:path path :found found})))
-         (let [{:keys [text-off text-sz]} (:text found)
+         (let [{:keys [text-addr text-off text-sz reloff nreloc]} (:text found)
                read-text? (if (contains? opts :read-text?)
                             (:read-text? opts)
                             (<= text-sz 65536))
-               text-bytes (if read-text?
-                            (host/read-bytes-range path text-off text-sz)
-                            [])]
+               raw-bytes (if read-text?
+                           (host/read-bytes-range path text-off text-sz)
+                           [])
+               text-bytes
+               (if (and read-text? (:resolve-local-bl? opts) (> nreloc 0) (:symtab found))
+                 (let [{:keys [symoff nsyms]} (:symtab found)
+                       syms (host/read-bytes-range path symoff (*' nsyms 16))
+                       rels (host/read-bytes-range path reloff (*' nreloc 8))]
+                   (loop [ri 0
+                          bs (vec raw-bytes)]
+                     (if (>= ri nreloc)
+                       bs
+                       (let [ro (*' ri 8)
+                             r-addr (u32-le rels ro)
+                             r-info (u32-le rels (+' ro 4))
+                             r-sym  (mod r-info 16777216)
+                             r-ext  (mod (quot r-info 134217728) 2)
+                             r-type (mod (quot r-info 268435456) 16)]
+                         (if (and (= r-type 2) (= r-ext 1) (< r-sym nsyms) (<= (+' r-addr 4) (count bs)))
+                           (let [so (*' r-sym 16)
+                                 n-sect (nth syms (+' so 5))
+                                 n-val  (u64-le syms (+' so 8))]
+                             (if (= n-sect 1)
+                               (let [delta-w (quot (-' (-' n-val text-addr) r-addr) 4)
+                                     imm26   (mod (+' delta-w 67108864) 67108864)
+                                     b0 (mod imm26 256)
+                                     b1 (mod (quot imm26 256) 256)
+                                     b2 (mod (quot imm26 65536) 256)
+                                     b3 (+' 148 (quot imm26 16777216))]
+                                 (recur (inc ri)
+                                        (-> bs
+                                            (assoc r-addr b0)
+                                            (assoc (+' r-addr 1) b1)
+                                            (assoc (+' r-addr 2) b2)
+                                            (assoc (+' r-addr 3) b3))))
+                               (recur (inc ri) bs)))
+                           (recur (inc ri) bs))))))
+                 raw-bytes)]
            {:hdr (subvec hdr 0 8)
             :seg-cmd (:first-seg found)
             :text-off text-off
