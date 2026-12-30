@@ -122,23 +122,6 @@ void check_list_segments_underflow() {
               << " strncmp(.tmp)=" << strncmp(ptr, ".tmp", suffix_len) << "\n";
 }
 
-void check_peerid_parse_overflow() {
-    struct Frame {
-        char ip_str[64];
-        uint64_t canary;
-    } frame;
-    memset(frame.ip_str, 0, sizeof(frame.ip_str));
-    frame.canary = 0xDEADBEEFCAFEBABEULL;
-    std::string malicious(80, 'A');
-    malicious += ":8000:0:0";
-    int port = 0, idx = 0, value = 0;
-    sscanf(malicious.c_str(), "%[^:]%*[:]%d%*[:]%d%*[:]%d", frame.ip_str, &port, &idx, &value);
-    std::cout << "[Repro 5 - PeerId::parse] canary before=0xdeadbeefcafebabe after=0x"
-              << std::hex << frame.canary << std::dec << " (CORRUPTED="
-              << (frame.canary != 0xDEADBEEFCAFEBABEULL) << ")\n";
-    assert(frame.canary != 0xDEADBEEFCAFEBABEULL);
-}
-
 int main() {
     // Repro 1: set_disk_id
     SimLogManager lm;
@@ -187,6 +170,5 @@ int main() {
     assert(ts_3 == 1215 && ts_1 == now && ts_2 == 1215);
 
     check_list_segments_underflow();
-    check_peerid_parse_overflow();
     return 0;
 }

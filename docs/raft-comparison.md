@@ -293,15 +293,15 @@ Using the exact seam checklist surfaced by `jankifier`'s Lean 4 proofs, DST chao
 1. **[CRITICAL] `LogManager::set_disk_id()` refuses to lower `_disk_id`, and `ResetClosure`/`TruncatePrefixClosure` never update `_disk_id` — Election Safety violation & premature eviction of unflushed entries**
    - **Location:** `src/braft/log_manager.cpp:192-211, 551, 576-619, 801-821`.
    - **Cause & trigger:** After suffix truncation (`(5, 2) -> (1, 1)`), `if (disk_id < _disk_id) return;` leaves `_disk_id` permanently stuck at phantom `(5, 2)`. Election handlers query `last_log_id(true)` returning `(5, 2)`, letting the follower win votes over peers with newer committed logs (violating Raft §5.4.1), while `set_applied_id` computes `min(_disk_id, _applied_id)` and prematurely evicts unflushed entries from `_logs_in_memory`.
-   - **Confirmation:** Reproduced via standalone C++ harness ([`verify_bugs.cpp` Repro 1](raft-comparison-repros/braft/verify_bugs.cpp#L143)).
+   - **Confirmation:** Reproduced via standalone C++ harness ([`verify_bugs.cpp` Repro 1](raft-comparison-repros/braft/verify_bugs.cpp#L126)).
 2. **[CRITICAL] `NodeImpl::get_leader_lease_status()` + `LeaderLease::renew()` + `Replicator::start()` TOCTOU flips `LeaderLease` directly from `LEASE_NOT_READY` to `LEASE_VALID` before commit/apply (Linearizability violation)**
    - **Location:** `src/braft/node.cpp:3432-3476`, `src/braft/lease.cpp:33-83`, `src/braft/replicator.cpp:147`.
    - **Cause & trigger:** A reader preempted after seeing `LEASE_SUSPECT` resumes after a step-down and re-election where `Replicator::start()` pre-initialized `last_rpc_send_timestamp = now`; calling `_leader_lease.renew(now)` transitions `NOT_READY` -> `LEASE_VALID` before the new term commits or applies prior entries, serving stale reads.
-   - **Confirmation:** Reproduced via standalone C++ harness ([`verify_bugs.cpp` Repro 2](raft-comparison-repros/braft/verify_bugs.cpp#L158)).
+   - **Confirmation:** Reproduced via standalone C++ harness ([`verify_bugs.cpp` Repro 2](raft-comparison-repros/braft/verify_bugs.cpp#L141)).
 3. **[CRITICAL] `NodeImpl::last_leader_active_timestamp()` assumes `_server_id ∈ conf` (`peers.size() / 2`), computing quorum − 1 when leader removes itself (simultaneous dual valid `LeaderLease`s)**
    - **Location:** `src/braft/node.cpp:3624-3648`.
    - **Cause & trigger:** Excluding self from `peers` without adjusting quorum target makes `N=1` (`C_new = {B}`) return `monotonic_time_ms()` even if `B` is dead, `N=2` return 1-of-2, and `N=3` return 1-of-3 — allowing a removed leader and the newly elected leader to hold valid leases simultaneously.
-   - **Confirmation:** Reproduced via standalone C++ harness ([`verify_bugs.cpp` Repro 3](raft-comparison-repros/braft/verify_bugs.cpp#L180)): `N=1/2/3` all returned live timestamps with minority/zero acks.
+   - **Confirmation:** Reproduced via standalone C++ harness ([`verify_bugs.cpp` Repro 3](raft-comparison-repros/braft/verify_bugs.cpp#L163)): `N=1/2/3` all returned live timestamps with minority/zero acks.
 4. **[CRITICAL] `NodeImpl::elect_self()` omits `_state == STATE_CANDIDATE` ABA check after unlock/lock AND broadcasts `RequestVote` before persisting `set_term_and_votedfor` without stepping down on failure**
    - **Location:** `src/braft/node.cpp:1705-1750` (and analogous shutdown ABA in `handle_request_vote_request`, `node.cpp:2213-2260`).
    - **Cause & trigger:** Same-term state change during `lck->unlock()` triggers `CHECK(_state == STATE_CANDIDATE)` `SIGABRT`; persistence failure after `request_peers_to_vote` leaves the node `STATE_CANDIDATE` with live `RequestVote(T+1)` RPCs in flight and empty `_voted_id`, enabling double-voting in term `T+1`.
@@ -316,9 +316,7 @@ Using the exact seam checklist surfaced by `jankifier`'s Lean 4 proofs, DST chao
 8. **[HIGH] `SegmentLogStorage::list_segments()` performs unsigned `size_t` underflow OOB read before `dirent::d_name` on every startup (`"."` and `".."`)**
    - **Location:** `src/braft/log.cpp:1008-1013` (`strlen(".") - strlen(".tmp")` underflows to `SIZE_MAX - 2`).
    - **Confirmation:** Reproduced via standalone C++ harness ([`check_list_segments_underflow`](raft-comparison-repros/braft/verify_bugs.cpp#L110)): `ptr - d_name = -3`.
-9. **[HIGH] `PeerId::parse()` has an unbounded `sscanf("%[^:]", ip_str)` stack buffer overflow on untrusted RPC fields (and accepts negative `role`)**
-   - **Location:** `src/braft/configuration.h:74-86` (`char ip_str[64]`).
-   - **Confirmation:** Reproduced via standalone C++ harness ([`check_peerid_parse_overflow`](raft-comparison-repros/braft/verify_bugs.cpp#L125)): `__stack_chk_fail` `SIGABRT`.
+9. **Withheld:** to be reported to the braft maintainers privately first.
 10. **[MEDIUM-HIGH] `change_readonly_config()` uses `&&` instead of `||`, and `check_majority_nodes_readonly()` overwrites `_conf.conf` result with `_conf.old_conf`**
     - **Location:** `src/braft/node.cpp:3386-3424`.
 11. **[MEDIUM-HIGH] `transfer_leadership_to()` / `handle_timeout_now_request()` allow transferring leadership to a `WITNESS` when `FLAGS_raft_enable_witness_to_leader == false`**

@@ -162,8 +162,7 @@ start only when all of this happens:
 
 ## 10. braft: report privately
 
-One braft finding is a memory-safety problem that network input can reach. It should go to the
-maintainers privately first, so it is not described here.
+One braft finding should go to its maintainers privately first, so it is not described here.
 
 ## Real, but minor
 
