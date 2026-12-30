@@ -19,7 +19,9 @@
             [jank2lean.host :as host]
             [jank2lean.runtime :as rt]
             [jank2lean.schema :as schema]
-            [jank2lean.zig :as zig]))
+            [jank2lean.zig :as zig]
+            [lean.bool :as Bool]
+            [lean.core :as lean :refer [Int decide-eq-true-eq if-fails if-holds]]))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Exact Two's-Complement 64-bit & 32-bit Helpers (Live Jank + Lean 4)
@@ -93,6 +95,53 @@
 (defn i64-to-bool-trunc [x]
   (not= (bit-and x 1) 0))
 (l/defschema i64-to-bool-trunc [[x :i64]] :bool)
+
+(defn wrap-i64
+  "Exact signed 64-bit two's-complement wrapping for LLVM i64 `add`/`sub`/`mul` (P5-06 fix)."
+  [x]
+  (let [w (*' 4294967296 4294967296)
+        h (*' 2147483648 4294967296)
+        m (mod x w)]
+    (if (>= m h) (-' m w) m)))
+(l/defschema wrap-i64 [[x :i64]] :i64)
+
+(l/deflemma u64-lt-of-nonneg
+  "For non-negative `a` and `b`, unsigned 64-bit `<` is signed `<`."
+  [[a Int] [b Int]]
+  (l/given [ha [(<= 0 a) "a is non-negative"]
+            hb [(<= 0 b) "b is non-negative"]]
+    (= (u64-lt a b) (< a b)))
+  {:proof
+   [(l/unfold u64-lt)
+    (l/have hna (not (< a 0)) :by [l/omega])
+    (l/have hnb (not (< b 0)) :by [l/omega])
+    (l/simp [hna hnb])]})
+
+(l/deflemma u64-lt-wrap-i64-of-small
+  "Unsigned 64-bit `<` on a wrapped `i64` against a non-negative `i64` bound `c < 2^63`
+  simplifies directly to `(mod x 2^64) < c` (used by LLVM's unsigned range-check optimization)."
+  [[x Int] [c Int]]
+  (l/given [hlo [(<= 0 c) "upper bound c is non-negative"]
+            hhi [(< c (*' 2147483648 4294967296)) "upper bound c fits in signed i64"]]
+    (= (u64-lt (wrap-i64 x) c)
+       (< (mod x (*' 4294967296 4294967296)) c)))
+  {:proof
+   [(l/have hm0 (<= 0 (mod x (*' 4294967296 4294967296))) :by [(l/simp [l/mod-eq-emod-of-pos]) l/omega])
+    (l/have hm1 (< (mod x (*' 4294967296 4294967296)) (*' 4294967296 4294967296)) :by [(l/simp [l/mod-eq-emod-of-pos]) l/omega])
+    (l/have hcn (not (< c 0)) :by [l/omega])
+    (l/if [hge (<= (*' 2147483648 4294967296) (mod x (*' 4294967296 4294967296)))]
+      [(l/have hwrap (= (wrap-i64 x) (-' (mod x (*' 4294967296 4294967296)) (*' 4294967296 4294967296)))
+         :by [(l/unfold wrap-i64) (l/exact (if-holds hge))])
+       (l/rw [hwrap])
+       (l/have hneg (< (-' (mod x (*' 4294967296 4294967296)) (*' 4294967296 4294967296)) 0) :by [l/omega])
+       (l/simp :only [u64-lt decide-eq-true-eq])
+       (l/simp [hneg hcn])
+       (l/simp :at [hhi hm1 hge])
+       l/omega]
+      [(l/have hwrap (= (wrap-i64 x) (mod x (*' 4294967296 4294967296)))
+         :by [(l/unfold wrap-i64) (l/exact (if-fails hge))])
+       (l/rw [hwrap])
+       (l/exact (u64-lt-of-nonneg (mod x (*' 4294967296 4294967296)) c hm0 hlo))])]})
 
 ;; ---------------------------------------------------------------------------
 ;; 2. Independent LLVM `.ll` Textual IR Parser
@@ -518,9 +567,10 @@
 
       :else
       (case bop
-        :add  (if i32? (list '+ lhs rhs) (list '+' lhs rhs))
-        :sub  (if i32? (list '- lhs rhs) (list '-' lhs rhs))
-        :mul  (if i32? (list '* lhs rhs) (list '*' lhs rhs))
+        ;; P5-06 fix: LLVM i64 add/sub/mul are 64-bit two's-complement wrapping, NOT exact Int.
+        :add  (if i32? (list '+ lhs rhs) (list 'jank2lean.llvm-verify/wrap-i64 (list '+' lhs rhs)))
+        :sub  (if i32? (list '- lhs rhs) (list 'jank2lean.llvm-verify/wrap-i64 (list '-' lhs rhs)))
+        :mul  (if i32? (list '* lhs rhs) (list 'jank2lean.llvm-verify/wrap-i64 (list '*' lhs rhs)))
         :sdiv (list 'quot lhs rhs)
         :udiv (list 'quot lhs rhs)
         :srem (list 'rem lhs rhs)
@@ -623,7 +673,10 @@
                           _ (when-not chosen
                               (throw (ex-info (str "llvm-verify: phi " dst " missing pred %" pred-lbl)
                                               {:phi ins :pred pred-lbl})))
-                          v-expr (ll-operand->jank chosen cur-env (:type ins))]
+                          v-expr0 (ll-operand->jank chosen cur-env (:type ins))
+                          v-expr (if (and (= (:type ins) "i64") (integer? v-expr0))
+                                   (list '+' v-expr0 0)
+                                   v-expr0)]
                       (list 'let [dsym v-expr]
                             (step-instrs more (assoc cur-env dst dsym) cur-u32)))
 
@@ -767,7 +820,8 @@
                                             (when-not (contains? #{:global-atom :def-const} (:kind sf))
                                               (symbol (or (:base-key sf) (:key sf)))))
                                           f-sub-order)))
-        helper-syms ['jank2lean.llvm-verify/u64-lt 'jank2lean.llvm-verify/u64-le
+        helper-syms ['jank2lean.llvm-verify/wrap-i64
+                     'jank2lean.llvm-verify/u64-lt 'jank2lean.llvm-verify/u64-le
                      'jank2lean.llvm-verify/u64-gt 'jank2lean.llvm-verify/u64-ge
                      'jank2lean.llvm-verify/s64-min 'jank2lean.llvm-verify/s64-max
                      'jank2lean.llvm-verify/u64-min 'jank2lean.llvm-verify/u64-max
@@ -797,10 +851,17 @@
         prop (if (seq nat-givens)
                (list 'jank2lean/given nat-givens eq-prop)
                eq-prop)
+        pre-simp-syms (vec (distinct (concat [mqsym 'jank2lean.llvm-verify/u64-lt-wrap-i64-of-small]
+                                             (when (= ret :bool)
+                                               ['lean.bool/and-is-true 'lean.bool/or-is-true])
+                                             orig-callees nat-hyps)))
         proof-steps (vec (concat
                           (when (seq nat-hyps)
                             [(list 'jank2lean/try-step (list 'jank2lean/simp ['jank2lean/big-lit-nat] :at nat-hyps))])
-                          [(list 'jank2lean/try-step (list 'jank2lean/simp simp-syms))
+                          (when (= ret :bool)
+                            [(list 'jank2lean/try-step (list 'jank2lean/rw ['lean.bool/eq-iff-iff]))])
+                          [(list 'jank2lean/try-step (list 'jank2lean/simp pre-simp-syms))
+                           (list 'jank2lean/try-step (list 'jank2lean/simp simp-syms))
                            (list 'jank2lean/try-step 'jank2lean/rfl)
                            (list 'jank2lean/try-step 'jank2lean/omega)
                            (list 'jank2lean/try-step 'jank2lean/grind)]))]
@@ -813,7 +874,8 @@
                                 (str "Automatic jank <=> optimized LLVM IR equivalence for " base-k)
                                 sig
                                 prop
-                                {:proof proof-steps}))
+                                {:proof proof-steps
+                                 :uses ['jank2lean.llvm-verify/u64-lt-wrap-i64-of-small]}))
                     (deref (resolve thm-sym)))
           res (rt/check-named! thm-val)]
       {:status (:status res)

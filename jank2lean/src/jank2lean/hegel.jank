@@ -231,7 +231,11 @@
   ([tc min-size max-size]
    (let [sid (sid-of tc)]
      (check-rc! sid (cpp/jank2lean.hegel.draw_bytes sid (as-i64 min-size) (as-i64 max-size)))
-     (cpp/jank2lean.hegel.last_bytes_vec sid))))
+     (let [n (cpp/jank2lean.hegel.last_bytes_len sid)]
+       (loop [i 0 acc (transient [])]
+         (if (< i n)
+           (recur (inc i) (conj! acc (cpp/jank2lean.hegel.last_byte_at sid i)))
+           (persistent! acc)))))))
 
 (defn draw-string
   "Draw a UTF-8 or ASCII string from libhegel.
@@ -755,6 +759,24 @@
        (finally
          (cpp/jank2lean.hegel.session_close sid))))))
 
+(defn- draw-guarded!
+  "Invoke generator `(f)` inside a Hegel run. Preserves `:overrun`/`:invalid`
+  signals, and re-tags any other generator failure as `{:hegel/signal :error}`
+  so unsupported schema/generator bugs are never misclassified as counterexamples
+  (Phase P.5 P5-13 fix)."
+  [f]
+  (try
+    (f)
+    (catch cpp/jank.runtime.object_ref e
+      (let [data (safe-ex-data e)]
+        (if (contains? #{:overrun :invalid :error} (:hegel/signal data))
+          (throw e)
+          (throw (ex-info (str "hegel generator error: " (safe-ex-message e))
+                          {:hegel/signal :error :cause (safe-ex-message e)})))))
+    (catch cpp/std.exception e
+      (throw (ex-info (str "hegel generator error: " (.what e))
+                      {:hegel/signal :error :cause (str (.what e))})))))
+
 (defn for-all!
   "Ergonomic generator + property driver.
   Draws `val = (gen-fn tc)` and checks `(prop-fn val)`. If `prop-fn` returns
@@ -764,7 +786,7 @@
   ([opts gen-fn prop-fn]
    (check! opts
            (fn [tc]
-             (let [val (gen-fn tc)]
+             (let [val (draw-guarded! (fn [] (gen-fn tc)))]
                (try
                  (let [ok (prop-fn val)]
                    (if ok
@@ -905,35 +927,40 @@
                               :skip))))
          gen-opts (select-keys opts [:max-depth :max-size :boundary? :ascii-only? :nat-max])
          run-opts (merge {:cases 100} (dissoc opts :max-depth :max-size :boundary? :ascii-only? :nat-max))
-         res (check! run-opts
-                     (fn [tc]
-                       (let [vals-vec (draw-args-for-params tc params gen-opts)
-                             val-map (zipmap param-syms vals-vec)
-                             verdict (try
-                                       (apply eval-fn vals-vec)
-                                       (catch cpp/jank.runtime.object_ref e
-                                         (let [d (safe-ex-data e)]
-                                           (if (contains? #{:overrun :invalid :error} (:hegel/signal d))
-                                             (throw e)
-                                             [:throw (safe-ex-message e)])))
-                                       (catch cpp/std.exception e
-                                         [:throw (str (.what e))]))]
-                         (cond
-                           (= verdict :pass) true
-                           (= verdict :skip) (reject! tc)
-                           (= verdict :fail)
-                           {:fail true
-                            :value val-map
-                            :origin "spec-falsified"
-                            :summary (str "falsified on " (pr-str val-map))
-                            :detail (pr-str val-map)}
-                           (and (vector? verdict) (= :throw (first verdict)))
-                           {:fail true
-                            :value val-map
-                            :origin (sanitize-line (second verdict))
-                            :summary (str "threw " (second verdict) " on " (pr-str val-map))
-                            :detail (str (second verdict) " | values=" (pr-str val-map))}
-                           :else true))))]
+         res (try
+               (check! run-opts
+                       (fn [tc]
+                         (let [vals-vec (draw-guarded! (fn [] (draw-args-for-params tc params gen-opts)))
+                               val-map (zipmap param-syms vals-vec)
+                               verdict (try
+                                         (apply eval-fn vals-vec)
+                                         (catch cpp/jank.runtime.object_ref e
+                                           (let [d (safe-ex-data e)]
+                                             (if (contains? #{:overrun :invalid :error} (:hegel/signal d))
+                                               (throw e)
+                                               [:throw (safe-ex-message e)])))
+                                         (catch cpp/std.exception e
+                                           [:throw (str (.what e))]))]
+                           (cond
+                             (= verdict :pass) true
+                             (= verdict :skip) (reject! tc)
+                             (= verdict :fail)
+                             {:fail true
+                              :value val-map
+                              :origin "spec-falsified"
+                              :summary (str "falsified on " (pr-str val-map))
+                              :detail (pr-str val-map)}
+                             (and (vector? verdict) (= :throw (first verdict)))
+                             {:fail true
+                              :value val-map
+                              :origin (sanitize-line (second verdict))
+                              :summary (str "threw " (second verdict) " on " (pr-str val-map))
+                              :detail (str (second verdict) " | values=" (pr-str val-map))}
+                             :else true))))
+               (catch cpp/jank.runtime.object_ref e
+                 {:status :error
+                  :error (safe-ex-message e)
+                  :cases-run 0}))]
      (case (:status res)
        :failed (cond-> {:status :counterexample
                         :values (:counterexample res)

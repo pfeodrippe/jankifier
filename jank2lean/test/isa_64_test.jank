@@ -34,7 +34,11 @@
 (l/defschema i64-version-too-old? [[from-v :i64] [oldest :i64]] :bool)
 
 (defn i64-grant-expiry [ver ttl]
-  (if (<= ttl 0) 0 (+' ver ttl)))
+  (if (<= ttl 0)
+    0
+    (if (<= ver 0)
+      (+' ver ttl)
+      ver)))
 (l/defschema i64-grant-expiry [[ver :i64] [ttl :i64]] :i64)
 
 (defn i64-renew-expiry [cur cand ttl]
@@ -397,4 +401,17 @@
           mut-bs (assoc (vec orig-bs) 5 (bit-xor (nth orig-bs 5) 16))
           f (first (:fn-order (zig/emit-zig ['isa-64-test/i64-clamp])))
           r-mut (isa64/verify-isa64-arch-universal! f :macho-a64 mut-bs "isa-64-test")]
-      (is (not= :ok (:status r-mut)) "expected Lean 4 to reject mutated ARM64 machine-code bytes!"))))
+      (is (not= :ok (:status r-mut)) "expected Lean 4 to reject mutated ARM64 machine-code bytes!"))
+
+    ;; E. P5-07 & P5-08 Decoder Soundness Regressions:
+    ;;    - ARM64 `BIC x0, x0, x1` (`0x8A210000`, N=1) MUST decode as `:a64-invalid` (never `AND`)
+    ;;    - x86-64 `and edi, -16` (`0x83 0xE7 0xF0`) MUST sign-extend `imm8 = 0xF0` to `-16` (not `+240`)
+    ;;    - x86-64 `lea eax, [rdi - 8]` (`0x8D 0x47 0xF8`) MUST sign-extend `disp8 = 0xF8` to `-8` (not `+248`)
+    (let [bic-dec (isa64/decode-a64-word 0 0 33 138) ;; 0x8A210000 = bic x0, x0, x1
+          x64-and (isa64/x64-exec [131 231 240 137 248 195] 8 305419896 0 0 0 {}) ;; and edi,-16; mov eax,edi; ret
+          x64-lea (isa64/x64-exec [141 71 248 195] 8 100 0 0 0 {})] ;; lea eax,[rdi-8]; ret
+      (is (= :a64-invalid (:__tag bic-dec)) (str "P5-07: BIC must decode as :a64-invalid, got " (pr-str bic-dec)))
+      (is (and (:halted x64-and) (= 305419888 (isa64/x64-ret-val x64-and)))
+          (str "P5-08: x64 0x83 imm8=0xF0 must sign-extend to -16, got " (pr-str x64-and)))
+      (is (and (:halted x64-lea) (= 92 (isa64/x64-ret-val x64-lea)))
+          (str "P5-08: x64 0x8D LEA disp8=0xF8 must sign-extend to -8, got " (pr-str x64-lea))))))

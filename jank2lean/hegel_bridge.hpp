@@ -1,11 +1,8 @@
 #pragma once
 
 /* Self-contained C++20 dlopen bridge to libhegel (v0.53.10 C ABI) for jank2lean.hegel.
- * Kept strictly outside kernel.cpp / Lean prover TCB so property-based testing and
- * shrinking can run in pure jank processes (including DST workloads) with zero Lean overhead. */
-
-#include <jank/runtime/core/make_box.hpp>
-#include <jank/runtime/obj/persistent_vector.hpp>
+ * Kept strictly outside kernel.cpp / Lean prover TCB and uses zero jank internal headers
+ * so property-based testing and shrinking load cleanly on Linux and macOS with zero Lean overhead. */
 
 #include <cfloat>
 #include <cmath>
@@ -328,6 +325,15 @@ namespace jank2lean::hegel
     std::string last_str;
     std::vector<uint8_t> last_bytes;
 
+    ~Session()
+    {
+      auto &lib{ get_lib() };
+      if(lib.handle)
+      {
+        cleanup(lib);
+      }
+    }
+
     void clear_collections(Lib &lib)
     {
       for(auto &kv : collections)
@@ -393,9 +399,9 @@ namespace jank2lean::hegel
     return m;
   }
 
-  inline std::unordered_map<int64_t, std::unique_ptr<Session>> &sessions_map()
+  inline std::unordered_map<int64_t, std::shared_ptr<Session>> &sessions_map()
   {
-    static std::unordered_map<int64_t, std::unique_ptr<Session>> m;
+    static std::unordered_map<int64_t, std::shared_ptr<Session>> m;
     return m;
   }
 
@@ -405,7 +411,7 @@ namespace jank2lean::hegel
     return id;
   }
 
-  inline Session &get_session(int64_t const sid)
+  inline std::shared_ptr<Session> get_session_ptr(int64_t const sid)
   {
     std::lock_guard<std::mutex> lk{ sessions_mutex() };
     auto &m{ sessions_map() };
@@ -414,7 +420,7 @@ namespace jank2lean::hegel
     {
       throw std::runtime_error{ "jank2lean.hegel: invalid session id " + std::to_string(sid) };
     }
-    return *it->second;
+    return it->second;
   }
 
   inline std::string ctx_err(Lib &lib, hegel_context_t *ctx)
@@ -452,7 +458,7 @@ namespace jank2lean::hegel
     {
       throw std::runtime_error{ "jank2lean.hegel: libhegel unavailable: " + lib.error };
     }
-    auto sess{ std::make_unique<Session>() };
+    auto sess{ std::make_shared<Session>() };
     sess->ctx = lib.context_new();
     try
     {
@@ -514,7 +520,8 @@ namespace jank2lean::hegel
   inline bool session_next_case(int64_t const sid)
   {
     auto &lib{ get_lib() };
-    auto &s{ get_session(sid) };
+    auto sp{ get_session_ptr(sid) };
+    auto &s{ *sp };
     if(s.tc)
     {
       lib.test_case_free(s.ctx, s.tc);
@@ -534,7 +541,8 @@ namespace jank2lean::hegel
                                     std::string const &detail)
   {
     auto &lib{ get_lib() };
-    auto &s{ get_session(sid) };
+    auto sp{ get_session_ptr(sid) };
+    auto &s{ *sp };
     s.clear_collections(lib);
     if(!s.tc)
     {
@@ -570,7 +578,8 @@ namespace jank2lean::hegel
   inline int64_t session_finish(int64_t const sid)
   {
     auto &lib{ get_lib() };
-    auto &s{ get_session(sid) };
+    auto sp{ get_session_ptr(sid) };
+    auto &s{ *sp };
     if(!s.result)
     {
       check_ok(lib, s.ctx, lib.run_result(s.ctx, s.run, &s.result), "run_result");
@@ -591,14 +600,15 @@ namespace jank2lean::hegel
 
   inline int64_t result_failure_count(int64_t const sid)
   {
-    auto &s{ get_session(sid) };
-    return static_cast<int64_t>(s.failures.size());
+    auto sp{ get_session_ptr(sid) };
+    return static_cast<int64_t>(sp->failures.size());
   }
 
   inline std::string result_error(int64_t const sid)
   {
     auto &lib{ get_lib() };
-    auto &s{ get_session(sid) };
+    auto sp{ get_session_ptr(sid) };
+    auto &s{ *sp };
     if(!s.result)
     {
       return {};
@@ -614,7 +624,8 @@ namespace jank2lean::hegel
   inline std::string failure_origin(int64_t const sid, int64_t const idx)
   {
     auto &lib{ get_lib() };
-    auto &s{ get_session(sid) };
+    auto sp{ get_session_ptr(sid) };
+    auto &s{ *sp };
     if(idx < 0 || static_cast<size_t>(idx) >= s.failures.size())
     {
       return {};
@@ -630,7 +641,8 @@ namespace jank2lean::hegel
   inline std::string failure_blob(int64_t const sid, int64_t const idx)
   {
     auto &lib{ get_lib() };
-    auto &s{ get_session(sid) };
+    auto sp{ get_session_ptr(sid) };
+    auto &s{ *sp };
     if(idx < 0 || static_cast<size_t>(idx) >= s.failures.size())
     {
       return {};
@@ -646,7 +658,8 @@ namespace jank2lean::hegel
   inline std::string failure_diagnostic(int64_t const sid, int64_t const idx)
   {
     auto &lib{ get_lib() };
-    auto &s{ get_session(sid) };
+    auto sp{ get_session_ptr(sid) };
+    auto &s{ *sp };
     if(idx < 0 || static_cast<size_t>(idx) >= s.failures.size())
     {
       return {};
@@ -661,7 +674,7 @@ namespace jank2lean::hegel
 
   inline void session_close(int64_t const sid)
   {
-    std::unique_ptr<Session> sess;
+    std::shared_ptr<Session> sess;
     {
       std::lock_guard<std::mutex> lk{ sessions_mutex() };
       auto &m{ sessions_map() };
@@ -672,21 +685,14 @@ namespace jank2lean::hegel
         m.erase(it);
       }
     }
-    if(sess)
-    {
-      auto &lib{ get_lib() };
-      if(lib.handle)
-      {
-        sess->cleanup(lib);
-      }
-    }
+    /* Destructor of last shared_ptr cleans up libhegel handles safely. */
   }
 
   inline std::string last_error(int64_t const sid)
   {
     auto &lib{ get_lib() };
-    auto &s{ get_session(sid) };
-    return ctx_err(lib, s.ctx);
+    auto sp{ get_session_ptr(sid) };
+    return ctx_err(lib, sp->ctx);
   }
 
   /* ---- Draw primitives ---- */
@@ -694,7 +700,8 @@ namespace jank2lean::hegel
   inline int64_t draw_bool(int64_t const sid, double const p)
   {
     auto &lib{ get_lib() };
-    auto &s{ get_session(sid) };
+    auto sp{ get_session_ptr(sid) };
+    auto &s{ *sp };
     bool out{ false };
     auto const rc{ lib.generate_boolean(s.ctx, s.tc, p, false, false, &out) };
     if(rc == HEGEL_OK)
@@ -706,13 +713,14 @@ namespace jank2lean::hegel
 
   inline bool last_bool(int64_t const sid)
   {
-    return get_session(sid).last_bool;
+    return get_session_ptr(sid)->last_bool;
   }
 
   inline int64_t draw_int(int64_t const sid, int64_t const min_v, int64_t const max_v)
   {
     auto &lib{ get_lib() };
-    auto &s{ get_session(sid) };
+    auto sp{ get_session_ptr(sid) };
+    auto &s{ *sp };
     int64_t out{ 0 };
     auto const rc{ lib.generate_integer(s.ctx, s.tc, min_v, max_v, &out) };
     if(rc == HEGEL_OK)
@@ -724,7 +732,7 @@ namespace jank2lean::hegel
 
   inline int64_t last_i64(int64_t const sid)
   {
-    return get_session(sid).last_i64;
+    return get_session_ptr(sid)->last_i64;
   }
 
   inline int64_t draw_float(int64_t const sid,
@@ -737,7 +745,8 @@ namespace jank2lean::hegel
                             bool const allow_inf)
   {
     auto &lib{ get_lib() };
-    auto &s{ get_session(sid) };
+    auto sp{ get_session_ptr(sid) };
+    auto &s{ *sp };
     uint32_t const w{ width == 32 ? 32u : 64u };
     double const lo{ unbounded_min ? -std::numeric_limits<double>::infinity() : min_v };
     double const hi{ unbounded_max ? std::numeric_limits<double>::infinity() : max_v };
@@ -754,13 +763,14 @@ namespace jank2lean::hegel
 
   inline double last_f64(int64_t const sid)
   {
-    return get_session(sid).last_f64;
+    return get_session_ptr(sid)->last_f64;
   }
 
   inline int64_t draw_bytes(int64_t const sid, int64_t const min_sz, int64_t const max_sz)
   {
     auto &lib{ get_lib() };
-    auto &s{ get_session(sid) };
+    auto sp{ get_session_ptr(sid) };
+    auto &s{ *sp };
     hegel_generate_bytes_result_t res{ nullptr, 0 };
     uint64_t const hi{ max_sz < 0 ? (UINT64_MAX - 1) : static_cast<uint64_t>(max_sz) };
     auto const rc{ lib.generate_bytes(s.ctx, s.tc, static_cast<uint64_t>(min_sz < 0 ? 0 : min_sz), hi, &res) };
@@ -772,15 +782,19 @@ namespace jank2lean::hegel
     return static_cast<int64_t>(rc);
   }
 
-  inline jank::runtime::object_ref last_bytes_vec(int64_t const sid)
+  inline int64_t last_bytes_len(int64_t const sid)
   {
-    auto &s{ get_session(sid) };
-    auto vec{ jank::runtime::make_box<jank::runtime::obj::persistent_vector>() };
-    for(uint8_t const b : s.last_bytes)
+    return static_cast<int64_t>(get_session_ptr(sid)->last_bytes.size());
+  }
+
+  inline int64_t last_byte_at(int64_t const sid, int64_t const idx)
+  {
+    auto sp{ get_session_ptr(sid) };
+    if(idx < 0 || static_cast<size_t>(idx) >= sp->last_bytes.size())
     {
-      vec = vec->conj(jank::runtime::make_box(static_cast<jank::i64>(b)));
+      return -1;
     }
-    return vec;
+    return static_cast<int64_t>(sp->last_bytes[static_cast<size_t>(idx)]);
   }
 
   inline int64_t draw_string(int64_t const sid,
@@ -793,11 +807,15 @@ namespace jank2lean::hegel
                              std::string const &exclude_chars)
   {
     auto &lib{ get_lib() };
-    auto &s{ get_session(sid) };
+    auto sp{ get_session_ptr(sid) };
+    auto &s{ *sp };
+    /* P5-09 fix: collision-free length-prefixed cache key. */
     std::string const key{
-      std::to_string(min_sz) + "|" + std::to_string(max_sz) + "|" + codec + "|"
+      std::to_string(min_sz) + "|" + std::to_string(max_sz) + "|"
       + std::to_string(min_cp) + "|" + std::to_string(max_cp) + "|"
-      + include_chars + "\x01" + exclude_chars
+      + std::to_string(codec.size()) + ":" + codec + "|"
+      + std::to_string(include_chars.size()) + ":" + include_chars + "|"
+      + std::to_string(exclude_chars.size()) + ":" + exclude_chars
     };
     hegel_string_generator_t *gen{ nullptr };
     auto it{ s.str_gens.find(key) };
@@ -835,13 +853,14 @@ namespace jank2lean::hegel
 
   inline std::string last_str(int64_t const sid)
   {
-    return get_session(sid).last_str;
+    return get_session_ptr(sid)->last_str;
   }
 
   inline int64_t collection_new(int64_t const sid, int64_t const min_sz, int64_t const max_sz)
   {
     auto &lib{ get_lib() };
-    auto &s{ get_session(sid) };
+    auto sp{ get_session_ptr(sid) };
+    auto &s{ *sp };
     hegel_collection_t *coll{ nullptr };
     uint64_t const lo{ static_cast<uint64_t>(min_sz < 0 ? 0 : min_sz) };
     uint64_t const hi{ max_sz < 0 ? (UINT64_MAX - 1) : static_cast<uint64_t>(max_sz) };
@@ -858,7 +877,8 @@ namespace jank2lean::hegel
   inline int64_t collection_more(int64_t const sid, int64_t const cid)
   {
     auto &lib{ get_lib() };
-    auto &s{ get_session(sid) };
+    auto sp{ get_session_ptr(sid) };
+    auto &s{ *sp };
     auto it{ s.collections.find(cid) };
     if(it == s.collections.end() || !it->second)
     {
@@ -876,7 +896,8 @@ namespace jank2lean::hegel
   inline int64_t collection_reject(int64_t const sid, int64_t const cid, std::string const &why)
   {
     auto &lib{ get_lib() };
-    auto &s{ get_session(sid) };
+    auto sp{ get_session_ptr(sid) };
+    auto &s{ *sp };
     auto it{ s.collections.find(cid) };
     if(it == s.collections.end() || !it->second)
     {
@@ -889,7 +910,8 @@ namespace jank2lean::hegel
   inline void collection_free(int64_t const sid, int64_t const cid)
   {
     auto &lib{ get_lib() };
-    auto &s{ get_session(sid) };
+    auto sp{ get_session_ptr(sid) };
+    auto &s{ *sp };
     auto it{ s.collections.find(cid) };
     if(it != s.collections.end())
     {
@@ -904,36 +926,36 @@ namespace jank2lean::hegel
   inline int64_t span_start(int64_t const sid, int64_t const label)
   {
     auto &lib{ get_lib() };
-    auto &s{ get_session(sid) };
-    return static_cast<int64_t>(lib.start_span(s.ctx, s.tc, static_cast<uint64_t>(label)));
+    auto sp{ get_session_ptr(sid) };
+    return static_cast<int64_t>(lib.start_span(sp->ctx, sp->tc, static_cast<uint64_t>(label)));
   }
 
   inline int64_t span_stop(int64_t const sid, bool const discard)
   {
     auto &lib{ get_lib() };
-    auto &s{ get_session(sid) };
-    return static_cast<int64_t>(lib.stop_span(s.ctx, s.tc, discard));
+    auto sp{ get_session_ptr(sid) };
+    return static_cast<int64_t>(lib.stop_span(sp->ctx, sp->tc, discard));
   }
 
   inline int64_t target(int64_t const sid, double const value, std::string const &label)
   {
     auto &lib{ get_lib() };
-    auto &s{ get_session(sid) };
-    return static_cast<int64_t>(lib.target(s.ctx, s.tc, value, to_hstr(label)));
+    auto sp{ get_session_ptr(sid) };
+    return static_cast<int64_t>(lib.target(sp->ctx, sp->tc, value, to_hstr(label)));
   }
 
   inline int64_t note(int64_t const sid, std::string const &text)
   {
     auto &lib{ get_lib() };
-    auto &s{ get_session(sid) };
-    return static_cast<int64_t>(lib.note(s.ctx, s.tc, to_hstr(text)));
+    auto sp{ get_session_ptr(sid) };
+    return static_cast<int64_t>(lib.note(sp->ctx, sp->tc, to_hstr(text)));
   }
 
   inline int64_t event(int64_t const sid, std::string const &label)
   {
     auto &lib{ get_lib() };
-    auto &s{ get_session(sid) };
-    return static_cast<int64_t>(lib.event(s.ctx, s.tc, to_hstr(label)));
+    auto sp{ get_session_ptr(sid) };
+    return static_cast<int64_t>(lib.event(sp->ctx, sp->tc, to_hstr(label)));
   }
 
   /* ---- Dynamic shared-library C-ABI caller for fast in-process Zig differential fuzzing ---- */
@@ -943,6 +965,15 @@ namespace jank2lean::hegel
     void *handle{ nullptr };
     using fn6_t = int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
     fn6_t entry{ nullptr };
+
+    ~DynLib()
+    {
+      if(handle)
+      {
+        dlclose(handle);
+        handle = nullptr;
+      }
+    }
   };
 
   inline std::mutex &dyn_mutex()
@@ -951,9 +982,9 @@ namespace jank2lean::hegel
     return m;
   }
 
-  inline std::unordered_map<int64_t, DynLib> &dyn_map()
+  inline std::unordered_map<int64_t, std::shared_ptr<DynLib>> &dyn_map()
   {
-    static std::unordered_map<int64_t, DynLib> m;
+    static std::unordered_map<int64_t, std::shared_ptr<DynLib>> m;
     return m;
   }
 
@@ -978,9 +1009,12 @@ namespace jank2lean::hegel
       throw std::runtime_error{ "jank2lean.hegel: dyn_open dlsym failed for " + sym_name + ": "
                                 + (dlerror() ? dlerror() : "unknown") };
     }
+    auto dl{ std::make_shared<DynLib>() };
+    dl->handle = h;
+    dl->entry = reinterpret_cast<DynLib::fn6_t>(sym);
     std::lock_guard<std::mutex> lk{ dyn_mutex() };
     int64_t const did{ next_dyn_id()++ };
-    dyn_map()[did] = DynLib{ h, reinterpret_cast<DynLib::fn6_t>(sym) };
+    dyn_map()[did] = std::move(dl);
     return did;
   }
 
@@ -992,34 +1026,30 @@ namespace jank2lean::hegel
                                 int64_t const a4,
                                 int64_t const a5)
   {
-    DynLib::fn6_t fn{ nullptr };
+    std::shared_ptr<DynLib> dl;
     {
       std::lock_guard<std::mutex> lk{ dyn_mutex() };
       auto it{ dyn_map().find(did) };
-      if(it == dyn_map().end() || !it->second.entry)
+      if(it == dyn_map().end() || !it->second || !it->second->entry)
       {
         throw std::runtime_error{ "jank2lean.hegel: invalid dyn handle " + std::to_string(did) };
       }
-      fn = it->second.entry;
+      dl = it->second;
     }
-    return fn(a0, a1, a2, a3, a4, a5);
+    return dl->entry(a0, a1, a2, a3, a4, a5);
   }
 
   inline void dyn_close(int64_t const did)
   {
-    void *h{ nullptr };
+    std::shared_ptr<DynLib> dl;
     {
       std::lock_guard<std::mutex> lk{ dyn_mutex() };
       auto it{ dyn_map().find(did) };
       if(it != dyn_map().end())
       {
-        h = it->second.handle;
+        dl = std::move(it->second);
         dyn_map().erase(it);
       }
-    }
-    if(h)
-    {
-      dlclose(h);
     }
   }
 }

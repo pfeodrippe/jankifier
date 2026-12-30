@@ -178,6 +178,27 @@ Across 100M+ TLC states and adversarial code audits (`raft/.specular-lite/report
 9. **Collapsed clocks and single-candidate liveness proofs miss concurrent split-vote livelock:** Freezing `clock = 0` (`raft.proof.world/time-zero`) and proving liveness only for one uncontested candidate hid that fixed `50 ms` PreVote retries + unjittered `election-deadline` phase-locked nodes with `450/600 ms` (or `300 ms`-stepped `cli.jank`) timeouts into infinite split votes under Linux's high-resolution `hrtimer`. *Rule:* Prove concurrent timer symmetry-breaking directly over the real election/retry arithmetic (`raft.protocol/{next-election-deadline,pre-election-retry-ms}`) with `l/defmutant`s reverting to fixed-grid / unjittered timers, and test exact-step deterministic clocks alongside real sockets.
 10. **Hand-written `l/defcpp-model` stubs and single-OS `#ifdef` parsing hide platform-specific C++ bugs:** Stubbing `raft_tls_raw_nosigpipe` to return `1` masked that `raft_tls_enable_nosigpipe` had `#ifdef SO_NOSIGPIPE ... #else return true; #endif`, crashing Linux nodes with `SIGPIPE` (exit 141) on OpenSSL peer disconnect. *Rule:* Never stub platform-guarded C++ wrappers when `libclang` + `jank2lean.posix` can ingest them directly — prove BOTH `{:cpp-profile :linux}` and `{:cpp-profile :macos}` branches directly over the real `cpp/raw` function with a mutant reproducing the no-op fallback.
 
+### 5.2 Structural Prevention Checklist (Lessons from Phase P.1–P.6)
+
+To prevent entire classes of bugs — not just individual symptoms — apply these five structural rules across `jank2lean`, `raft`, and `db`:
+
+1. **Never mix UTF-8 byte indices (`count`, `subs`, `raft.bin`) with codepoint vectors (`(vec s)`, `nth`):** In jank, `(count s)` and `(subs s i j)` operate on **UTF-8 bytes**, whereas `(vec s)` iterates **Unicode codepoints** and throws `Invalid UTF-8 string.` on arbitrary binary bytes. Any wire/HTTP/storage/prefix function (`prefix-end-key`, `json-str`, `parse-content-length`, `percent-decode`) MUST operate strictly at the byte level via `raft.bin` (`byte-at`, `slice`, `byte-str`) — never call `(vec s)` on untrusted HTTP bodies/headers, raw stored values, or arbitrary keys.
+2. **Model exact machine widths everywhere — never substitute mathematical `Int`/`Nat` for fixed-width ops:**
+   - Plain jank `+`/`-`/`*` wrap at 32-bit signed (`int32_t`); use `+'`/`-'`/`*'` (or explicit overflow/saturation guards like `INT64_MAX` clamping in `db.lease`) whenever values can exceed `2^31 - 1` (e.g. `raft.sm/encode-put`).
+   - Zig `+%`/`-%`/`*%`, LLVM `add`/`sub`/`mul i64`, and C++ `uint64_t` shifts/casts/returns MUST lower through exact 64-bit two's-complement wrapping (`wrap-i64`, `cpp-wrap-i64`, `unsigned-bit-shift-right`) — never exact mathematical `Int`.
+   - Never add an artificial "fits" precondition (`<= v 10^12`, `v + ttl <= INT64_MAX`) to a theorem unless production code actually rejects or saturates inputs outside that bound.
+3. **Enforce single chokepoints for admission, FD ownership, arena lifetimes, and storage envelopes:**
+   - *Admission:* Every waiting RPC/HTTP request (writes, config changes, `:read-index`) must pass through ONE bounded admission check (`max-pending`).
+   - *FD ownership:* Wrap listener/server close behind an idempotent `:closed` state flag (clearing `:listener` to `-1` once) and close all pending wait/leaving FDs on shutdown so repeated `close!` can never kill a reused OS FD.
+   - *Arena lifetimes:* Pin `TigerLifecycle` (`jankTickPin`/`jankTickUnpin`) across any scope where a heap-bearing local aliases retired/scratch memory across `jankTickReset()`.
+   - *Storage envelopes:* Treat raw engine bytes (`"L1:"`/`"L2:"`/`"P1:"`) as an internal encoding; EVERY public reader (`get`, `scan`, `watch`, HTTP `/kv`/`/scan`/`/watch`) must project through `lease/visible-value` at the read version so raw headers and expired leases can never leak.
+4. **Prove liveness from ANY reachable state and prove real production functions (never local copies):**
+   - A safety-only proof or a liveness proof starting from a clean state will miss reachable deadlocks (like a 2-node uncommitted self-removal + CheckQuorum step-down). State electability over *all reachable* dynamic-membership states, and pair Lean proofs with TLA+/TLC + Hegel stateful DST to surface counterexample traces immediately.
+   - Never erase protocol fields in an abstract model (e.g. `WorldServerIO` must preserve `:round`, not overwrite it to `nil`), never leave a key provenance property as an unproved `l/implies` premise (`was-in-term?` in ReadIndex), never prove a proof-local one-shot helper instead of production `raft.durable/replace!`, and ensure every `l/defmutant` mutates the real production `defn`.
+5. **Differentially test the TCB itself & fuzz protocol edges in CI:**
+   - Keep live differential checks comparing `jank2lean.posix` against real OS syscalls (`open` missing path `ENOENT`, `O_RDONLY` write `EBADF`, `ftruncate` zero-extension, `close` invalid/double-close `EBADF`, crash closing sockets & resetting `SIGPIPE`) and comparing `isa_64`/`bin_ingest` decoders against real `zig build-obj` binaries.
+   - Run always-on Hegel adversarial suites covering 1-byte TCP fragmentation, slow-trickle frames, double-close, non-UTF-8/binary HTTP payloads, partial TLS env fail-closed startup, and random crash/failover schedules on every commit.
+
 ---
 
 ## 6. Open Seams & Future Proof Targets

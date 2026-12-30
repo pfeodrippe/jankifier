@@ -2193,6 +2193,9 @@
                               args))
         wt (cond
              force-i64? :i64
+             ;; P5-05 fix: jank dynamic `+`/`-`/`*` on all-i32 operands/literals wraps at 32 bits,
+             ;; never promoted to :i64 from outer :expect.
+             (and dyn-arith? all-i32?) :i32
              (and (int-schema? (:expect env))
                   (every? ir-is-comptime-const? args))
                (:expect env)
@@ -2966,13 +2969,10 @@
                   c (if (maybe-schema? t0) (coerce-zig c0 t0 (maybe-inner-schema t0)) c0)
                   t1 (if (maybe-schema? t0) (maybe-inner-schema t0) t0)
                   t (if (int-schema? t1) t1 :i64)]
-              (cond
-                (= t :nat)
-                  [(str "(if (" c " > 0) " c " - 1 else 0)") :nat]
-                (contains? #{:u64 :usize} t)
-                  [(str "(" c " -% 1)") t]
-                :else
-                  [(str "(" (coerce-zig c t :i64) " -% 1)") :i64]))
+              (if (= t :nat)
+                [(str "(if (" c " > 0) " c " - 1 else 0)") :nat]
+                ;; P5-04 fix: jank `dec` on :u64/:usize/signed ints yields signed i64 (dec 0 = -1).
+                [(str "(" (coerce-zig c t :i64) " -% 1)") :i64]))
 
           (= op "quot")
             (let [ta (or (infer-ir-schema (first args) (dissoc env :expect)) :i64)
@@ -3054,18 +3054,19 @@
           (= op "bit-not")
             (let [[c t] (emit-expr (first args) (dissoc env :expect))
                   t (if (int-schema? t) t :i64)]
-              [(str "(~" c ")") t])
+              ;; P5-04 fix: jank `bit-not` always operates at 64-bit signed width (bit-not 0 = -1).
+              [(str "(~" (coerce-zig c t :i64) ")") :i64])
 
           (contains? #{"bit-shift-left" "bit-shift-right" "unsigned-bit-shift-right"} op)
             (let [[c0 t0] (emit-expr (first args) (dissoc env :expect))
                   t0 (if (int-schema? t0) t0 :i64)
                   c1 (emit-typed (second args) env :i64)
-                  zt (schema-type->zig t0)
                   helper (case op
                            "bit-shift-left" "jankShl"
                            "bit-shift-right" "jankShr"
                            "unsigned-bit-shift-right" "jankUshr")]
-              [(str helper "(" zt ", " c0 ", " c1 ")") t0])
+              ;; P5-04 fix: jank bitwise shifts operate at 64-bit signed width regardless of narrow input schema.
+              [(str helper "(i64, " (coerce-zig c0 t0 :i64) ", " c1 ")") :i64])
 
           (= op "int")
             (let [[c t] (emit-expr (first args) (dissoc env :expect))]
@@ -5227,22 +5228,48 @@
                                              (= (get (unwrap-ir (first vargs)) "kind") "local_reference")
                                              (maybe-schema? (get (:local-types cur) (name (get (unwrap-ir (first vargs)) "name")))))
                                           {:else (name (get (unwrap-ir (first vargs)) "name"))}
-                                        :else nil)]
-                                  [(conj ss {:id zid :ty vt :code vc})
+                                        :else nil)
+                                      deref? (or (str/includes? vc ").val")
+                                                 (some (fn [dz] (zig-ident-used? vc dz))
+                                                       (:deref-zids cur)))]
+                                  [(conj ss {:id zid :ty vt :code vc :deref? (boolean deref?)})
                                    (cond-> (-> cur
                                                (assoc-in [:local-types nm] vt)
                                                (assoc-in [:local-aliases nm] zid)
                                                (update :used-zids (fnil conj #{}) zid))
                                      narrow-info (assoc-in [:bool-narrows nm] narrow-info)
-                                     (not narrow-info) (update :bool-narrows dissoc nm))]))
+                                     (not narrow-info) (update :bool-narrows dissoc nm)
+                                     deref? (update :deref-zids (fnil conj #{}) zid))]))
                               [[] env]
                               (map-indexed vector pairs))
                       [bc bt] (emit-expr body env2)
+                      ;; P5-12 fix: if any deref-derived heap-bearing local in this `let` (aliasing an
+                      ;; atom's retired `owner_arena`) is referenced after a subsequent binding or in `bc`
+                      ;; where `jankTickReset()` may run, pin TigerLifecycle across the block so retired
+                      ;; arenas reachable through live aliases are never freed early (while non-deref
+                      ;; startup locals protected by `jankTickMark()` do not block constant-memory loops).
+                      heap-alias-across-reset?
+                      (let [all-code (str (str/join " " (map :code stmts)) " " bc)]
+                        (and (str/includes? all-code "jankTickReset()")
+                             (some (fn [[i {:keys [id ty deref?]}]]
+                                     (let [later (str (str/join " " (map :code (subvec stmts (inc i)))) " " bc)]
+                                       (and deref?
+                                            (not (contains? #{:bool :nil :char :nat :i8 :i16 :i32 :i64 :isize
+                                                              :u8 :u16 :u32 :u64 :usize :f32 :f64} ty))
+                                            (not (and (vector? ty) (= :atom (first ty))))
+                                            (str/includes? later "jankTickReset()")
+                                            (zig-ident-used? later id))))
+                                   (map-indexed vector stmts))))
+                      pin-lines (when heap-alias-across-reset?
+                                  (let [pid (fresh-blk! env "__tick_pin")]
+                                    [(str "    const " pid " = jankTickPin();")
+                                     (str "    defer jankTickUnpin(" pid ");")]))
                       ;; Emit `_ = x;` if any let local is unused in subsequent lets/body
                       stmt-lines
-                      (loop [i 0 acc []]
-                        (if (>= i (count stmts))
-                          acc
+                      (into (vec pin-lines)
+                            (loop [i 0 acc []]
+                              (if (>= i (count stmts))
+                                acc
                           (let [{:keys [id ty code]} (nth stmts i)
                                 rest-text (str (str/join " " (map :code (subvec stmts (inc i)))) " " bc)
                                 used? (and (not= id "_") (not= ty :nil) (not= ty :void) (not= ty :noreturn)
@@ -5263,7 +5290,7 @@
                                            (re-matches #"^[A-Za-z_][A-Za-z0-9_]*$" code)
                                              nil
                                            :else
-                                             (str "    _ = " code ";")))))))]
+                                             (str "    _ = " code ";"))))))))]
                   (let [stmt-lines (remove nil? stmt-lines)
                         no-break? (or (= bt :noreturn) (str/starts-with? bc "return ") (str/starts-with? bc "break :"))
                         last-line (if no-break?
@@ -5666,6 +5693,7 @@ pub const TigerLifecycle = struct {
     scratch: *TigerPool,
     long_lived: std.mem.Allocator,
     retired: std.ArrayList(*std.heap.ArenaAllocator) = .empty,
+    pin_depth: usize = 0,
     resets: usize = 0,
     retired_freed: usize = 0,
 
@@ -5689,6 +5717,9 @@ pub const TigerLifecycle = struct {
     }
 
     pub fn tickReset(self: *TigerLifecycle) void {
+        if (self.pin_depth > 0) {
+            return;
+        }
         for (self.retired.items) |a| {
             a.deinit();
             self.long_lived.destroy(a);
@@ -5722,6 +5753,23 @@ pub fn jankTickMark() usize {
 
 pub fn jankTickRestore(prev: usize) void {
     if (jank_lifecycle) |lc| {
+        lc.scratch.base_index = prev;
+    }
+}
+
+pub fn jankTickPin() usize {
+    if (jank_lifecycle) |lc| {
+        const prev = lc.scratch.base_index;
+        lc.scratch.base_index = lc.scratch.fba.end_index;
+        lc.pin_depth += 1;
+        return prev;
+    }
+    return 0;
+}
+
+pub fn jankTickUnpin(prev: usize) void {
+    if (jank_lifecycle) |lc| {
+        if (lc.pin_depth > 0) lc.pin_depth -= 1;
         lc.scratch.base_index = prev;
     }
 }

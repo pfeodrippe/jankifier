@@ -962,12 +962,18 @@
               fd-info (when fd-sym (get (:open-fds st) fd-sym))
               data-e (:expr datav)
               pre-lines (atom [])
-              st0 (if (:wrapped-u64? lenv)
-                    (let [hu (pa-fresh st "hu64")]
-                      (swap! pre-lines conj (str "have " hu " := " (pa-lemma "cpp-wrap-u64-in-range")
-                                                 " (" (pa-int-expr-str (:expr lenv) st) ") (by jank_omega) (by jank_omega)"))
-                      (update st :eqs conj hu))
-                    st)
+              st0 (let [s1 (if (:wrapped-u64? lenv)
+                              (let [hu (pa-fresh st "hu64")]
+                                (swap! pre-lines conj (str "have " hu " := " (pa-lemma "cpp-wrap-u64-in-range")
+                                                           " (" (pa-int-expr-str (:expr lenv) st) ") (by jank_omega) (by jank_omega)"))
+                                (update st :eqs conj hu))
+                              st)]
+                    (if (:wrapped-i64? lenv)
+                      (let [hi (pa-fresh s1 "hi64")]
+                        (swap! pre-lines conj (str "have " hi " := " (pa-lemma "cpp-wrap-i64-in-range")
+                                                   " (" (pa-int-expr-str (:expr lenv) s1) ") (by jank_omega) (by jank_omega)"))
+                        (update s1 :eqs conj hi))
+                      s1))
               count-match? (and (= :count (:kind lenv)) (= (:of lenv) data-e))]
           (cond
             ;; Full write to empty O_TRUNC file
@@ -1207,7 +1213,7 @@
                     _ (doseq [p (:tracked-paths st-gen)]
                         (let [hl (pa-fresh st-gen "hl")
                               hd (pa-fresh st-gen "hd")]
-                          (swap! olines conj (str "obtain ⟨" hl ", " hd "⟩ := " ho-sync " (" (pa-expr-str p st-gen) ")"))
+                          (swap! olines conj (str "obtain ⟨" hl ", " hd ", _⟩ := " ho-sync " (" (pa-expr-str p st-gen) ")"))
                           (swap! oeqs into [hl hd])))
                     new-dirs (into {}
                                    (map (fn [[d hdir]]
@@ -1276,7 +1282,7 @@
                          (str "obtain ⟨" hrc ", " hsame ", " herr-p "⟩ := " h)]
               st-gen (-> st
                          (update :lean-env (fn [le] (-> le (pa-add-bound w1 "JankState") (pa-add-bound rc "Int"))))
-                         (update :eqs into [w1-eq rc-eq hrc]))
+                         (update :eqs into [w1-eq rc-eq]))
               [tlines st1] (pa-transfer-same-all st-gen w w1 hsame)
               [elines st2] (if-let [enz (:errno-nz st)]
                              (let [enz2 (pa-fresh st1 "he")]
@@ -1285,7 +1291,7 @@
                              [[] st1])
               st3 (if (:sym fdv) (update st2 :open-fds dissoc (:sym fdv)) st2)]
           (join-str "\n" (concat gen-lines tlines elines
-                                 [(k st3 {:kind :int :eq 0 :sym rc :expr (symbol rc)})])))
+                                 [(k st3 {:kind :int :lo -1 :hi 0 :sym rc :expr (symbol rc)})])))
 
       "jank2lean.posix/posix-rename"
         (let [_ (reset! (:used-disk? st) true)
@@ -1328,7 +1334,7 @@
                   oeqs (atom (conj (:eqs st-gen) ho-eq))
                   _ (doseq [p (:tracked-paths st-gen)]
                       (let [hd (pa-fresh st-gen "hd")]
-                        (swap! olines conj (str "have " hd " := " ho-dur " (" (pa-expr-str p st-gen) ")"))
+                        (swap! olines conj (str "obtain ⟨" hd ", _⟩ := " ho-dur " (" (pa-expr-str p st-gen) ")"))
                         (swap! oeqs conj hd))
                       (when-let [nps (pa-neq-proof p src st-gen)]
                         (when-let [npd (pa-neq-proof p dst st-gen)]
@@ -1349,7 +1355,7 @@
                               (let [old-info (get (:durables st-gen) dst)
                                     hd-dst (pa-fresh st-gen "hddst")
                                     hc (pa-fresh st-gen "hcand")]
-                                (swap! olines conj (str "have " hd-dst " := " ho-dur " (" (pa-expr-str dst st-gen) ")"))
+                                (swap! olines conj (str "obtain ⟨" hd-dst ", _⟩ := " ho-dur " (" (pa-expr-str dst st-gen) ")"))
                                 (swap! olines conj (str "have " hc " := " (pa-lemma "rename-makes-atomic-candidate")
                                                         " " w1 " " w " (" (pa-expr-str dst st-gen) ") (" (pa-expr-str (:data old-info) st-gen) ") ("
                                                         (pa-expr-str (:bytes sinfo) st-gen) ") " hd-dst " " (:hyp old-info) " " ho-fs))
@@ -1555,13 +1561,15 @@
                                              "+" "+'" "-" "-'" "*" "*'" "quot" "rem" "mod" "bit-or" "bit-and"} opn))
                 (pa-step-args args st []
                               (fn [st1 arg-vals]
-                                (when (= opn "cpp-wrap-i64")
-                                  (swap! (:unfold-fns st1) conj "jank2lean.posix/cpp-wrap-i64"))
                                 (let [rebuilt (apply list op (map :expr arg-vals))
                                       st1' (reduce (fn [s v]
                                                      (if (:sym v) (assoc-in s [:locals (symbol (:sym v))] v) s))
                                                    st1 arg-vals)
-                                      v (pa-eval-pure rebuilt st1')]
+                                      v0 (pa-eval-pure rebuilt st1')
+                                      v (if (and (= 1 (count arg-vals))
+                                                 (contains? #{"cpp-wrap-i32" "cpp-wrap-u64" "cpp-wrap-u32" "cpp-wrap-i64"} opn))
+                                          (merge (select-keys (first arg-vals) [:wrapped-i32? :wrapped-u32? :wrapped-i64? :wrapped-u64?]) v0)
+                                          v0)]
                                   (if (and (contains? #{"bit-or" "bit-and"} opn)
                                            (integer? (:eq v)))
                                     (let [hb (pa-fresh st1' "hbit")
