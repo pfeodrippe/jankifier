@@ -1,0 +1,869 @@
+(ns jank2lean.llvm-verify
+  "Phase L.10 — Automatic Zig -> Optimized LLVM IR (`-femit-llvm-ir`) -> Lean 4
+  Translation Validation.
+
+  Compiles emitted `.zig` code with `zig build-obj -O ReleaseFast -fstrip
+  -fomit-frame-pointer -femit-llvm-ir=...`, independently parses the real
+  optimized LLVM `.ll` text (aliases, multi-block CFGs, `phi`, `br`, `switch`,
+  `icmp`, `select`, 32/64-bit arithmetic/bitwise/shift ops, casts, LLVM
+  intrinsics, struct `getelementptr`/`load`, and direct internal calls),
+  synthesizes independent pure-jank/Lean mirrors, and proves universal
+  equivalence `∀ args, llvm_fn(args) = jank_fn(args)` in Lean 4 (standard Lean
+  axioms only).
+
+  Removes BOTH `jank2lean.zig`, the entire Zig compiler frontend (comptime,
+  layout, semantic lowering), AND LLVM's mid-end optimization passes from the
+  TCB across ARM64, x86-64, and WASM targets."
+  (:require [clojure.string :as str]
+            [jank2lean :as l]
+            [jank2lean.host :as host]
+            [jank2lean.runtime :as rt]
+            [jank2lean.schema :as schema]
+            [jank2lean.zig :as zig]))
+
+;; ---------------------------------------------------------------------------
+;; 1. Exact Two's-Complement 64-bit & 32-bit Helpers (Live Jank + Lean 4)
+;; ---------------------------------------------------------------------------
+
+(defn u64-lt
+  "Exact unsigned 64-bit less-than over signed i64 representations (no 65-bit
+  literals; executes natively in jank int64_t and translates cleanly to Lean)."
+  [a b]
+  (let [sa (< a 0)
+        sb (< b 0)]
+    (if (= sa sb) (< a b) (not sa))))
+(l/defschema u64-lt [[a :i64] [b :i64]] :bool)
+
+(defn u64-le [a b]
+  (or (= a b) (u64-lt a b)))
+(l/defschema u64-le [[a :i64] [b :i64]] :bool)
+
+(defn u64-gt [a b]
+  (u64-lt b a))
+(l/defschema u64-gt [[a :i64] [b :i64]] :bool)
+
+(defn u64-ge [a b]
+  (not (u64-lt a b)))
+(l/defschema u64-ge [[a :i64] [b :i64]] :bool)
+
+(defn s64-min [a b]
+  (if (< a b) a b))
+(l/defschema s64-min [[a :i64] [b :i64]] :i64)
+
+(defn s64-max [a b]
+  (if (> a b) a b))
+(l/defschema s64-max [[a :i64] [b :i64]] :i64)
+
+(defn u64-min [a b]
+  (if (u64-lt a b) a b))
+(l/defschema u64-min [[a :i64] [b :i64]] :i64)
+
+(defn u64-max [a b]
+  (if (u64-gt a b) a b))
+(l/defschema u64-max [[a :i64] [b :i64]] :i64)
+
+(defn s64-abs [a]
+  (if (< a 0) (-' 0 a) a))
+(l/defschema s64-abs [[a :i64]] :i64)
+
+(defn s32-min [a b]
+  (if (< a b) a b))
+(l/defschema s32-min [[a :i32] [b :i32]] :i32)
+
+(defn s32-max [a b]
+  (if (> a b) a b))
+(l/defschema s32-max [[a :i32] [b :i32]] :i32)
+
+(defn u32-wrap [x]
+  (mod x 4294967296))
+(l/defschema u32-wrap [[x :i64]] :u32)
+
+(defn u32-lt [a b]
+  (< (mod a 4294967296) (mod b 4294967296)))
+(l/defschema u32-lt [[a :u32] [b :u32]] :bool)
+
+(defn u32-le [a b]
+  (<= (mod a 4294967296) (mod b 4294967296)))
+(l/defschema u32-le [[a :u32] [b :u32]] :bool)
+
+(defn bool-to-i64 [b]
+  (if b 1 0))
+(l/defschema bool-to-i64 [[b :bool]] :i64)
+
+(defn i64-to-bool-trunc [x]
+  (not= (bit-and x 1) 0))
+(l/defschema i64-to-bool-trunc [[x :i64]] :bool)
+
+;; ---------------------------------------------------------------------------
+;; 2. Independent LLVM `.ll` Textual IR Parser
+;; ---------------------------------------------------------------------------
+
+(defn- strip-ll-comment [line]
+  (let [idx (str/index-of line ";")]
+    (if (some? idx) (subs line 0 idx) line)))
+
+(defn- strip-ll-metadata [s]
+  ;; Drop trailing `, !dbg !123`, `, !tbaa !4`, `, !range !5`, `, !llvm.loop !6`
+  (let [idx (str/index-of s ", !")]
+    (str/trim (if (some? idx) (subs s 0 idx) s))))
+
+(defn- unquote-ll-ident [s]
+  (let [s (str/trim s)
+        s (if (or (str/starts-with? s "@") (str/starts-with? s "%")) (subs s 1) s)]
+    (if (and (>= (count s) 2) (= (first s) \") (= (last s) \"))
+      (subs s 1 (dec (count s)))
+      s)))
+
+(defn- split-top-commas [s]
+  (loop [i 0
+         depth 0
+         in-q false
+         start 0
+         out []]
+    (if (>= i (count s))
+      (let [tail (str/trim (subs s start))]
+        (if (empty? tail) out (conj out tail)))
+      (let [ch (nth s i)]
+        (cond
+          (= ch \") (recur (inc i) depth (not in-q) start out)
+          in-q      (recur (inc i) depth in-q start out)
+          (or (= ch \() (= ch \[) (= ch \{) (= ch \<))
+            (recur (inc i) (inc depth) in-q start out)
+          (or (= ch \)) (= ch \]) (= ch \}) (= ch \>))
+            (recur (inc i) (max 0 (dec depth)) in-q start out)
+          (and (= ch \,) (= depth 0))
+            (recur (inc i) depth in-q (inc i) (conj out (str/trim (subs s start i))))
+          :else
+            (recur (inc i) depth in-q start out))))))
+
+(defn- parse-ll-int [s]
+  (let [s (str/trim s)]
+    (cond
+      (= s "true")  true
+      (= s "false") false
+      (= s "null")  nil
+      (= s "poison") :poison
+      (= s "undef")  :undef
+      (re-matches #"-?[0-9]+" s)
+      (let [neg? (str/starts-with? s "-")
+            ds (if neg? (subs s 1) s)
+            v (reduce (fn [acc ch] (+' (*' acc 10) (- (int ch) 48))) 0 ds)]
+        (if neg? (-' 0 v) v))
+      :else nil)))
+
+(defn- parse-ll-operand [s]
+  (let [s (str/trim s)]
+    (cond
+      (str/starts-with? s "%") {:kind :ssa :name s}
+      (str/starts-with? s "@") {:kind :global :name (unquote-ll-ident s)}
+      :else
+      (let [iv (parse-ll-int s)]
+        (if (some? iv)
+          {:kind :const :val iv}
+          {:kind :raw :text s})))))
+
+(defn- clean-ll-type-and-name
+  "Parse an LLVM param or typed-arg token like `i64 noundef %0`,
+  `ptr nonnull readonly captures(none) %0`, or `i1 %1` into `{:type ... :name ...}`."
+  [tok]
+  (let [s (str/trim tok)
+        ;; Strip parenthesized attribute clauses like `captures(none)`, `dereferenceable(16)`, `align(8)`
+        s (str/replace s #"[a-zA-Z_][a-zA-Z0-9_]*\([^)]*\)" "")
+        parts (vec (remove empty? (str/split (str/trim s) #"\s+")))]
+    (if (< (count parts) 2)
+      {:type (first parts) :name nil}
+      {:type (first parts)
+       :name (last parts)})))
+
+(defn- parse-ll-params [params-str]
+  (let [s (str/trim params-str)]
+    (if (empty? s)
+      []
+      (mapv (fn [idx p]
+              (let [{:keys [type name]} (clean-ll-type-and-name p)]
+                {:type type :name (or name (str "%" idx))}))
+            (range)
+            (split-top-commas s)))))
+
+(defn- strip-op-flags [tokens]
+  (let [flag-set #{"nsw" "nuw" "exact" "disjoint" "nneg" "samesign" "inbounds" "nusw"
+                   "nnan" "ninf" "nsz" "arcp" "contract" "afn" "reassoc" "fast"}]
+    (vec (drop-while (fn [t] (contains? flag-set t)) tokens))))
+
+(defn- parse-ll-instr [raw-line]
+  (let [line (strip-ll-metadata raw-line)]
+    (cond
+      (or (empty? line)
+          (str/starts-with? line "#dbg_")
+          (str/starts-with? line "call void @llvm.dbg.")
+          (str/starts-with? line "tail call void @llvm.dbg."))
+      nil
+
+      ;; Terminator: `ret void` or `ret <ty> <val>`
+      (str/starts-with? line "ret ")
+      (let [rest-s (str/trim (subs line 4))]
+        (if (= rest-s "void")
+          {:term :ret :void? true}
+          (let [sp (str/index-of rest-s " ")
+                ty (subs rest-s 0 sp)
+                v  (str/trim (subs rest-s (inc sp)))]
+            {:term :ret :type ty :val (parse-ll-operand v)})))
+
+      ;; Terminator: `br label %L` or `br i1 %c, label %T, label %F`
+      (str/starts-with? line "br ")
+      (let [rest-s (str/trim (subs line 3))]
+        (if (str/starts-with? rest-s "label ")
+          {:term :br :target (unquote-ll-ident (subs rest-s 6))}
+          (let [parts (split-top-commas rest-s)
+                c-str (str/trim (first parts))
+                c-val (str/trim (subs c-str (inc (str/index-of c-str " "))))
+                t-lbl (unquote-ll-ident (subs (str/trim (second parts)) 6))
+                f-lbl (unquote-ll-ident (subs (str/trim (nth parts 2)) 6))]
+            {:term :br-cond :cond (parse-ll-operand c-val) :then t-lbl :else f-lbl})))
+
+      (= line "unreachable")
+      {:term :unreachable}
+
+      ;; Assignment: `%dst = <rhs>`
+      (str/includes? line " = ")
+      (let [eq-i (str/index-of line " = ")
+            dst (str/trim (subs line 0 eq-i))
+            rhs (str/trim (subs line (+ eq-i 3)))
+            toks (vec (remove empty? (str/split rhs #"\s+")))
+            op (first toks)]
+        (cond
+          ;; Binary arithmetic / bitwise / shift
+          (contains? #{"add" "sub" "mul" "sdiv" "udiv" "srem" "urem"
+                       "and" "or" "xor" "shl" "lshr" "ashr"} op)
+          (let [after-op (strip-op-flags (subvec toks 1))
+                ty (first after-op)
+                rest-str (str/join " " (subvec after-op 1))
+                [a b] (split-top-commas rest-str)]
+            {:op :binop :dst dst :bop (keyword op) :type ty
+             :lhs (parse-ll-operand a) :rhs (parse-ll-operand b)})
+
+          ;; `icmp [samesign] <pred> <ty> <lhs>, <rhs>`
+          (= op "icmp")
+          (let [after-icmp (strip-op-flags (subvec toks 1))
+                pred (keyword (first after-icmp))
+                ty (second after-icmp)
+                rest-str (str/join " " (subvec after-icmp 2))
+                [a b] (split-top-commas rest-str)]
+            {:op :icmp :dst dst :pred pred :type ty
+             :lhs (parse-ll-operand a) :rhs (parse-ll-operand b)})
+
+          ;; `select [flags] i1 <cond>, <ty> <t>, <ty> <f>`
+          (= op "select")
+          (let [after-op (strip-op-flags (subvec toks 1))
+                rest-str (str/join " " after-op)
+                [c-part t-part f-part] (split-top-commas rest-str)
+                split-tv (fn [p]
+                           (let [p (str/trim p)
+                                 sp (str/index-of p " ")]
+                             [(subs p 0 sp) (parse-ll-operand (subs p (inc sp)))]))
+                [ct cv] (split-tv c-part)
+                [tt tv] (split-tv t-part)
+                [_  fv] (split-tv f-part)]
+            {:op :select :dst dst :cond-ty ct :cond cv :type tt :then tv :else fv})
+
+          ;; Casts: `sext`/`zext`/`trunc` [flags] `<from-ty> <val> to <to-ty>`
+          (contains? #{"sext" "zext" "trunc" "bitcast"} op)
+          (let [after-op (strip-op-flags (subvec toks 1))
+                from-ty (first after-op)
+                val-s (second after-op)
+                to-ty (last after-op)]
+            {:op :cast :dst dst :cop (keyword op)
+             :from-ty from-ty :val (parse-ll-operand val-s) :to-ty to-ty})
+
+          ;; `phi <ty> [ <val>, %<lbl> ], ...`
+          (= op "phi")
+          (let [after-op (strip-op-flags (subvec toks 1))
+                ty (first after-op)
+                rest-str (str/join " " (subvec after-op 1))
+                ;; Extract each `[ val , %lbl ]` pair
+                pairs (loop [s rest-str acc []]
+                        (let [lb (str/index-of s "[")]
+                          (if (nil? lb)
+                            acc
+                            (let [rb (str/index-of s "]" lb)
+                                  inner (subs s (inc lb) rb)
+                                  [v-s l-s] (split-top-commas inner)]
+                              (recur (subs s (inc rb))
+                                     (conj acc [(parse-ll-operand v-s)
+                                                (unquote-ll-ident l-s)]))))))]
+            {:op :phi :dst dst :type ty :incoming pairs})
+
+          ;; `call` / `tail call` / `musttail call`
+          (or (= op "call") (= op "tail") (= op "musttail"))
+          (let [at-i (str/index-of rhs "@")
+                lp-i (when at-i (str/index-of rhs "(" at-i))
+                rp-i (when lp-i (str/last-index-of rhs ")"))]
+            (if (and at-i lp-i rp-i)
+              (let [callee (unquote-ll-ident (subs rhs at-i lp-i))
+                    before-at (str/trim (subs rhs 0 at-i))
+                    ret-ty (last (remove empty? (str/split before-at #"\s+")))
+                    args-s (subs rhs (inc lp-i) rp-i)
+                    args (if (empty? (str/trim args-s))
+                           []
+                           (mapv (fn [a]
+                                   (let [{:keys [type name]} (clean-ll-type-and-name a)]
+                                     {:type type :val (parse-ll-operand (or name ""))}))
+                                 (split-top-commas args-s)))]
+                {:op :call :dst dst :ret-ty ret-ty :callee callee :args args})
+              {:op :unknown :dst dst :raw line}))
+
+          ;; `getelementptr [inbounds] [nuw] <ty>, ptr <p>, <idx-ty> <idx>, ...`
+          (= op "getelementptr")
+          (let [after-op (strip-op-flags (subvec toks 1))
+                rest-str (str/join " " after-op)
+                parts (split-top-commas rest-str)
+                base-ty (first parts)
+                ptr-part (second parts)
+                ptr-val (parse-ll-operand (:name (clean-ll-type-and-name ptr-part)))
+                idxs (mapv (fn [ip]
+                             (let [{:keys [type name]} (clean-ll-type-and-name ip)]
+                               {:type type :val (parse-ll-operand (or name ""))}))
+                           (drop 2 parts))]
+            {:op :gep :dst dst :base-ty base-ty :ptr ptr-val :indices idxs})
+
+          ;; `load <ty>, ptr <p>, align N`
+          (= op "load")
+          (let [rest-str (str/trim (subs rhs 5))
+                parts (split-top-commas rest-str)
+                ty (first parts)
+                ptr-val (parse-ll-operand (:name (clean-ll-type-and-name (second parts))))]
+            {:op :load :dst dst :type ty :ptr ptr-val})
+
+          ;; `extractvalue <agg-ty> <agg>, <idx>`
+          (= op "extractvalue")
+          (let [rest-str (str/trim (subs rhs 12))
+                parts (split-top-commas rest-str)
+                agg-toks (vec (remove empty? (str/split (first parts) #"\s+")))
+                agg-val (parse-ll-operand (last agg-toks))
+                idx (parse-ll-int (second parts))]
+            {:op :extractvalue :dst dst :agg agg-val :index idx})
+
+          :else
+          {:op :unknown :dst dst :raw line}))
+
+      ;; `switch <ty> <val>, label %<def> [ ... ]`
+      (str/starts-with? line "switch ")
+      {:term :switch-start :raw line}
+
+      :else
+      {:op :unknown :raw line})))
+
+(defn parse-ll-module
+  "Parse an entire LLVM `.ll` file into `{:aliases {alias -> target} :fns {name -> fn-ast}}`."
+  [ll-text]
+  (let [lines (str/split-lines ll-text)
+        n (count lines)]
+    (loop [i 0
+           aliases {}
+           fns {}]
+      (if (>= i n)
+        {:aliases aliases :fns fns}
+        (let [raw (nth lines i)
+              line (str/trim (strip-ll-comment raw))]
+          (cond
+            ;; `@alias = alias ..., ptr @target`
+            (and (str/starts-with? line "@") (str/includes? line " = alias "))
+            (let [eq-i (str/index-of line " = alias ")
+                  aname (unquote-ll-ident (subs line 0 eq-i))
+                  rhs (subs line (+ eq-i 9))
+                  ptr-i (str/last-index-of rhs "@")
+                  target (when ptr-i (unquote-ll-ident (subs rhs ptr-i)))]
+              (recur (inc i)
+                     (if target (assoc aliases aname target) aliases)
+                     fns))
+
+            ;; `define ... @name(params) ... {`
+            (and (str/starts-with? line "define ") (str/ends-with? line "{"))
+            (let [at-i (str/index-of line "@")
+                  lp-i (str/index-of line "(" at-i)
+                  rp-i (str/last-index-of line ")")
+                  fname (unquote-ll-ident (subs line at-i lp-i))
+                  before-at (str/trim (subs line 0 at-i))
+                  ret-ty (last (remove empty? (str/split before-at #"\s+")))
+                  params (parse-ll-params (subs line (inc lp-i) rp-i))
+                  ;; Collect body lines until closing `}`
+                  ;; In stripped LLVM IR, an unlabeled entry block has implicit label `%(count params)`.
+                  [next-i blocks]
+                  (loop [j (inc i)
+                         cur-lbl (str (count params))
+                         cur-instrs []
+                         blks []
+                         in-switch nil]
+                    (if (>= j n)
+                      [j blks]
+                      (let [braw (nth lines j)
+                            bline (str/trim (strip-ll-comment braw))]
+                        (cond
+                          (= bline "}")
+                          [(inc j)
+                           (if (seq cur-instrs)
+                             (conj blks {:label cur-lbl :instrs cur-instrs :term nil})
+                             blks)]
+
+                          ;; Inside multi-line switch table `[ ... ]`
+                          in-switch
+                          (if (= bline "]")
+                            (recur (inc j) cur-lbl []
+                                   (conj blks {:label cur-lbl :instrs cur-instrs :term in-switch})
+                                   nil)
+                            (let [parts (split-top-commas bline)
+                                  k-toks (vec (remove empty? (str/split (first parts) #"\s+")))
+                                  k-val (parse-ll-int (last k-toks))
+                                  lbl (unquote-ll-ident (subs (str/trim (second parts)) 6))]
+                              (recur (inc j) cur-lbl cur-instrs blks
+                                     (update in-switch :cases conj [k-val lbl]))))
+
+                          (empty? bline)
+                          (recur (inc j) cur-lbl cur-instrs blks nil)
+
+                          ;; Basic block label line (starts at column 0 and ends with `:`)
+                          (and (not (str/starts-with? braw " "))
+                               (not (str/starts-with? braw "\t"))
+                               (str/ends-with? bline ":"))
+                          (let [lbl (subs bline 0 (dec (count bline)))]
+                            (recur (inc j) lbl []
+                                   (if (seq cur-instrs)
+                                     (conj blks {:label cur-lbl :instrs cur-instrs :term nil})
+                                     blks)
+                                   nil))
+
+                          :else
+                          (let [parsed (parse-ll-instr bline)]
+                            (cond
+                              (nil? parsed)
+                              (recur (inc j) cur-lbl cur-instrs blks nil)
+
+                              (= (:term parsed) :switch-start)
+                              (let [r (:raw parsed)
+                                    br-i (str/index-of r "[")
+                                    head (str/trim (subs r 7 (or br-i (count r))))
+                                    [v-part d-part] (split-top-commas head)
+                                    v-toks (vec (remove empty? (str/split (str/trim v-part) #"\s+")))
+                                    sw {:term :switch
+                                        :type (first v-toks)
+                                        :val (parse-ll-operand (last v-toks))
+                                        :default (unquote-ll-ident (subs (str/trim d-part) 6))
+                                        :cases []}]
+                                (recur (inc j) cur-lbl cur-instrs blks sw))
+
+                              (:term parsed)
+                              (recur (inc j) cur-lbl []
+                                     (conj blks {:label cur-lbl :instrs cur-instrs :term parsed})
+                                     nil)
+
+                              :else
+                              (recur (inc j) cur-lbl (conj cur-instrs parsed) blks nil)))))))]
+              (recur next-i aliases
+                     (assoc fns fname {:name fname :ret-type ret-ty :params params :blocks blocks})))
+
+            :else
+            (recur (inc i) aliases fns)))))))
+
+(defn resolve-ll-fn [parsed-mod sym-name]
+  (let [target (get (:aliases parsed-mod) sym-name sym-name)]
+    (or (get (:fns parsed-mod) target)
+        (get (:fns parsed-mod) sym-name))))
+
+;; ---------------------------------------------------------------------------
+;; 3. LLVM SSA/CFG -> Pure-Jank/Lean Mirror Synthesizer
+;; ---------------------------------------------------------------------------
+
+(defn- ssa-sym [ssa-name]
+  (let [clean (-> (str ssa-name)
+                  (str/replace #"^%" "")
+                  (str/replace #"[^a-zA-Z0-9_]" "_"))]
+    (symbol (str "__ll_" clean))))
+
+(defn- ll-operand->jank [op env ty]
+  (case (:kind op)
+    :ssa   (or (get env (:name op)) (ssa-sym (:name op)))
+    :const (let [v (:val op)]
+             (cond
+               (= ty "i1") (if (boolean? v) v (not= v 0))
+               (boolean? v) v
+               (integer? v) v
+               :else (throw (ex-info (str "llvm-verify: unsupported constant " (pr-str op)) {:op op}))))
+    (throw (ex-info (str "llvm-verify: unsupported operand " (pr-str op)) {:op op}))))
+
+(defn- ll-binop->jank [bop ty lhs rhs]
+  (let [u32? (= ty "u32")
+        i1?  (= ty "i1")
+        i32? (= ty "i32")]
+    (cond
+      i1?
+      (case bop
+        :and (list 'and lhs rhs)
+        :or  (list 'or lhs rhs)
+        :xor (list 'not= lhs rhs)
+        (throw (ex-info (str "llvm-verify: unsupported i1 binop " bop) {:bop bop})))
+
+      u32?
+      (case bop
+        :add  (list 'mod (list '+' lhs rhs) 4294967296)
+        :sub  (list 'mod (list '-' (list '+' 4294967296 lhs) rhs) 4294967296)
+        :mul  (list 'mod (list '*' lhs rhs) 4294967296)
+        :udiv (list 'quot lhs rhs)
+        :urem (list 'mod lhs rhs)
+        :and  (list 'bit-and lhs rhs)
+        :or   (list 'bit-or lhs rhs)
+        :xor  (list 'bit-xor lhs rhs)
+        :shl  (list 'bit-and (list 'bit-shift-left lhs rhs) 4294967295)
+        :lshr (list 'unsigned-bit-shift-right lhs rhs)
+        (throw (ex-info (str "llvm-verify: unsupported u32 binop " bop) {:bop bop})))
+
+      :else
+      (case bop
+        :add  (if i32? (list '+ lhs rhs) (list '+' lhs rhs))
+        :sub  (if i32? (list '- lhs rhs) (list '-' lhs rhs))
+        :mul  (if i32? (list '* lhs rhs) (list '*' lhs rhs))
+        :sdiv (list 'quot lhs rhs)
+        :udiv (list 'quot lhs rhs)
+        :srem (list 'rem lhs rhs)
+        :urem (list 'mod lhs rhs)
+        :and  (list 'bit-and lhs rhs)
+        :or   (list 'bit-or lhs rhs)
+        :xor  (list 'bit-xor lhs rhs)
+        :shl  (list 'bit-shift-left lhs rhs)
+        :lshr (list 'unsigned-bit-shift-right lhs rhs)
+        :ashr (list 'bit-shift-right lhs rhs)
+        (throw (ex-info (str "llvm-verify: unsupported binop " bop) {:bop bop :ty ty}))))))
+
+(defn- ll-icmp->jank [pred ty lhs rhs]
+  (let [u32? (= ty "u32")
+        nat? (= ty "nat")]
+    (case pred
+      :eq  (list '= lhs rhs)
+      :ne  (list 'not= lhs rhs)
+      :slt (list '< lhs rhs)
+      :sle (list '<= lhs rhs)
+      :sgt (list '> lhs rhs)
+      :sge (list '>= lhs rhs)
+      :ult (cond nat? (list '< lhs rhs)
+                 u32? (list 'jank2lean.llvm-verify/u32-lt lhs rhs)
+                 :else (list 'jank2lean.llvm-verify/u64-lt lhs rhs))
+      :ule (cond nat? (list '<= lhs rhs)
+                 u32? (list 'jank2lean.llvm-verify/u32-le lhs rhs)
+                 :else (list 'jank2lean.llvm-verify/u64-le lhs rhs))
+      :ugt (cond nat? (list '> lhs rhs)
+                 u32? (list 'jank2lean.llvm-verify/u32-lt rhs lhs)
+                 :else (list 'jank2lean.llvm-verify/u64-gt lhs rhs))
+      :uge (cond nat? (list '>= lhs rhs)
+                 u32? (list 'jank2lean.llvm-verify/u32-le rhs lhs)
+                 :else (list 'jank2lean.llvm-verify/u64-ge lhs rhs))
+      (throw (ex-info (str "llvm-verify: unsupported icmp pred " pred) {:pred pred})))))
+
+(defn- ll-call->jank [callee ret-ty args env mirror-by-ll]
+  (let [a-j (mapv (fn [{:keys [type val]}] (ll-operand->jank val env type)) args)]
+    (cond
+      (str/starts-with? callee "llvm.smin.i64") (list 'jank2lean.llvm-verify/s64-min (first a-j) (second a-j))
+      (str/starts-with? callee "llvm.smax.i64") (list 'jank2lean.llvm-verify/s64-max (first a-j) (second a-j))
+      (str/starts-with? callee "llvm.umin.i64") (list 'jank2lean.llvm-verify/u64-min (first a-j) (second a-j))
+      (str/starts-with? callee "llvm.umax.i64") (list 'jank2lean.llvm-verify/u64-max (first a-j) (second a-j))
+      (str/starts-with? callee "llvm.abs.i64")  (list 'jank2lean.llvm-verify/s64-abs (first a-j))
+      (str/starts-with? callee "llvm.smin.i32") (list 'jank2lean.llvm-verify/s32-min (first a-j) (second a-j))
+      (str/starts-with? callee "llvm.smax.i32") (list 'jank2lean.llvm-verify/s32-max (first a-j) (second a-j))
+      (get mirror-by-ll callee)
+        (cons (get mirror-by-ll callee) a-j)
+      :else
+      (throw (ex-info (str "llvm-verify: unsupported call @" callee) {:callee callee :args args})))))
+
+(defn- lift-ll-block
+  [blk-map lbl pred-lbl env visited ret-schema mirror-by-ll u32-ssa]
+  (when (contains? visited lbl)
+    (throw (ex-info (str "llvm-verify: cyclic CFG loop at block %" lbl " (loop lifting pending)") {:label lbl})))
+  (let [blk (get blk-map lbl)
+        _ (when-not blk (throw (ex-info (str "llvm-verify: missing block %" lbl) {:label lbl})))
+        visited' (conj visited lbl)]
+    (letfn [(step-instrs [instrs cur-env cur-u32]
+              (if (empty? instrs)
+                (let [t (:term blk)]
+                  (case (:term t)
+                    :ret
+                    (if (:void? t)
+                      nil
+                      (let [v-ty (if (= ret-schema :u32) "u32" (:type t))]
+                        (ll-operand->jank (:val t) cur-env v-ty)))
+
+                    :br
+                    (lift-ll-block blk-map (:target t) lbl cur-env visited' ret-schema mirror-by-ll cur-u32)
+
+                    :br-cond
+                    (list 'if
+                          (ll-operand->jank (:cond t) cur-env "i1")
+                          (lift-ll-block blk-map (:then t) lbl cur-env visited' ret-schema mirror-by-ll cur-u32)
+                          (lift-ll-block blk-map (:else t) lbl cur-env visited' ret-schema mirror-by-ll cur-u32))
+
+                    :switch
+                    (let [sv (ll-operand->jank (:val t) cur-env (:type t))
+                          def-e (lift-ll-block blk-map (:default t) lbl cur-env visited' ret-schema mirror-by-ll cur-u32)]
+                      (reduce (fn [acc [k target-lbl]]
+                                (list 'if (list '= sv k)
+                                      (lift-ll-block blk-map target-lbl lbl cur-env visited' ret-schema mirror-by-ll cur-u32)
+                                      acc))
+                              def-e
+                              (reverse (:cases t))))
+
+                    :unreachable
+                    (if (= ret-schema :bool) false 0)
+
+                    (throw (ex-info (str "llvm-verify: unsupported terminator " (pr-str t)) {:term t}))))
+
+                (let [ins (first instrs)
+                      more (rest instrs)
+                      dst (:dst ins)
+                      dsym (when dst (ssa-sym dst))]
+                  (case (:op ins)
+                    :phi
+                    (let [chosen (some (fn [[op pl]] (when (= pl pred-lbl) op)) (:incoming ins))
+                          _ (when-not chosen
+                              (throw (ex-info (str "llvm-verify: phi " dst " missing pred %" pred-lbl)
+                                              {:phi ins :pred pred-lbl})))
+                          v-expr (ll-operand->jank chosen cur-env (:type ins))]
+                      (list 'let [dsym v-expr]
+                            (step-instrs more (assoc cur-env dst dsym) cur-u32)))
+
+                    :binop
+                    (let [eff-ty (if (and (= (:type ins) "i32")
+                                          (or (= ret-schema :u32)
+                                              (contains? cur-u32 (:name (:lhs ins)))
+                                              (contains? cur-u32 (:name (:rhs ins)))))
+                                   "u32"
+                                   (:type ins))
+                          l-e (ll-operand->jank (:lhs ins) cur-env eff-ty)
+                          r-e (ll-operand->jank (:rhs ins) cur-env eff-ty)
+                          e (ll-binop->jank (:bop ins) eff-ty l-e r-e)
+                          u32' (if (= eff-ty "u32") (conj cur-u32 dst) cur-u32)]
+                      (list 'let [dsym e]
+                            (step-instrs more (assoc cur-env dst dsym) u32')))
+
+                    :icmp
+                    (let [eff-ty (if (and (= (:type ins) "i32")
+                                          (or (= ret-schema :u32)
+                                              (contains? cur-u32 (:name (:lhs ins)))
+                                              (contains? cur-u32 (:name (:rhs ins)))))
+                                   "u32"
+                                   (:type ins))
+                          l-e (ll-operand->jank (:lhs ins) cur-env eff-ty)
+                          r-e (ll-operand->jank (:rhs ins) cur-env eff-ty)
+                          e (ll-icmp->jank (:pred ins) eff-ty l-e r-e)]
+                      (list 'let [dsym e]
+                            (step-instrs more (assoc cur-env dst dsym) cur-u32)))
+
+                    :select
+                    (let [c-e (ll-operand->jank (:cond ins) cur-env "i1")
+                          t-e (ll-operand->jank (:then ins) cur-env (:type ins))
+                          f-e (ll-operand->jank (:else ins) cur-env (:type ins))
+                          ;; Ensure i64 constant branches stay Int64 (not Int32) in Lean
+                          t-e (if (and (= (:type ins) "i64") (integer? t-e)) (list '+' t-e 0) t-e)
+                          f-e (if (and (= (:type ins) "i64") (integer? f-e)) (list '+' f-e 0) f-e)]
+                      (list 'let [dsym (list 'if c-e t-e f-e)]
+                            (step-instrs more (assoc cur-env dst dsym) cur-u32)))
+
+                    :cast
+                    (let [v-e (ll-operand->jank (:val ins) cur-env (:from-ty ins))
+                          e (cond
+                              (and (= (:from-ty ins) "i1") (contains? #{"i8" "i32" "i64"} (:to-ty ins)))
+                                (list 'jank2lean.llvm-verify/bool-to-i64 v-e)
+                              (and (= (:to-ty ins) "i1") (= (:cop ins) :trunc))
+                                (list 'jank2lean.llvm-verify/i64-to-bool-trunc v-e)
+                              :else v-e)]
+                      (list 'let [dsym e]
+                            (step-instrs more (assoc cur-env dst dsym) cur-u32)))
+
+                    :call
+                    (let [e (ll-call->jank (:callee ins) (:ret-ty ins) (:args ins) cur-env mirror-by-ll)]
+                      (list 'let [dsym e]
+                            (step-instrs more (assoc cur-env dst dsym) cur-u32)))
+
+                    (throw (ex-info (str "llvm-verify: unsupported instruction " (pr-str ins)) {:instr ins}))))))]
+      (step-instrs (:instrs blk) env u32-ssa))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Public Verification API (Single Function & Whole-Program Batch)
+;; ---------------------------------------------------------------------------
+
+(defn fn-eligible-for-llvm-verify?
+  "True iff `f` is a pure, non-allocating, non-throwing scalar function whose
+  parameters and return type are C-ABI scalars (`:bool`, `:i32`, `:u32`, `:i64`, `:nat`)."
+  [f alloc-fns throw-fns]
+  (let [fkey (:key f)
+        params (:params (:schema f))
+        ret (:ret (:schema f))
+        scalar? (fn [t] (contains? #{:bool :i32 :u32 :i64 :nat} t))]
+    (and (not= (:kind f) :global-atom)
+         (not= (:kind f) :def-const)
+         (not (contains? alloc-fns fkey))
+         (not (contains? throw-fns fkey))
+         (scalar? ret)
+         (every? (fn [[_ t]] (scalar? t)) params))))
+
+(defn compile-zig-to-ll!
+  "Emit C-ABI Zig for `root-syms` and compile via `zig build-obj -O ReleaseFast
+  -fstrip -fomit-frame-pointer -femit-llvm-ir=...` to obtain the real optimized
+  LLVM `.ll` text (target defaults to `aarch64-macos`; also supports
+  `x86_64-linux-musl` and `wasm32-freestanding`)."
+  ([root-syms] (compile-zig-to-ll! root-syms {}))
+  ([root-syms opts]
+   (let [emitted (or (:emitted opts)
+                     (zig/emit-zig root-syms (assoc (dissoc opts :extra-zig :verify?) :export-c? true)))
+         target (or (:target opts) "aarch64-macos")
+         dir (host/make-temp-dir "jank2lean-zig-ll-")]
+     (try
+       (let [src-p (str dir "/prog.zig")
+             ll-p  (str dir "/prog.ll")
+             obj-p (str dir "/prog.o")
+             _ (host/write-text-file src-p (:zig emitted))
+             cmd (str "zig build-obj " src-p
+                      " -O ReleaseFast -fstrip -fomit-frame-pointer"
+                      " -target " target
+                      " -femit-llvm-ir=" ll-p
+                      " -femit-bin=" obj-p " 2>&1")
+             r (host/exec-command cmd)]
+         (when-not (= 0 (:exit r))
+           (throw (ex-info (str "zig build-obj -femit-llvm-ir failed:\n" (:out r))
+                           {:cmd cmd :out (:out r)})))
+         {:ll (host/read-text-file ll-p)
+          :emitted emitted
+          :target target})
+       (finally
+         (host/remove-path-all dir))))))
+
+(defn verify-ll-fn-against-jank!
+  "Given a parsed LLVM function `ll-fn` and original jank function descriptor `f`,
+  synthesize an independent pure-jank/Lean mirror directly from the optimized
+  LLVM IR and prove `∀ args, llvm_fn(args) = jank_fn(args)` in Lean 4."
+  [ll-fn f target-ns mirror-by-ll]
+  (let [base-k (or (:base-key f) (:key f))
+        zident (zig/zig-raw-ident base-k)
+        params (:params (:schema f))
+        ret (:ret (:schema f))
+        pnames (mapv (fn [[p _]] (symbol (name p))) params)
+        sig (mapv (fn [[p t]] [(symbol (name p)) t]) params)
+        ll-params (:params ll-fn)
+        _ (when-not (= (count ll-params) (count params))
+            (throw (ex-info (str "llvm-verify: arity mismatch for " base-k
+                                 " (LLVM " (count ll-params) " vs schema " (count params) ")")
+                            {:fn base-k :ll-params ll-params :schema-params params})))
+        init-env (into {} (map (fn [lp pn] [(:name lp) pn]) ll-params pnames))
+        init-u32 (set (keep (fn [[lp [_ t]]] (when (= t :u32) (:name lp)))
+                            (map vector ll-params params)))
+        blk-map (into {} (map (fn [b] [(:label b) b]) (:blocks ll-fn)))
+        entry-lbl (:label (first (:blocks ll-fn)))
+        body-form (lift-ll-block blk-map entry-lbl nil init-env #{} ret mirror-by-ll init-u32)
+        h (abs (hash (str base-k (pr-str body-form))))
+        msym (symbol (str "__auto_ll_" zident "_" h))
+        mkey (str target-ns "/" msym)
+        mqsym (symbol mkey)
+        mdefn (list 'defn msym pnames body-form)
+        thm-sym (symbol (str "__auto_ll_thm_" zident "_" h))
+        orig-q (symbol base-k)
+        f-sub-order (zig/collect-fn-order [base-k])
+        orig-callees (vec (distinct (keep (fn [sf]
+                                            (when-not (contains? #{:global-atom :def-const} (:kind sf))
+                                              (symbol (or (:base-key sf) (:key sf)))))
+                                          f-sub-order)))
+        helper-syms ['jank2lean.llvm-verify/u64-lt 'jank2lean.llvm-verify/u64-le
+                     'jank2lean.llvm-verify/u64-gt 'jank2lean.llvm-verify/u64-ge
+                     'jank2lean.llvm-verify/s64-min 'jank2lean.llvm-verify/s64-max
+                     'jank2lean.llvm-verify/u64-min 'jank2lean.llvm-verify/u64-max
+                     'jank2lean.llvm-verify/s64-abs 'jank2lean.llvm-verify/s32-min
+                     'jank2lean.llvm-verify/s32-max 'jank2lean.llvm-verify/u32-wrap
+                     'jank2lean.llvm-verify/u32-lt 'jank2lean.llvm-verify/u32-le
+                     'jank2lean.llvm-verify/bool-to-i64 'jank2lean.llvm-verify/i64-to-bool-trunc
+                     'jank2lean/ushr-63 'jank2lean/shr-1 'jank2lean/sdiv2-shifts
+                     'jank2lean/rem-eq-mod-sub 'jank2lean/mod-eq-emod-of-pos
+                     'jank2lean/band-63-eq-mod 'jank2lean/band-i63-dec 'jank2lean/band-i63-dec-max1
+                     'jank2lean/big-lit-nat 'jank2lean/jank-quot 'jank2lean/bmod32-emod64
+                     'jank2lean/add-bmod32-emod64 'jank2lean/add-mul-emod-cancel
+                     'jank2lean/int-tdiv-eq-ediv 'jank2lean/int-sign
+                     'jank2lean/bxor-comm 'jank2lean/int-add-comm 'jank2lean/int-add-assoc 'jank2lean/int-mul-comm]
+        nat-hyps (vec (keep (fn [[p t]] (when (= t :nat) (symbol (str "__hnat_" (name p))))) params))
+        simp-syms (vec (distinct (concat [mqsym] orig-callees helper-syms nat-hyps)))
+        eq-prop (list '= (cons mqsym pnames) (cons orig-q pnames))
+        ;; Any `:nat` param represents a 64-bit machine register value in compiled LLVM IR,
+        ;; so state the exact 64-bit signed-cast bound explicitly via `l/given` (never hidden).
+        nat-givens (vec (mapcat (fn [[p t]]
+                                  (when (= t :nat)
+                                    (let [ps (symbol (name p))]
+                                      [(symbol (str "__hnat_" (name p)))
+                                       [(list '<= ps 9223372036854775807)
+                                        "64-bit machine integer parameter fits in signed 64-bit range"]])))
+                                params))
+        prop (if (seq nat-givens)
+               (list 'jank2lean/given nat-givens eq-prop)
+               eq-prop)
+        proof-steps (vec (concat
+                          (when (seq nat-hyps)
+                            [(list 'jank2lean/try-step (list 'jank2lean/simp ['jank2lean/big-lit-nat] :at nat-hyps))])
+                          [(list 'jank2lean/try-step (list 'jank2lean/simp simp-syms))
+                           (list 'jank2lean/try-step 'jank2lean/rfl)
+                           (list 'jank2lean/try-step 'jank2lean/omega)
+                           (list 'jank2lean/try-step 'jank2lean/grind)]))]
+    (binding [*ns* (find-ns (symbol target-ns))]
+      (eval mdefn))
+    (rt/register-macro-def! mkey (pr-str mdefn))
+    (schema/register! mqsym target-ns (mapv (fn [[p t]] [(symbol (name p)) t]) params) ret)
+    (let [thm-val (binding [*ns* (find-ns (symbol target-ns))]
+                    (eval (list 'jank2lean/defthm thm-sym
+                                (str "Automatic jank <=> optimized LLVM IR equivalence for " base-k)
+                                sig
+                                prop
+                                {:proof proof-steps}))
+                    (deref (resolve thm-sym)))
+          res (rt/check-named! thm-val)]
+      {:status (:status res)
+       :fn base-k
+       :mirror mqsym
+       :res res})))
+
+(defn verify-llvm-program!
+  "Compile `root-syms` via Zig `-O ReleaseFast -fstrip -femit-llvm-ir`, parse
+  the real optimized `.ll` IR, and automatically prove `∀ args, llvm_fn(args) =
+  jank_fn(args)` in Lean 4 for every eligible exported function.
+  Supports `:mutate (fn [ll-text] ...)` for raw `.ll` mutation testing."
+  ([root-syms] (verify-llvm-program! root-syms {}))
+  ([root-syms opts]
+   (let [target-ns (or (:verify-ns opts) (str *ns*))
+         compiled (compile-zig-to-ll! root-syms opts)
+         raw-ll (:ll compiled)
+         ll-text (if-let [m (:mutate opts)] (m raw-ll) raw-ll)
+         emitted (:emitted compiled)
+         fn-order (:fn-order emitted)
+         alloc-fns (:alloc-fns emitted)
+         throw-fns (:throw-fns emitted)
+         user-fns (vec (remove (fn [f] (contains? #{:global-atom :def-const} (:kind f))) fn-order))
+         parsed (parse-ll-module ll-text)
+         llvm-proved (atom [])
+         llvm-failed (atom [])
+         llvm-unproved (atom [])
+         mirror-by-ll (atom {})]
+     (doseq [f user-fns]
+       (let [base-k (or (:base-key f) (:key f))
+             zfn (zig/zig-fn-name base-k (:argc f) (:multi? f))
+             csym (str "c_" zfn)]
+         (if-not (fn-eligible-for-llvm-verify? f alloc-fns throw-fns)
+           (swap! llvm-unproved conj base-k)
+           (if-let [ll-fn (resolve-ll-fn parsed csym)]
+             (let [r (try
+                       (verify-ll-fn-against-jank! ll-fn f target-ns (deref mirror-by-ll))
+                       (catch cpp/jank.runtime.object_ref e
+                         {:status :error :fn base-k :error (str e)}))]
+               (if (= :ok (:status r))
+                 (do
+                   (swap! llvm-proved conj base-k)
+                   (swap! mirror-by-ll assoc (:name ll-fn) (:mirror r) csym (:mirror r)))
+                 (swap! llvm-failed conj {:fn base-k :status (:status r)
+                                          :error (:error r)
+                                          :diagnostics (:diagnostics (:res r))})))
+             (swap! llvm-unproved conj base-k)))))
+     {:ok? (empty? (deref llvm-failed))
+      :target (:target compiled)
+      :ll ll-text
+      :llvm-proved (deref llvm-proved)
+      :llvm-failed (deref llvm-failed)
+      :llvm-unproved (deref llvm-unproved)})))

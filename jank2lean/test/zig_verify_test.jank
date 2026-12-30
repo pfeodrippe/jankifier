@@ -18,6 +18,7 @@
             [clojure.test :refer [deftest is]]
             [jank2lean :as l :refer [<- by ?_]]
             [jank2lean.bin-ingest :as bi]
+            [jank2lean.llvm-verify :as lv]
             [jank2lean.zig :as zig]
             [jank2lean.zig-verify :as zv]
             [jankifier.core :refer [defcprotocol defcstruct]]
@@ -492,4 +493,59 @@
       (is (some #(= % "zig-verify-test/z-checked-reset!") (:zig-proved vr)))
       ;; Universal compiled-binary ARM64 & x86-64 ISA proofs automatically succeeded for ALL 3 u32 kernels (including multi-fn pipeline)!
       (is (= 3 (count (:isa-a64-proved vr))) (str "expected 3 ARM64 ISA proofs: " (pr-str vr)))
-      (is (= 3 (count (:isa-x64-proved vr))) (str "expected 3 x86-64 ISA proofs: " (pr-str vr))))))
+      (is (= 3 (count (:isa-x64-proved vr))) (str "expected 3 x86-64 ISA proofs: " (pr-str vr)))
+      ;; Automatic optimized LLVM IR (`-femit-llvm-ir`) proofs ALSO succeeded for ALL 3 pure scalar kernels!
+      (is (= 3 (count (:llvm-proved vr))) (str "expected 3 LLVM IR proofs: " (pr-str vr))))))
+
+;; ---------------------------------------------------------------------------
+;; 11. Automatic Zig -> Optimized LLVM IR (`-femit-llvm-ir`) Verification:
+;;     Real 64-bit Optimizations (Range Check, Signed Div2 Bit-Hack, Clamp,
+;;     WASM Target) + Raw `.ll` Source-Level Mutation Tests
+;; ---------------------------------------------------------------------------
+
+(defn z-ll-range-guard [enabled? raw-len comp-len]
+  (and enabled?
+       (<= 64 raw-len)
+       (<= raw-len 67108864)
+       (< 0 comp-len)
+       (< comp-len raw-len)))
+(l/defschema z-ll-range-guard [[enabled? :bool] [raw-len :i64] [comp-len :i64]] :bool)
+
+(defn z-ll-half-plus-one [n]
+  (+' (quot n 2) 1))
+(l/defschema z-ll-half-plus-one [[n :i64]] :i64)
+
+(defn z-ll-clamp64 [x lo hi]
+  (if (< x lo) lo (if (> x hi) hi x)))
+(l/defschema z-ll-clamp64 [[x :i64] [lo :i64] [hi :i64]] :i64)
+
+(defn z-ll-expiry [ver ttl]
+  (if (<= ttl 0) 0 (+' ver ttl)))
+(l/defschema z-ll-expiry [[ver :i64] [ttl :i64]] :i64)
+
+(deftest zig-automatic-llvm-ir-verification-and-mutants
+  (when (zig/zig-available?)
+    (let [roots ['zig-verify-test/z-ll-range-guard
+                 'zig-verify-test/z-ll-half-plus-one
+                 'zig-verify-test/z-ll-clamp64
+                 'zig-verify-test/z-ll-expiry]
+          ;; 1. Automatic `jank <=> raw .zig <=> optimized LLVM IR` via build-c-lib! (:verify? true)
+          lib-r (zig/build-c-lib! roots {:name "zig_ll_auto_test"
+                                         :verify? true
+                                         :verify-ns "zig-verify-test"})
+          vr (:verification lib-r)]
+      (is (:ok? lib-r) (str "LLVM-verified build-c-lib! failed:\n" (:out lib-r) "\nVR: " (pr-str vr)))
+      (is (= 4 (count (:zig-proved vr))) (str "expected 4 zig proofs: " (pr-str vr)))
+      (is (= 4 (count (:llvm-proved vr))) (str "expected 4 optimized LLVM IR proofs: " (pr-str vr)))
+      ;; 2. Same optimized LLVM IR verification targeting WASM (`wasm32-freestanding`)!
+      (let [wasm-r (lv/verify-llvm-program! roots {:verify-ns "zig-verify-test"
+                                                   :target "wasm32-freestanding"})]
+        (is (:ok? wasm-r) (str "WASM LLVM IR verification failed: " (pr-str (:llvm-failed wasm-r))))
+        (is (= 4 (count (:llvm-proved wasm-r))) (str "expected 4 WASM LLVM IR proofs: " (pr-str wasm-r))))
+      ;; 3. Raw `.ll` mutation test: corrupting `icmp slt` -> `icmp sle` in the REAL
+      ;;    optimized LLVM IR emitted by Zig MUST be rejected by Lean 4!
+      (let [mut-r (lv/verify-llvm-program! ['zig-verify-test/z-ll-clamp64]
+                                           {:verify-ns "zig-verify-test"
+                                            :mutate (fn [ll] (str/replace ll "icmp slt " "icmp sle "))})]
+        (is (not (:ok? mut-r)) "expected Lean 4 to reject mutated optimized LLVM IR (slt -> sle)!")
+        (is (= 1 (count (:llvm-failed mut-r))))))))

@@ -28,6 +28,7 @@
             [jank2lean.bin-verify :as bv]
             [jank2lean.host :as host]
             [jank2lean.ir-common :as irc]
+            [jank2lean.llvm-verify :as lv]
             [jank2lean.runtime :as rt]
             [jank2lean.schema :as schema]
             [jank2lean.zig :as zig]))
@@ -2604,6 +2605,7 @@
          fn-order (:fn-order emitted)
          alloc-fns (:alloc-fns emitted)
          throw-fns (:throw-fns emitted)
+         verify-llvm? (get opts :verify-llvm? true)
          verify-isa? (get opts :verify-isa? true)
          isa-targets (or (:isa-targets opts) [:macho-a64 :elf-x64])
          ;; Parse the ENTIRE emitted `.zig` once and synthesize mirrors for all user fns!
@@ -2714,37 +2716,51 @@
                      (when-not stateful?
                        (swap! proved-pure-thms assoc fkey (symbol target-ns (name thm-sym)))))
                    (swap! failed conj {:fn fkey :stage :lean :status (:status res) :diagnostics (:diagnostics res)}))))))
-         ;; 2. Automatic universal compiled-binary ISA verification (ARM64 + x86-64)!
-         (when (and verify-isa? (zig/zig-available?))
-           (doseq [f user-fns]
-             (let [base-k (or (:base-key f) (:key f))]
-               (if (fn-eligible-for-auto-isa? f alloc-fns throw-fns)
-                 (let [compiled (compile-zig-kernel-bytes! base-k {:targets isa-targets})]
-                   (when-let [a64 (:a64-bytes compiled)]
-                     (let [r (verify-isa-arch-universal! f :macho-a64 a64 target-ns)]
-                       (if (= :ok (:status r))
-                         (swap! isa-a64-proved conj base-k)
-                         (swap! isa-skipped conj {:fn base-k :arch :macho-a64 :status (:status r)
-                                                  :diagnostics (:diagnostics (:res r))}))))
-                   (when-let [x64 (:x64-bytes compiled)]
-                     (let [r (verify-isa-arch-universal! f :elf-x64 x64 target-ns)]
-                       (if (= :ok (:status r))
-                         (swap! isa-x64-proved conj base-k)
-                         (swap! isa-skipped conj {:fn base-k :arch :elf-x64 :status (:status r)
-                                                  :diagnostics (:diagnostics (:res r))})))))
-                 (swap! isa-unproved conj base-k)))))
-         (let [isa-ok? (if verify-isa-strict?
-                         (and (empty? (deref isa-skipped))
-                              (empty? (deref isa-unproved)))
-                         true)]
-           {:ok? (and (empty? (deref failed)) isa-ok?)
-            :total-fns (count user-fns)
-            :zig-proved (deref zig-proved)
-            :isa-a64-proved (deref isa-a64-proved)
-            :isa-x64-proved (deref isa-x64-proved)
-            :isa-skipped (deref isa-skipped)
-            :isa-unproved (deref isa-unproved)
-            :failed (deref failed)}))))))
+         ;; 2. Automatic optimized LLVM IR (`-femit-llvm-ir`) verification!
+         (let [llvm-res
+               (when (and verify-llvm?
+                          (zig/zig-available?)
+                          (some (fn [f] (lv/fn-eligible-for-llvm-verify? f alloc-fns throw-fns)) user-fns))
+                 (lv/verify-llvm-program! root-syms
+                                          {:verify-ns target-ns
+                                           :target (or (:llvm-target opts) "aarch64-macos")}))
+               llvm-proved (vec (or (:llvm-proved llvm-res) []))
+               llvm-failed (vec (or (:llvm-failed llvm-res) []))
+               llvm-unproved (vec (or (:llvm-unproved llvm-res) []))]
+           ;; 3. Automatic universal compiled-binary ISA verification (ARM64 + x86-64)!
+           (when (and verify-isa? (zig/zig-available?))
+             (doseq [f user-fns]
+               (let [base-k (or (:base-key f) (:key f))]
+                 (if (fn-eligible-for-auto-isa? f alloc-fns throw-fns)
+                   (let [compiled (compile-zig-kernel-bytes! base-k {:targets isa-targets})]
+                     (when-let [a64 (:a64-bytes compiled)]
+                       (let [r (verify-isa-arch-universal! f :macho-a64 a64 target-ns)]
+                         (if (= :ok (:status r))
+                           (swap! isa-a64-proved conj base-k)
+                           (swap! isa-skipped conj {:fn base-k :arch :macho-a64 :status (:status r)
+                                                    :diagnostics (:diagnostics (:res r))}))))
+                     (when-let [x64 (:x64-bytes compiled)]
+                       (let [r (verify-isa-arch-universal! f :elf-x64 x64 target-ns)]
+                         (if (= :ok (:status r))
+                           (swap! isa-x64-proved conj base-k)
+                           (swap! isa-skipped conj {:fn base-k :arch :elf-x64 :status (:status r)
+                                                    :diagnostics (:diagnostics (:res r))})))))
+                   (swap! isa-unproved conj base-k)))))
+           (let [isa-ok? (if verify-isa-strict?
+                           (and (empty? (deref isa-skipped))
+                                (empty? (deref isa-unproved)))
+                           true)]
+             {:ok? (and (empty? (deref failed)) (empty? llvm-failed) isa-ok?)
+              :total-fns (count user-fns)
+              :zig-proved (deref zig-proved)
+              :llvm-proved llvm-proved
+              :llvm-failed llvm-failed
+              :llvm-unproved llvm-unproved
+              :isa-a64-proved (deref isa-a64-proved)
+              :isa-x64-proved (deref isa-x64-proved)
+              :isa-skipped (deref isa-skipped)
+              :isa-unproved (deref isa-unproved)
+              :failed (vec (concat (deref failed) llvm-failed))})))))))
 
 ;; Register Phase L.10 automatic verification hook into `jank2lean.zig`!
 (reset! zig/verify-build-hook verify-program!)
