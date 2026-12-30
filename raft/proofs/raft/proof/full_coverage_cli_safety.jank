@@ -15,6 +15,7 @@
             [raft.wire :as wire]
             [raft.proof.bytes]
             [raft.proof.disk]
+            [raft.proof.ffi-models :as ffi]
             [raft.proof.common-schema :refer [Backoff NetOpts ObserverHandle PeerWireHandle Received]]
             [raft.proof.runtime-schema :refer [DiskHandle NodeAppliedStore NodeAsked NodeEntry NodeHandleRes NodeHeard NodeIO NodeMsg NodeNet NodePreVote NodePromoteRes NodeServer NodeServerOpts NodeState NodeTaken Store StoreOpts]]
             [raft.proof.link-schemas :as links :refer [CertificateFiles LinksHandle TlsCtxPair]]
@@ -46,11 +47,8 @@
 (l/defschema fcc-reload-flag [] :i32)
 (def fcc-reloads-cleared (atom 0))
 (l/defschema fcc-reloads-cleared [] :i32)
-;; Time stands still while a node runs here.
-
-(defn fcc-current-time [] 1000000000)
-(l/defschema fcc-current-time [] :i64)
-(l/defcpp-model "jank.runtime.current_time" fcc-current-time)
+;; Shared baseline TCP/TLS/clock FFI models, with CLI-specific signal/env/fd-set overrides below.
+(ffi/install!)
 
 (defn fcc-install-signal-handlers []
   (swap! fcc-sig-installed inc)
@@ -181,20 +179,17 @@
 (def fcc-open-ctx-set (atom {}))
 (l/defschema fcc-open-ctx-set [] [:map :i32 :bool])
 
-(defn fcc-tcp-now-ms [] 1000)
-(l/defschema fcc-tcp-now-ms [] :i64)
+(def fcc-blocking-connects (atom 0))
+(l/defschema fcc-blocking-connects [] :i32)
+(def fcc-nonblocking-dials (atom 0))
+(l/defschema fcc-nonblocking-dials [] :i32)
+
 (defn fcc-tcp-listen [port]
   (let [fd (swap! fcc-next-fd inc)]
     (swap! fcc-open-fds inc)
     (swap! fcc-open-fd-set assoc fd true)
     fd))
 (l/defschema fcc-tcp-listen [[port :i32]] :i32)
-(defn fcc-tcp-accept [lfd] -1)
-(l/defschema fcc-tcp-accept [[lfd :i32]] :i32)
-(def fcc-blocking-connects (atom 0))
-(l/defschema fcc-blocking-connects [] :i32)
-(def fcc-nonblocking-dials (atom 0))
-(l/defschema fcc-nonblocking-dials [] :i32)
 
 (defn fcc-tcp-connect [host port]
   (swap! fcc-blocking-connects inc)
@@ -211,22 +206,7 @@
     (swap! fcc-open-fd-set assoc fd true)
     fd))
 (l/defschema fcc-tcp-dial [[host :string] [port :i32]] :i32)
-(defn fcc-tcp-raw-send [fd data off len] (swap! fcc-sent-bytes (fn [x] (+ x len))) len)
-(l/defschema fcc-tcp-raw-send [[fd :i32] [data :string] [off :i32] [len :i32]] :i32)
-(defn fcc-tcp-wait-fd [fd mode rem] 1)
-(l/defschema fcc-tcp-wait-fd [[fd :i32] [mode :i32] [rem :i64]] :i32)
-(defn fcc-tcp-raw-recv [fd] "")
-(l/defschema fcc-tcp-raw-recv [[fd :i32]] :string)
-(defn fcc-tcp-raw-recv-status [] 0)
-(l/defschema fcc-tcp-raw-recv-status [] :i32)
-(defn fcc-tcp-poll-clear [] 0)
-(l/defschema fcc-tcp-poll-clear [] :i32)
-(defn fcc-tcp-poll-add [fd] 0)
-(l/defschema fcc-tcp-poll-add [[fd :i32]] :i32)
-(defn fcc-tcp-poll-wait [t] 0)
-(l/defschema fcc-tcp-poll-wait [[t :i32]] :i32)
-(defn fcc-tcp-poll-revents [idx] 0)
-(l/defschema fcc-tcp-poll-revents [[idx :i32]] :i32)
+
 (defn fcc-tcp-raw-close [fd]
   (when (> fd 0)
     (if (contains? (deref fcc-open-fd-set) fd)
@@ -235,8 +215,6 @@
       (swap! fcc-double-close inc)))
   0)
 (l/defschema fcc-tcp-raw-close [[fd :i32]] :i32)
-(defn fcc-tcp-sleep [ms] 0)
-(l/defschema fcc-tcp-sleep [[ms :i32]] :i32)
 
 (def fcc-next-ctx (atom 100))
 (l/defschema fcc-next-ctx [] :i32)
@@ -259,8 +237,6 @@
     (swap! fcc-open-fd-set assoc fd true)
     fd))
 (l/defschema fcc-tls-listen [[port :i32]] :i32)
-(defn fcc-tls-raw-accept [lfd ctx] 0)
-(l/defschema fcc-tls-raw-accept [[lfd :i32] [ctx :i32]] :i32)
 (defn fcc-tls-raw-connect [ctx host port]
   (let [fd (swap! fcc-next-fd inc)]
     (swap! fcc-open-fds inc)
@@ -273,16 +249,6 @@
     (swap! fcc-open-fd-set assoc fd true)
     fd))
 (l/defschema fcc-tls-raw-connect-verified [[ctx :i32] [host :string] [port :i32] [verify-host :i32]] :i32)
-(defn fcc-tls-raw-nosigpipe [ssl] 1)
-(l/defschema fcc-tls-raw-nosigpipe [[ssl :i32]] :i32)
-(defn fcc-tls-raw-handshake [ssl server] 1)
-(l/defschema fcc-tls-raw-handshake [[ssl :i32] [server :i32]] :i32)
-(defn fcc-tls-raw-write [ssl out off olen] (swap! fcc-sent-bytes (fn [x] (+ x olen))) olen)
-(l/defschema fcc-tls-raw-write [[ssl :i32] [out :string] [off :i32] [olen :i32]] :i32)
-(defn fcc-tls-raw-read [ssl] "")
-(l/defschema fcc-tls-raw-read [[ssl :i32]] :string)
-(defn fcc-tls-raw-read-status [] 0)
-(l/defschema fcc-tls-raw-read-status [] :i32)
 (defn fcc-tls-raw-close [ssl]
   (when (> ssl 0)
     (if (contains? (deref fcc-open-fd-set) ssl)
@@ -300,33 +266,15 @@
   0)
 (l/defschema fcc-tls-raw-free-ctx [[ctx :i32]] :i32)
 
-(l/defcpp-model "raft_tcp_now_ms" fcc-tcp-now-ms)
 (l/defcpp-model "raft_tcp_listen" fcc-tcp-listen)
-(l/defcpp-model "raft_tcp_accept" fcc-tcp-accept)
 (l/defcpp-model "raft_tcp_connect" fcc-tcp-connect)
 (l/defcpp-model "raft_tcp_dial" fcc-tcp-dial)
-(l/defcpp-model "raft_tcp_dial_state" links/answers-at-once)
-(l/defcpp-model "raft_tcp_raw_send" fcc-tcp-raw-send)
-(l/defcpp-model "raft_tcp_wait_fd" fcc-tcp-wait-fd)
-(l/defcpp-model "raft_tcp_raw_recv" fcc-tcp-raw-recv)
-(l/defcpp-model "raft_tcp_raw_recv_status" fcc-tcp-raw-recv-status)
-(l/defcpp-model "raft_tcp_poll_clear" fcc-tcp-poll-clear)
-(l/defcpp-model "raft_tcp_poll_add" fcc-tcp-poll-add)
-(l/defcpp-model "raft_tcp_poll_wait" fcc-tcp-poll-wait)
-(l/defcpp-model "raft_tcp_poll_revents" fcc-tcp-poll-revents)
 (l/defcpp-model "raft_tcp_raw_close" fcc-tcp-raw-close)
-(l/defcpp-model "raft_tcp_sleep" fcc-tcp-sleep)
 (l/defcpp-model "raft_tls_server_ctx" fcc-tls-server-ctx)
 (l/defcpp-model "raft_tls_client_ctx" fcc-tls-client-ctx)
 (l/defcpp-model "raft_tls_listen" fcc-tls-listen)
-(l/defcpp-model "raft_tls_raw_accept" fcc-tls-raw-accept)
 (l/defcpp-model "raft_tls_raw_connect" fcc-tls-raw-connect)
 (l/defcpp-model "raft_tls_raw_connect_verified" fcc-tls-raw-connect-verified)
-(l/defcpp-model "raft_tls_raw_nosigpipe" fcc-tls-raw-nosigpipe)
-(l/defcpp-model "raft_tls_raw_handshake" fcc-tls-raw-handshake)
-(l/defcpp-model "raft_tls_raw_write" fcc-tls-raw-write)
-(l/defcpp-model "raft_tls_raw_read" fcc-tls-raw-read)
-(l/defcpp-model "raft_tls_raw_read_status" fcc-tls-raw-read-status)
 (l/defcpp-model "raft_tls_raw_close" fcc-tls-raw-close)
 (l/defcpp-model "raft_tls_raw_free_ctx" fcc-tls-raw-free-ctx)
 

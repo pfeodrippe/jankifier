@@ -1119,11 +1119,21 @@
                                         (str "rw [" w1-eq ", " rc-eq "] at " h)
                                         (str "obtain (⟨" hf-eq ", " hf-same ", " hf-err "⟩ | ⟨" ho-eq ", " ho-same ", " ho-fs "⟩) := " h)])
                     [flines fst] (pa-transfer-same-all st-gen w w1 hf-same)
-                    fst (-> fst (update :eqs conj hf-eq) (assoc :errno-nz hf-err))
+                    hfd1 (pa-fresh st "hfd")
+                    flines (concat flines
+                                   [(str "have " hfd1 " := " (pa-lemma "posix-fsync-preserves-open-file-fd")
+                                         " " w " " fd-sym " (" (pa-expr-str path st) ") (" (pa-int-expr-str (:pos fd-info) st) ") "
+                                         (:hyp fd-info) " (by rw [" rc-eq "]; exact " hf-eq ")")
+                                    (str "rw [" w1-eq "] at " hfd1)])
+                    fst (-> fst
+                            (update :eqs conj hf-eq)
+                            (assoc :errno-nz hf-err)
+                            (assoc-in [:open-fds fd-sym :hyp] hfd1))
                     f-body (join-str "\n" (concat flines [(k fst {:kind :int :eq -1 :sym rc :expr (symbol rc)})]))
                     [olines ost] (pa-transfer-same-except st-gen w w1 path ho-same)
                     ost (-> ost
                             (update :eqs conj ho-eq)
+                            (assoc :errno-nz nil)
                             (assoc-in [:files path] {:bytes (:bytes fi)
                                                      :kept (list 'jank2lean/int (list 'count (:bytes fi)))
                                                      :synced? true
@@ -1181,7 +1191,15 @@
                                         (str "obtain (⟨" hf-eq ", " hf-same ", " hf-err "⟩ | ⟨" ho-eq ", " ho-sync "⟩) := " h)])
                     ;; Fail
                     [flines fst] (pa-transfer-same-all st-gen w w1 hf-same)
-                    fst (-> fst (update :eqs conj hf-eq) (assoc :errno-nz hf-err))
+                    hdfd1 (pa-fresh st "hdfd")
+                    flines (concat flines
+                                   [(str "have " hdfd1 " := " (pa-lemma "posix-fsync-preserves-open-dir-fd")
+                                         " " w " " fd-sym " " (:hyp fd-info))
+                                    (str "rw [" w1-eq "] at " hdfd1)])
+                    fst (-> fst
+                            (update :eqs conj hf-eq)
+                            (assoc :errno-nz hf-err)
+                            (assoc-in [:open-fds fd-sym :hyp] hdfd1))
                     f-body (join-str "\n" (concat flines [(k fst {:kind :int :eq -1 :sym rc :expr (symbol rc)})]))
                     ;; Ok: commit live -> durable for all tracked paths & synced files
                     olines (atom [])
@@ -1227,6 +1245,7 @@
                     ost (assoc st-gen
                                :w w1
                                :eqs (deref oeqs)
+                               :errno-nz nil
                                :dirs new-dirs
                                :files new-files
                                :candidates new-cands
@@ -1369,9 +1388,13 @@
                             (let [hlo (pa-fresh st1 "helo")
                                   hhi (pa-fresh st1 "hehi")
                                   hw0 (pa-fresh st1 "hew0")
-                                  hwn (pa-fresh st1 "hewn")]
-                              (swap! gen-lines conj (str "obtain ⟨" hlo ", " hhi ", " hw0 ", " hwn "⟩ := " hnz-fn " " enz))
-                              [(update st1 :eqs into [hw0 hwn])
+                                  hwn (pa-fresh st1 "hewn")
+                                  hpos (pa-fresh st1 "hpos")
+                                  hneg (pa-fresh st1 "hneg")]
+                              (swap! gen-lines into [(str "obtain ⟨" hlo ", " hhi ", " hw0 ", " hwn "⟩ := " hnz-fn " " enz)
+                                                     (str "have " hpos " : (0 < (" e1 " : Int)) := by jank_omega")
+                                                     (str "have " hneg " : (-(" e1 " : Int) < 0) := by jank_omega")])
+                              [(update st1 :eqs into [hw0 hwn hpos hneg])
                                {:kind :int :lo 1 :hi 4096 :sym e1 :expr (symbol e1)}])
                             [st1 {:kind :int :sym e1 :expr (symbol e1)}])]
           (join-str "\n" (concat (deref gen-lines) [(k st2 ret-v)])))
@@ -1516,23 +1539,37 @@
                                                        :call-stack (conj (:call-stack st1) ck))]
                                       (pa-step-expr (:body parsed) st-in
                                                     (fn [st-out ret-v]
-                                                      (k (assoc st-out
-                                                                :locals saved-locals
-                                                                :cur-ns saved-ns
-                                                                :call-stack (:call-stack st1))
-                                                         ret-v)))))))
+                                                      (let [pa-locals (into {} (filter (fn [[k _]]
+                                                                                         (and (symbol? k)
+                                                                                              (str/starts-with? (name k) "__pa_")))
+                                                                                       (:locals st-out)))]
+                                                        (k (assoc st-out
+                                                                  :locals (merge saved-locals pa-locals)
+                                                                  :cur-ns saved-ns
+                                                                  :call-stack (:call-stack st1))
+                                                           ret-v))))))))
                   (k st (pa-eval-pure expr st)))
 
               ;; Pure wrapper around a potentially effectful expression (e.g. `cpp-wrap-i32`, `-'`, `+'`, `*'`, `quot`, `rem`)
               (and (symbol? op) (contains? #{"cpp-wrap-i32" "cpp-wrap-u64" "cpp-wrap-u32" "cpp-wrap-i64"
-                                             "+" "+'" "-" "-'" "*" "*'" "quot" "rem" "mod"} opn))
+                                             "+" "+'" "-" "-'" "*" "*'" "quot" "rem" "mod" "bit-or" "bit-and"} opn))
                 (pa-step-args args st []
                               (fn [st1 arg-vals]
+                                (when (= opn "cpp-wrap-i64")
+                                  (swap! (:unfold-fns st1) conj "jank2lean.posix/cpp-wrap-i64"))
                                 (let [rebuilt (apply list op (map :expr arg-vals))
                                       st1' (reduce (fn [s v]
                                                      (if (:sym v) (assoc-in s [:locals (symbol (:sym v))] v) s))
-                                                   st1 arg-vals)]
-                                  (k st1' (pa-eval-pure rebuilt st1')))))
+                                                   st1 arg-vals)
+                                      v (pa-eval-pure rebuilt st1')]
+                                  (if (and (contains? #{"bit-or" "bit-and"} opn)
+                                           (integer? (:eq v)))
+                                    (let [hb (pa-fresh st1' "hbit")
+                                          lhs (pa-int-expr-str rebuilt st1')
+                                          rhs (str "(" (:eq v) " : Int)")]
+                                      (str "have " hb " : " lhs " = " rhs " := by decide\n"
+                                           (k (update st1' :eqs conj hb) v)))
+                                    (k st1' v)))))
 
               :else
                 (k st (pa-eval-pure expr st))))))))

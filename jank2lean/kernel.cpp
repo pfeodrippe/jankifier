@@ -1237,6 +1237,45 @@ namespace lean_kernel {
         return "";
       }
 
+      static bool is_trivial_cpp_raw_record(CXType ct) {
+        auto const canon{ clang_getCanonicalType(ct) };
+        if(canon.kind != CXType_Record) { return false; }
+        auto const decl{ clang_getTypeDeclaration(canon) };
+        if(clang_Cursor_isNull(decl)) { return false; }
+        auto const loc{ clang_getCursorLocation(decl) };
+        CXFile file{};
+        unsigned line{}, col{}, off{};
+        clang_getFileLocation(loc, &file, &line, &col, &off);
+        if(cxstr(clang_getFileName(file)).find("cpp_raw_input.cpp") == std::string::npos) {
+          return false;
+        }
+        for(auto const &ch : cursor_children(decl)) {
+          auto const ck{ clang_getCursorKind(ch) };
+          if(ck == CXCursor_Constructor || ck == CXCursor_Destructor) { return false; }
+        }
+        return true;
+      }
+
+      static bool is_stateless_method(CXCursor m) {
+        if(clang_getCursorKind(m) != CXCursor_CXXMethod) { return false; }
+        if(clang_CXXMethod_isVirtual(m)) { return false; }
+        std::function<bool(CXCursor)> uses_this = [&](CXCursor cur) -> bool {
+          auto const k{ clang_getCursorKind(cur) };
+          if(k == CXCursor_CXXThisExpr || k == CXCursor_MemberRefExpr) { return true; }
+          if(k == CXCursor_DeclRefExpr) {
+            auto const r{ clang_getCursorReferenced(cur) };
+            if(!clang_Cursor_isNull(r) && clang_getCursorKind(r) == CXCursor_FieldDecl) {
+              return true;
+            }
+          }
+          for(auto const &ch : cursor_children(cur)) {
+            if(uses_this(ch)) { return true; }
+          }
+          return false;
+        };
+        return !uses_this(m);
+      }
+
       // Nothing in c changes anything, so that its value is all there is to it.
       static bool only_a_value(CXCursor c) {
         auto const k{ clang_getCursorKind(c) };
@@ -1654,6 +1693,7 @@ namespace lean_kernel {
           { "access",    "posix_access",    ":i32", { ":string", ":i64" } },
           { "socket",    "posix_socket",    ":i32", { ":i64", ":i64", ":i64" } },
           { "connect",   "posix_connect",   ":i32", { ":i64", ":string", ":i64" } },
+          { "usleep",    "posix_usleep",    ":i32", { ":i64" } },
           { "strlen",    "posix_strlen",    ":u64", { ":string" } },
         };
         for(auto const &ps : k_posix_table) {
@@ -1733,27 +1773,45 @@ namespace lean_kernel {
           if(sig.empty() || h.empty()) { return no("arguments to signal"); }
           return "[:call :i64 \"posix_signal\" " + sig + " " + h + "]";
         }
-        // User-defined free C/C++ function in the same cpp/raw translation unit
-        if(!clang_Cursor_isNull(ref) && clang_getCursorKind(ref) == CXCursor_FunctionDecl) {
-          auto const loc{ clang_getCursorLocation(ref) };
-          CXFile file{};
-          unsigned line{}, col{}, off{};
-          clang_getFileLocation(loc, &file, &line, &col, &off);
-          auto const fn_file{ cxstr(clang_getFileName(file)) };
-          auto const rty{ fn_type(clang_getCursorResultType(ref)) };
-          if(fn_file.find("cpp_raw_input.cpp") != std::string::npos && !rty.empty()) {
-            auto const fn_nargs{ clang_Cursor_getNumArguments(ref) };
-            if(nargs == fn_nargs) {
-              std::string args_edn;
-              for(int i = 0; i < nargs; ++i) {
-                auto const pa{ clang_Cursor_getArgument(ref, static_cast<unsigned>(i)) };
-                auto const pt{ fn_type(clang_getCursorType(pa)) };
-                if(pt.empty()) { return no("parameter type in call to " + cname); }
-                auto const av{ pt == ":string" ? as_string_arg(arg(i)) : as_int_arg(arg(i), pt) };
-                if(av.empty()) { return no("argument " + std::to_string(i) + " in call to " + cname); }
-                args_edn += " " + av;
+        // User-defined free C/C++ function or stateless pure-struct method in the same cpp/raw TU
+        if(!clang_Cursor_isNull(ref)) {
+          auto const rk{ clang_getCursorKind(ref) };
+          bool const is_free_fn{ rk == CXCursor_FunctionDecl };
+          bool const is_pure_method{ rk == CXCursor_CXXMethod };
+          if(is_free_fn || is_pure_method) {
+            auto const def{ clang_isCursorDefinition(ref) ? ref : clang_getCursorDefinition(ref) };
+            auto const target{ clang_Cursor_isNull(def) ? ref : def };
+            if(is_pure_method) {
+              if(!is_stateless_method(target)) { return no("a stateful method call to " + cname); }
+              auto const parent{ clang_getCursorSemanticParent(target) };
+              if(!is_trivial_cpp_raw_record(clang_getCursorType(parent))) {
+                return no("a non-trivial struct method call to " + cname);
               }
-              return "[:call " + rty + " " + edn_string(cname) + args_edn + "]";
+              auto const cps{ parts(c) };
+              if(cps.empty() || !only_a_value(cps[0])) {
+                return no("a side-effecting receiver in call to " + cname);
+              }
+            }
+            auto const loc{ clang_getCursorLocation(target) };
+            CXFile file{};
+            unsigned line{}, col{}, off{};
+            clang_getFileLocation(loc, &file, &line, &col, &off);
+            auto const fn_file{ cxstr(clang_getFileName(file)) };
+            auto const rty{ fn_type(clang_getCursorResultType(target)) };
+            if(fn_file.find("cpp_raw_input.cpp") != std::string::npos && !rty.empty()) {
+              auto const fn_nargs{ clang_Cursor_getNumArguments(target) };
+              if(nargs == fn_nargs) {
+                std::string args_edn;
+                for(int i = 0; i < nargs; ++i) {
+                  auto const pa{ clang_Cursor_getArgument(target, static_cast<unsigned>(i)) };
+                  auto const pt{ fn_type(clang_getCursorType(pa)) };
+                  if(pt.empty()) { return no("parameter type in call to " + cname); }
+                  auto const av{ pt == ":string" ? as_string_arg(arg(i)) : as_int_arg(arg(i), pt) };
+                  if(av.empty()) { return no("argument " + std::to_string(i) + " in call to " + cname); }
+                  args_edn += " " + av;
+                }
+                return "[:call " + rty + " " + edn_string(cname) + args_edn + "]";
+              }
             }
           }
         }
@@ -2040,10 +2098,17 @@ namespace lean_kernel {
           for(auto const &v : ch) {
             auto const name{ cxstr(clang_getCursorSpelling(v)) };
             if(allow_calls && clang_getCursorKind(v) == CXCursor_VarDecl) {
-              auto const sp{ cxstr(clang_getTypeSpelling(clang_getCanonicalType(clang_getCursorType(v)))) };
+              auto const vty{ clang_getCursorType(v) };
+              auto const sp{ cxstr(clang_getTypeSpelling(clang_getCanonicalType(vty))) };
               if(sp == "timespec" || sp == "struct timespec") {
                 timespec_vars.insert(name);
                 continue;
+              }
+              if(is_trivial_cpp_raw_record(vty)) {
+                auto const vps{ parts(v) };
+                if(vps.empty() || (vps.size() == 1 && only_a_value(vps[0]))) {
+                  continue;
+                }
               }
             }
             auto const t{ fn_type(clang_getCursorType(v)) };
@@ -2408,6 +2473,7 @@ namespace lean_kernel {
         "typedef long off_t;\n"
         "typedef unsigned int mode_t;\n"
         "typedef int clockid_t;\n"
+        "typedef unsigned int useconds_t;\n"
         "typedef long __jank2lean_sighandler_t;\n"
         "struct timespec { long tv_sec; long tv_nsec; };\n"
         "struct stat { long st_size; };\n"
@@ -2486,6 +2552,7 @@ namespace lean_kernel {
         "  ssize_t sendto(int sockfd, const void* buf, size_t len, int flags, const void* dest_addr, unsigned int addrlen);\n"
         "  ssize_t recvfrom(int sockfd, void* buf, size_t len, int flags, void* src_addr, unsigned int* addrlen);\n"
         "  int clock_gettime(clockid_t clk_id, struct timespec* tp);\n"
+        "  int usleep(useconds_t usec);\n"
         "  size_t strlen(const char* s);\n"
         "}\n"
         "namespace std { using ::signal; }\n";
@@ -2525,7 +2592,22 @@ namespace lean_kernel {
         if(kind == CXCursor_Namespace || kind == CXCursor_LinkageSpec || kind == CXCursor_UnexposedDecl) {
           return CXChildVisit_Recurse;
         }
-        if(kind != CXCursor_FunctionDecl || !clang_isCursorDefinition(c)) {
+        if(kind == CXCursor_StructDecl || kind == CXCursor_ClassDecl) {
+          auto const loc{ clang_getCursorLocation(c) };
+          CXFile file{};
+          unsigned line{}, column{}, offset{};
+          clang_getFileLocation(loc, &file, &line, &column, &offset);
+          if(cxstr(clang_getFileName(file)).find("cpp_raw_input.cpp") != std::string::npos &&
+             line > ctx->preamble_lines) {
+            return CXChildVisit_Recurse;
+          }
+          return CXChildVisit_Continue;
+        }
+        bool const is_method{ kind == CXCursor_CXXMethod };
+        if((kind != CXCursor_FunctionDecl && !is_method) || !clang_isCursorDefinition(c)) {
+          return CXChildVisit_Continue;
+        }
+        if(is_method && !body_reader::is_stateless_method(c)) {
           return CXChildVisit_Continue;
         }
         auto const loc{ clang_getCursorLocation(c) };
@@ -2539,6 +2621,7 @@ namespace lean_kernel {
         auto const fname{ cxstr(clang_getCursorSpelling(c)) };
         if(fname.empty()) { return CXChildVisit_Continue; }
         auto const qname{ cpp_qualified_name(c) };
+        auto const short_or_q{ is_method ? qname : fname };
         subst_map empty_subst{};
         body_reader reader{ ctx->tu, empty_subst, {}, {}, true, {} };
         auto const ret{ reader.fn_type(clang_getCursorResultType(c)) };
@@ -2556,7 +2639,7 @@ namespace lean_kernel {
         }
         if(!ok_args) { return CXChildVisit_Continue; }
         auto const said{ reader.body(c, ret) };
-        ctx->fns.push_back("{:name " + edn_string(fname) +
+        ctx->fns.push_back("{:name " + edn_string(short_or_q) +
                            " :cpp-name " + edn_string(qname) +
                            " :ret " + ret +
                            " :args [" + args_s + "]" +

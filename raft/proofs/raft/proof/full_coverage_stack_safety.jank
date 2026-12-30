@@ -12,6 +12,7 @@
             [raft.bin :as bin]
             [raft.wire :as wire]
             [raft.proof.bytes]
+            [raft.proof.ffi-models :as ffi]
             [raft.proof.common-schema :refer [Backoff NetOpts PeerWireHandle Received]]
             [raft.proof.runtime-schema :refer [NodeMsg NodeNet]]
             [raft.proof.link-schemas :as links :refer [TlsCtxPair]]
@@ -30,139 +31,10 @@
             [raft.cli :as cli]))
 
 ;; ===========================================================================
-;; Thin OS / C++ Syscall Models (ONLY C++/POSIX/OpenSSL boundary, ZERO jank models)
+;; Shared Canonical OS / C++ Syscall Models (`raft.proof.ffi-models`)
 ;; ===========================================================================
 
-(def fcs-now-ns (atom 1000000000))
-(l/defschema fcs-now-ns [] :i64)
-(defn fcs-current-time [] (deref fcs-now-ns))
-(l/defschema fcs-current-time [] :i64)
-(l/defcpp-model "jank.runtime.current_time" fcs-current-time)
-
-;; Byte buffer + binary TLV C++ stubs
-;; TCP & TLS OS socket / OpenSSL C++ stubs tracking live FDs and SSL_CTX handles
-(def fcs-open-fds (atom 0))
-(l/defschema fcs-open-fds [] :i32)
-(def fcs-open-ctxs (atom 0))
-(l/defschema fcs-open-ctxs [] :i32)
-(def fcs-next-fd (atom 10))
-(l/defschema fcs-next-fd [] :i32)
-(def fcs-listen-fail-port (atom 0))
-(l/defschema fcs-listen-fail-port [] :i32)
-(def fcs-sent-bytes (atom 0))
-(l/defschema fcs-sent-bytes [] :i32)
-
-(defn fcs-tcp-now-ms [] 1000)
-(l/defschema fcs-tcp-now-ms [] :i64)
-(defn fcs-tcp-listen [port]
-  (if (= port (deref fcs-listen-fail-port))
-    -1
-    (do (swap! fcs-open-fds inc)
-        (swap! fcs-next-fd inc))))
-(l/defschema fcs-tcp-listen [[port :i32]] :i32)
-(defn fcs-tcp-accept [lfd] -1)
-(l/defschema fcs-tcp-accept [[lfd :i32]] :i32)
-(defn fcs-tcp-connect [host port]
-  (swap! fcs-open-fds inc)
-  (swap! fcs-next-fd inc))
-(l/defschema fcs-tcp-connect [[host :string] [port :i32]] :i32)
-(defn fcs-tcp-raw-send [fd data off len]
-  (swap! fcs-sent-bytes (fn [x] (+ x len)))
-  len)
-(l/defschema fcs-tcp-raw-send [[fd :i32] [data :string] [off :i32] [len :i32]] :i32)
-(defn fcs-tcp-wait-fd [fd mode rem] 1)
-(l/defschema fcs-tcp-wait-fd [[fd :i32] [mode :i32] [rem :i64]] :i32)
-(defn fcs-tcp-raw-recv [fd] "")
-(l/defschema fcs-tcp-raw-recv [[fd :i32]] :string)
-(defn fcs-tcp-raw-recv-status [] 0)
-(l/defschema fcs-tcp-raw-recv-status [] :i32)
-(defn fcs-tcp-poll-clear [] 0)
-(l/defschema fcs-tcp-poll-clear [] :i32)
-(defn fcs-tcp-poll-add [fd] 0)
-(l/defschema fcs-tcp-poll-add [[fd :i32]] :i32)
-(defn fcs-tcp-poll-wait [t] 0)
-(l/defschema fcs-tcp-poll-wait [[t :i32]] :i32)
-(defn fcs-tcp-poll-revents [idx] 0)
-(l/defschema fcs-tcp-poll-revents [[idx :i32]] :i32)
-(defn fcs-tcp-raw-close [fd]
-  (when (> fd 0) (swap! fcs-open-fds dec))
-  0)
-(l/defschema fcs-tcp-raw-close [[fd :i32]] :i32)
-(defn fcs-tcp-sleep [ms] 0)
-(l/defschema fcs-tcp-sleep [[ms :i32]] :i32)
-
-(defn fcs-tls-server-ctx [cert key ca]
-  (if (empty? cert) 0 (do (swap! fcs-open-ctxs inc) 101)))
-(l/defschema fcs-tls-server-ctx [[cert :string] [key :string] [ca :string]] :i32)
-(defn fcs-tls-client-ctx [cert key ca]
-  (if (empty? cert) 0 (do (swap! fcs-open-ctxs inc) 102)))
-(l/defschema fcs-tls-client-ctx [[cert :string] [key :string] [ca :string]] :i32)
-(defn fcs-tls-listen [port]
-  (if (= port (deref fcs-listen-fail-port))
-    -1
-    (do (swap! fcs-open-fds inc)
-        (swap! fcs-next-fd inc))))
-(l/defschema fcs-tls-listen [[port :i32]] :i32)
-(defn fcs-tls-raw-accept [lfd ctx] 0)
-(l/defschema fcs-tls-raw-accept [[lfd :i32] [ctx :i32]] :i32)
-(defn fcs-tls-raw-connect [ctx host port]
-  (swap! fcs-open-fds inc)
-  (swap! fcs-next-fd inc))
-(l/defschema fcs-tls-raw-connect [[ctx :i32] [host :string] [port :i32]] :i32)
-(defn fcs-tls-raw-connect-verified [ctx host port verify-host]
-  (swap! fcs-open-fds inc)
-  (swap! fcs-next-fd inc))
-(l/defschema fcs-tls-raw-connect-verified [[ctx :i32] [host :string] [port :i32] [verify-host :i32]] :i32)
-(defn fcs-tls-raw-nosigpipe [ssl] 1)
-(l/defschema fcs-tls-raw-nosigpipe [[ssl :i32]] :i32)
-(defn fcs-tls-raw-handshake [ssl server] 1)
-(l/defschema fcs-tls-raw-handshake [[ssl :i32] [server :i32]] :i32)
-(defn fcs-tls-raw-write [ssl out off olen]
-  (swap! fcs-sent-bytes (fn [x] (+ x olen)))
-  olen)
-(l/defschema fcs-tls-raw-write [[ssl :i32] [out :string] [off :i32] [olen :i32]] :i32)
-(defn fcs-tls-raw-read [ssl] "")
-(l/defschema fcs-tls-raw-read [[ssl :i32]] :string)
-(defn fcs-tls-raw-read-status [] 0)
-(l/defschema fcs-tls-raw-read-status [] :i32)
-(defn fcs-tls-raw-close [ssl]
-  (when (> ssl 0) (swap! fcs-open-fds dec))
-  0)
-(l/defschema fcs-tls-raw-close [[ssl :i32]] :i32)
-(defn fcs-tls-raw-free-ctx [ctx]
-  (when (> ctx 0) (swap! fcs-open-ctxs dec))
-  0)
-(l/defschema fcs-tls-raw-free-ctx [[ctx :i32]] :i32)
-
-(l/defcpp-model "raft_tcp_now_ms" fcs-tcp-now-ms)
-(l/defcpp-model "raft_tcp_listen" fcs-tcp-listen)
-(l/defcpp-model "raft_tcp_accept" fcs-tcp-accept)
-(l/defcpp-model "raft_tcp_connect" fcs-tcp-connect)
-(l/defcpp-model "raft_tcp_dial" fcs-tcp-connect)
-(l/defcpp-model "raft_tcp_dial_state" links/answers-at-once)
-(l/defcpp-model "raft_tcp_raw_send" fcs-tcp-raw-send)
-(l/defcpp-model "raft_tcp_wait_fd" fcs-tcp-wait-fd)
-(l/defcpp-model "raft_tcp_raw_recv" fcs-tcp-raw-recv)
-(l/defcpp-model "raft_tcp_raw_recv_status" fcs-tcp-raw-recv-status)
-(l/defcpp-model "raft_tcp_poll_clear" fcs-tcp-poll-clear)
-(l/defcpp-model "raft_tcp_poll_add" fcs-tcp-poll-add)
-(l/defcpp-model "raft_tcp_poll_wait" fcs-tcp-poll-wait)
-(l/defcpp-model "raft_tcp_poll_revents" fcs-tcp-poll-revents)
-(l/defcpp-model "raft_tcp_raw_close" fcs-tcp-raw-close)
-(l/defcpp-model "raft_tcp_sleep" fcs-tcp-sleep)
-(l/defcpp-model "raft_tls_server_ctx" fcs-tls-server-ctx)
-(l/defcpp-model "raft_tls_client_ctx" fcs-tls-client-ctx)
-(l/defcpp-model "raft_tls_listen" fcs-tls-listen)
-(l/defcpp-model "raft_tls_raw_accept" fcs-tls-raw-accept)
-(l/defcpp-model "raft_tls_raw_connect" fcs-tls-raw-connect)
-(l/defcpp-model "raft_tls_raw_connect_verified" fcs-tls-raw-connect-verified)
-(l/defcpp-model "raft_tls_raw_nosigpipe" fcs-tls-raw-nosigpipe)
-(l/defcpp-model "raft_tls_raw_handshake" fcs-tls-raw-handshake)
-(l/defcpp-model "raft_tls_raw_write" fcs-tls-raw-write)
-(l/defcpp-model "raft_tls_raw_read" fcs-tls-raw-read)
-(l/defcpp-model "raft_tls_raw_read_status" fcs-tls-raw-read-status)
-(l/defcpp-model "raft_tls_raw_close" fcs-tls-raw-close)
-(l/defcpp-model "raft_tls_raw_free_ctx" fcs-tls-raw-free-ctx)
+(ffi/install!)
 
 ;; ===========================================================================
 ;; Unified Typed Models for Transport (memory + tcp + tls)
@@ -258,24 +130,24 @@
 (l/defschema fcs-test-msg [] NodeMsg)
 
 (defn run-fcs-transport-rollback! []
-  (reset! fcs-open-fds 0)
-  (reset! fcs-next-fd 10)
-  (reset! fcs-listen-fail-port 9602)
+  (reset! ffi/open-fds 0)
+  (reset! ffi/next-fd 10)
+  (reset! ffi/listen-fail-port 9602)
   (let [opts (fcs-empty-opts)
         addrs (fcs-addrs)
         threw (try
                 (transport/tcp-network addrs opts)
                 0
                 (catch cpp/jank.runtime.object_ref _ 1))]
-    (and (= threw 1) (= (deref fcs-open-fds) 0))))
+    (and (= threw 1) (= (deref ffi/open-fds) 0))))
 (l/defschema run-fcs-transport-rollback! [] :bool)
 
 (defn run-fcs-transport-op! [op]
-  (reset! fcs-open-fds 0)
-  (reset! fcs-open-ctxs 0)
-  (reset! fcs-next-fd 10)
-  (reset! fcs-listen-fail-port 0)
-  (reset! fcs-sent-bytes 0)
+  (reset! ffi/open-fds 0)
+  (reset! ffi/open-ctxs 0)
+  (reset! ffi/next-fd 10)
+  (reset! ffi/listen-fail-port 0)
+  (reset! ffi/sent-bytes 0)
   (let [opts (fcs-empty-opts)
         addrs (fcs-addrs)
         msg (fcs-test-msg)]
@@ -285,13 +157,13 @@
               p (transport/poll! net)
               wnet (transport/wire-network transport/noop-wire opts)
               wok (transport/send! wnet 1 2 msg)]
-          (and (= ok true) (= p 0) (= wok false) (= (deref fcs-open-fds) 0)))
+          (and (= ok true) (= p 0) (= wok false) (= (deref ffi/open-fds) 0)))
       1 (let [net (transport/tcp-network addrs opts)
               ok (transport/send! net 1 2 msg)
               p (transport/poll! net)]
           (transport/close-network! net)
-          (and (= ok true) (= p 0) (= (deref fcs-open-fds) 0)
-               (> (deref fcs-sent-bytes) 0)))
+          (and (= ok true) (= p 0) (= (deref ffi/open-fds) 0)
+               (> (deref ffi/sent-bytes) 0)))
       2 (let [net (transport/tls-network addrs opts)
               ok (transport/send! net 1 2 msg)
               p (transport/poll! net)
@@ -301,9 +173,9 @@
           (transport/close-network! net)
           (let [rel-after (transport/reload-tls! net "v3.pem" "v3.key" "ca.pem")]
             (and (= ok true) (= p 0) (= rel true) (= rel-after false)
-                 (= (deref fcs-open-fds) 0)
-                 (= (deref fcs-open-ctxs) 0)
-                 (> (deref fcs-sent-bytes) 0))))
+                 (= (deref ffi/open-fds) 0)
+                 (= (deref ffi/open-ctxs) 0)
+                 (> (deref ffi/sent-bytes) 0))))
       (run-fcs-transport-rollback!))))
 (l/defschema run-fcs-transport-op! [[op :i32]] :bool)
 
@@ -332,10 +204,10 @@
 
 ;; Negative non-vacuity mutant: TCP listener bind without close-network! leaks FD.
 (defn mutant-fcs-tcp-no-close! []
-  (reset! fcs-open-fds 0)
-  (reset! fcs-listen-fail-port 0)
+  (reset! ffi/open-fds 0)
+  (reset! ffi/listen-fail-port 0)
   (let [_ (transport/tcp-network (fcs-addrs) (fcs-empty-opts))]
-    (= (deref fcs-open-fds) 0)))
+    (= (deref ffi/open-fds) 0)))
 (l/defschema mutant-fcs-tcp-no-close! [] :bool)
 
 (l/defthm fcs-mutant-tcp-no-close-leaks-fd-fails
@@ -347,9 +219,9 @@
    :proof [l/decide-kernel]})
 
 (defn run-fcs-dynamic-peer-address! []
-  (reset! fcs-open-fds 0)
-  (reset! fcs-next-fd 10)
-  (reset! fcs-listen-fail-port 0)
+  (reset! ffi/open-fds 0)
+  (reset! ffi/next-fd 10)
+  (reset! ffi/listen-fail-port 0)
   (let [net (transport/tcp-network (fcs-addrs) (fcs-empty-opts))
         before-2 (transport/peer-address net 2)
         before-4 (transport/peer-address net 4)
@@ -362,7 +234,7 @@
          (= before-4 nil)
          (= after-4 ["10.0.0.4" 9604])
          (= after-2 ["10.0.0.2" 9992])
-         (= (deref fcs-open-fds) 0))))
+         (= (deref ffi/open-fds) 0))))
 (l/defschema run-fcs-dynamic-peer-address! [] :bool)
 
 (l/defthm fcs-dynamic-peer-address-override-safety

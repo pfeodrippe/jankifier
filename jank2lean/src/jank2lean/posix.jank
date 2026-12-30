@@ -1020,6 +1020,19 @@
         now))))
 (l/defschema posix-clock-gettime-ns [[clk-id :i64]] :i64)
 
+(defn posix-usleep
+  "POSIX `usleep(usec)`: advances the host's monotonic clock by `max(0, usec) * 1000` ns,
+  leaving disk and network state untouched, and returns `0`."
+  [usec]
+  (let [clk (deref os-clock)
+        h (:active-host clk)
+        hc (host-clock-of clk h)
+        delta (if (> usec 0) (*' usec 1000) 0)
+        hc' (assoc hc :mono-ns (+' (:mono-ns hc) delta))]
+    (reset! os-clock (assoc clk :hosts (assoc (:hosts clk) h hc')))
+    0))
+(l/defschema posix-usleep [[usec :i64]] :i64)
+
 ;; ---------------------------------------------------------------------------
 ;; 4. Clean World-Level User API (NO l/deref-in or internal atoms exposed!)
 ;; ---------------------------------------------------------------------------
@@ -2823,6 +2836,31 @@
       [(l/apply Or/left)
        (l/have herr := (pos-errno-bounds (:err (next-fate (l/deref-in w os-disk)))))
        (l/simp [posix-fsync hok same-files-all? file-live file-durable errno-nonzero? host-disk-of pop-fate herr])])]})
+
+(l/deflemma posix-fsync-preserves-open-file-fd
+  "When `posix-fsync fd` fails (`rc = -1`), it never mutates `:files` or `:fds`, so `open-file-fd?` holds afterward."
+  [[w :world] [fd Int] [path :string] [pos Int]]
+  (l/given [hfd   (open-file-fd? w fd path pos)
+            hfail [(= (l/result w (posix-fsync fd)) -1) "fsync failed with -1"]]
+    (open-file-fd? (l/after w (posix-fsync fd)) fd path pos))
+  {:proof
+   [(l/simp [open-file-fd? host-disk-of] :at hfd)
+    (l/if [hok (= (:ok? (next-fate (l/deref-in w os-disk))) true)]
+      [(l/simp [posix-fsync hok hfd host-disk-of pop-fate] :at hfail)]
+      [(l/simp [posix-fsync hok hfd open-file-fd? host-disk-of pop-fate])]) ]})
+
+(l/deflemma posix-fsync-preserves-open-dir-fd
+  "Calling `posix-fsync dfd` never closes or mutates `:fds`, so `open-dir-fd?` holds afterward."
+  [[w :world] [dfd Int]]
+  (l/given [hdfd (open-dir-fd? w dfd)]
+    (open-dir-fd? (l/after w (posix-fsync dfd)) dfd))
+  {:proof
+   [(l/simp [open-dir-fd? host-disk-of] :at hdfd)
+    (l/simp [posix-fsync open-dir-fd? host-disk-of put-host-disk pop-fate
+             update-inode-file host-disk-map-get-assoc-same hdfd])
+    (l/try-step (l/split))
+    (l/all-goals (l/try-step (l/split)))
+    (l/all-goals (l/try-step (l/simp [hdfd host-disk-map-get-assoc-same])))]})
 
 (l/deflemma posix-close-elim
   "Universal-path elimination rule for `close(fd)`."

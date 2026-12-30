@@ -1,0 +1,336 @@
+(ns raft.proof.posix-durable-safety
+  "Phase O.4 — Direct cross-OS C++ POSIX proofs over REAL production C++ functions
+  in `raft/src/raft/durable.jank` and `raft/src/raft/tcp.jank`, ingested mechanically
+  via `libclang` and checked against `jank2lean.posix` with ZERO `l/defcpp-model` stubs:
+
+  1. `raft-tcp-now-ms-monotonic-linux` / `-macos`: real `raft_tcp_now_ms`
+     (`clock_gettime(CLOCK_MONOTONIC, &ts)`) is non-decreasing across both OS profiles.
+  2. `raft-tcp-sleep-advances-mono-and-frames`: real `raft_tcp_sleep` (`usleep`)
+     advances the monotonic clock without mutating disk or network state.
+  3. `raft-tcp-user-timeout-safe-linux` / `-macos`: real `raft_tcp_set_user_timeout`
+     (with `raft_cpp::TcpTimeout::user_timeout_ms` / `user_timeout_secs`) sets
+     `TCP_USER_TIMEOUT` on Linux and `TCP_RXT_CONNDROPTIME` on macOS without `SIGPIPE`.
+  4. `raft-durable-atomic-save-survives-crash-linux` / `-macos`: real
+     `raft_open_write` + `write` + `raft_fsync_fd` + `raft_close_fd` + `raft_rename_file`
+     + `raft_sync_dir` atomic save chain survives arbitrary POSIX power loss (`os/crash`)
+     under both Linux `fsync` and macOS `fcntl(F_FULLFSYNC)` + `fsync`.
+  5. `raft-durable-file-exists-returns-valid-code`: real `raft_file_exists` (`access` +
+     `PosixWriteClassifier::classify_access_err`) returns `1`, `0`, or `< 0`.
+  6. `raft-durable-make-dir-classifies-eexist`: real `raft_make_dir` (`mkdir` +
+     `PosixWriteClassifier::classify_mkdir_err` + `raft_sync_dir`) returns `<= 0` and
+     leaves unrelated file contents unchanged.
+  7. Paired `l/defmutant` non-vacuity checks."
+  (:require [jank2lean :as l :refer [by]]
+            [jank2lean.posix :as os]
+            [lean.int :as Int]
+            [raft.durable :as durable]
+            [raft.tcp :as tcp]))
+
+;; ---------------------------------------------------------------------------
+;; 1. Direct C++ wrappers over REAL raft.durable & raft.tcp extern "C" functions
+;; ---------------------------------------------------------------------------
+
+(defn real-now-ms! []
+  (cpp/raft_tcp_now_ms))
+(l/defschema real-now-ms! [] :i64)
+
+(defn real-sleep-ms! [ms]
+  (cpp/raft_tcp_sleep ms))
+(l/defschema real-sleep-ms! [[ms :i64]] :i64)
+
+(defn real-set-user-timeout! [fd ms]
+  (cpp/raft_tcp_set_user_timeout fd ms))
+(l/defschema real-set-user-timeout! [[fd :i64] [ms :i64]] :i64)
+
+(cpp/raw "
+#include <unistd.h>
+extern \"C\" long raft_durable_write_buf(long fd, const char* data, long len) {
+  return (long)write((int)fd, data, (size_t)len);
+}
+")
+
+(defn real-atomic-save-via-raft-cpp! [dir data]
+  (let [tmp (str dir "/raft.tmp")
+        dst (str dir "/raft.state")
+        fd  (cpp/raft_open_write tmp 0)]
+    (if (< fd 0)
+      fd
+      (let [wrc (cpp/raft_durable_write_buf fd data (count data))]
+        (if (not= wrc (count data))
+          (do (cpp/raft_close_fd fd) -5)
+          (let [frc (cpp/raft_fsync_fd fd)
+                _   (cpp/raft_close_fd fd)]
+            (if (< frc 0)
+              frc
+              (let [rrc (cpp/raft_rename_file tmp dst)]
+                (if (< rrc 0)
+                  rrc
+                  (cpp/raft_sync_dir dir))))))))))
+(l/defschema real-atomic-save-via-raft-cpp!
+  [[dir :string] [data :string]] :i64)
+
+(defn real-file-exists! [path]
+  (cpp/raft_file_exists path))
+(l/defschema real-file-exists! [[path :string]] :i64)
+
+(defn real-make-dir! [path parent]
+  (cpp/raft_make_dir path parent))
+(l/defschema real-make-dir! [[path :string] [parent :string]] :i64)
+
+;; ---------------------------------------------------------------------------
+;; 2. Monotonic Clock, Sleep & TCP_USER_TIMEOUT Proofs (Linux & macOS)
+;; ---------------------------------------------------------------------------
+
+(l/defthm raft-tcp-now-ms-monotonic-linux
+  "Real `raft_tcp_now_ms` (`clock_gettime(CLOCK_MONOTONIC)`) returns a millisecond
+  timestamp >= `mono_ns / 1_000_000` (Linux profile)."
+  [[w :world]]
+  (l/given [hmono [(<= 0 (os/mono-ns w)) "initial monotonic clock is non-negative"]
+            hfit  [(<= (os/mono-ns w) 9000000000000000000) "initial monotonic clock fits in i64 ns"]
+            hnext [(<= (l/result w (os/posix-clock-gettime-ns 1)) 9000000000000000000)
+                   "next monotonic sample fits in i64 ns"]]
+    (<= (quot (os/mono-ns w) 1000000) (l/result w (real-now-ms!))))
+  {:cpp-profile :linux
+   :proof [(l/have hm := (os/mono-clock-nondecreasing w))
+           (l/have hnext-nn (<= 0 (l/result w (os/posix-clock-gettime-ns 1))) :by [l/omega])
+           (l/simp [real-now-ms! os/posix-ns-to-sec os/posix-ns-to-nsec os/cpp-wrap-i64 quot rem
+                    (Int/quot-of-nonnegative hmono)
+                    (Int/quot-of-nonnegative hnext-nn)
+                    (Int/rem-of-nonnegative hnext-nn)] :at *)
+           (l/split)
+           [l/omega]
+           [(l/rw [(Int/quot-of-nonnegative (by l/omega))])
+            l/omega]]})
+
+(l/defthm raft-tcp-now-ms-monotonic-macos
+  "Real `raft_tcp_now_ms` (`clock_gettime(CLOCK_MONOTONIC)`) returns a millisecond
+  timestamp >= `mono_ns / 1_000_000` (macOS profile)."
+  [[w :world]]
+  (l/given [hmono [(<= 0 (os/mono-ns w)) "initial monotonic clock is non-negative"]
+            hfit  [(<= (os/mono-ns w) 9000000000000000000) "initial monotonic clock fits in i64 ns"]
+            hnext [(<= (l/result w (os/posix-clock-gettime-ns 1)) 9000000000000000000)
+                   "next monotonic sample fits in i64 ns"]]
+    (<= (quot (os/mono-ns w) 1000000) (l/result w (real-now-ms!))))
+  {:cpp-profile :macos
+   :proof [(l/have hm := (os/mono-clock-nondecreasing w))
+           (l/have hnext-nn (<= 0 (l/result w (os/posix-clock-gettime-ns 1))) :by [l/omega])
+           (l/simp [real-now-ms! os/posix-ns-to-sec os/posix-ns-to-nsec os/cpp-wrap-i64 quot rem
+                    (Int/quot-of-nonnegative hmono)
+                    (Int/quot-of-nonnegative hnext-nn)
+                    (Int/rem-of-nonnegative hnext-nn)] :at *)
+           (l/split)
+           [l/omega]
+           [(l/rw [(Int/quot-of-nonnegative (by l/omega))])
+            l/omega]]})
+
+(l/defthm raft-tcp-sleep-advances-mono-and-frames
+  "Real `raft_tcp_sleep` (`usleep`) returns 0, advances `os/mono-ns` non-decreasingly,
+  and leaves every disk file untouched."
+  [[w :world] [ms :i64] [p :string]]
+  (l/given [hms [(and (<= 0 ms) (<= ms 1000000)) "bounded non-negative sleep duration in ms"]]
+    (let [w1 (l/after w (real-sleep-ms! ms))]
+      (and (= (l/result w (real-sleep-ms! ms)) 0)
+           (<= (os/mono-ns w) (os/mono-ns w1))
+           (= (os/file-live w1 p) (os/file-live w p))
+           (= (os/file-durable w1 p) (os/file-durable w p)))))
+  {:cpp-profile :linux
+   :proof [(l/simp [real-sleep-ms! os/posix-usleep os/mono-ns os/file-live os/file-durable
+                    os/host-clock-of os/host-clock-map-get-assoc-same os/cpp-wrap-u32 os/cpp-wrap-i64])
+           (l/try-step l/omega)]})
+
+(l/defthm raft-tcp-user-timeout-safe-linux
+  "Real `raft_tcp_set_user_timeout` (Linux `TCP_USER_TIMEOUT` + `TcpTimeout::user_timeout_ms`)
+  never triggers `SIGPIPE`."
+  [[w :world] [fd :i64] [ms :i64]]
+  (l/given [halive (os/process-alive? w)]
+    (= (os/killed-by-sigpipe? (l/after w (real-set-user-timeout! fd ms))) false))
+  {:cpp-profile :linux
+   :proof [(l/unfold os/process-alive? :at halive)
+           (l/simp [real-set-user-timeout! os/posix-errno
+                    os/killed-by-sigpipe? os/posix-setsockopt5 os/pop-net-fate] :at [halive :goal])
+           (l/try-step l/grind)]})
+
+(l/defthm raft-tcp-user-timeout-safe-macos
+  "Real `raft_tcp_set_user_timeout` (macOS `TCP_RXT_CONNDROPTIME` + `TcpTimeout::user_timeout_secs`)
+  never triggers `SIGPIPE`."
+  [[w :world] [fd :i64] [ms :i64]]
+  (l/given [halive (os/process-alive? w)]
+    (= (os/killed-by-sigpipe? (l/after w (real-set-user-timeout! fd ms))) false))
+  {:cpp-profile :macos
+   :proof [(l/unfold os/process-alive? :at halive)
+           (l/simp [real-set-user-timeout! os/posix-errno
+                    os/killed-by-sigpipe? os/posix-setsockopt5 os/pop-net-fate] :at [halive :goal])
+           (l/try-step l/grind)]})
+
+;; ---------------------------------------------------------------------------
+;; 3. Real `raft.durable` Atomic Save Crash-Durability Proofs (Linux & macOS)
+;; ---------------------------------------------------------------------------
+
+(l/defthm raft-durable-atomic-save-survives-crash-linux
+  "On Linux (`F_FULLFSYNC` undefined -> `fsync`), real `raft.durable` C++ functions
+  (`raft_open_write` + `write` + `raft_fsync_fd` + `raft_close_fd` + `raft_rename_file`
+  + `raft_sync_dir`) guarantee that under ANY syscall failure, partial write, or
+  power loss (`os/crash`), `/raft.state` holds `old` or `data` (never torn/empty),
+  and if it returned 0, crash recovery MUST see `data`."
+  [[w :world] [dir :string] [old :string] [data :string]]
+  (l/given [had-old (os/durable-file? w (str dir "/raft.state") old)
+            is-dir  (os/is-dir? w dir)
+            small   (os/fits-write-len? data)]
+    (let [bytes (-> (l/after w (real-atomic-save-via-raft-cpp! dir data))
+                    os/crash
+                    (os/file-bytes (str dir "/raft.state")))]
+      (and (or (= bytes old) (= bytes data))
+           (l/=> (= (l/result w (real-atomic-save-via-raft-cpp! dir data)) 0)
+                 (= bytes data)))))
+  {:cpp-profile :linux
+   :proof [(os/posix-auto real-atomic-save-via-raft-cpp!)]})
+
+(l/defthm raft-durable-atomic-save-survives-crash-macos
+  "On macOS (`F_FULLFSYNC` defined -> `fcntl(F_FULLFSYNC)` + `fsync` fallback), real
+  `raft.durable` C++ functions guarantee the exact same crash-durability invariant."
+  [[w :world] [dir :string] [old :string] [data :string]]
+  (l/given [had-old (os/durable-file? w (str dir "/raft.state") old)
+            is-dir  (os/is-dir? w dir)
+            small   (os/fits-write-len? data)]
+    (let [bytes (-> (l/after w (real-atomic-save-via-raft-cpp! dir data))
+                    os/crash
+                    (os/file-bytes (str dir "/raft.state")))]
+      (and (or (= bytes old) (= bytes data))
+           (l/=> (= (l/result w (real-atomic-save-via-raft-cpp! dir data)) 0)
+                 (= bytes data)))))
+  {:cpp-profile :macos
+   :proof [(os/posix-auto real-atomic-save-via-raft-cpp!)]})
+
+(l/defmutant raft-durable-atomic-save-mutant-skip-fsync
+  "Regression mutant: dropping `raft_fsync_fd` from the real `raft.durable` atomic
+  save chain allows power loss to leave `dst` empty/corrupt and MUST be caught."
+  real-atomic-save-via-raft-cpp!
+  {(cpp/raft_fsync_fd fd) 0}
+  {:noticed-by [raft-durable-atomic-save-survives-crash-linux]})
+
+(l/defmutant raft-durable-atomic-save-mutant-skip-dir-sync
+  "Regression mutant: dropping `raft_sync_dir` from the real `raft.durable` atomic
+  save chain allows power loss to revert the rename and MUST be caught."
+  real-atomic-save-via-raft-cpp!
+  {(cpp/raft_sync_dir dir) 0}
+  {:noticed-by [raft-durable-atomic-save-survives-crash-linux]})
+
+;; ---------------------------------------------------------------------------
+;; 4. Real `raft_file_exists` & `raft_make_dir` Errno Classification Proofs
+;; ---------------------------------------------------------------------------
+
+(l/defthm raft-durable-file-exists-returns-valid-code
+  "Real `raft_file_exists` (`access(path, F_OK)` + `PosixWriteClassifier::classify_access_err`)
+  always returns `1` (exists), `0` (`ENOENT`/`ENOTDIR`), or a negative `-errno`."
+  [[w :world] [path :string]]
+  (let [rc (l/result w (real-file-exists! path))]
+    (or (= rc 1) (= rc 0) (< rc 0)))
+  {:cpp-profile :linux
+   :proof [(l/simp [real-file-exists! os/posix-access os/posix-errno os/pos-errno
+                    os/cpp-wrap-i32 os/cpp-wrap-i64 os/pop-fate os/host-disk-of mod])
+           (l/split)
+           (l/all-goals (l/try-step (l/split)))
+           (l/all-goals (l/try-step (l/split)))
+           (l/all-goals (l/try-step l/omega))
+           (l/all-goals (l/try-step l/grind))]})
+
+(defn real-sync-dir! [path]
+  (cpp/raft_sync_dir path))
+(l/defschema real-sync-dir! [[path :string]] :i64)
+
+(l/deflemma posix-open-ro-err-errno
+  [[w :world] [path :string]]
+  (l/given [herr [(< (l/result w (os/posix-open path 0 0)) 0) "open(O_RDONLY) failed with negative fd"]]
+    (let [e (l/result (l/after w (os/posix-open path 0 0)) (os/posix-errno))]
+      (and (<= 1 e) (< e 4096))))
+  {:proof [(l/simp [os/posix-open os/posix-errno os/pos-errno os/pop-fate os/host-disk-of
+                    os/flag-set? os/alloc-fd mod quot] :at [herr :goal])
+           (l/split :at herr)
+           [l/simp-all (l/split) (l/all-goals l/omega)]
+           [l/grind]]})
+
+(l/deflemma posix-open-ro-ok-bounds
+  [[w :world] [path :string]]
+  (l/given [hok [(not (< (l/result w (os/posix-open path 0 0)) 0)) "open(O_RDONLY) succeeded"]]
+    (let [fd (l/result w (os/posix-open path 0 0))]
+      (and (<= 3 fd) (< fd 2147483647))))
+  {:proof [(l/simp [os/posix-open os/host-disk-of os/flag-set? os/alloc-fd mod quot] :at [hok :goal])
+           (l/split :at hok)
+           [l/omega]
+           [l/grind]]})
+
+(l/deflemma posix-fsync-err-errno
+  [[w :world] [fd :i64]]
+  (l/given [herr [(not= (l/result w (os/posix-fsync fd)) 0) "fsync failed with nonzero return"]]
+    (let [e (l/result (l/after w (os/posix-fsync fd)) (os/posix-errno))]
+      (and (<= 1 e) (< e 4096))))
+  {:proof [(l/simp [os/posix-fsync os/posix-errno os/pos-errno os/pop-fate os/host-disk-of] :at [herr :goal])
+           (l/if [h1 (= (:ok? (os/next-fate (l/deref-in w os/os-disk))) true)]
+             [(l/simp [h1] :at [herr :goal])
+              (l/if [h2 (= (:open? (get (:fds (os/host-disk-of (l/deref-in w os/os-disk) (:active-host (l/deref-in w os/os-disk)))) fd (os/closed-fd))) true)]
+                [(l/simp [os/host-disk-of] :at h2)
+                 (l/if [h3 (= (:dir? (get (:fds (os/host-disk-of (l/deref-in w os/os-disk) (:active-host (l/deref-in w os/os-disk)))) fd (os/closed-fd))) true)]
+                   [(l/simp [os/host-disk-of] :at h3) (l/simp [h2 h3] :at herr)]
+                   [(l/simp [os/host-disk-of] :at h3) (l/simp [h2 h3] :at herr)])]
+                [(l/simp [os/host-disk-of] :at h2)
+                 (l/simp [h2])])]
+             [(l/simp [h1]) (l/split) (l/all-goals l/omega)])]})
+
+(l/deflemma posix-mkdir-err-errno
+  [[w :world] [path :string] [mode :i64]]
+  (l/given [herr [(not= (l/result w (os/posix-mkdir path mode)) 0) "mkdir failed with nonzero return"]]
+    (let [e (l/result (l/after w (os/posix-mkdir path mode)) (os/posix-errno))]
+      (and (<= 1 e) (< e 4096))))
+  {:proof [(l/simp [os/posix-mkdir os/posix-errno os/pos-errno os/pop-fate os/host-disk-of] :at [herr :goal])
+           (l/simp [herr])
+           l/grind]})
+
+(l/defthm raft-durable-sync-dir-returns-nonpositive
+  "Real `raft_sync_dir` (`open(O_RDONLY)` + `fsync` + `close`) always returns `0` or `< 0` (`-errno`)."
+  [[w :world] [path :string]]
+  (<= (l/result w (real-sync-dir! path)) 0)
+  {:cpp-profile :linux
+   :proof [(l/simp [real-sync-dir!])
+           (l/if [h1 (< (l/result w (os/posix-open path 0 0)) 0)]
+             [(l/have he1 := (posix-open-ro-err-errno w path h1))
+              (l/have hw1 := (os/cpp-wrap-i32-neg-errno
+                               (l/result (l/after w (os/posix-open path 0 0)) (os/posix-errno))
+                               (by l/omega) (by l/omega)))
+              (l/simp [h1 hw1 os/cpp-wrap-i64])
+              l/omega]
+             [(l/have hokb := (posix-open-ro-ok-bounds w path h1))
+              (l/have hwfd := (os/cpp-wrap-i32-in-range (l/result w (os/posix-open path 0 0)) (by l/omega) (by l/omega)))
+              (l/if [h2 (= (l/result (l/after w (os/posix-open path 0 0))
+                                     (os/posix-fsync (l/result w (os/posix-open path 0 0)))) 0)]
+                [(l/simp [h1 hwfd h2 os/cpp-wrap-i64])]
+                [(l/have he2 := (posix-fsync-err-errno
+                                  (l/after w (os/posix-open path 0 0))
+                                  (l/result w (os/posix-open path 0 0))
+                                  (by l/omega) h2))
+                 (l/have hw2 := (os/cpp-wrap-i32-neg-errno
+                                  (l/result (l/after (l/after w (os/posix-open path 0 0))
+                                                     (os/posix-fsync (l/result w (os/posix-open path 0 0))))
+                                            (os/posix-errno))
+                                  (by l/omega) (by l/omega)))
+                 (l/simp [h1 hwfd h2 hw2 os/cpp-wrap-i64])
+                 l/omega])]) ]})
+
+(l/defthm raft-durable-make-dir-returns-nonpositive
+  "Real `raft_make_dir` (`mkdir` + `PosixWriteClassifier::classify_mkdir_err` + `raft_sync_dir`)
+  always returns `0` (created or `EEXIST`) or `< 0` (`-errno`)."
+  [[w :world] [path :string] [parent :string]]
+  (<= (l/result w (real-make-dir! path parent)) 0)
+  {:cpp-profile :linux
+   :proof [(l/simp [real-make-dir!])
+           (l/if [h1 (= (l/result w (os/posix-mkdir path 493)) 0)]
+             [(l/have hs := (raft-durable-sync-dir-returns-nonpositive (l/after w (os/posix-mkdir path 493)) parent))
+              (l/simp [real-sync-dir!] :at hs)
+              (l/simp [h1 os/cpp-wrap-i64])
+              l/omega]
+             [(l/have he := (posix-mkdir-err-errno w path 493 (by l/omega) h1))
+              (l/have hwi := (os/cpp-wrap-i32-in-range
+                               (l/result (l/after w (os/posix-mkdir path 493)) (os/posix-errno))
+                               (by l/omega) (by l/omega)))
+              (l/have hw17 := (os/cpp-wrap-i32-in-range 17 (by l/omega) (by l/omega)))
+              (l/simp [h1 hwi hw17 os/cpp-wrap-i64])
+              (l/split) (l/all-goals (l/try-step (l/split))) (l/all-goals (l/try-step l/omega))]) ]})

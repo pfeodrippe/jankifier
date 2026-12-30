@@ -7,6 +7,7 @@
   (:require [jank2lean :as l :refer [by]]
             [raft.core :as core]
             [raft.proof.link-schemas :as links :refer [TlsCtxPair TlsReloadPlan]]
+            [raft.proof.ffi-models :as ffi]
             [raft.proof.common-schema :refer [ObserverHandle PeerWireHandle]]
             [raft.proof.runtime-schema :refer [NodeIO NodeNet NodeServer NodeState]]
             [raft.tcp :as tcp]
@@ -139,64 +140,7 @@
 ;; Thin OS Syscall Stubs for Whole-Stack TLS Reload & HTTP Server
 ;; ===========================================================================
 
-(def pon-tls-ctx-live (atom 0))
-(l/defschema pon-tls-ctx-live [] :i32)
-(def pon-tls-next-id (atom 100))
-(l/defschema pon-tls-next-id [] :i32)
-(def pon-tcp-fds (atom 0))
-(l/defschema pon-tcp-fds [] :i32)
-(def pon-now-ms (atom 1000))
-(l/defschema pon-now-ms [] :i64)
-
-
-(defn pon-tls-server-ctx [cert key ca]
-  (if (= cert "bad.pem")
-    -2
-    (do (swap! pon-tls-ctx-live inc)
-        (swap! pon-tls-next-id inc)
-        (deref pon-tls-next-id))))
-(l/defschema pon-tls-server-ctx [[cert :string] [key :string] [ca :string]] :i32)
-
-(defn pon-tls-client-ctx [cert key ca]
-  (if (= key "bad-client.pem")
-    -3
-    (do (swap! pon-tls-ctx-live inc)
-        (swap! pon-tls-next-id inc)
-        (deref pon-tls-next-id))))
-(l/defschema pon-tls-client-ctx [[cert :string] [key :string] [ca :string]] :i32)
-
-(defn pon-tls-free-ctx [ctx] (swap! pon-tls-ctx-live dec) 0)
-(l/defschema pon-tls-free-ctx [[ctx :i32]] :i32)
-
-(defn pon-tcp-listen [port] (swap! pon-tcp-fds inc) 20)
-(l/defschema pon-tcp-listen [[port :i32]] :i32)
-(defn pon-tcp-accept [lfd] 0)
-(l/defschema pon-tcp-accept [[lfd :i32]] :i32)
-(defn pon-tcp-now-ms [] (deref pon-now-ms))
-(l/defschema pon-tcp-now-ms [] :i64)
-(defn pon-tcp-raw-send [fd data off len] len)
-(l/defschema pon-tcp-raw-send [[fd :i32] [data :string] [off :i32] [len :i32]] :i32)
-(defn pon-tcp-wait-fd [fd is-w ms] 1)
-(l/defschema pon-tcp-wait-fd [[fd :i32] [is-w :i32] [ms :i32]] :i32)
-(defn pon-tcp-raw-recv [fd] "")
-(l/defschema pon-tcp-raw-recv [[fd :i32]] :string)
-(defn pon-tcp-raw-recv-status [] -1)
-(l/defschema pon-tcp-raw-recv-status [] :i32)
-(defn pon-tcp-raw-close [fd] (swap! pon-tcp-fds dec) 0)
-(l/defschema pon-tcp-raw-close [[fd :i32]] :i32)
-
-(l/defcpp-model "raft_tls_server_ctx" pon-tls-server-ctx)
-(l/defcpp-model "raft_tls_client_ctx" pon-tls-client-ctx)
-(l/defcpp-model "raft_tls_raw_free_ctx" pon-tls-free-ctx)
-(l/defcpp-model "raft_tcp_listen" pon-tcp-listen)
-(l/defcpp-model "raft_tcp_accept" pon-tcp-accept)
-(l/defcpp-model "raft_tcp_now_ms" pon-tcp-now-ms)
-(l/defcpp-model "raft_tcp_dial_state" links/answers-at-once)
-(l/defcpp-model "raft_tcp_raw_send" pon-tcp-raw-send)
-(l/defcpp-model "raft_tcp_wait_fd" pon-tcp-wait-fd)
-(l/defcpp-model "raft_tcp_raw_recv" pon-tcp-raw-recv)
-(l/defcpp-model "raft_tcp_raw_recv_status" pon-tcp-raw-recv-status)
-(l/defcpp-model "raft_tcp_raw_close" pon-tcp-raw-close)
+(ffi/install!)
 
 ;; Schemas for imperative tls reload, and http-obs server
 
@@ -268,9 +212,9 @@
 (l/defschema pon-mk-server [[alive? :bool]] NodeServer)
 
 (defn run-real-ops-net-stack! [op]
-  (reset! pon-tls-ctx-live 0)
-  (reset! pon-tls-next-id 100)
-  (reset! pon-tcp-fds 0)
+  (reset! ffi/open-ctxs 0)
+  (reset! ffi/next-ctx 100)
+  (reset! ffi/open-fds 0)
   (case op
     0 (let [s0 (tls/server-ctx "good.pem" "good.key" "ca.pem")
             c0 (tls/client-ctx "good.pem" "good.key" "ca.pem")
@@ -286,7 +230,7 @@
              (= ok true)
              (not= (:server-ctx after) s0)
              (not= (:client-ctx after) c0)
-             (= (deref pon-tls-ctx-live) 2)))
+             (= (deref ffi/open-ctxs) 2)))
     (let [srv (pon-mk-server true)
           resp-h (http-obs/render-http-response "GET /healthz HTTP/1.1\r\n" srv)
           resp-m (http-obs/render-http-response "GET /metrics HTTP/1.1\r\n" srv)
@@ -296,7 +240,7 @@
       (and (> (count resp-h) 20)
            (> (count resp-m) 20)
            (= n 0)
-           (= (deref pon-tcp-fds) 0)))))
+           (= (deref ffi/open-fds) 0)))))
 (l/defschema run-real-ops-net-stack! [[op :i32]] :bool)
 
 (l/defthm raft-real-ops-net-imperative-stack-safety
@@ -319,7 +263,7 @@
        l/decide-kernel]]}))
 
 (defn run-http-extra-metrics-check! []
-  (reset! pon-tcp-fds 0)
+  (reset! ffi/open-fds 0)
   (let [srv (pon-mk-server true)
         base (http-obs/render-http-response "GET /metrics HTTP/1.1\r\n" srv)
         extra "db_applied_version{node=\"1\"} 42\n"
@@ -332,7 +276,7 @@
     (and (> (count with-extra) (count base))
          (= health-base health-extra)
          (= n 0)
-         (= (deref pon-tcp-fds) 0))))
+         (= (deref ffi/open-fds) 0))))
 (l/defschema run-http-extra-metrics-check! [] :bool)
 
 (l/defthm raft-http-extra-metrics-appended-safety
