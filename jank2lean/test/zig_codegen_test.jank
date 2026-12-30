@@ -649,6 +649,67 @@ extern \"C\" int zig_opaque_unparsed_fn(int x) {
                                 {:name "zig_hashmap_o1"})]
       (is (:ok? exe-r) (str "zig_hashmap_o1 failed:\n" (:out exe-r))))))
 
+(defn z-server-tick-loop! [state-atom prefix n]
+  (loop [i 0]
+    (if (< i n)
+      (let [;; Allocate temporary per-tick scratch strings & a 32-key hash-map (~8 KiB/tick -> ~400 MB over 50k ticks without reset!)
+            scratch-vec (mapv (fn [k] (str prefix "-" i "-" k)) [0 1 2 3 4 5 6 7])
+            latest (nth scratch-vec 7)]
+        (swap! state-atom (fn [m] (assoc m :last latest :cnt (str i))))
+        (recur (+' i 1)))
+      (count @state-atom))))
+(l/defschema z-server-tick-loop! [[state-atom [:atom [:map :keyword :string]]] [prefix :string] [n :i64]] :i64)
+
+(defn z-explicit-tick-reset-cli [args]
+  (let [prefix (if (> (count args) 0) (nth args 0) "srv")
+        st (atom {:last "" :tag ""})]
+    (loop [i 0]
+      (if (< i 5000)
+        (let [tmp (str prefix "-tick-" i "-payload-0123456789abcdef0123456789abcdef")]
+          (reset! st {:last tmp :tag prefix})
+          (zig/tick-reset!)
+          (recur (+' i 1)))
+        (if (= (get @st :last "") (str prefix "-tick-4999-payload-0123456789abcdef0123456789abcdef"))
+          0
+          1)))))
+(l/defschema z-explicit-tick-reset-cli [[args [:vec :string]]] :i64)
+
+(deftest zig-per-tick-arena-lifecycle-constant-memory
+  (when (zig/zig-available?)
+    ;; 1. Automatic `:tick-reset-fns`: 20,000 ticks inside a tiny 256 KiB scratch TigerPool
+    ;;    (would OOM after ~300 ticks without per-tick reset + retired-arena reclamation!)
+    (let [main-zig (str "pub fn main() !void {\n"
+                        "    const backing = try std.heap.page_allocator.alloc(u8, 256 * 1024);\n"
+                        "    defer std.heap.page_allocator.free(backing);\n"
+                        "    var pool = TigerPool.init(backing);\n"
+                        "    const alloc = pool.allocator();\n"
+                        "    var lc = TigerLifecycle.init(&pool, std.heap.smp_allocator);\n"
+                        "    defer lc.deinit();\n"
+                        "    jank_lifecycle = &lc;\n"
+                        "    defer jank_lifecycle = null;\n"
+                        "    // Allocate startup prefix in scratch BEFORE entering the loop to verify base_index preservation!\n"
+                        "    const prefix = try alloc.dupe(u8, \"node-alpha\");\n"
+                        "    const st = try jankAtomNew(JankMap([]const u8, []const u8), alloc, .{});\n"
+                        "    const cnt = try zig_codegen_test__z_server_tick_loop_bang(alloc, st, prefix, 20000);\n"
+                        "    if (cnt != 2) return error.WrongMapCount;\n"
+                        "    if (lc.resets != 20000) return error.WrongResetCount;\n"
+                        "    if (lc.retired_freed != 20000) return error.RetiredArenasLeaked;\n"
+                        "    if (pool.peak_bytes >= 64 * 1024) return error.ScratchNotBounded;\n"
+                        "    const last_v = jankMapGet([]const u8, []const u8, st.val, \":last\") orelse return error.MissingLast;\n"
+                        "    if (!std.mem.eql(u8, last_v, \"node-alpha-19999-7\")) return error.CorruptedAtomState;\n"
+                        "}\n")
+          exe-r (zig/build-exe! ['zig-codegen-test/z-server-tick-loop!]
+                                main-zig
+                                {:name "zig_tick_lifecycle"
+                                 :tick-reset-fns #{'zig-codegen-test/z-server-tick-loop!}})]
+      (is (:ok? exe-r) (str "zig_tick_lifecycle failed:\n" (:out exe-r))))
+    ;; 2. Explicit `(zig/tick-reset!)` in `build-cli-exe!` with tiny 128 KiB scratch pool
+    (let [cli-r (zig/build-cli-exe! 'zig-codegen-test/z-explicit-tick-reset-cli
+                                    {:name "zig_tick_cli"
+                                     :pool-bytes (* 128 1024)
+                                     :run-args ["alpha"]})]
+      (is (:ok? cli-r) (str "zig_tick_cli failed:\n" (:out cli-r))))))
+
 (deftest zig-releasefast-bench-smoke
   (when (zig/zig-available?)
     (let [r (zig/bench-diff! 'zig-codegen-test/z-majority?

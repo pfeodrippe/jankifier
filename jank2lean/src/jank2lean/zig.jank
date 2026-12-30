@@ -826,6 +826,15 @@
             (assoc f :mode :exists)))
       :else nil)))
 
+(defn tick-reset!
+  "Phase L.9 — Per-tick / per-request scratch arena lifecycle boundary.
+  In live jank: no-op returning nil.
+  In compiled Zig: when a `TigerLifecycle` is active, frees all retired
+  atom-generation arenas from the completed tick and resets the scratch
+  `TigerPool` bump pointer back to its saved base mark in O(1)."
+  []
+  nil)
+
 (def core-builtin-ops
   #{"+" "-" "*" "+'" "-'" "*'" "quot" "rem" "mod" "inc" "dec" "max" "min" "abs"
     "bit-and" "bit-or" "bit-xor" "bit-not" "bit-shift-left" "bit-shift-right"
@@ -958,6 +967,7 @@
                             (doseq [dk (distinct (concat jank-deps cpp-deps))]
                               (when (and dk
                                          (not= dk k)
+                                         (not= dk "jank2lean.zig/tick-reset!")
                                          (not (contains? zig-posix-model-fns dk))
                                          (not (str/starts-with? dk "clojure.core/"))
                                          (not (str/starts-with? dk "clojure.string/"))
@@ -988,6 +998,7 @@
                       (doseq [dk deps]
                         (when (and dk
                                    (not= dk k)
+                                   (not= dk "jank2lean.zig/tick-reset!")
                                    (not (contains? zig-posix-model-fns dk))
                                    (not (str/starts-with? dk "clojure.core/"))
                                    (not (str/starts-with? dk "clojure.string/"))
@@ -1385,10 +1396,30 @@
                                :else false))))
                        (keys e))))))
 
+(defn ir-uses-tick-reset? [e]
+  (let [e (unwrap-ir e)]
+    (cond
+      (not (map? e)) false
+      (and (contains? #{"call" "cpp_call"} (get e "kind"))
+           (let [src (unwrap-ir (get e "source"))]
+             (and (map? src) (= (get src "kind") "var_deref")
+                  (= "jank2lean.zig/tick-reset!" (str (get src "qualified_name"))))))
+        true
+      :else
+        (boolean (some (fn [k]
+                         (when-not (contains? #{"form" "value_form"} k)
+                           (let [v (get e k)]
+                             (cond
+                               (map? v) (ir-uses-tick-reset? v)
+                               (sequential? v) (some ir-uses-tick-reset? v)
+                               :else false))))
+                       (keys e))))))
+
 (defn compute-fn-effects
-  "Fixed-point computation of `{:alloc-fns #{...} :throw-fns #{...} :uses-posix? bool}` across `fn-order`."
+  "Fixed-point computation of `{:alloc-fns #{...} :throw-fns #{...} :uses-posix? bool :uses-tick-reset? bool}` across `fn-order`."
   [fn-order]
-  (let [uses-posix? (boolean (some (fn [f] (when (:arity f) (ir-uses-posix? (get (:arity f) "body")))) fn-order))]
+  (let [uses-posix? (boolean (some (fn [f] (when (:arity f) (ir-uses-posix? (get (:arity f) "body")))) fn-order))
+        uses-tick-reset? (boolean (some (fn [f] (when (:arity f) (ir-uses-tick-reset? (get (:arity f) "body")))) fn-order))]
     (loop [alloc-fns #{}
            throw-fns #{}]
       (let [[a2 t2]
@@ -1410,7 +1441,7 @@
                     [alloc-fns throw-fns]
                     fn-order)]
         (if (and (= a2 alloc-fns) (= t2 throw-fns))
-          {:alloc-fns a2 :throw-fns t2 :uses-posix? uses-posix?}
+          {:alloc-fns a2 :throw-fns t2 :uses-posix? uses-posix? :uses-tick-reset? uses-tick-reset?}
           (recur a2 t2))))))
 
 ;; ---------------------------------------------------------------------------
@@ -2555,6 +2586,10 @@
             cpp-nm (ir-cpp-fn-name e)
             args (vec (rt/ir-expand-args (get e "args")))]
         (cond
+          ;; 0. Phase L.9 explicit per-tick scratch reset
+          (= ck "jank2lean.zig/tick-reset!")
+            ["jankTickReset()" :nil]
+
           ;; 1. Built-in `jank2lean.posix/posix-*` & `cpp-wrap-*` primitives (from libclang C++ synthesis or direct calls)
           (and ck (get zig-posix-model-fns ck))
             (let [{:keys [op]} (get zig-posix-model-fns ck)]
@@ -3947,8 +3982,7 @@
                     "    const " a-tmp " = " ac2 ";\n"
                     "    const " cur-tmp ": " (schema-type->zig it) " = " a-tmp ".val;\n"
                     "    const " nxt-tmp ": " (schema-type->zig it) " = " nxt-c ";\n"
-                    "    " a-tmp ".val = " nxt-tmp ";\n"
-                    "    break :" blk " " nxt-tmp ";\n}")
+                    "    break :" blk " jankAtomReset(" (schema-type->zig it) ", " a-tmp ", " nxt-tmp ");\n}")
                it])
 
           ;; Printing & EDN formatting / parsing
@@ -4359,9 +4393,18 @@
           "    break :" blk " {};\n}")
      :nil]))
 
+(defn loop-param-scratch-safe?
+  "Return true iff a loop variable of schema type `t` cannot hold pointers into
+  the resettable scratch `TigerPool` (scalars, nil, or `*JankAtom` pointers)."
+  [t]
+  (or (int-schema? t)
+      (contains? #{:bool :char :f32 :f64 :nil :void} t)
+      (atom-schema? t)))
+
 (defn emit-loop-expr
   "Lower `(loop [p1 e1 ...] body)` -> idiomatic Zig `while (true)` loop, with
-  FBIP linear `ArrayList` optimization for vector accumulators."
+  FBIP linear `ArrayList` / `HashMapUnmanaged` optimization and optional Phase L.9
+  per-tick scratch arena reset."
   [pairs body env]
   (let [blk (fresh-blk! env "loop_blk")
         ;; Infer loop parameter types
@@ -4401,6 +4444,10 @@
                            pairs)
         used2 (second param-info)
         param-info (first param-info)
+        tick-reset-this-loop? (and (:tick-reset-loop? env)
+                                   (empty? fbip-accs)
+                                   (empty? fbip-map-accs)
+                                   (every? (fn [p] (loop-param-scratch-safe? (:ty p))) param-info))
         [init-stmts body-env]
         (reduce (fn [[ss cur] {:keys [name zvar ty fbip init]}]
                   (let [stmt (cond
@@ -4424,13 +4471,18 @@
                                  (assoc-in [:local-types name] ty)
                                  (assoc-in [:local-aliases name] alias))]
                     [(conj ss stmt) cur2]))
-                [[] (assoc env :used-zids used2
-                           :loop {:blk blk :params param-info :fbip-accs fbip-accs :fbip-map-accs fbip-map-accs})]
+                [[] (assoc (dissoc env :tick-reset-loop?) :used-zids used2
+                           :loop {:blk blk :params param-info :fbip-accs fbip-accs
+                                  :fbip-map-accs fbip-map-accs :tick-reset? tick-reset-this-loop?})]
                 param-info)
         ret-t (or (:expect env) (infer-ir-schema body body-env) :i64)
-        [bcode bty] (emit-expr body (assoc body-env :expect ret-t :tail-loop? true))]
+        [bcode bty] (emit-expr body (assoc body-env :expect ret-t :tail-loop? true))
+        mark-var (when tick-reset-this-loop? (fresh-blk! env "__tick_mark"))]
     [(str blk ": {\n"
           (str/join "\n" init-stmts) "\n"
+          (when tick-reset-this-loop?
+            (str "    const " mark-var " = jankTickMark();\n"
+                 "    defer jankTickRestore(" mark-var ");\n"))
           "    while (true) {\n"
           "        " bcode "\n"
           "    }\n}")
@@ -4494,7 +4546,7 @@
                      tmps []
                      assigns []]
                 (if (>= i (count params))
-                  (concat tmps assigns ["continue;"])
+                  (concat tmps assigns (when (:tick-reset? (:loop env)) ["jankTickReset();"]) ["continue;"])
                   (let [{:keys [name zvar ty fbip]} (nth params i)
                         arg (nth rargs i)]
                     (cond
@@ -5489,23 +5541,187 @@
 
 pub const TigerPool = struct {
     fba: std.heap.FixedBufferAllocator,
+    base_index: usize = 0,
     peak_bytes: usize = 0,
 
     pub fn init(buf: []u8) TigerPool {
-        return .{ .fba = std.heap.FixedBufferAllocator.init(buf), .peak_bytes = 0 };
+        return .{ .fba = std.heap.FixedBufferAllocator.init(buf), .base_index = 0, .peak_bytes = 0 };
     }
 
     pub fn allocator(self: *TigerPool) std.mem.Allocator {
         return self.fba.allocator();
     }
 
+    pub fn used(self: *const TigerPool) usize {
+        return self.fba.end_index;
+    }
+
     pub fn reset(self: *TigerPool) void {
         if (self.fba.end_index > self.peak_bytes) {
             self.peak_bytes = self.fba.end_index;
         }
-        self.fba.reset();
+        self.fba.end_index = self.base_index;
     }
 };
+
+pub fn jankNeedsDeepCopy(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .int, .comptime_int, .float, .comptime_float, .bool, .void, .@\"enum\" => false,
+        .optional => |opt| jankNeedsDeepCopy(opt.child),
+        .array => |ar| jankNeedsDeepCopy(ar.child),
+        .pointer => |p| blk: {
+            if (p.size == .one and p.child == anyopaque) break :blk false;
+            if (p.size == .one and @typeInfo(p.child) == .@\"struct\" and @hasDecl(p.child, \"__jank_is_atom\")) break :blk false;
+            break :blk true;
+        },
+        .@\"struct\" => |st| blk: {
+            if (@hasDecl(T, \"invoke\")) break :blk false;
+            if (@hasDecl(T, \"__jank_is_map\")) break :blk true;
+            inline for (st.field_names) |fname| {
+                if (jankNeedsDeepCopy(@FieldType(T, fname))) break :blk true;
+            }
+            break :blk false;
+        },
+        .@\"union\" => |un| blk: {
+            if (T == JankVal) break :blk true;
+            inline for (un.field_names) |fname| {
+                if (jankNeedsDeepCopy(@FieldType(T, fname))) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+pub fn jankDeepCopy(comptime T: type, alloc: std.mem.Allocator, x: T) std.mem.Allocator.Error!T {
+    if (comptime !jankNeedsDeepCopy(T)) return x;
+    if (T == JankVal) {
+        return switch (x) {
+            .nil_v, .bool_v, .int_v => x,
+            .kw_v => |s| JankVal{ .kw_v = if (s.len == 0) \"\" else try alloc.dupe(u8, s) },
+            .str_v => |s| JankVal{ .str_v = if (s.len == 0) \"\" else try alloc.dupe(u8, s) },
+            .vec_v => |vs| JankVal{ .vec_v = try jankDeepCopy([]const JankVal, alloc, vs) },
+            .map_v => |ms| JankVal{ .map_v = try jankDeepCopy([]const JankEntry(JankVal, JankVal), alloc, ms) },
+        };
+    }
+    return switch (@typeInfo(T)) {
+        .optional => |opt| if (x) |v| try jankDeepCopy(opt.child, alloc, v) else null,
+        .array => |ar| blk: {
+            var out: T = undefined;
+            for (x, 0..) |v, i| out[i] = try jankDeepCopy(ar.child, alloc, v);
+            break :blk out;
+        },
+        .pointer => |p| blk: {
+            if (p.size == .slice) {
+                if (x.len == 0) break :blk &.{};
+                if (comptime !jankNeedsDeepCopy(p.child)) break :blk try alloc.dupe(p.child, x);
+                var out = try alloc.alloc(p.child, x.len);
+                for (x, 0..) |v, i| out[i] = try jankDeepCopy(p.child, alloc, v);
+                break :blk out;
+            }
+            if (p.size == .one) {
+                if (p.child == anyopaque) break :blk x;
+                if (@typeInfo(p.child) == .@\"struct\" and @hasDecl(p.child, \"__jank_is_atom\")) break :blk x;
+                const out = try alloc.create(p.child);
+                out.* = try jankDeepCopy(p.child, alloc, x.*);
+                break :blk out;
+            }
+            break :blk x;
+        },
+        .@\"struct\" => |st| blk: {
+            if (comptime @hasDecl(T, \"__jank_is_map\")) {
+                if (x.entries.len == 0) break :blk T{};
+                const ents = try jankDeepCopy(@TypeOf(x.entries), alloc, x.entries);
+                const bkts: []const u32 = if (x.buckets.len == 0) &.{} else try alloc.dupe(u32, x.buckets);
+                break :blk T{ .entries = ents, .buckets = bkts };
+            }
+            var out: T = undefined;
+            inline for (st.field_names) |fname| {
+                @field(out, fname) = try jankDeepCopy(@FieldType(T, fname), alloc, @field(x, fname));
+            }
+            break :blk out;
+        },
+        .@\"union\" => blk: {
+            switch (x) {
+                inline else => |v, tag| {
+                    if (@TypeOf(v) == void) break :blk @unionInit(T, @tagName(tag), {});
+                    break :blk @unionInit(T, @tagName(tag), try jankDeepCopy(@TypeOf(v), alloc, v));
+                },
+            }
+        },
+        else => x,
+    };
+}
+
+pub const TigerLifecycle = struct {
+    scratch: *TigerPool,
+    long_lived: std.mem.Allocator,
+    retired: std.ArrayList(*std.heap.ArenaAllocator) = .empty,
+    resets: usize = 0,
+    retired_freed: usize = 0,
+
+    pub fn init(scratch: *TigerPool, long_lived: std.mem.Allocator) TigerLifecycle {
+        return .{ .scratch = scratch, .long_lived = long_lived };
+    }
+
+    pub fn promote(self: *TigerLifecycle, comptime T: type, v: T) std.mem.Allocator.Error!struct { val: T, arena: *std.heap.ArenaAllocator } {
+        const a = try self.long_lived.create(std.heap.ArenaAllocator);
+        a.* = std.heap.ArenaAllocator.init(self.long_lived);
+        const copied = try jankDeepCopy(T, a.allocator(), v);
+        return .{ .val = copied, .arena = a };
+    }
+
+    pub fn retire(self: *TigerLifecycle, a: *std.heap.ArenaAllocator) void {
+        self.retired.append(self.long_lived, a) catch {
+            a.deinit();
+            self.long_lived.destroy(a);
+            self.retired_freed += 1;
+        };
+    }
+
+    pub fn tickReset(self: *TigerLifecycle) void {
+        for (self.retired.items) |a| {
+            a.deinit();
+            self.long_lived.destroy(a);
+            self.retired_freed += 1;
+        }
+        self.retired.clearRetainingCapacity();
+        self.scratch.reset();
+        self.resets += 1;
+    }
+
+    pub fn deinit(self: *TigerLifecycle) void {
+        for (self.retired.items) |a| {
+            a.deinit();
+            self.long_lived.destroy(a);
+            self.retired_freed += 1;
+        }
+        self.retired.deinit(self.long_lived);
+    }
+};
+
+pub threadlocal var jank_lifecycle: ?*TigerLifecycle = null;
+
+pub fn jankTickMark() usize {
+    if (jank_lifecycle) |lc| {
+        const prev = lc.scratch.base_index;
+        lc.scratch.base_index = lc.scratch.fba.end_index;
+        return prev;
+    }
+    return 0;
+}
+
+pub fn jankTickRestore(prev: usize) void {
+    if (jank_lifecycle) |lc| {
+        lc.scratch.base_index = prev;
+    }
+}
+
+pub fn jankTickReset() void {
+    if (jank_lifecycle) |lc| {
+        lc.tickReset();
+    }
+}
 
 pub const JankError = std.mem.Allocator.Error || error{JankThrow};
 
@@ -5525,17 +5741,38 @@ pub fn jankThrow(msg: []const u8) JankError {
 
 pub fn JankAtom(comptime T: type) type {
     return struct {
+        pub const __jank_is_atom = true;
         val: T,
+        owner_arena: ?*std.heap.ArenaAllocator = null,
     };
 }
 
 pub fn jankAtomNew(comptime T: type, alloc: std.mem.Allocator, v: T) std.mem.Allocator.Error!*JankAtom(T) {
+    if (jank_lifecycle) |lc| {
+        const p = try lc.long_lived.create(JankAtom(T));
+        if (comptime jankNeedsDeepCopy(T)) {
+            const prom = try lc.promote(T, v);
+            p.* = .{ .val = prom.val, .owner_arena = prom.arena };
+        } else {
+            p.* = .{ .val = v, .owner_arena = null };
+        }
+        return p;
+    }
     const p = try alloc.create(JankAtom(T));
     p.* = .{ .val = v };
     return p;
 }
 
 pub fn jankAtomReset(comptime T: type, a: *JankAtom(T), v: T) T {
+    if (jank_lifecycle) |lc| {
+        if (comptime jankNeedsDeepCopy(T)) {
+            const prom = lc.promote(T, v) catch @panic(\"TigerLifecycle: out of memory promoting atom value\");
+            if (a.owner_arena) |old| lc.retire(old);
+            a.val = prom.val;
+            a.owner_arena = prom.arena;
+            return prom.val;
+        }
+    }
     a.val = v;
     return v;
 }
@@ -7764,6 +8001,9 @@ namespace jank::runtime {
                  :def-consts (or def-consts {})
                  :fbip? (get opts :fbip? true)
                  :fbip-sites fbip-atom
+                 :tick-reset-loop? (boolean (when-let [trs (:tick-reset-fns opts)]
+                                              (or (contains? trs base-k)
+                                                  (contains? trs (symbol base-k)))))
                  :counter (atom 0)}
             body-code (emit-typed (get arity "body") env ret-t)
             sig-params (concat (when needs-a? ["alloc: std.mem.Allocator"])
@@ -7977,6 +8217,7 @@ namespace jank::runtime {
       :alloc-fns (:alloc-fns effects)
       :throw-fns (:throw-fns effects)
       :uses-posix? (:uses-posix? effects)
+      :uses-tick-reset? (:uses-tick-reset? effects)
       :cpp-ffi cpp-ffi
       :fbip-sites fbip-sites})))
 
@@ -8100,6 +8341,7 @@ namespace jank::runtime {
       :alloc-fns (:alloc-fns effects)
       :throw-fns (:throw-fns effects)
       :uses-posix? (:uses-posix? effects)
+      :uses-tick-reset? (:uses-tick-reset? effects)
       :cpp-ffi cpp-ffi
       :fbip-sites fbip-sites})))
 
@@ -8505,18 +8747,28 @@ namespace jank::runtime {
                      "    _ = __res;\n")
          arg0-ty (when (= (:argc f) 1) (second (first (:params (:schema f)))))
          cli-elem-zig (if (= arg0-ty [:vec [:maybe :string]]) "?[]const u8" "[]const u8")
+         use-lifecycle? (boolean (or (:tick-reset? opts)
+                                     (seq (:tick-reset-fns opts))
+                                     (:uses-tick-reset? emitted0)))
+         cli-alloc (if use-lifecycle? "std.heap.smp_allocator" "alloc")
+         lifecycle-setup (when use-lifecycle?
+                           (str "    var lc = TigerLifecycle.init(&pool, std.heap.smp_allocator);\n"
+                                "    defer lc.deinit();\n"
+                                "    jank_lifecycle = &lc;\n"
+                                "    defer jank_lifecycle = null;\n"))
          main-zig (str "pub fn main(init: std.process.Init) !void {\n"
                        "    const backing = try std.heap.page_allocator.alloc(u8, " pool-bytes ");\n"
                        "    defer std.heap.page_allocator.free(backing);\n"
                        "    var pool = TigerPool.init(backing);\n"
                        "    const alloc = pool.allocator();\n"
                        "    jank_c_alloc = alloc;\n"
+                       (or lifecycle-setup "")
                        "    var cli_args: std.ArrayList(" cli-elem-zig ") = .empty;\n"
                        "    var it = try init.minimal.args.iterateAllocator(init.gpa);\n"
                        "    defer it.deinit();\n"
                        "    _ = it.next();\n"
                        "    while (it.next()) |arg| {\n"
-                       "        try cli_args.append(alloc, try alloc.dupe(u8, arg));\n"
+                       "        try cli_args.append(" cli-alloc ", try " cli-alloc ".dupe(u8, arg));\n"
                        "    }\n"
                        call-line
                        exit-line
