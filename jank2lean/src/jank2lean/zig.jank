@@ -8653,35 +8653,56 @@ namespace jank::runtime {
              :fbip-sites (:fbip-sites emitted)
              :zig full-src}))))
 
+(defonce verify-build-hook
+  ;; Phase L.10 hook populated by `jank2lean.zig-verify` for automatic
+  ;; `jank -> zig -> machine code` verification inside `build-exe!` / `build-cli-exe!` / `build-c-lib!`.
+  (atom nil))
+
+(defn- invoke-verify-build! [root-syms opts]
+  (let [f (or (deref verify-build-hook)
+              (do (require 'jank2lean.zig-verify)
+                  (deref verify-build-hook)))]
+    (when-not f
+      (throw (ex-info "jank2lean.zig: jank2lean.zig-verify failed to register verify-build-hook" {})))
+    (f root-syms opts)))
+
 (defn build-c-lib!
   "Emit Zig with C-ABI `export fn` entrypoints for `root-syms` and compile a real
   standalone zero-GC static library (`.a`) via `zig build-lib -O ReleaseFast`.
-  Returns `{:ok? bool :lib-path str :zig str :out str}`."
+  Pass `:verify? true` for automatic Lean 4 `jank -> zig` + machine-code ISA
+  verification across the call graph.
+  Returns `{:ok? bool :lib-path str :zig str :out str :verification ...}`."
   ([root-syms] (build-c-lib! root-syms {}))
   ([root-syms opts]
    (let [emitted (emit-zig root-syms (assoc opts :export-c? true))
-         out-dir (or (:out-dir opts) (host/make-temp-dir "jank2lean-zig-lib-"))
-         cleanup? (nil? (:out-dir opts))
-         name (or (:name opts) "jank_zig")
-         src-p (str out-dir "/" name ".zig")
-         lib-p (str out-dir "/lib" name ".a")
-         target-flag (if-let [t (:target opts)] (str " -target " t) "")]
-     (try
-       (when-not cleanup?
-         (host/exec-command (str "mkdir -p " out-dir)))
-       (host/write-text-file src-p (:zig emitted))
-       (let [r (host/exec-command (str "zig build-lib " src-p " -O ReleaseFast" target-flag
-                                       " -femit-bin=" lib-p " 2>&1"))
-             sz (if (= 0 (:exit r)) (host/file-size lib-p) 0)]
-         {:ok? (and (= 0 (:exit r)) (> sz 0))
-          :exit (:exit r)
-          :out (:out r)
-          :lib-path lib-p
-          :lib-bytes sz
-          :zig (:zig emitted)})
-       (finally
-         (when cleanup?
-           (host/remove-path-all out-dir)))))))
+         vr (when (:verify? opts)
+              (invoke-verify-build! root-syms (assoc opts :emitted emitted)))]
+     (if (and vr (not (:ok? vr)) (get opts :verify-strict? true))
+       {:ok? false :stage :verify :verification vr :zig (:zig emitted)
+        :out (str "automatic Zig verification failed: " (pr-str (:failed vr)))}
+       (let [out-dir (or (:out-dir opts) (host/make-temp-dir "jank2lean-zig-lib-"))
+             cleanup? (nil? (:out-dir opts))
+             name (or (:name opts) "jank_zig")
+             src-p (str out-dir "/" name ".zig")
+             lib-p (str out-dir "/lib" name ".a")
+             target-flag (if-let [t (:target opts)] (str " -target " t) "")]
+         (try
+           (when-not cleanup?
+             (host/exec-command (str "mkdir -p " out-dir)))
+           (host/write-text-file src-p (:zig emitted))
+           (let [r (host/exec-command (str "zig build-lib " src-p " -O ReleaseFast" target-flag
+                                           " -femit-bin=" lib-p " 2>&1"))
+                 sz (if (= 0 (:exit r)) (host/file-size lib-p) 0)]
+             (cond-> {:ok? (and (= 0 (:exit r)) (> sz 0))
+                      :exit (:exit r)
+                      :out (:out r)
+                      :lib-path lib-p
+                      :lib-bytes sz
+                      :zig (:zig emitted)}
+               vr (assoc :verification vr)))
+           (finally
+             (when cleanup?
+               (host/remove-path-all out-dir)))))))))
 
 (defn build-exe!
   "Emit Zig for `root-syms` plus `main-zig` (and any verbatim `cpp/raw` units)
@@ -8689,60 +8710,71 @@ namespace jank::runtime {
   (optionally executing it when `:run?` is true, default true).
   By default (`:modular? true`), emits per-namespace `.zig` modules with
   content-preserving writes and Zig's incremental `--cache-dir` cache.
-  Returns `{:ok? bool :out str :bin-bytes N :zig str :modules [...]}`."
+  Pass `:verify? true` for automatic Lean 4 `jank -> zig` + machine-code ISA
+  verification across the entire call graph (zero manual `defzig-equiv`).
+  Returns `{:ok? bool :out str :bin-bytes N :zig str :modules [...] :verification ...}`."
   ([root-syms main-zig] (build-exe! root-syms main-zig {}))
   ([root-syms main-zig opts]
    (let [modular? (get opts :modular? true)
          name (or (:name opts) "jank_zig_app")
-         emitted (if modular?
-                   (emit-zig-modules root-syms (assoc opts :extra-zig main-zig :name name))
-                   (emit-zig root-syms (assoc opts :extra-zig main-zig)))
-         out-dir (or (:out-dir opts) (host/make-temp-dir "jank2lean-zig-exe-"))
-         cleanup? (nil? (:out-dir opts))
-         src-p (if modular?
-                 (str out-dir "/" (:entry emitted))
-                 (str out-dir "/" name ".zig"))
-         bin-p (str out-dir "/" name)
-         cache-dir (or (:cache-dir opts) (when-not cleanup? (str out-dir "/.zig-cache")))
-         cache-flag (if cache-dir (str " --cache-dir " cache-dir) "")
-         target-flag (if-let [t (:target opts)] (str " -target " t) "")
-         opt-mode (or (:optimize opts) "ReleaseFast")
-         run? (get opts :run? (nil? (:target opts)))
-         run-args (or (:run-args opts) [])]
-     (try
-       (when-not cleanup?
-         (host/exec-command (str "mkdir -p " out-dir)))
-       (if modular?
-         (doseq [[fname content] (:files emitted)]
-           (write-if-changed! (str out-dir "/" fname) content))
-         (write-if-changed! src-p (:zig emitted)))
-       (let [ffi-flags (write-cpp-ffi-files! out-dir (:cpp-ffi emitted) opts)
-             b (host/exec-command (str "zig build-exe " src-p ffi-flags cache-flag
-                                       " -O " opt-mode target-flag
-                                       " -femit-bin=" bin-p " 2>&1"))]
-         (if (not= 0 (:exit b))
-           {:ok? false :stage :compile :exit (:exit b) :out (:out b)
-            :zig (:zig emitted) :modules (:modules emitted)}
-           (let [sz (host/file-size bin-p)]
-             (if-not run?
-               {:ok? (> sz 0) :stage :compile :bin-path bin-p :bin-bytes sz
-                :zig (:zig emitted) :modules (:modules emitted)}
-               (let [cmd (str bin-p
-                              (when (seq run-args)
-                                (str " " (str/join " " (map #(str "'" (str/replace % "'" "'\\''") "'") run-args))))
-                              " 2>&1")
-                     r (host/exec-command cmd)]
-                 {:ok? (= 0 (:exit r))
-                  :stage :run
-                  :exit (:exit r)
-                  :out (:out r)
-                  :bin-path bin-p
-                  :bin-bytes sz
-                  :zig (:zig emitted)
-                  :modules (:modules emitted)})))))
-       (finally
-         (when cleanup?
-           (host/remove-path-all out-dir)))))))
+         compiled (or (:compiled opts) (compile-zig-ir root-syms opts))
+         vr (when (:verify? opts)
+              (invoke-verify-build! root-syms (assoc opts :compiled compiled)))]
+     (if (and vr (not (:ok? vr)) (get opts :verify-strict? true))
+       {:ok? false :stage :verify :verification vr
+        :out (str "automatic Zig verification failed: " (pr-str (:failed vr)))}
+       (let [emitted (if modular?
+                       (emit-zig-modules root-syms (assoc opts :compiled compiled :extra-zig main-zig :name name))
+                       (emit-zig root-syms (assoc opts :extra-zig main-zig)))
+             out-dir (or (:out-dir opts) (host/make-temp-dir "jank2lean-zig-exe-"))
+             cleanup? (nil? (:out-dir opts))
+             src-p (if modular?
+                     (str out-dir "/" (:entry emitted))
+                     (str out-dir "/" name ".zig"))
+             bin-p (str out-dir "/" name)
+             cache-dir (or (:cache-dir opts) (when-not cleanup? (str out-dir "/.zig-cache")))
+             cache-flag (if cache-dir (str " --cache-dir " cache-dir) "")
+             target-flag (if-let [t (:target opts)] (str " -target " t) "")
+             opt-mode (or (:optimize opts) "ReleaseFast")
+             run? (get opts :run? (nil? (:target opts)))
+             run-args (or (:run-args opts) [])]
+         (try
+           (when-not cleanup?
+             (host/exec-command (str "mkdir -p " out-dir)))
+           (if modular?
+             (doseq [[fname content] (:files emitted)]
+               (write-if-changed! (str out-dir "/" fname) content))
+             (write-if-changed! src-p (:zig emitted)))
+           (let [ffi-flags (write-cpp-ffi-files! out-dir (:cpp-ffi emitted) opts)
+                 b (host/exec-command (str "zig build-exe " src-p ffi-flags cache-flag
+                                           " -O " opt-mode target-flag
+                                           " -femit-bin=" bin-p " 2>&1"))]
+             (if (not= 0 (:exit b))
+               (cond-> {:ok? false :stage :compile :exit (:exit b) :out (:out b)
+                        :zig (:zig emitted) :modules (:modules emitted)}
+                 vr (assoc :verification vr))
+               (let [sz (host/file-size bin-p)]
+                 (if-not run?
+                   (cond-> {:ok? (> sz 0) :stage :compile :bin-path bin-p :bin-bytes sz
+                            :zig (:zig emitted) :modules (:modules emitted)}
+                     vr (assoc :verification vr))
+                   (let [cmd (str bin-p
+                                  (when (seq run-args)
+                                    (str " " (str/join " " (map #(str "'" (str/replace % "'" "'\\''") "'") run-args))))
+                                  " 2>&1")
+                         r (host/exec-command cmd)]
+                     (cond-> {:ok? (= 0 (:exit r))
+                              :stage :run
+                              :exit (:exit r)
+                              :out (:out r)
+                              :bin-path bin-p
+                              :bin-bytes sz
+                              :zig (:zig emitted)
+                              :modules (:modules emitted)}
+                       vr (assoc :verification vr)))))))
+           (finally
+             (when cleanup?
+               (host/remove-path-all out-dir)))))))))
 
 (defn build-cli-exe!
   "Emit and compile a standalone zero-GC CLI executable for `entry-fn-sym`

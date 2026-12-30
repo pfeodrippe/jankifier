@@ -436,3 +436,60 @@
   z-maybe-bool-branch
   {:mutate (fn [src] (str/replace src "(b orelse false)" "(b != null)"))
    :expect :error})
+
+;; ---------------------------------------------------------------------------
+;; Phase L.10 — Automatic Whole-Program `jank -> zig -> Machine Code` Verification
+;; (Zero manual `defzig-equiv` and zero hand-transcribed machine-code bytes!)
+;; ---------------------------------------------------------------------------
+
+(defn z-auto-u32-mix [a b]
+  (bit-xor (mod (+' a b) 4294967296) (unsigned-bit-shift-right a 1)))
+(l/defschema z-auto-u32-mix [[a :u32] [b :u32]] :u32)
+
+(defn z-auto-u32-add [a b]
+  (mod (+' a b) 4294967296))
+(l/defschema z-auto-u32-add [[a :u32] [b :u32]] :u32)
+
+(defn z-auto-pipeline [a b]
+  (z-auto-u32-mix (z-auto-u32-add a b) b))
+(l/defschema z-auto-pipeline [[a :u32] [b :u32]] :u32)
+
+(deftest zig-automatic-whole-program-and-isa-verification
+  ;; Calling `zig/build-exe!` with `:verify? true` automatically proves:
+  ;; 1. `jank <=> raw .zig` equivalence in Lean 4 for EVERY function in the call graph
+  ;;    (pure, stateful `*JankAtom`, `defcprotocol`, throwing `JankError!`), AND
+  ;; 2. Universal `∀` compiled-binary ARM64 & x86-64 machine-code ISA equivalence
+  ;;    in Lean 4 directly from live `zig build-obj -O ReleaseFast` `.o` bytes!
+  (when (zig/zig-available?)
+    (let [main-zig (str "pub fn main() !void {\n"
+                        "    var buf: [4096]u8 = undefined;\n"
+                        "    var pool = TigerPool.init(&buf);\n"
+                        "    const alloc = pool.allocator();\n"
+                        "    const r = zig_verify_test__z_auto_pipeline(10, 20);\n"
+                        "    if (r != ((30 + 20) ^ 15)) return error.WrongMix;\n"
+                        "    var b = JankAtom(i64){ .val = 5 };\n"
+                        "    const after = try zig_verify_test__z_bump_counter_bang(alloc, &b, 7);\n"
+                        "    if (after != 13 or b.val != 13) return error.WrongBump;\n"
+                        "}\n")
+          res (zig/build-exe! ['zig-verify-test/z-auto-pipeline
+                               'zig-verify-test/z-bump-counter!
+                               'zig-verify-test/z-protocol-record!
+                               'zig-verify-test/z-checked-reset!]
+                              main-zig
+                              {:name "zig_auto_verified_app"
+                               :verify? true
+                               :verify-ns "zig-verify-test"})
+          vr (:verification res)]
+      (is (:ok? res) (str "auto-verified build-exe! failed:\n" (:out res) "\nVR: " (pr-str vr)))
+      (is (:ok? vr) (str "verification report not ok: " (pr-str vr)))
+      ;; Every function in the call graph (including transitive callees!) proved in Lean 4:
+      (is (= 9 (count (:zig-proved vr))) (str "expected 9 zig-proved fns, got: " (pr-str vr)))
+      (is (some #(= % "zig-verify-test/z-auto-pipeline") (:zig-proved vr)))
+      (is (some #(= % "zig-verify-test/z-auto-u32-add") (:zig-proved vr)))
+      (is (some #(= % "zig-verify-test/z-auto-u32-mix") (:zig-proved vr)))
+      (is (some #(= % "zig-verify-test/z-bump-counter!") (:zig-proved vr)))
+      (is (some #(= % "zig-verify-test/z-protocol-record!") (:zig-proved vr)))
+      (is (some #(= % "zig-verify-test/z-checked-reset!") (:zig-proved vr)))
+      ;; Universal compiled-binary ARM64 & x86-64 ISA proofs automatically succeeded for ALL 3 u32 kernels (including multi-fn pipeline)!
+      (is (= 3 (count (:isa-a64-proved vr))) (str "expected 3 ARM64 ISA proofs: " (pr-str vr)))
+      (is (= 3 (count (:isa-x64-proved vr))) (str "expected 3 x86-64 ISA proofs: " (pr-str vr))))))
