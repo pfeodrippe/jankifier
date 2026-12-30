@@ -15,9 +15,9 @@
   ;; Pure jank library: jar/install packages sources + verbatim native bridge without javac or jank compile.
   :prep-tasks []
   ;; Native C++/Lean bridge assets unpacked beside jank-build.bb for downstream consumers.
-  :verbatim-paths ["host.hpp" "jank_kernel.hpp" "kernel.cpp" "JankHost.lean"
+  :verbatim-paths ["host.hpp" "jank_kernel.hpp" "hegel_bridge.hpp" "kernel.cpp" "JankHost.lean"
                    "lean-toolchain" "build-bridge.sh" "compile-modules.sh"
-                   "compiler.sh" "lean-libraries.sh"]
+                   "compiler.sh" "lean-libraries.sh" "ensure-hegel.sh"]
   :aliases {;; jank's REPL and nREPL server, with proofs: what an editor's jack-in starts.
             "repl"  ["run" "-m" "jank2lean.repl" "--"]
             ;; lein prove FILE.jank '@check its.namespace'

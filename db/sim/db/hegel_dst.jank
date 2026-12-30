@@ -1,0 +1,289 @@
+(ns db.hegel-dst
+  "Hegel-driven stateful choice-sequence DST and adversarial protocol fuzzing
+  for `db` (Phase M.3).
+
+  Exercises real production `db.rows`, `db.bloom`, `db.lease`, `db.http-kv`,
+  `db.backup`, and `db.txn` under:
+  - Stateful MVCC + transaction conflict + lease + Bloom + range-scan traces
+    with boundary keys/values (`\"\"`, `\"L1:...\"`, `\"L2:...\"`, `\"P1:...\"`,
+    C0 control bytes, multi-byte UTF-8, overlapping prefixes).
+  - Concurrent multi-client lease lifecycles (`INT64_MAX`/`INT64_MIN` boundary
+    TTLs, monotonic renewal, commit-anchored pending leases, safe retention,
+    and client idempotency GC).
+  - Malformed HTTP/1.1 KV framing (`Transfer-Encoding` smuggling, duplicate/bad
+    `Content-Length`, oversized bodies, split-packet buffering, C0 JSON escaping).
+  - Same-path DB recreation before incremental backup (`db.backup/same-source?`
+    and `existing-run-bytes` incarnation checks).
+  - Automatic libhegel shrinking + reproduction `:blob` on any invariant violation."
+  (:require [clojure.string :as str]
+            [db.backup :as backup]
+            [db.bloom :as bloom]
+            [db.http-kv :as http-kv]
+            [db.lease :as lease]
+            [db.rows :as rows]
+            [jank2lean.hegel :as h]))
+
+;; ---------------------------------------------------------------------------
+;; 1. Stateful MVCC + Lease + Bloom + Range-Scan DST
+;; ---------------------------------------------------------------------------
+
+(def ^:private boundary-keys
+  ["a" "a/" "aa" "b" "k0" "k1" "k2" "café" "L1:key" "L2:key" "P1:key" "\u0001k"])
+
+(def ^:private boundary-vals
+  ["v" "L1:spoof" "L1:12345678spoof" "L2:0123456789abcdefspoof" "P1:already"
+   "hello\nworld" "\u0000\u0001\u0007\u001f" "café🔥" "x"])
+
+(defn draw-db-key [tc]
+  (h/with-span tc :db-key
+    (fn []
+      (if (h/draw-bool tc 0.65)
+        (h/draw-one-of tc boundary-keys)
+        (h/draw-string tc {:min-size 1 :max-size 8 :codec "utf-8"})))))
+
+(defn draw-db-val [tc]
+  (h/with-span tc :db-val
+    (fn []
+      (if (h/draw-bool tc 0.6)
+        (h/draw-one-of tc boundary-vals)
+        (h/draw-string tc {:min-size 1 :max-size 16 :codec "utf-8"})))))
+
+(defn draw-mvcc-op [tc]
+  (h/with-span tc :db-mvcc-op
+    (fn []
+      (let [kind (h/draw-int tc 0 4)
+            k (draw-db-key tc)]
+        (case kind
+          0 {:op :put-plain :key k :val (draw-db-val tc)}
+          1 {:op :put-lease :key k :val (draw-db-val tc) :ttl (h/draw-int-targeted tc 1 12)}
+          2 {:op :renew-lease :key k :val (draw-db-val tc) :ttl (h/draw-int-targeted tc 1 12)}
+          3 {:op :delete :key k}
+          4 {:op :scan :from (draw-db-key tc) :end (when (h/draw-bool tc 0.7) (draw-db-key tc))})))))
+
+(defn draw-mvcc-scenario
+  ([tc] (draw-mvcc-scenario tc {:max-ops 20}))
+  ([tc {:keys [max-ops] :or {max-ops 20}}]
+   {:ops (h/draw-vec tc draw-mvcc-op {:min-size 1 :max-size max-ops})}))
+
+(defn- ref-visible-at
+  "Exact reference semantics for key `k` in `ref-state` at version `v`."
+  [ref-state k v]
+  (when-let [entry (get ref-state k)]
+    (case (:kind entry)
+      :plain (:val entry)
+      :lease (when (< v (:exp entry)) (:val entry))
+      nil)))
+
+(defn run-mvcc-scenario
+  "Execute a stateful MVCC + lease + Bloom + range-scan scenario against real
+  `db.rows`, `db.lease`, and `db.bloom`, verifying step-by-step equivalence
+  against an exact reference map model."
+  [{:keys [ops]}]
+  (loop [sorted-rows []
+         ref-state {}
+         ver 0
+         rem-ops ops
+         step-i 0]
+    (if (empty? rem-ops)
+      ;; Final check: Bloom filter built from all rows has ZERO false negatives!
+      (let [bf (bloom/from-rows sorted-rows)
+            missing (some (fn [r]
+                            (when-not (bloom/may-contain? bf (:key r))
+                              {:violation :bloom-false-negative :key (:key r)}))
+                          sorted-rows)]
+        (if missing
+          {:ok false :step step-i :violation missing}
+          {:ok true :steps step-i :version ver :row-count (count sorted-rows)}))
+      (let [op (first rem-ops)
+            v2 (inc ver)]
+        (case (:op op)
+          :put-plain
+          (let [k (:key op)
+                plain (:val op)
+                stored (lease/escape-plain plain)
+                row {:key k :version v2 :value stored}
+                rows2 (rows/merged sorted-rows [row])
+                ref2 (assoc ref-state k {:kind :plain :val plain})
+                got-row (rows/newest rows2 k v2)
+                got-vis (lease/visible-value (when got-row (:value got-row)) v2)]
+            (if (= got-vis plain)
+              (recur rows2 ref2 v2 (rest rem-ops) (inc step-i))
+              {:ok false :step step-i
+               :violation {:violation :plain-lease-collision :key k :expected plain :got got-vis :stored stored}}))
+
+          :put-lease
+          (let [k (:key op)
+                val (:val op)
+                ttl (:ttl op)
+                pending (lease/encode-pending-grant ttl val)
+                resolved (lease/resolve-write pending v2)
+                exp (lease/grant-expiry v2 ttl)
+                row {:key k :version v2 :value resolved}
+                rows2 (rows/merged sorted-rows [row])
+                ref2 (assoc ref-state k {:kind :lease :val val :exp exp})
+                got-row (rows/newest rows2 k v2)
+                got-vis (lease/visible-value (when got-row (:value got-row)) v2)
+                got-expired (lease/visible-value (when got-row (:value got-row)) exp)]
+            (cond
+              (not= got-vis val)
+              {:ok false :step step-i
+               :violation {:violation :lease-grant-mismatch :key k :expected val :got got-vis}}
+
+              (some? got-expired)
+              {:ok false :step step-i
+               :violation {:violation :lease-did-not-expire :key k :exp exp :got got-expired}}
+
+              :else
+              (recur rows2 ref2 v2 (rest rem-ops) (inc step-i))))
+
+          :renew-lease
+          (let [k (:key op)
+                val (:val op)
+                ttl (:ttl op)
+                prev-exp (if (= :lease (:kind (get ref-state k))) (:exp (get ref-state k)) 0)
+                pending (lease/encode-pending-renew prev-exp ttl val)
+                resolved (lease/resolve-write pending v2)
+                new-exp (lease/renew-expiry prev-exp v2 ttl)
+                row {:key k :version v2 :value resolved}
+                rows2 (rows/merged sorted-rows [row])
+                ref2 (assoc ref-state k {:kind :lease :val val :exp new-exp})
+                got-exp (lease/decode-expires-at resolved)]
+            (if (and (= got-exp new-exp) (>= new-exp prev-exp))
+              (recur rows2 ref2 v2 (rest rem-ops) (inc step-i))
+              {:ok false :step step-i
+               :violation {:violation :lease-renew-shortened :key k :prev prev-exp :new new-exp :got got-exp}}))
+
+          :delete
+          (let [k (:key op)
+                row {:key k :version v2 :value ""}
+                rows2 (rows/merged sorted-rows [row])
+                ref2 (dissoc ref-state k)
+                vis-all (rows/visible [] rows2 nil v2)
+                still-present? (some (fn [[rk _]] (= rk k)) vis-all)]
+            (if-not still-present?
+              (recur rows2 ref2 v2 (rest rem-ops) (inc step-i))
+              {:ok false :step step-i
+               :violation {:violation :tombstone-leaked :key k :version v2}}))
+
+          :scan
+          (let [vis-pairs (rows/visible [] sorted-rows nil ver)
+                ;; Check every visible key in `rows/visible` matches our reference model!
+                bad (some (fn [[rk raw]]
+                            (let [got (lease/visible-value raw ver)
+                                  exp (ref-visible-at ref-state rk ver)]
+                              (when (not= got exp)
+                                {:violation :mvcc-scan-mismatch :key rk :version ver
+                                 :expected exp :got got})))
+                          vis-pairs)]
+            (if bad
+              {:ok false :step step-i :violation bad}
+              (recur sorted-rows ref-state ver (rest rem-ops) (inc step-i)))))))))
+
+(defn fuzz-db-mvcc-safety!
+  "Run Hegel-driven stateful MVCC + lease + Bloom + range-scan DST with
+  automatic counterexample shrinking."
+  ([] (fuzz-db-mvcc-safety! {}))
+  ([{:keys [cases seed max-ops] :or {cases 80 max-ops 20}}]
+   (let [run-opts (cond-> {:cases cases}
+                    (some? seed) (assoc :seed seed))]
+     (h/check!
+       run-opts
+       (fn [tc]
+         (let [scenario (draw-mvcc-scenario tc {:max-ops max-ops})
+               res (run-mvcc-scenario scenario)]
+           (if (:ok res)
+             (do
+               (h/target! tc (:row-count res) "db-rows")
+               true)
+             {:fail true
+              :value scenario
+              :origin (name (or (:violation (:violation res)) :db-mvcc-violation))
+              :summary (str "db mvcc violated at step " (:step res) ": " (pr-str (:violation res)))
+              :detail (pr-str {:violation (:violation res) :scenario scenario})})))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Adversarial Lease GC, HTTP/1.1 KV Framing, & Same-Path Backup Fuzzing
+;; ---------------------------------------------------------------------------
+
+(defn fuzz-lease-gc-boundaries!
+  "Fuzz `db.lease/client-row-expired?` and `safe-retention` across full 64-bit
+  boundary integers (`INT64_MIN`, `0`, `1`, `INT64_MAX`) verifying overflow freedom."
+  ([] (fuzz-lease-gc-boundaries! {}))
+  ([{:keys [cases seed] :or {cases 150}}]
+   (let [run-opts (cond-> {:cases cases}
+                    (some? seed) (assoc :seed seed))]
+     (h/for-all!
+       run-opts
+       (fn [tc]
+         {:row-v (h/draw-int-targeted tc -9223372036854775808 9223372036854775807)
+          :cur-v (h/draw-int-targeted tc -9223372036854775808 9223372036854775807)
+          :ret-v (h/draw-int-targeted tc -9223372036854775808 9223372036854775807)})
+       (fn [{:keys [row-v cur-v ret-v]}]
+         (let [exp? (lease/client-row-expired? row-v cur-v ret-v)]
+           (cond
+             (or (<= row-v 0) (<= ret-v 0) (< cur-v row-v)) (false? exp?)
+             ;; Safe non-overflowing mathematical check: cur-v - row-v >= ret-v
+             :else (= exp? (<= ret-v (- cur-v row-v))))))))))
+
+(defn fuzz-http-and-backup!
+  "Fuzz `db.http-kv` (HTTP/1.1 framing, Transfer-Encoding smuggling, duplicate
+  Content-Length, C0 JSON escaping, percent-decoding) and `db.backup/same-source?`
+  (same-path DB recreation before incremental backup)."
+  ([] (fuzz-http-and-backup! {}))
+  ([{:keys [cases seed] :or {cases 100}}]
+   (let [run-opts (cond-> {:cases cases}
+                    (some? seed) (assoc :seed seed))]
+     (h/for-all!
+       run-opts
+       (fn [tc]
+         {:raw-str (h/draw-string-targeted tc {:min-size 0 :max-size 24})
+          :body (h/draw-string-targeted tc {:min-size 0 :max-size 32})
+          :cl-extra (h/draw-int-targeted tc -5 20)
+          :smuggle-te? (h/draw-bool tc 0.3)
+          :dup-cl? (h/draw-bool tc 0.3)
+          :dir (h/draw-one-of tc ["/data/db" "/tmp/node-1" "/var/lib/db"])
+          :inc-a (h/draw-string tc {:min-size 1 :max-size 12 :codec "ascii" :min-cp 97 :max-cp 122})
+          :inc-b (h/draw-string tc {:min-size 1 :max-size 12 :codec "ascii" :min-cp 97 :max-cp 122})})
+       (fn [{:keys [raw-str body cl-extra smuggle-te? dup-cl? dir inc-a inc-b]}]
+         ;; 1. JSON escaping must NEVER emit any raw C0 control byte (< 32).
+         (let [js (http-kv/json-str raw-str)
+               no-raw-c0? (not-any? (fn [c] (< (int c) 32)) (vec js))
+               ;; 2. HTTP/1.1 Transfer-Encoding smuggling -> always -2 (:not-implemented).
+               te-ok? (if smuggle-te?
+                        (= -2 (http-kv/parse-content-length
+                                (str "POST /kv?key=a HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: " (count body))))
+                        true)
+               ;; 3. Duplicate Content-Length -> always -1 (:bad-request).
+               dup-ok? (if dup-cl?
+                         (= -1 (http-kv/parse-content-length
+                                 (str "POST /kv?key=a HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: " (count body))))
+                         true)
+               ;; 4. Split-packet framing never returns :complete until all cl bytes arrived.
+               buf (str "POST /kv?key=a HTTP/1.1\r\nContent-Length: " (+ (count body) (max 0 cl-extra)) "\r\n\r\n" body)
+               head-end (str/index-of buf "\r\n\r\n")
+               head (subs buf 0 head-end)
+               cl (http-kv/parse-content-length head)
+               fr (http-kv/frame-http-body buf head (+ head-end 4) cl)
+               frame-ok? (if (pos? cl-extra)
+                           (= :incomplete (:status fr))
+                           (and (= :complete (:status fr)) (= body (:body fr))))
+               ;; 5. Same-path DB recreation before incremental backup MUST NOT reuse SSTs
+               ;; when incarnation differs, and MUST allow reuse when both path & incarnation match.
+               same-src? (backup/same-source? dir dir inc-a inc-b)
+               backup-ok? (= same-src? (= inc-a inc-b))]
+           (and no-raw-c0? te-ok? dup-ok? frame-ok? backup-ok?)))))))
+
+(defn -main
+  "Standalone Hegel stateful DB DST runner (`lein run -m db.hegel-dst [cases]`)."
+  [& args]
+  (let [cases (if (seq args) (read-string (first args)) 200)
+        r1 (fuzz-db-mvcc-safety! {:cases cases})
+        r2 (fuzz-lease-gc-boundaries! {:cases cases})
+        r3 (fuzz-http-and-backup! {:cases cases})]
+    (println "db.hegel-dst mvcc:" (select-keys r1 [:status :valid-count :cases-run :origin]))
+    (println "db.hegel-dst lease-gc:" (select-keys r2 [:status :valid-count :cases-run :origin]))
+    (println "db.hegel-dst http/backup:" (select-keys r3 [:status :valid-count :cases-run :origin]))
+    (when (or (not= :passed (:status r1))
+              (not= :passed (:status r2))
+              (not= :passed (:status r3)))
+      (throw (ex-info "db.hegel-dst failed" {:mvcc r1 :lease-gc r2 :http-backup r3})))))

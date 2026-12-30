@@ -1,0 +1,49 @@
+(ns raft.proof.hegel-dst-test
+  "Tests for Phase M.3 Hegel-driven stateful Raft DST & adversarial protocol
+  fuzzing, including non-vacuity mutation shrinking and blob replay."
+  (:require [clojure.test :refer [deftest is testing]]
+            [jank2lean.hegel :as h]
+            [raft.core :as core]
+            [raft.hegel-dst :as hdst]))
+
+(deftest raft-hegel-cluster-dst-clean-passes
+  (testing "stateful Hegel cluster DST passes across non-contiguous IDs and chaos"
+    (let [r (hdst/fuzz-cluster-safety! {:cases 60 :seed 20261 :max-steps 20})]
+      (is (= :passed (:status r)) (pr-str r))
+      (is (>= (:valid-count r) 60)))))
+
+(deftest raft-hegel-bin-wire-lz4-fuzzing-passes
+  (testing "adversarial bin/LZ4 round-trip and corruption rejection pass"
+    (let [r (hdst/fuzz-bin-wire-lz4! {:cases 80 :seed 20262})]
+      (is (= :passed (:status r)) (pr-str r))
+      (is (>= (:valid-count r) 80)))))
+
+(deftest raft-hegel-dst-catches-and-shrinks-injected-double-vote-bug
+  (testing "injected double-vote bug (forgetting :voted-for) is caught, shrunk, and blob-replayed"
+    ;; Warm up jank's lazy JIT for `core/vote-grant-condition?` before `with-redefs`
+    ;; (see `raft.sim/compiled`: first call re-binds the var root to the compiled fn).
+    (hdst/run-cluster-scenario {:ids [1 2 3]
+                                :actions [{:op :elect :id 1} {:op :deliver-all :budget 10}]})
+    (let [orig-grants? core/vote-grant-condition?]
+      (with-redefs [core/vote-grant-condition? (fn [state msg]
+                                                 (orig-grants? (assoc state :voted-for -1) msg))]
+        (let [r (hdst/fuzz-cluster-safety! {:cases 120 :seed 20263 :max-steps 24})]
+          (is (= :failed (:status r)) (pr-str r))
+          (is (= "election-safety" (:origin r)))
+          (let [ce (:counterexample r)
+                blob (:blob r)]
+            (is (map? ce))
+            (is (<= (count (:actions ce)) 8)
+                (str "expected Hegel to shrink trace to <= 8 actions, got: " (pr-str ce)))
+            (is (pos? (count blob)))
+            ;; Replay the exact shrunk reproduction blob and confirm failure reproduces!
+            (let [rep (h/check! {:blob blob}
+                                (fn [tc]
+                                  (let [sc (hdst/draw-cluster-scenario tc {:max-steps 24})
+                                        res (hdst/run-cluster-scenario sc)]
+                                    (if (:ok res)
+                                      true
+                                      {:fail true :value sc
+                                       :origin (name (:violation (:violation res)))}))))]
+              (is (= :failed (:status rep)))
+              (is (= ce (:counterexample rep))))))))))

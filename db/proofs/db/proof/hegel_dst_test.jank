@@ -1,0 +1,57 @@
+(ns db.proof.hegel-dst-test
+  "Tests for Phase M.3 Hegel-driven stateful DB DST & adversarial protocol
+  fuzzing, including non-vacuity mutation shrinking and blob replay."
+  (:require [clojure.test :refer [deftest is testing]]
+            [db.backup :as backup]
+            [db.hegel-dst :as hdst]
+            [db.lease :as lease]
+            [jank2lean.hegel :as h]))
+
+(deftest db-hegel-mvcc-dst-clean-passes
+  (testing "stateful MVCC + lease + Bloom + range-scan DST passes across boundary keys/values"
+    (let [r (hdst/fuzz-db-mvcc-safety! {:cases 80 :seed 30361 :max-ops 20})]
+      (is (= :passed (:status r)) (pr-str r))
+      (is (>= (:valid-count r) 80)))))
+
+(deftest db-hegel-lease-gc-and-http-backup-fuzzing-passes
+  (testing "lease GC 64-bit boundary fuzzing passes"
+    (let [r (hdst/fuzz-lease-gc-boundaries! {:cases 150 :seed 30362})]
+      (is (= :passed (:status r)) (pr-str r))
+      (is (>= (:valid-count r) 150))))
+
+  (testing "HTTP/1.1 framing, C0 JSON escaping, and same-path backup incarnation checks pass"
+    (let [r (hdst/fuzz-http-and-backup! {:cases 100 :seed 30363})]
+      (is (= :passed (:status r)) (pr-str r))
+      (is (>= (:valid-count r) 100)))))
+
+(deftest db-hegel-dst-catches-and-shrinks-injected-bugs
+  (testing "injected missing escape-plain bug is caught, shrunk to 1 op, and blob-replayed"
+    (with-redefs [lease/escape-plain (fn [v] v)]
+      (let [r (hdst/fuzz-db-mvcc-safety! {:cases 100 :seed 30364 :max-ops 16})]
+        (is (= :failed (:status r)) (pr-str r))
+        (is (= "plain-lease-collision" (:origin r)))
+        (let [ce (:counterexample r)
+              blob (:blob r)]
+          (is (= 1 (count (:ops ce)))
+              (str "expected Hegel to shrink to 1 op, got: " (pr-str ce)))
+          (is (= :put-plain (:op (first (:ops ce)))))
+          (is (pos? (count blob)))
+          (let [rep (h/check! {:blob blob}
+                              (fn [tc]
+                                (let [sc (hdst/draw-mvcc-scenario tc {:max-ops 16})
+                                      res (hdst/run-mvcc-scenario sc)]
+                                  (if (:ok res)
+                                    true
+                                    {:fail true :value sc
+                                     :origin (name (:violation (:violation res)))}))))]
+            (is (= :failed (:status rep)))
+            (is (= ce (:counterexample rep))))))))
+
+  (testing "injected same-path backup incarnation bug is caught and shrunk"
+    (with-redefs [backup/same-source? (fn [saved-of of _saved-inc _inc]
+                                        (and (some? saved-of) (= saved-of of)))]
+      (let [r (hdst/fuzz-http-and-backup! {:cases 100 :seed 30365})]
+        (is (= :failed (:status r)) (pr-str r))
+        (let [ce (:counterexample r)]
+          (is (not= (:inc-a ce) (:inc-b ce)))
+          (is (pos? (count (:blob r)))))))))

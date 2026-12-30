@@ -713,7 +713,7 @@
   sig)
 
 (def theorem-options
-  #{:proof :by :uses :trust :effects :expect :cpp-profile})
+  #{:proof :by :uses :trust :effects :expect :cpp-profile :hegel})
 
 (defn parse-trailing-opts
   "Parse trailing options after a theorem/lemma conclusion: either omitted
@@ -990,7 +990,8 @@
                               ~kind ~(:trust opts) ~(:effects opts)
                               '~(cond-> (assoc (select-keys parts [:doc :inputs :givens :conclusion])
                                                :expect (get opts :expect :ok))
-                                  (:cpp-profile opts) (assoc :cpp-profile (:cpp-profile opts))))))
+                                  (:cpp-profile opts) (assoc :cpp-profile (:cpp-profile opts))
+                                  (:hegel opts) (assoc :hegel (:hegel opts))))))
 
 (defn spec-def
   "Code defining the proposition or specification function var `name`."
@@ -1642,7 +1643,12 @@
 
 (defmacro defsearch
   "A named search for values that make a statement false, to run before proving
-  it: Lean evaluates the statement on every combination of the candidates `:in`.
+  it. Supports two backends:
+  - Lean candidate grid (`:in {binder candidates ...}`): Lean evaluates the
+    statement on every combination of the candidates.
+  - Native libhegel (`:hegel true` or `:hegel {:cases 200 :seed 42}`): derives
+    generators from the binder schemas, falsifies in milliseconds in live jank,
+    and shrinks any counterexample automatically (returning `:values` and `:blob`).
 
     (defsearch a-vote-can-leave-before-it-is-saved
       \"What sending first does.\"
@@ -1651,31 +1657,43 @@
       {:in {st states msg messages}
        :expect :counterexample})
 
-  `(check! name)` answers {:status :counterexample :values {st .. msg ..}}, or
-  {:status :none-found :checked n}: no proof, as the candidates are the bound.
-  `:expect` is :none-found unless it says otherwise. What is found can be pinned
-  down too: `:witness` is the counterexample, `:index` is which combination it
-  is, and `:checked` is how many there are."
+    (defsearch buggy-add-overflows
+      \"Hegel finds and shrinks a counterexample over the declared binder types.\"
+      [[a :u8] [b :u8]]
+      (< (+ a b) 300)
+      {:hegel {:cases 200 :seed 42}
+       :expect :counterexample})"
   [name & args]
-  (let [{:keys [in expect witness index checked] :as opts} (last args)
-        options #{:in :expect :witness :index :checked}]
-    (when-not (and (map? opts) (map? in) (every? options (keys opts)))
-      (throw (ex-info (str "defsearch " name ": the last argument is a map of :in, "
-                           "{binder candidates ...}, and optionally :expect, :witness, "
-                           ":index and :checked")
+  (let [{:keys [in hegel expect witness index checked] :as opts} (last args)
+        options #{:in :hegel :expect :witness :index :checked}]
+    (when-not (and (map? opts) (or (map? in) hegel) (every? options (keys opts)))
+      (throw (ex-info (str "defsearch " name ": the last argument is a map of :in "
+                           "{binder candidates ...} or :hegel true/{...}, and optionally "
+                           ":expect, :witness, :index and :checked")
                       {:options opts})))
     (let [{:keys [doc stmt sig inputs givens conclusion]} (lemma-parts "defsearch" (butlast args))
           by-name (fn [m] (clojure.core/when m (into {} (map (fn [[k v]] [(quoted k) v]) m))))]
       `(def ~(with-meta name (merge (meta name) (args-meta sig) (clojure.core/when doc {:doc doc})))
          (runtime/register-search! ~(str *ns* "/" name) '~stmt ~(str *ns*)
-                                   (fn [] ~(by-name in))
+                                   (fn [] ~(or (by-name in) {}))
                                    ~(or expect :none-found)
                                    (fn [] ~(into {} (remove (fn [[_ v]] (nil? v))
                                                             {:values (by-name witness)
                                                              :index index
                                                              :checked checked})))
-                                   '~{:doc doc :inputs inputs :givens givens
-                                      :conclusion conclusion})))))
+                                   '~(cond-> {:doc doc :inputs inputs :givens givens
+                                              :conclusion conclusion}
+                                       hegel (assoc :hegel hegel)))))))
+
+(defn falsify!
+  "Fast-falsify any `l/defthm`, `l/deflemma`, or `l/defsearch` using native
+  libhegel over its declared binder schemas (with automatic shrinking and
+  reproduction blob). Runs in milliseconds without invoking Lean."
+  ([t] (falsify! t {}))
+  ([t opts]
+   (require 'jank2lean.hegel)
+   (let [f (resolve 'jank2lean.hegel/falsify-spec!)]
+     (f (theorem! t) opts))))
 
 (defn meets?
   "Whether result `r` is what a theorem or search expects. `:expect :error` is a

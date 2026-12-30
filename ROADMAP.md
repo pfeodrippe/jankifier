@@ -191,16 +191,17 @@ Compile the same statically-typed, effect-tracked Analyzer IR that `jank2lean` p
 
 ## Phase M — Hegel Property-Based Testing & Schema-Driven DST (`jank2lean.hegel`)
 
-Integrate **Hegel** (`libhegel` / `hegel-core` — the Hypothesis/Antithesis universal PBT engine via its C ABI `libhegel_c` / C++20 `hegel-cpp` frontend) directly into `jank2lean` so we get Hypothesis-grade choice-sequence generation, boundary targeting, stateful testing, and automatic counterexample shrinking without building or maintaining a custom PBT library:
+Integrate **Hegel** (`libhegel v0.53.10` prebuilt native C-ABI engine) directly into `jank2lean` so we get Hypothesis-grade choice-sequence generation, boundary targeting, stateful testing, and automatic counterexample shrinking without building or maintaining a custom PBT library — kept strictly outside `kernel.cpp` and the Lean prover TCB:
 
-- [ ] **M.1 — Native `jank2lean.hegel` FFI bridge & schema-derived generators:**
-  - Link `libhegel_c` / `hegel-cpp` in-process from jank via native C++20 interop (zero JVM/IPC overhead).
-  - Derive Hegel generators automatically from existing `jank2lean` schemas (`l/defschema`, `l/defstruct-model`, `l/defdata`), targeting boundary values (`INT64_MIN`/`-1`, non-contiguous colliding IDs like `1`/`72`, non-ASCII UTF-8, C0 control bytes, `"L1:"`/`"L2:"` magic prefixes, empty/duplicate collections, malformed maps/frames) with automatic shrinking to minimal counterexamples.
-- [ ] **M.2 — Hegel-backed `l/defsearch`, `l/defmutant` falsification & `zig/verify-diff!`:**
-  - Back `l/defsearch` (and optional pre-proof fast falsification for `l/defthm` / `l/defmutant`) with Hegel so weak or false theorems and un-caught mutants are falsified and shrunk in milliseconds before/alongside Lean elaboration.
-  - Drive `jank2lean.zig/verify-diff!` with Hegel schema-derived inputs so lowered Zig code is fuzzed against live jank across full domain edge cases instead of hand-picked test vectors.
-- [ ] **M.3 — Hegel-driven custom DST (`determinismo` workloads for `raft` & `db`):**
-  - Wire `jank2lean.hegel` stateful choice-sequence generators into `raft/workload/` and `db/workload/` so DST explores arbitrary valid and adversarial input spaces (non-contiguous node IDs with equal timeouts, malformed RPC/HTTP frames, invalid peer IDs, non-encodable snapshot values, same-path DB recreation before incremental backup, concurrent multi-client leases) and shrinks failing runs automatically.
+- [x] **M.1 — Native `jank2lean.hegel` FFI bridge & schema-derived generators:**
+  - Built `jank2lean/ensure-hegel.sh` (flock-safe, sha256-verified downloader for prebuilt `libhegel v0.53.10` across `darwin-arm64`, `linux-amd64`, and `linux-arm64`, cached in `.github/actions/setup-jank-lean/action.yml` and packaged via `jank2lean/project.clj` `:verbatim-paths`) and `jank2lean/hegel_bridge.hpp` (self-contained C++20 `dlopen` bridge, zero Lean startup overhead, zero changes to `kernel.cpp`).
+  - Built `jank2lean/src/jank2lean/hegel.jank` exposing `check!`, `for-all!`, `for-schema!`, `replay-blob!`, `with-span`, `assume!`, `target!`, `note!`, `event!`, primitive/collection draws (`draw-bool`, `draw-int`, `draw-int-targeted`, `draw-float`, `draw-bytes`, `draw-string`, `draw-string-targeted`, `draw-keyword`, `draw-one-of`, `draw-vec`, `draw-set`, `draw-map`, `draw-pair`, `draw-maybe`), and automatic schema-derived generators (`draw-type`, `gen-for-type`, `draw-args-for-params`) reading directly from `jank2lean.schema` (`:i8`..`:i64`, `:u8`..`:u64`, `:nat`, `:bool`, `:f32`, `:f64`, `:string`, `:keyword`, `[:vec T]`, `[:set T]`, `[:map K V]`, `[:pair A B]`, `[:maybe T]`, `:any`, `l/defstruct-model`, `l/defdata`, `l/defschema`) with boundary targeting and shrinking.
+- [x] **M.2 — Hegel-backed `l/defsearch`, `l/defthm`/`l/defmutant` falsification & `zig/verify-diff-hegel!`:**
+  - Extended `l/defsearch` with `{:hegel true}` / `{:hegel {:cases N :seed S ...}}` (deriving generators from binder schemas, respecting `l/given` preconditions via `assume!`, and shrinking counterexamples + `:blob` in milliseconds), wired live var mutation inside `runtime/call-with-live-mutation` so `l/defmutant` works natively with Hegel-backed `l/defsearch`, and added `l/falsify!` + optional `{:hegel ...}` pre-proof fast falsification on `l/defthm`.
+  - Added `jank2lean.zig/verify-diff-hegel!` (and optional `:hegel` option in `zig/verify-diff!`) with BOTH an in-process C-ABI `dlopen` fast path (`zig build-lib -dynamic`, live native `libhegel` shrinking + `:blob` at C speed for scalar functions) and a universal compound-type path (strings, UTF-8, vectors, sets, maps, structs, ADTs, allocating/throwing functions with batched `zig test` + automatic shrinking). Verified in `jank2lean/test/hegel_test.jank` (`hegel` shard: 4/4 `@check` + 8/8 `@test`, 56 assertions).
+- [x] **M.3 — Hegel-driven stateful DST for `raft` & `db`:**
+  - Built `raft/sim/raft/hegel_dst.jank` (`raft.proof.hegel-dst-test`, `raft-hegel-dst` shard: 3/3 tests, 11 assertions): stateful Hegel choice-sequence DST driving real `raft.{core,cluster,wire,bin,lz4}` over non-contiguous colliding IDs (`[1 72 1000000]`), asymmetric link partitions, concurrent equal-timeout elections, message reordering/drops, crashes/restarts, and malformed/spoofed wire/CRC/LZ4 frames — plus injected double-vote bug non-vacuity shrinking & bit-exact `:blob` replay.
+  - Built `db/sim/db/hegel_dst.jank` (`db.proof.hegel-dst-test`, `db-hegel-dst` shard: 3/3 tests, 16 assertions): stateful Hegel MVCC + lease + Bloom + range-scan DST over `"L1:"`/`"L2:"`/`"P1:"`, C0 control bytes, and UTF-8 boundary keys/values, 64-bit `INT64_MIN`/`INT64_MAX` lease GC boundary fuzzing, HTTP/1.1 framing (`Transfer-Encoding` smuggling, duplicate `Content-Length`, split-packet buffering, C0 JSON escaping), and same-path DB recreation before incremental backup (`db.backup/same-source?` incarnation checks) — plus injected `escape-plain` (shrunk to 1 op + `:blob` replay) and backup incarnation bug non-vacuity checks.
 
 ---
 
@@ -247,3 +248,16 @@ Close the remaining proof-coverage gap in `db` without adding a single `l/defunk
     - `db.proof.posix-disk-safety` (2/2 checks, 0 `l/defcpp-model`): real `db_delete_file` (`unlink` + `db_cpp::PreadStep::classify_unlink`) + caught `l/defmutant`.
   - Removed the `raft_tcp_sleep` `l/defcpp-model` from `db.proof.client` (now auto-translated via `libclang` + `os/posix-usleep`, 20/20 green) and consolidated 107 duplicated TCP/TLS/clock `l/defcpp-model` stubs across 8 Raft proof files into one canonical `raft.proof.ffi-models` module (`raft/proofs/`: **254 across 18 files → 147 across 12 files**; `db/proofs/`: **16 across 5 files → 15 across 4 files**).
   - Verified 100% green across `jank2lean` (9/9 shards, 609 theorems, 85/85 test suites), `raft` (39/39 shards, 703 theorems, 584/584 lean coverage, 415/415 program coverage, 14/14 test suites), and `db` (33/33 shards, 402 theorems, 4/4 test suites).
+
+---
+
+## Phase P — Deep Adversarial Specular & Theorem-Fidelity Audit (6× `deepseek-v4.1-flash` OpenCode Agents)
+
+Run 6 independent max-effort `opencode` (`opencode-go/deepseek-v4.1-flash`) Specular Lite + proof-fidelity investigations across the full post-Phase-M/O.4 codebase, fix and prove any real bug or weak specification uncovered, and verify all CI gates green:
+
+- [ ] **P.1 — Specular Lite Agent 1 (`raft` consensus, membership & POSIX durability):** `raft/src/raft/{core,protocol,server,storage,durable,cluster}.jank`.
+- [ ] **P.2 — Specular Lite Agent 2 (`raft` networking, RPC, TLS/TCP & wire/LZ4):** `raft/src/raft/{transport,rpc,tcp,tls,links,wire,bin,lz4,cli}.jank`.
+- [ ] **P.3 — Specular Lite Agent 3 (`db` MVCC storage engine, txns, leases, watches & Bloom/rows):** `db/src/db/{engine,txn,rows,ranges,watch,lease,bloom,file,disk}.jank`.
+- [ ] **P.4 — Specular Lite Agent 4 (`db` distributed cluster, client, incremental backup/copy & HTTP KV):** `db/src/db/{node,requests,client,copy,backup,http_kv,cli}.jank`.
+- [ ] **P.5 — Specular Lite Agent 5 (`jank2lean` prover, Zig lowering, LLVM/ISA verifier, POSIX & Hegel bridges):** `jank2lean/src/jank2lean/{zig,zig_verify,llvm_verify,isa_64,posix,posix_auto,hegel}.jank`, `jank2lean/kernel.cpp`, `jank2lean/hegel_bridge.hpp`.
+- [ ] **P.6 — Theorem-Fidelity & Spec-Soundness Agent 6 (`raft/proofs/`, `db/proofs/`, `jank2lean/test/`):** Audit whether theorems actually prove the intended safety/liveness/refinement properties (checking for vacuous/contradictory `l/given` hypotheses, overly narrow preconditions, tautological conclusions, missing `l/defmutant` coverage, or model-vs-implementation seams).

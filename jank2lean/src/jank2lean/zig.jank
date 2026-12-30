@@ -8534,20 +8534,163 @@ namespace jank::runtime {
        (finally
          (host/remove-path-all dir))))))
 
-(defn verify-diff!
-  "Differential conformance check: emit Zig for `fn-sym`, evaluate EVERY argument
-  tuple in `cases` in live jank, generate a Zig `test` suite asserting exact
-  `jankEql(zig_result, jank_result)` on every case inside a per-step
-  `TigerPool`, run `zig test`, and return a structured report."
-  ([fn-sym cases] (verify-diff! fn-sym cases {}))
-  ([fn-sym cases opts]
-   (let [k (if (string? fn-sym) fn-sym (resolve-callee-key fn-sym (str *ns*)))
+(def ^:private hegel-c-abi-int-types
+  #{:i8 :i16 :i32 :i64 :isize :u8 :u16 :u32 :u64 :usize :nat :bool})
+
+(defn- hegel-c-abi-eligible? [params ret-t needs-a? throws?]
+  (and (not needs-a?)
+       (not throws?)
+       (<= (count params) 6)
+       (contains? hegel-c-abi-int-types ret-t)
+       (every? (fn [[_ t]] (contains? hegel-c-abi-int-types t)) params)))
+
+(defn- hegel-zig-arg-cast [arg-name t]
+  (cond
+    (= t :bool) (str "(" arg-name " != 0)")
+    (= t :i64) arg-name
+    (= t :isize) arg-name
+    :else (str "@as(" (schema-type->zig t) ", @intCast(" arg-name "))")))
+
+(defn- hegel-zig-ret-cast [expr t]
+  (cond
+    (= t :bool) (str "if (" expr ") @as(i64, 1) else @as(i64, 0)")
+    (= t :i64) expr
+    (= t :isize) expr
+    :else (str "@as(i64, @intCast(" expr "))")))
+
+(defn- hegel-jank-val->i64 [v t]
+  (if (= t :bool) (if v 1 0) (int v)))
+
+(defn- hegel-i64->jank-val [v t]
+  (if (= t :bool) (not= v 0) v))
+
+(defn- shrink-val-candidates [v]
+  (cond
+    (integer? v)
+    (cond
+      (= v 0) []
+      (= v 1) [0]
+      (= v -1) [0 1]
+      (pos? v) (vec (distinct [0 (quot v 2) (dec v)]))
+      :else (vec (distinct [0 (- v) (quot v 2) (inc v)])))
+
+    (string? v)
+    (let [n (count v)]
+      (cond
+        (zero? n) []
+        (= n 1) [""]
+        :else (vec (distinct ["" (subs v 0 (quot n 2)) (subs v (quot n 2)) (subs v 0 (dec n))]))))
+
+    (vector? v)
+    (let [n (count v)]
+      (cond
+        (zero? n) []
+        (= n 1) (into [[]] (map (fn [sv] [sv]) (shrink-val-candidates (first v))))
+        :else (vec (distinct (concat [[] (subvec v 0 (quot n 2)) (subvec v (quot n 2))
+                                      (pop v) (subvec v 1)]
+                                     (mapcat (fn [i]
+                                               (map (fn [sv] (assoc v i sv))
+                                                    (take 2 (shrink-val-candidates (nth v i)))))
+                                             (range (min n 4))))))))
+
+    (map? v)
+    (let [ks (vec (keys v))]
+      (cond
+        (empty? ks) []
+        (= 1 (count ks))
+        (let [k (first ks)]
+          (into [{}] (map (fn [sv] {k sv}) (take 3 (shrink-val-candidates (get v k))))))
+        :else
+        (vec (distinct (concat [{}]
+                               (map (fn [k] (dissoc v k)) (take 4 ks))
+                               (mapcat (fn [k]
+                                         (map (fn [sv] (assoc v k sv))
+                                              (take 2 (shrink-val-candidates (get v k)))))
+                                       (take 3 ks)))))))
+
+    :else []))
+
+(defn- shrink-args-candidates [args]
+  (vec (distinct
+         (mapcat (fn [i]
+                   (map (fn [sv] (assoc args i sv))
+                        (shrink-val-candidates (nth args i))))
+                 (range (count args))))))
+
+(defn- run-zig-diff-batch-indexed! [zig-src zfn params ret-t needs-a? throws? v cases opts]
+  (let [buf-bytes (or (:pool-bytes opts) (* 4 1024 1024))
+        checks
+        (mapv (fn [[idx args]]
+                (let [expected (apply (deref v) args)
+                      arg-lits (mapv (fn [a [_ pt]] (jank-val->zig-lit a pt)) args params)
+                      all-args (if needs-a? (into ["alloc"] arg-lits) arg-lits)
+                      call-s (str (if (or needs-a? throws?) "try " "")
+                                  zfn "(" (str/join ", " all-args) ")")
+                      exp-lit (jank-val->zig-lit expected ret-t)]
+                  (str "    {\n"
+                       "        const got = " call-s ";\n"
+                       "        const exp: " (schema-type->zig ret-t) " = " exp-lit ";\n"
+                       "        if (!jankEql(got, exp)) {\n"
+                       "            std.debug.print(\"HEGEL_MISMATCH {d}\\n\", .{" idx "});\n"
+                       "            mismatches += 1;\n"
+                       "        }\n"
+                       "        pool.reset();\n"
+                       "    }")))
+              (map-indexed vector cases))
+        test-block (str "test \"hegel_diff_" zfn "\" {\n"
+                        "    const backing = try std.heap.page_allocator.alloc(u8, " buf-bytes ");\n"
+                        "    defer std.heap.page_allocator.free(backing);\n"
+                        "    var pool = TigerPool.init(backing);\n"
+                        (when needs-a? "    const alloc = pool.allocator();\n")
+                        "    var mismatches: usize = 0;\n"
+                        (str/join "\n" checks) "\n"
+                        "    if (mismatches > 0) return error.HegelDiffMismatch;\n"
+                        "}\n")
+        full-src (str zig-src "\n" test-block)
+        res (test-zig! full-src opts)
+        mismatches (vec (keep (fn [line]
+                                (when (str/includes? line "HEGEL_MISMATCH ")
+                                  (let [idx-s (str/trim (second (str/split line #"HEGEL_MISMATCH " 2)))]
+                                    (try (read-string idx-s)
+                                         (catch cpp/jank.runtime.object_ref _ nil)))))
+                              (str/split-lines (or (:out res) ""))))]
+    (assoc res :mismatches mismatches :zig full-src)))
+
+(defn verify-diff-hegel!
+  "Schema-derived Hegel differential conformance testing between live jank and
+  compiled Zig for `fn-sym`.
+
+  - Automatically derives boundary-targeted and random input generators from the
+    function's registered `l/defschema`.
+  - For pure C-ABI integer/bool scalar functions (<= 6 args), compiles ONE
+    dynamic shared library via `zig build-lib -dynamic` and runs native in-process
+    libhegel fuzzing + full shrinking + reproduction `:blob` at C speed.
+  - For arbitrary compound types (`:string`, `[:vec T]`, `[:map K V]`,
+    `defstruct-model`, `defdata`, allocating/throwing fns), samples schema-derived
+    inputs via libhegel, executes ONE batched `zig test`, and automatically shrinks
+    any detected divergence to a minimal `:counterexample`.
+
+  Options: `{:cases 100 :seed nil :boundary? true :ascii-only? false
+             :max-depth 3 :max-size 6 :zig-mutator nil}`."
+  ([fn-sym] (verify-diff-hegel! fn-sym {}))
+  ([fn-sym opts]
+   (require 'jank2lean.hegel)
+   (let [hegel-for-all! (resolve 'jank2lean.hegel/for-all!)
+         hegel-check! (resolve 'jank2lean.hegel/check!)
+         hegel-draw-args (resolve 'jank2lean.hegel/draw-args-for-params)
+         hegel-dyn-open! (resolve 'jank2lean.hegel/dyn-open!)
+         hegel-dyn-call (resolve 'jank2lean.hegel/dyn-call-i64-6)
+         hegel-dyn-close! (resolve 'jank2lean.hegel/dyn-close!)
+         k (if (string? fn-sym) fn-sym (resolve-callee-key fn-sym (str *ns*)))
          v (resolve (symbol k))
-         _ (when-not v (throw (ex-info (str "jank2lean.zig/verify-diff!: unresolved var " fn-sym) {:fn fn-sym})))
+         _ (when-not v
+             (throw (ex-info (str "jank2lean.zig/verify-diff-hegel!: unresolved var " fn-sym)
+                             {:fn fn-sym})))
          emitted (emit-zig [k] opts)
-         req-argc (when (seq cases) (count (first cases)))
-         f (or (some (fn [x] (when (and (= (or (:base-key x) (:key x)) k) (= (:argc x) req-argc)) x))
-                     (:fn-order emitted))
+         req-argc (:arity opts)
+         f (or (when req-argc
+                 (some (fn [x] (when (and (= (or (:base-key x) (:key x)) k) (= (:argc x) req-argc)) x))
+                       (:fn-order emitted)))
                (some (fn [x] (when (= (or (:base-key x) (:key x)) k) x))
                      (:fn-order emitted)))
          fkey (:key f)
@@ -8557,37 +8700,182 @@ namespace jank::runtime {
          needs-a? (contains? (:alloc-fns emitted) fkey)
          throws? (contains? (:throw-fns emitted) fkey)
          zfn (zig-fn-name k (:argc f) (:multi? f))
-         buf-bytes (or (:pool-bytes opts) (* 4 1024 1024))
-         checks
-         (mapv (fn [[idx args]]
-                 (let [expected (apply (deref v) args)
-                       arg-lits (mapv (fn [a [_ pt]] (jank-val->zig-lit a pt)) args params)
-                       all-args (if needs-a? (into ["alloc"] arg-lits) arg-lits)
-                       call-s (str (if (or needs-a? throws?) "try " "")
-                                   zfn "(" (str/join ", " all-args) ")")
-                       exp-lit (jank-val->zig-lit expected ret-t)]
-                   (str "    {\n"
-                        "        const got = " call-s ";\n"
-                        "        const exp: " (schema-type->zig ret-t) " = " exp-lit ";\n"
-                        "        try std.testing.expect(jankEql(got, exp));\n"
-                        "        pool.reset();\n"
-                        "    } // case " idx)))
-               (map-indexed vector cases))
-         test-block (str "test \"diff_" zfn "\" {\n"
-                         "    const backing = try std.heap.page_allocator.alloc(u8, " buf-bytes ");\n"
-                         "    defer std.heap.page_allocator.free(backing);\n"
-                         "    var pool = TigerPool.init(backing);\n"
-                         (when needs-a? "    const alloc = pool.allocator();\n")
-                         (str/join "\n" checks) "\n"
-                         "}\n")
-         full-src (str (:zig emitted) "\n" test-block)
-         res (test-zig! full-src (assoc opts :cpp-ffi (:cpp-ffi emitted)))]
-     (merge res
-            {:fn fkey
-             :checked (count cases)
-             :alloc? needs-a?
-             :fbip-sites (:fbip-sites emitted)
-             :zig full-src}))))
+         zig-src (if-let [mut (:zig-mutator opts)] (mut (:zig emitted)) (:zig emitted))
+         cases-n (or (:cases opts) 80)
+         gen-opts (select-keys opts [:max-depth :max-size :boundary? :ascii-only? :nat-max])
+         run-opts (cond-> {:cases cases-n}
+                    (some? (:seed opts)) (assoc :seed (:seed opts)))]
+     (if (and (not (:force-zig-test? opts))
+              (empty? (:units (:cpp-ffi emitted)))
+              (hegel-c-abi-eligible? params ret-t needs-a? throws?))
+       ;; Path A: C-ABI fast path with live in-process libhegel shrinking!
+       (let [dir (host/make-temp-dir "jank2lean-zig-hegel-")
+             src-p (str dir "/mod.zig")
+             lib-p (str dir "/libhegel_diff.so")
+             argc (count params)
+             call-args (mapv (fn [i [_ t]] (hegel-zig-arg-cast (str "a" i) t))
+                             (range argc) params)
+             unused (mapv (fn [i] (str "    _ = a" i ";")) (range argc 6))
+             wrapper (str "\nexport fn hegel_diff_entry(a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64) i64 {\n"
+                          (when (seq unused) (str (str/join "\n" unused) "\n"))
+                          "    const res = " zfn "(" (str/join ", " call-args) ");\n"
+                          "    return " (hegel-zig-ret-cast "res" ret-t) ";\n"
+                          "}\n")
+             full-src (str zig-src wrapper)]
+         (try
+           (host/write-text-file src-p full-src)
+           (let [comp (host/exec-command
+                        (str "zig build-lib -dynamic -O ReleaseFast -femit-bin=" lib-p " " src-p " 2>&1"))]
+             (if (not= 0 (:exit comp))
+               {:ok? false :mode :c-abi :stage :compile :fn fkey :exit (:exit comp)
+                :out (:out comp) :zig full-src}
+               (let [did (hegel-dyn-open! lib-p "hegel_diff_entry")]
+                 (try
+                   (let [last-diff (atom nil)
+                         hr (hegel-for-all!
+                              run-opts
+                              (fn [tc] (hegel-draw-args tc params gen-opts))
+                              (fn [args]
+                                (let [jank-res (apply (deref v) args)
+                                      padded (into (mapv (fn [a [_ t]] (hegel-jank-val->i64 a t)) args params)
+                                                   (repeat (- 6 argc) 0))
+                                      raw-zig (apply hegel-dyn-call did padded)
+                                      zig-res (hegel-i64->jank-val raw-zig ret-t)]
+                                  (if (= jank-res zig-res)
+                                    true
+                                    (do
+                                      (reset! last-diff {:args args :jank jank-res :zig zig-res})
+                                      false)))))]
+                     (if (= :passed (:status hr))
+                       {:ok? true :mode :c-abi :fn fkey :checked (:valid-count hr)
+                        :cases-run (:cases-run hr) :zig full-src}
+                       (let [ce (:counterexample hr)
+                             ld @last-diff]
+                         {:ok? false :mode :c-abi :fn fkey :checked (:cases-run hr)
+                          :counterexample ce
+                          :jank-result (if (= ce (:args ld)) (:jank ld) (apply (deref v) ce))
+                          :zig-result (when (= ce (:args ld)) (:zig ld))
+                          :blob (:blob hr)
+                          :origin (:origin hr)
+                          :zig full-src})))
+                   (finally
+                     (hegel-dyn-close! did))))))
+           (finally
+             (host/remove-path-all dir))))
+
+       ;; Path B: Universal compound-type path (strings, vecs, maps, structs, ADTs, alloc/throw).
+       (let [samples (atom [])
+             _ (hegel-check!
+                 run-opts
+                 (fn [tc]
+                   (let [args (hegel-draw-args tc params gen-opts)]
+                     (swap! samples conj args)
+                     true)))
+             sample-vec @samples
+             res1 (run-zig-diff-batch-indexed!
+                    zig-src zfn params ret-t needs-a? throws? v sample-vec
+                    (assoc opts :cpp-ffi (:cpp-ffi emitted)))]
+         (if (:ok? res1)
+           {:ok? true :mode :zig-test :fn fkey :checked (count sample-vec)
+            :alloc? needs-a? :fbip-sites (:fbip-sites emitted) :zig (:zig res1)}
+           (let [bad-idxs (:mismatches res1)]
+             (if (empty? bad-idxs)
+               (merge res1 {:mode :zig-test :fn fkey :checked (count sample-vec)})
+               ;; Fast batched shrinking of the first failing sample (up to 3 rounds).
+               (let [init-ce (nth sample-vec (first bad-idxs))
+                     best (loop [cur init-ce round 0]
+                            (if (>= round 3)
+                              cur
+                              (let [cands (vec (take 24 (shrink-args-candidates cur)))]
+                                (if (empty? cands)
+                                  cur
+                                  (let [sr (run-zig-diff-batch-indexed!
+                                             zig-src zfn params ret-t needs-a? throws? v cands
+                                             (assoc opts :cpp-ffi (:cpp-ffi emitted)))
+                                        sbad (:mismatches sr)]
+                                    (if (seq sbad)
+                                      (recur (nth cands (first sbad)) (inc round))
+                                      cur))))))]
+                 {:ok? false
+                  :mode :zig-test
+                  :fn fkey
+                  :checked (count sample-vec)
+                  :mismatch-count (count bad-idxs)
+                  :counterexample best
+                  :jank-result (apply (deref v) best)
+                  :out (:out res1)
+                  :zig (:zig res1)})))))))))
+
+(defn verify-diff!
+  "Differential conformance check: emit Zig for `fn-sym`, evaluate EVERY argument
+  tuple in `cases` in live jank, generate a Zig `test` suite asserting exact
+  `jankEql(zig_result, jank_result)` on every case inside a per-step
+  `TigerPool`, run `zig test`, and return a structured report.
+  When `:hegel` is truthy (or a map of Hegel options) in `opts`, also runs
+  schema-derived Hegel differential fuzzing (`verify-diff-hegel!`)."
+  ([fn-sym cases] (verify-diff! fn-sym cases {}))
+  ([fn-sym cases opts]
+   (let [hegel-opt (:hegel opts)
+         explicit-res
+         (when (or (seq cases) (not hegel-opt))
+           (let [k (if (string? fn-sym) fn-sym (resolve-callee-key fn-sym (str *ns*)))
+                 v (resolve (symbol k))
+                 _ (when-not v (throw (ex-info (str "jank2lean.zig/verify-diff!: unresolved var " fn-sym) {:fn fn-sym})))
+                 emitted (emit-zig [k] opts)
+                 req-argc (when (seq cases) (count (first cases)))
+                 f (or (some (fn [x] (when (and (= (or (:base-key x) (:key x)) k) (= (:argc x) req-argc)) x))
+                             (:fn-order emitted))
+                       (some (fn [x] (when (= (or (:base-key x) (:key x)) k) x))
+                             (:fn-order emitted)))
+                 fkey (:key f)
+                 sch (:schema f)
+                 params (:params sch)
+                 ret-t (:ret sch)
+                 needs-a? (contains? (:alloc-fns emitted) fkey)
+                 throws? (contains? (:throw-fns emitted) fkey)
+                 zfn (zig-fn-name k (:argc f) (:multi? f))
+                 buf-bytes (or (:pool-bytes opts) (* 4 1024 1024))
+                 checks
+                 (mapv (fn [[idx args]]
+                         (let [expected (apply (deref v) args)
+                               arg-lits (mapv (fn [a [_ pt]] (jank-val->zig-lit a pt)) args params)
+                               all-args (if needs-a? (into ["alloc"] arg-lits) arg-lits)
+                               call-s (str (if (or needs-a? throws?) "try " "")
+                                           zfn "(" (str/join ", " all-args) ")")
+                               exp-lit (jank-val->zig-lit expected ret-t)]
+                           (str "    {\n"
+                                "        const got = " call-s ";\n"
+                                "        const exp: " (schema-type->zig ret-t) " = " exp-lit ";\n"
+                                "        try std.testing.expect(jankEql(got, exp));\n"
+                                "        pool.reset();\n"
+                                "    } // case " idx)))
+                       (map-indexed vector cases))
+                 test-block (str "test \"diff_" zfn "\" {\n"
+                                 "    const backing = try std.heap.page_allocator.alloc(u8, " buf-bytes ");\n"
+                                 "    defer std.heap.page_allocator.free(backing);\n"
+                                 "    var pool = TigerPool.init(backing);\n"
+                                 (when needs-a? "    const alloc = pool.allocator();\n")
+                                 (str/join "\n" checks) "\n"
+                                 "}\n")
+                 full-src (str (:zig emitted) "\n" test-block)
+                 res (test-zig! full-src (assoc opts :cpp-ffi (:cpp-ffi emitted)))]
+             (merge res
+                    {:fn fkey
+                     :checked (count cases)
+                     :alloc? needs-a?
+                     :fbip-sites (:fbip-sites emitted)
+                     :zig full-src})))]
+     (cond
+       (not hegel-opt) explicit-res
+       (and explicit-res (not (:ok? explicit-res))) explicit-res
+       :else
+       (let [h-opts (merge (dissoc opts :hegel) (if (map? hegel-opt) hegel-opt {}))
+             h-res (verify-diff-hegel! fn-sym h-opts)]
+         (if explicit-res
+           (assoc h-res
+                  :explicit-checked (:checked explicit-res)
+                  :checked (+ (:checked explicit-res) (:checked h-res)))
+           h-res))))))
 
 (defn verify-diff-batch!
   "Batched differential conformance check: emits ONE combined Zig module for all

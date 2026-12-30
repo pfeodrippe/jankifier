@@ -1,0 +1,416 @@
+(ns raft.hegel-dst
+  "Hegel-driven stateful choice-sequence DST and adversarial protocol fuzzing
+  for `raft` (Phase M.3).
+
+  Exercises real production `raft.core`, `raft.cluster`, `raft.wire`,
+  `raft.bin`, `raft.lz4`, and `raft.sm` under:
+  - Non-contiguous, colliding node IDs (e.g. `[1 72 1000000]`) with equal or
+    staggered election timeouts.
+  - Arbitrary stateful cluster schedules (elections, message reordering,
+    duplication, drops, client writes, crashes/restarts, spoofed/malformed
+    wire frames with invalid peer IDs).
+  - Adversarial binary/LZ4 frame fuzzing (boundary ints, UTF-8, C0 controls,
+    truncated/bit-flipped frames).
+  - Automatic libhegel shrinking + base64 reproduction `:blob` on any invariant
+    violation."
+  (:require [clojure.string :as str]
+            [jank2lean.hegel :as h]
+            [raft.bin :as bin]
+            [raft.cluster :as cluster]
+            [raft.core :as core]
+            [raft.lz4 :as lz4]
+            [raft.wire :as wire]))
+
+;; ---------------------------------------------------------------------------
+;; Stateful Raft cluster invariants
+;; ---------------------------------------------------------------------------
+
+(defn check-election-safety
+  "At most one leader per term across the ENTIRE execution history."
+  [seen-leaders cluster]
+  (reduce
+    (fn [acc [id st]]
+      (if (= :leader (:role st))
+        (let [term (:current-term st)
+              prev (get acc term)]
+          (if (and (some? prev) (not= prev id))
+            (reduced {:violation :election-safety
+                      :term term :leader-a prev :leader-b id})
+            (assoc acc term id)))
+        acc))
+    seen-leaders
+    (:nodes cluster)))
+
+(defn check-log-matching
+  "If two logs have an entry with the same index and term, their commands at
+  that index (and every earlier entry) match."
+  [cluster]
+  (let [nodes (vals (:nodes cluster))]
+    (some
+      (fn [a]
+        (some
+          (fn [b]
+            (let [la (:log a)
+                  lb (:log b)
+                  n (min (count la) (count lb))]
+              (loop [i 1]
+                (when (< i n)
+                  (let [ea (nth la i)
+                        eb (nth lb i)]
+                    (if (and (= (:index ea) (:index eb))
+                             (= (:term ea) (:term eb))
+                             (not= (:command ea) (:command eb)))
+                      {:violation :log-matching
+                       :index (:index ea) :term (:term ea)
+                       :a (:id a) :b (:id b)}
+                      (recur (inc i))))))))
+          nodes))
+      nodes)))
+
+(defn check-state-machine-safety
+  "Any two nodes that have committed up to index `i` agree on the exact entry
+  at `i`."
+  [cluster]
+  (let [nodes (vals (:nodes cluster))]
+    (some
+      (fn [a]
+        (some
+          (fn [b]
+            (let [hi (min (:commit-index a) (:commit-index b))]
+              (loop [idx 1]
+                (when (<= idx hi)
+                  (let [ea (core/entry-at (:log a) idx)
+                        eb (core/entry-at (:log b) idx)]
+                    (if (or (not= (:term ea) (:term eb))
+                            (not= (:command ea) (:command eb)))
+                      {:violation :state-machine-safety
+                       :index idx :a (:id a) :b (:id b)
+                       :ea ea :eb eb}
+                      (recur (inc idx))))))))
+          nodes))
+      nodes)))
+
+;; ---------------------------------------------------------------------------
+;; Stateful choice-sequence generator & executor
+;; ---------------------------------------------------------------------------
+
+(def ^:private id-presets
+  [[1 2 3]
+   [1 72 1000000]
+   [5 19 999]
+   [10 20 30 40 50]
+   [2 72 1024 65537 999999]])
+
+(defn draw-cluster-ids
+  "Draw either a non-contiguous colliding preset or fresh unique positive IDs."
+  [tc]
+  (h/with-span tc :raft-ids
+    (fn []
+      (if (h/draw-bool tc 0.6)
+        (h/draw-one-of tc id-presets)
+        (let [sz (if (h/draw-bool tc 0.75) 3 5)
+              s (h/draw-set tc (fn [t] (h/draw-int-targeted t 1 2000000))
+                            {:min-size sz :max-size sz})]
+          (vec (sort s)))))))
+
+(defn draw-action
+  "Draw one stateful Raft cluster action for `ids`, with realistic emphasis on
+  concurrent split-brain elections (equal timeouts), message reordering, and
+  adversarial wire injection."
+  [tc ids]
+  (h/with-span tc :raft-action
+    (fn []
+      (let [kind (h/draw-int tc 0 11)
+            nid (h/draw-one-of tc ids)]
+        (case kind
+          (0 1) {:op :elect :id nid}
+          2 {:op :concurrent-elect :id-a nid :id-b (h/draw-one-of tc ids)}
+          (3 4) {:op :deliver :idx (h/draw-int tc 0 12)}
+          (5 6) {:op :deliver-all :budget (h/draw-int tc 1 12)}
+          7 {:op :partition :a nid :b (h/draw-one-of tc ids)}
+          8 {:op :heal}
+          9 {:op :drop :idx (h/draw-int tc 0 8)}
+          10 (if (h/draw-bool tc 0.5)
+               {:op :append :id nid :cmd (h/draw-int-targeted tc -1000 100000)}
+               (if (h/draw-bool tc 0.5) {:op :crash :id nid} {:op :restart :id nid}))
+          11 {:op :bad-wire :id nid
+              :bad-sender (h/draw-one-of tc [0 -1 424242 9999999])
+              :bad-token (h/draw-one-of tc [0 1 99999])
+              :bad-len (h/draw-one-of tc [0 -1 2097153 42])})))))
+
+(defn draw-cluster-scenario
+  "Draw a complete stateful Raft DST scenario: node IDs, timeout mode
+  (equal vs staggered), optional initial asymmetric link partition, and action
+  sequence."
+  ([tc] (draw-cluster-scenario tc {:max-steps 24}))
+  ([tc {:keys [max-steps] :or {max-steps 24}}]
+   (let [ids (draw-cluster-ids tc)
+         equal-timeouts? (h/draw-bool tc 0.5)
+         init-blocked (if (h/draw-bool tc 0.4)
+                        (let [a (h/draw-one-of tc ids)
+                              b (h/draw-one-of tc ids)]
+                          (if (= a b) [] [[a b] [b a]]))
+                        [])
+         actions (h/draw-vec tc (fn [t] (draw-action t ids))
+                             {:min-size 1 :max-size max-steps})]
+     {:ids ids
+      :equal-timeouts? equal-timeouts?
+      :init-blocked init-blocked
+      :actions actions})))
+
+(defn- remove-at [v i]
+  (into (subvec v 0 i) (subvec v (inc i))))
+
+(defn- blocked-msg? [cluster msg]
+  (let [blocked (or (:blocked cluster) #{})]
+    (or (contains? blocked [(:from msg) (:to msg)])
+        (contains? blocked [(:to msg) (:from msg)]))))
+
+(defn- deliver-one-partitioned [cluster]
+  (let [msgs (:messages cluster)]
+    (if (empty? msgs)
+      cluster
+      (let [msg (first msgs)]
+        (if (blocked-msg? cluster msg)
+          (assoc cluster :messages (vec (rest msgs)))
+          (cluster/deliver-one cluster))))))
+
+(defn- step-action [cluster action]
+  (let [msgs (:messages cluster)
+        nmsgs (count msgs)]
+    (case (:op action)
+      :elect
+      (cluster/start-election cluster (:id action))
+
+      :concurrent-elect
+      ;; Two nodes' equal election timeouts expire simultaneously before messages cross.
+      (let [c1 (cluster/start-election cluster (:id-a action))]
+        (if (= (:id-a action) (:id-b action))
+          c1
+          (cluster/start-election c1 (:id-b action))))
+
+      :deliver
+      (if (zero? nmsgs)
+        cluster
+        (let [i (mod (:idx action) nmsgs)
+              msg (nth msgs i)
+              c (assoc cluster :messages (remove-at msgs i))]
+          (deliver-one-partitioned (assoc c :messages (into [msg] (:messages c))))))
+
+      :deliver-all
+      (cluster/run-fuel cluster (:budget action))
+
+      :partition
+      (let [a (:a action)
+            b (:b action)]
+        (if (= a b)
+          cluster
+          (update cluster :blocked (fn [s] (conj (or s #{}) [a b] [b a])))))
+
+      :heal
+      (assoc cluster :blocked #{})
+
+      :duplicate
+      (if (zero? nmsgs)
+        cluster
+        (let [i (mod (:idx action) nmsgs)]
+          (cluster/enqueue cluster (nth msgs i))))
+
+      :drop
+      (if (zero? nmsgs)
+        cluster
+        (let [i (mod (:idx action) nmsgs)]
+          (assoc cluster :messages (remove-at msgs i))))
+
+      :append
+      (let [id (:id action)
+            st (cluster/node cluster id)]
+        (if (and (not (cluster/node-down? cluster id))
+                 (= :leader (:role st)))
+          (let [s2 (core/append-command st (:cmd action))
+                c2 (cluster/set-node cluster id s2)]
+            (cluster/broadcast-append c2 s2))
+          cluster))
+
+      :crash
+      (let [id (:id action)]
+        (if (cluster/node-down? cluster id)
+          cluster
+          (assoc cluster :down (conj (:down cluster) id))))
+
+      :restart
+      (let [id (:id action)]
+        (if-not (cluster/node-down? cluster id)
+          cluster
+          (let [st (cluster/node cluster id)
+                restarted (core/restarted st)]
+            (-> cluster
+                (assoc :down (vec (remove (fn [x] (= x id)) (:down cluster))))
+                (cluster/set-node id restarted)))))
+
+      :bad-wire
+      ;; Inject malformed/unauthorized/invalid-peer wire frame directly at wire gate.
+      (let [id (:id action)
+            st (cluster/node cluster id)
+            peers (:peers st)
+            fake-msg (core/vote-request (:bad-sender action) id
+                                        (+ 10 (:current-term st))
+                                        (:bad-sender action) 999 999)
+            bad-frame {:magic (if (= 0 (:bad-len action)) 0 (wire/wire-magic))
+                       :version 1
+                       :byte-len (:bad-len action)
+                       :token (:bad-token action)
+                       :sender (:bad-sender action)
+                       :recipient id
+                       :msg fake-msg}
+            after-st (wire/dispatch-authenticated st 77777 peers bad-frame)]
+        (if (= after-st st)
+          cluster
+          (throw (ex-info "raft.wire accepted malformed or spoofed frame"
+                          {:violation :wire-gate-breach :id id :frame bad-frame}))))
+
+      cluster)))
+
+(defn- check-cluster-invariants [seen-leaders c step-i]
+  (let [sl2 (check-election-safety seen-leaders c)]
+    (cond
+      (:violation sl2) {:violation sl2 :step step-i}
+      (check-log-matching c) {:violation (check-log-matching c) :step step-i}
+      (check-state-machine-safety c) {:violation (check-state-machine-safety c) :step step-i}
+      :else {:seen-leaders sl2})))
+
+(defn run-cluster-scenario
+  "Execute `scenario` against real production `raft.core`/`raft.cluster`/`raft.wire`,
+  checking Election Safety, Log Matching, State Machine Safety, and wire-gate
+  isolation after EVERY single action and EVERY single delivered message.
+  Returns `{:ok true :max-term T :max-commit C}` or `{:ok false :violation ...}`."
+  [{:keys [ids init-blocked actions]}]
+  (loop [c (assoc (cluster/new-cluster ids) :blocked (set (or init-blocked [])))
+         seen-leaders {}
+         rem-actions actions
+         step-i 0]
+    (let [chk (check-cluster-invariants seen-leaders c step-i)]
+      (cond
+        (:violation chk)
+        {:ok false :step (:step chk) :violation (:violation chk)}
+
+        (empty? rem-actions)
+        (let [states (vals (:nodes c))
+              max-term (reduce max 0 (map :current-term states))
+              max-commit (reduce max 0 (map :commit-index states))]
+          {:ok true :steps step-i :max-term max-term :max-commit max-commit})
+
+        :else
+        (let [act (first rem-actions)
+              sl2 (:seen-leaders chk)]
+          (if (= :deliver-all (:op act))
+            ;; Deliver up to :budget messages one by one, checking invariants after EACH delivery.
+            (let [dr (loop [cc c sl sl2 k (:budget act)]
+                       (if (or (<= k 0) (cluster/no-messages? cc))
+                         {:cluster cc :seen-leaders sl}
+                         (let [cc2 (deliver-one-partitioned cc)
+                               dchk (check-cluster-invariants sl cc2 step-i)]
+                           (if (:violation dchk)
+                             {:violation (:violation dchk)}
+                             (recur cc2 (:seen-leaders dchk) (dec k))))))]
+              (if (:violation dr)
+                {:ok false :step step-i :violation (:violation dr)}
+                (recur (:cluster dr) (:seen-leaders dr) (rest rem-actions) (inc step-i))))
+            (let [c2 (step-action c act)]
+              (recur c2 sl2 (rest rem-actions) (inc step-i)))))))))
+
+(defn fuzz-cluster-safety!
+  "Run Hegel-driven stateful Raft cluster DST with hill-climbing targeting
+  toward higher terms and commits, shrinking any violation automatically."
+  ([] (fuzz-cluster-safety! {}))
+  ([{:keys [cases seed max-steps]
+     :or {cases 80 max-steps 24}}]
+   (let [run-opts (cond-> {:cases cases}
+                    (some? seed) (assoc :seed seed))]
+     (h/check!
+       run-opts
+       (fn [tc]
+         (let [scenario (draw-cluster-scenario tc {:max-steps max-steps})
+               res (run-cluster-scenario scenario)]
+           (if (:ok res)
+             (do
+               (h/target! tc (+ (:max-term res) (* 3 (:max-commit res))) "raft-depth")
+               true)
+             {:fail true
+              :value scenario
+              :origin (name (or (:violation (:violation res)) :raft-safety-violation))
+              :summary (str "raft safety violated at step " (:step res) ": " (pr-str (:violation res)))
+              :detail (pr-str {:violation (:violation res) :scenario scenario})})))))))
+
+;; ---------------------------------------------------------------------------
+;; Adversarial binary / wire / LZ4 frame fuzzing
+;; ---------------------------------------------------------------------------
+
+(defn draw-adversarial-val [tc]
+  (h/with-span tc :bin-val
+    (fn []
+      (let [k (h/draw-int tc 0 6)]
+        (case k
+          0 nil
+          1 (h/draw-bool tc)
+          2 (h/draw-int-targeted tc -9223372036854775808 9223372036854775807)
+          3 (h/draw-keyword tc)
+          4 (h/draw-string-targeted tc {:min-size 0 :max-size 32})
+          5 (h/draw-vec tc (fn [t] (h/draw-int-targeted t -1000 1000)) {:min-size 0 :max-size 6})
+          6 (h/draw-map tc (fn [t] (h/draw-keyword t))
+                        (fn [t] (h/draw-string-targeted t {:min-size 0 :max-size 12}))
+                        {:min-size 0 :max-size 4}))))))
+
+(defn fuzz-bin-wire-lz4!
+  "Fuzz `raft.bin` and `raft.lz4` round-trips and malformed/corrupted frame
+  rejection using Hegel boundary-targeted generators."
+  ([] (fuzz-bin-wire-lz4! {}))
+  ([{:keys [cases seed] :or {cases 100}}]
+   (let [run-opts (cond-> {:cases cases}
+                    (some? seed) (assoc :seed seed))]
+     (h/for-all!
+       run-opts
+       (fn [tc]
+         {:val (draw-adversarial-val tc)
+          :junk (h/draw-string-targeted tc {:min-size 0 :max-size 48})
+          :corrupt-byte? (h/draw-bool tc 0.5)})
+       (fn [{:keys [val junk corrupt-byte?]}]
+         (let [enc (bin/encode-frame val)
+               decoded (bin/decode-frame-checked enc)
+               lz-enc (lz4/encode-frame-compressed val)
+               lz-dec (lz4/decode-frame-compressed lz-enc)
+               ;; Truncated valid frame must be rejected cleanly.
+               trunc-dec (if (> (count enc) 1)
+                           (bin/decode-frame-checked (subs enc 0 (dec (count enc))))
+                           {:ok false})
+               ;; Arbitrary junk must never crash decoder.
+               junk-dec (bin/decode-frame-checked junk)
+               lz-junk (lz4/decode-frame-compressed junk)
+               ;; Single-byte flip inside valid frame must fail CRC check.
+               flipped-ok?
+               (if (and corrupt-byte? (> (count enc) 17))
+                 (let [pos (quot (count enc) 2)
+                       orig-ch (int (nth enc pos))
+                       new-ch (char (if (= orig-ch 65) 66 65))
+                       bad (str (subs enc 0 pos) new-ch (subs enc (inc pos)))]
+                   (not (:ok (bin/decode-frame-checked bad))))
+                 true)]
+           (and (:ok decoded)
+                (= val (:val decoded))
+                (:ok lz-dec)
+                (= val (:val lz-dec))
+                (not (:ok trunc-dec))
+                (boolean? (:ok junk-dec))
+                (boolean? (:ok lz-junk))
+                flipped-ok?)))))))
+
+(defn -main
+  "Standalone Hegel stateful Raft DST runner (`lein run -m raft.hegel-dst [cases]`)."
+  [& args]
+  (let [cases (if (seq args) (read-string (first args)) 200)
+        r1 (fuzz-cluster-safety! {:cases cases})
+        r2 (fuzz-bin-wire-lz4! {:cases cases})]
+    (println "raft.hegel-dst cluster:" (select-keys r1 [:status :valid-count :cases-run :origin]))
+    (println "raft.hegel-dst bin/lz4:" (select-keys r2 [:status :valid-count :cases-run :origin]))
+    (when (or (not= :passed (:status r1)) (not= :passed (:status r2)))
+      (throw (ex-info "raft.hegel-dst failed" {:cluster r1 :bin-lz4 r2})))))

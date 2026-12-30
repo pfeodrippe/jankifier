@@ -258,6 +258,8 @@
       (assoc r :diagnostics (mapv (fn [d] (if (:jank-name d) d (merge at d)))
                                   (:diagnostics r))))))
 
+(declare hegel-falsify-spec!)
+
 (defn check-named-alone!
   [t]
   (let [prev (deref current-check-name)
@@ -267,20 +269,35 @@
         allowed (into (if (and (set? trust) (contains? trust :native))
                         #{:trust-native}
                         #{})
-                      (or effects []))]
-    (reset! current-check-name (:name t))
-    (reset! current-cpp-profile (or (:cpp-profile t) :posix))
-    (let [r (try
-              (-> (prove-runtime-with-imports! nil "" (:stmt t) (:proof t) (:ns t) allowed)
-                  (locate-errors t)
-                  (assoc :name (:name t)))
-              (finally
-                (reset! current-cpp-profile prev-profile)
-                (reset! current-check-name prev)))]
-      (swap! named-results assoc (:name t) r)
-      (when (= :ok (:status r))
-        (swap! named-checked-snapshots assoc (:name t) (dep-snapshot (:dependencies r))))
-      r)))
+                      (or effects []))
+        hegel-res (when (:hegel t)
+                    (hegel-falsify-spec! t (:hegel t)))]
+    (if (and hegel-res (= :counterexample (:status hegel-res)))
+      (let [r {:status :error
+               :reason :proof-failed
+               :name (:name t)
+               :values (:values hegel-res)
+               :blob (:blob hegel-res)
+               :checked (:checked hegel-res)
+               :diagnostics [{:severity "error"
+                              :message (str "hegel falsified theorem on "
+                                            (pr-str (:values hegel-res)))}]}]
+        (swap! named-results assoc (:name t) r)
+        r)
+      (do
+        (reset! current-check-name (:name t))
+        (reset! current-cpp-profile (or (:cpp-profile t) :posix))
+        (let [r (try
+                  (-> (prove-runtime-with-imports! nil "" (:stmt t) (:proof t) (:ns t) allowed)
+                      (locate-errors t)
+                      (assoc :name (:name t)))
+                  (finally
+                    (reset! current-cpp-profile prev-profile)
+                    (reset! current-check-name prev)))]
+          (swap! named-results assoc (:name t) r)
+          (when (= :ok (:status r))
+            (swap! named-checked-snapshots assoc (:name t) (dep-snapshot (:dependencies r))))
+          r)))))
 
 (defn check-named!
   "Check a theorem or lemma map (from defthm/deflemma) as a stated theorem and
@@ -2102,6 +2119,29 @@
   (pr-str (walk/postwalk (fn [x] (if (contains? change x) (get change x) x))
                          (read-string (lookup-def key)))))
 
+(defonce active-mutation
+  (atom nil))
+
+(defn call-with-live-mutation
+  "If `call-with-change` has an active mutation, temporarily evaluate the
+  mutated function definition into its live jank var while calling `(f)`,
+  restoring the original var root in `finally`."
+  [f]
+  (if-let [{:keys [key source]} (deref active-mutation)]
+    (let [v (resolve (symbol key))
+          ns-str (namespace (symbol key))
+          ns-obj (when ns-str (find-ns (symbol ns-str)))]
+      (if (and v ns-obj)
+        (let [orig (deref v)]
+          (try
+            (binding [*ns* ns-obj]
+              (eval (read-string source)))
+            (f)
+            (finally
+              (alter-var-root v (constantly orig)))))
+        (f)))
+    (f)))
+
 (defn call-with-change
   "Call `f` while proofs read var `key` as changed-def makes it, and leave the
   results of the checks as they were."
@@ -2111,19 +2151,31 @@
       (let [changed (changed-def key change)
             lookup (deref lookup-def-fn)
             results (deref named-results)
-            snapshots (deref named-checked-snapshots)]
+            snapshots (deref named-checked-snapshots)
+            prev-mut (deref active-mutation)]
         (try
           (reset! lookup-def-fn (fn [k] (if (= k key) changed (lookup k))))
+          (reset! active-mutation {:key key :source changed})
           (f)
           (finally
+            (reset! active-mutation prev-mut)
             (reset! lookup-def-fn lookup)
             (reset! named-results results)
             (reset! named-checked-snapshots snapshots)))))))
 
+(defn- hegel-falsify-spec! [spec hegel-opts]
+  (require 'jank2lean.hegel)
+  (let [falsify-fn (resolve 'jank2lean.hegel/falsify-spec!)]
+    (call-with-live-mutation
+      (fn [] (falsify-fn spec (if (map? hegel-opts) hegel-opts {}))))))
+
 (defn check-search!
-  "Run a search that defsearch defined, and record its result under its name."
-  [{:keys [name stmt ns domains witness]}]
-  (let [found (assoc (search-runtime! stmt (domains) ns) :name name)
+  "Run a search that defsearch defined (either Lean candidate grid `:in` or
+  native libhegel `:hegel`), and record its result under its name."
+  [{:keys [name stmt ns domains witness hegel] :as spec}]
+  (let [found (if hegel
+                (assoc (hegel-falsify-spec! spec hegel) :name name)
+                (assoc (search-runtime! stmt (domains) ns) :name name))
         wanted (witness)
         got (select-keys found (keys wanted))
         result (if (= wanted got)

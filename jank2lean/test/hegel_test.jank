@@ -1,0 +1,290 @@
+(ns hegel-test
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [jank2lean :as l]
+            [jank2lean.hegel :as h]
+            [jank2lean.zig :as zig]))
+
+(l/defstruct-model HegelPoint
+  [[x :i32]
+   [y :i32]
+   [label :string]])
+
+(l/defdata HegelExpr
+  [:hlit [n :nat]]
+  [:hadd [a HegelExpr] [b HegelExpr]])
+
+(defn eval-hegel-expr [e]
+  (l/match e
+    [:hlit [n] n]
+    [:hadd [a b] (+ (eval-hegel-expr a) (eval-hegel-expr b))]))
+
+(defn bounded-add [a b]
+  (+ a b))
+(l/defschema bounded-add [[a :u8] [b :u8]] :i64)
+
+(defn clamp-u8 [x lo hi]
+  (if (< x lo)
+    lo
+    (if (> x hi) hi x)))
+(l/defschema clamp-u8 [[x :u8] [lo :u8] [hi :u8]] :u8)
+
+(defn sum-i16-vec [xs]
+  (loop [i 0 acc 0]
+    (if (< i (count xs))
+      (recur (+ i 1) (+ acc (nth xs i)))
+      acc)))
+(l/defschema sum-i16-vec [[xs [:vec :i16]]] :i64)
+
+;; ---- Phase M.2: Hegel-backed l/defsearch, l/defmutant, and l/defthm ----
+
+(l/defsearch hegel-search-passes-with-given
+  "Hegel respects l/given preconditions and verifies clamp-u8 stays in bounds."
+  [[x :u8] [lo :u8] [hi :u8]]
+  (l/given [h [(<= lo hi) "lower bound does not exceed upper bound"]]
+    (and (<= lo (clamp-u8 x lo hi))
+         (<= (clamp-u8 x lo hi) hi)))
+  {:hegel {:cases 120 :seed 101}
+   :expect :none-found})
+
+(l/defsearch hegel-search-finds-and-shrinks-counterexample
+  "Hegel finds and shrinks a counterexample for a false bound on bounded-add."
+  [[a :u8] [b :u8]]
+  (< (bounded-add a b) 300)
+  {:hegel {:cases 200 :seed 202 :boundary? false}
+   :expect :counterexample})
+
+(l/defmutant mutant-clamp-u8-drops-upper-bound
+  "Dropping the upper bound check in clamp-u8 is caught by Hegel defsearch."
+  clamp-u8
+  {(if (> x hi) hi x) x}
+  {:noticed-by [hegel-search-passes-with-given]})
+
+(l/defthm false-thm-fast-falsified-by-hegel
+  "A false theorem with {:hegel ...} fails fast via Hegel before calling Lean."
+  [[a :u8] [b :u8]]
+  (< (bounded-add a b) 250)
+  {:hegel {:cases 200 :seed 303 :boundary? false}
+   :expect :error})
+
+(deftest libhegel-loads-and-is-available
+  (is (true? (h/available?)) (str "libhegel failed to load: " (h/init-error)))
+  (is (pos? (count (h/library-path)))))
+
+(deftest basic-passing-properties-and-primitives
+  (let [r (h/for-all!
+            {:cases 60 :seed 42}
+            (fn [tc]
+              {:b (h/draw-bool tc)
+               :i (h/draw-int tc -500 500)
+               :f (h/draw-float tc {:width 64 :min -100.0 :max 100.0})
+               :bytes (h/draw-bytes tc 0 8)
+               :s (h/draw-string tc {:min-size 0 :max-size 10 :codec "ascii" :min-cp 32 :max-cp 126})
+               :kw (h/draw-keyword tc)
+               :v (h/draw-vec tc #(h/draw-int % 0 10) {:min-size 0 :max-size 6})
+               :st (h/draw-set tc #(h/draw-int % 0 20) {:min-size 0 :max-size 5})
+               :mp (h/draw-map tc #(h/draw-keyword %) #(h/draw-int % -5 5) {:min-size 0 :max-size 4})
+               :p (h/draw-pair tc #(h/draw-bool %) #(h/draw-int % 0 3))
+               :m (h/draw-maybe tc #(h/draw-int % 1 9))})
+            (fn [{:keys [b i f bytes s kw v st mp p m]}]
+              (and (boolean? b)
+                   (<= -500 i 500)
+                   (<= -100.0 f 100.0)
+                   (vector? bytes)
+                   (<= (count bytes) 8)
+                   (every? #(<= 0 % 255) bytes)
+                   (string? s)
+                   (<= (count s) 10)
+                   (keyword? kw)
+                   (vector? v)
+                   (<= (count v) 6)
+                   (set? st)
+                   (<= (count st) 5)
+                   (map? mp)
+                   (<= (count mp) 4)
+                   (= 2 (count p))
+                   (or (nil? m) (<= 1 m 9)))))]
+    (is (= :passed (:status r)))
+    (is (>= (:valid-count r) 60))))
+
+(deftest integer-and-vector-shrinking-finds-minimal-counterexample
+  (testing "integer property x < 100 shrinks to exact boundary 100"
+    (let [r (h/for-all!
+              {:cases 200 :seed 1234}
+              (fn [tc] (h/draw-int tc 0 100000))
+              (fn [x] (< x 100)))]
+      (is (= :failed (:status r)))
+      (is (= 100 (:counterexample r)))
+      (is (string? (:blob r)))
+      (is (pos? (count (:blob r))))))
+
+  (testing "vector property (not-any? #(> % 50) v) shrinks to singleton [51]"
+    (let [r (h/for-all!
+              {:cases 200 :seed 5678}
+              (fn [tc] (h/draw-vec tc #(h/draw-int % 0 1000) {:min-size 0 :max-size 12}))
+              (fn [v] (not-any? #(> % 50) v)))]
+      (is (= :failed (:status r)))
+      (is (= [51] (:counterexample r))))))
+
+(deftest blob-replay-reproduces-exact-counterexample
+  (let [gen (fn [tc] [(h/draw-int tc 0 1000) (h/draw-int tc 0 1000)])
+        prop (fn [[a b]] (< (+ a b) 150))
+        r1 (h/for-all! {:cases 200 :seed 99} gen prop)]
+    (is (= :failed (:status r1)))
+    (let [blob (:blob r1)
+          ce (:counterexample r1)
+          r2 (h/replay-blob! blob gen prop)]
+      (is (pos? (count blob)))
+      (is (= :failed (:status r2)))
+      (is (= ce (:counterexample r2)))
+      (is (= 150 (+ (first ce) (second ce)))))))
+
+(deftest assume-and-target-work
+  (testing "assume! filters odd inputs cleanly"
+    (let [r (h/for-all!
+              {:cases 50 :seed 7}
+              (fn [tc]
+                (let [n (h/draw-int tc 0 200)]
+                  (h/assume! tc (even? n))
+                  n))
+              (fn [n] (zero? (rem n 2))))]
+      (is (= :passed (:status r)))
+      (is (>= (:valid-count r) 50))))
+
+  (testing "target! hill-climbing steers search toward high-scoring counterexample"
+    (let [r (h/check!
+              {:cases 400 :seed 31415}
+              (fn [tc]
+                (let [x (h/draw-int tc 0 1000000)]
+                  (h/target! tc x "maximize-x")
+                  (if (> x 500000)
+                    {:fail true :value x :origin "exceeded-half-million"}
+                    true))))]
+      (is (= :failed (:status r)))
+      (is (= 500001 (:counterexample r))))))
+
+(deftest schema-derived-generators-and-shrinking
+  (testing "machine width ranges and compound schemas"
+    (let [r (h/for-all!
+              {:cases 60 :seed 2026}
+              (fn [tc]
+                {:i8 (h/draw-type tc :i8)
+                 :u8 (h/draw-type tc :u8)
+                 :i16 (h/draw-type tc :i16)
+                 :u16 (h/draw-type tc :u16)
+                 :i32 (h/draw-type tc :i32)
+                 :u32 (h/draw-type tc :u32)
+                 :nat (h/draw-type tc :nat)
+                 :vec (h/draw-type tc [:vec :u8])
+                 :set (h/draw-type tc [:set :u8])
+                 :map (h/draw-type tc [:map :keyword :i16])
+                 :pair (h/draw-type tc [:pair :bool :u8])
+                 :maybe (h/draw-type tc [:maybe :i8])
+                 :any (h/draw-type tc :any)})
+              (fn [m]
+                (and (<= -128 (:i8 m) 127)
+                     (<= 0 (:u8 m) 255)
+                     (<= -32768 (:i16 m) 32767)
+                     (<= 0 (:u16 m) 65535)
+                     (<= -2147483648 (:i32 m) 2147483647)
+                     (<= 0 (:u32 m) 4294967295)
+                     (<= 0 (:nat m))
+                     (every? #(<= 0 % 255) (:vec m))
+                     (every? #(<= 0 % 255) (:set m))
+                     (every? (fn [[k v]] (and (keyword? k) (<= -32768 v 32767))) (:map m))
+                     (boolean? (first (:pair m)))
+                     (or (nil? (:maybe m)) (<= -128 (:maybe m) 127)))))]
+      (is (= :passed (:status r)))))
+
+  (testing "defstruct-model generation and shrinking"
+    (let [r (h/for-all!
+              {:cases 200 :seed 777}
+              (h/gen-for-type 'HegelPoint {:boundary? false})
+              (fn [pt]
+                (and (map? pt)
+                     (contains? pt :x)
+                     (contains? pt :y)
+                     (string? (:label pt))
+                     (not (and (>= (:x pt) 10) (>= (:y pt) 10))))))]
+      (is (= :failed (:status r)))
+      (is (= 10 (:x (:counterexample r))))
+      (is (= 10 (:y (:counterexample r))))
+      (is (= "" (:label (:counterexample r))))))
+
+  (testing "defdata recursive ADT generation, l/match execution, and shrinking"
+    (let [r (h/for-all!
+              {:cases 200 :seed 888}
+              (h/gen-for-type 'HegelExpr {:max-depth 3 :nat-max 50 :boundary? false})
+              (fn [e]
+                (< (eval-hegel-expr e) 20)))]
+      (is (= :failed (:status r)))
+      (is (>= (eval-hegel-expr (:counterexample r)) 20))))
+
+  (testing "for-schema! derives generators from registered l/defschema"
+    (let [r-pass (h/for-schema! {:cases 80 :seed 11} 'hegel-test/bounded-add
+                                (fn [a b] (<= 0 (bounded-add a b) 510)))
+          r-fail (h/for-schema! {:cases 200 :seed 12 :boundary? false} 'hegel-test/bounded-add
+                                (fn [a b] (< (bounded-add a b) 300)))]
+      (is (= :passed (:status r-pass)))
+      (is (= :failed (:status r-fail)))
+      (is (= 300 (apply bounded-add (:counterexample r-fail)))))))
+
+(deftest hegel-backed-defsearch-defmutant-and-falsify
+  (testing "defsearch with :hegel finds minimal counterexample"
+    (let [r (l/check! hegel-search-finds-and-shrinks-counterexample)]
+      (is (= :counterexample (:status r)))
+      (is (= 300 (+ (get (:values r) 'a) (get (:values r) 'b))))
+      (is (pos? (count (:blob r))))))
+
+  (testing "defsearch with :hegel and l/given passes on valid property"
+    (let [r (l/check! hegel-search-passes-with-given)]
+      (is (= :none-found (:status r)))
+      (is (>= (:checked r) 120))))
+
+  (testing "defmutant catches live jank mutation via Hegel defsearch"
+    (let [r (l/check! mutant-clamp-u8-drops-upper-bound)]
+      (is (= :caught (:status r)))))
+
+  (testing "l/falsify! and :hegel pre-check on l/defthm fail fast with shrunk counterexample"
+    (let [rf (l/falsify! false-thm-fast-falsified-by-hegel {:cases 200 :seed 303 :boundary? false})
+          rt (l/check! false-thm-fast-falsified-by-hegel)]
+      (is (= :counterexample (:status rf)))
+      (is (= 250 (+ (get (:values rf) 'a) (get (:values rf) 'b))))
+      (is (= :error (:status rt)))
+      (is (= :proof-failed (:reason rt)))
+      (is (= 250 (+ (get (:values rt) 'a) (get (:values rt) 'b)))))))
+
+(deftest zig-verify-diff-hegel-c-abi-and-compound
+  (testing "C-ABI fast path passes on clean clamp-u8 and catches/shrinks Zig divergence"
+    (let [r-ok (zig/verify-diff-hegel! 'hegel-test/clamp-u8 {:cases 150 :seed 404})
+          r-mut (zig/verify-diff-hegel!
+                  'hegel-test/clamp-u8
+                  {:cases 200 :seed 405 :boundary? false
+                   :zig-mutator (fn [s] (str/replace s "(if ((hi < x)) hi else x)" "(if ((hi < x)) x else x)"))})]
+      (is (true? (:ok? r-ok)) (pr-str r-ok))
+      (is (= :c-abi (:mode r-ok)))
+      (is (>= (:checked r-ok) 150))
+      (is (false? (:ok? r-mut)))
+      (is (= :c-abi (:mode r-mut)))
+      (is (pos? (count (:blob r-mut))))
+      (let [[x _lo hi] (:counterexample r-mut)]
+        (is (> x hi))
+        (is (= 1 (- x hi))))))
+
+  (testing "verify-diff! accepts :hegel option directly"
+    (let [r (zig/verify-diff! 'hegel-test/clamp-u8 [[5 0 10]] {:hegel {:cases 80 :seed 406}})]
+      (is (true? (:ok? r)) (pr-str r))
+      (is (>= (:checked r) 81))))
+
+  (testing "compound-type path passes on [:vec :i16] and catches/shrinks Zig divergence"
+    (let [r-ok (zig/verify-diff-hegel! 'hegel-test/sum-i16-vec {:cases 40 :seed 505 :max-size 6})
+          r-mut (zig/verify-diff-hegel!
+                  'hegel-test/sum-i16-vec
+                  {:cases 50 :seed 506 :max-size 6 :boundary? false
+                   :zig-mutator (fn [s] (str/replace s "var acc: i32 = @as(i32, 0);" "var acc: i32 = @as(i32, 1);"))})]
+      (is (true? (:ok? r-ok)) (pr-str r-ok))
+      (is (= :zig-test (:mode r-ok)))
+      (is (= 40 (:checked r-ok)))
+      (is (false? (:ok? r-mut)))
+      (is (= :zig-test (:mode r-mut)))
+      (is (= [[]] (:counterexample r-mut))))))

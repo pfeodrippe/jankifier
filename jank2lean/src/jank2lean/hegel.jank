@@ -1,0 +1,971 @@
+(ns jank2lean.hegel
+  "Native in-process property-based testing, targeted search, and automatic
+  shrinking backed by libhegel (v0.53.10 C ABI) via C++20 dlopen.
+
+  Provides:
+  - Core Hegel run driver (`check!`, `for-all!`, `replay-blob!`), spans,
+    assumptions (`assume!`), and hill-climbing targeting (`target!`).
+  - Primitive and collection generators (`draw-bool`, `draw-int`, `draw-float`,
+    `draw-bytes`, `draw-string`, `draw-keyword`, `draw-one-of`, `draw-vec`,
+    `draw-set`, `draw-map`, `draw-pair`, `draw-maybe`).
+  - Automatic schema-derived generators (`draw-type`, `draw-args-for-schema`,
+    `gen-for-type`) reading directly from `jank2lean.schema` (`:i8`..`:i64`,
+    `:u8`..`:u64`, `:nat`, `:bool`, `:f32`, `:f64`, `:string`, `:keyword`,
+    `[:vec T]`, `[:set T]`, `[:map K V]`, `[:pair A B]`, `[:maybe T]`,
+    `l/defstruct-model`, `l/defdata`, and `:any`) with boundary targeting.
+  - Strictly outside `kernel.cpp` and the Lean prover TCB: can run in pure
+    jank processes (including Raft/DB DST workloads) with zero Lean startup."
+  (:require [clojure.string :as str]
+            [jank2lean.schema :as schema]))
+
+(cpp/raw "#include <hegel_bridge.hpp>")
+
+;; ---- Constants matching libhegel v0.53.10 ----
+
+(def status-valid 0)
+(def status-invalid 1)
+(def status-overrun 2)
+(def status-interesting 3)
+
+(def run-passed 0)
+(def run-failed 1)
+(def run-error 2)
+
+(def phase-explicit 1)
+(def phase-reuse 2)
+(def phase-generate 4)
+(def phase-target 8)
+(def phase-shrink 16)
+(def phase-all 31)
+
+(def hc-filter-too-much 1)
+(def hc-too-slow 2)
+(def hc-test-cases-too-large 4)
+(def hc-large-initial 8)
+(def hc-all 15)
+
+(def ^:private i64-min -9223372036854775808)
+(def ^:private i64-max 9223372036854775807)
+(def ^:private i32-min -2147483648)
+(def ^:private i32-max 2147483647)
+
+;; ---- Availability & diagnostics ----
+
+(defn available?
+  "True when the native libhegel shared library is cached and loaded."
+  []
+  (boolean (cpp/jank2lean.hegel.available)))
+
+(defn init-error
+  "If `available?` is false, returns the initialization diagnostic string."
+  []
+  (cpp/jank2lean.hegel.init_error))
+
+(defn library-path
+  "Absolute path to the loaded libhegel shared library."
+  []
+  (cpp/jank2lean.hegel.library_path))
+
+;; ---- Internal session helpers ----
+
+(defn- as-i64 [x]
+  (int x))
+
+(defn- as-f64 [x]
+  (+ 0.0 x))
+
+(defn- safe-ex-data [e]
+  (try
+    (ex-data e)
+    (catch cpp/jank.runtime.object_ref _ nil)))
+
+(defn- safe-ex-message [e]
+  (or (try
+        (ex-message e)
+        (catch cpp/jank.runtime.object_ref _ nil))
+      (str e)))
+
+(defn- sid-of [tc]
+  (if (and (map? tc) (contains? tc :hegel/sid))
+    (:hegel/sid tc)
+    (throw (ex-info (str "jank2lean.hegel: expected a Hegel test-case handle, got " (pr-str tc))
+                    {:tc tc}))))
+
+(defn- check-rc! [sid rc]
+  (cond
+    (= rc 0) :ok
+    (= rc -1) (throw (ex-info "hegel: choice budget exhausted"
+                              {:hegel/signal :overrun :rc rc}))
+    (= rc -2) (throw (ex-info "hegel: assumption rejected"
+                              {:hegel/signal :invalid :rc rc}))
+    :else (throw (ex-info (str "hegel: native call failed (rc=" rc "): "
+                               (cpp/jank2lean.hegel.last_error sid))
+                          {:hegel/signal :error :rc rc}))))
+
+;; ---- Control flow: spans, assumptions, targeting, notes ----
+
+(defn reject!
+  "Discard the current test case as invalid (like a failed assumption)."
+  [_tc]
+  (throw (ex-info "hegel: assumption rejected" {:hegel/signal :invalid})))
+
+(defn assume!
+  "Discard the current test case when `pred` is falsy."
+  [tc pred]
+  (when-not pred
+    (reject! tc))
+  true)
+
+(defn with-span
+  "Group draws inside `(f)` under a labeled span so libhegel's shrinker treats
+  them as a structural unit. `label` is an integer or keyword/string (hashed)."
+  [tc label f]
+  (let [sid (sid-of tc)
+        lbl (if (integer? label) (as-i64 label) (as-i64 (hash label)))]
+    (check-rc! sid (cpp/jank2lean.hegel.span_start sid lbl))
+    (try
+      (let [res (f)]
+        (check-rc! sid (cpp/jank2lean.hegel.span_stop sid false))
+        res)
+      (catch cpp/jank.runtime.object_ref e
+        (try
+          (cpp/jank2lean.hegel.span_stop sid true)
+          (catch cpp/jank.runtime.object_ref _ nil)
+          (catch cpp/std.exception _ nil))
+        (throw e))
+      (catch cpp/std.exception e
+        (try
+          (cpp/jank2lean.hegel.span_stop sid true)
+          (catch cpp/jank.runtime.object_ref _ nil)
+          (catch cpp/std.exception _ nil))
+        (throw e)))))
+
+(defn target!
+  "Guide Hegel's targeted hill-climbing search toward larger finite `score`
+  values under `label`."
+  ([tc score] (target! tc score "target"))
+  ([tc score label]
+   (let [sid (sid-of tc)]
+     (check-rc! sid (cpp/jank2lean.hegel.target sid (as-f64 score) (str label)))
+     score)))
+
+(defn note!
+  "Attach a note line to the current test case."
+  [tc text]
+  (let [sid (sid-of tc)]
+    (check-rc! sid (cpp/jank2lean.hegel.note sid (str text)))
+    nil))
+
+(defn event!
+  "Record a named event for the current test case."
+  [tc label]
+  (let [sid (sid-of tc)]
+    (check-rc! sid (cpp/jank2lean.hegel.event sid (str label)))
+    nil))
+
+;; ---- Primitive & collection generators ----
+
+(defn draw-bool
+  "Draw a boolean from Hegel (`p` defaults to 0.5)."
+  ([tc] (draw-bool tc 0.5))
+  ([tc p]
+   (let [sid (sid-of tc)]
+     (check-rc! sid (cpp/jank2lean.hegel.draw_bool sid (as-f64 p)))
+     (boolean (cpp/jank2lean.hegel.last_bool sid)))))
+
+(defn draw-int
+  "Draw a signed 64-bit integer in the inclusive range `[lo, hi]`."
+  ([tc] (draw-int tc i64-min i64-max))
+  ([tc lo hi]
+   (let [sid (sid-of tc)
+         lo (as-i64 lo)
+         hi (as-i64 hi)]
+     (when (> lo hi)
+       (throw (ex-info (str "draw-int: inverted bounds [" lo ", " hi "]") {:lo lo :hi hi})))
+     (check-rc! sid (cpp/jank2lean.hegel.draw_int sid lo hi))
+     (cpp/jank2lean.hegel.last_i64 sid))))
+
+(defn- boundary-candidates [lo hi]
+  (let [cands [0 1 -1 2 -2 7 8 15 16 31 32 63 64 127 -128 255 256
+               32767 -32768 65535 65536
+               i32-max i32-min 4294967295
+               lo hi
+               (if (< lo hi) (+ lo 1) lo)
+               (if (< lo hi) (- hi 1) hi)]]
+    (vec (distinct (filter (fn [x] (and (<= lo x) (<= x hi))) cands)))))
+
+(defn draw-int-targeted
+  "Draw a 64-bit integer in `[lo, hi]` with explicit boundary targeting (zero,
+  +/-1, width boundaries, endpoints) while preserving clean shrinking."
+  [tc lo hi]
+  (with-span tc :int-targeted
+    (fn []
+      (let [lo (as-i64 lo)
+            hi (as-i64 hi)]
+        (if (and (< lo hi) (draw-bool tc 0.18))
+          (let [cands (boundary-candidates lo hi)
+                idx (draw-int tc 0 (dec (count cands)))]
+            (nth cands idx))
+          (draw-int tc lo hi))))))
+
+(defn draw-float
+  "Draw a 32-bit or 64-bit floating-point number.
+  Options: `{:width 64 :min nil :max nil :allow-nan false :allow-inf false}`."
+  ([tc] (draw-float tc {}))
+  ([tc {:keys [width min max allow-nan allow-inf]
+        :or {width 64 allow-nan false allow-inf false}}]
+   (let [sid (sid-of tc)
+         unbounded-min (nil? min)
+         unbounded-max (nil? max)
+         lo (if unbounded-min 0.0 (as-f64 min))
+         hi (if unbounded-max 0.0 (as-f64 max))]
+     (check-rc! sid (cpp/jank2lean.hegel.draw_float
+                      sid (as-i64 width) lo hi
+                      (boolean unbounded-min) (boolean unbounded-max)
+                      (boolean allow-nan) (boolean allow-inf)))
+     (cpp/jank2lean.hegel.last_f64 sid))))
+
+(defn draw-bytes
+  "Draw a vector of raw byte values (`0..255`) with length in `[min-size, max-size]`."
+  ([tc] (draw-bytes tc 0 32))
+  ([tc min-size max-size]
+   (let [sid (sid-of tc)]
+     (check-rc! sid (cpp/jank2lean.hegel.draw_bytes sid (as-i64 min-size) (as-i64 max-size)))
+     (cpp/jank2lean.hegel.last_bytes_vec sid))))
+
+(defn draw-string
+  "Draw a UTF-8 or ASCII string from libhegel.
+  Options: `{:min-size 0 :max-size 16 :codec \"utf-8\" :min-cp 0 :max-cp -1
+             :include \"\" :exclude \"\"}`."
+  ([tc] (draw-string tc {}))
+  ([tc {:keys [min-size max-size codec min-cp max-cp include exclude]
+        :or {min-size 0 max-size 16 codec "utf-8" min-cp 0 max-cp -1 include "" exclude ""}}]
+   (let [sid (sid-of tc)]
+     (check-rc! sid (cpp/jank2lean.hegel.draw_string
+                      sid (as-i64 min-size) (as-i64 max-size)
+                      (str (or codec "")) (as-i64 min-cp) (as-i64 max-cp)
+                      (str (or include "")) (str (or exclude ""))))
+     (cpp/jank2lean.hegel.last_str sid))))
+
+(def ^:private boundary-strings
+  ["" " " "\n" "\r\n" "\t" "0" "-1" "a" "foo/bar" "../etc" "café" "日本語" "🔥" "\u0001\u0002"])
+
+(defn draw-string-targeted
+  "Draw a string with boundary targeting (empty, whitespace, control chars,
+  path separators, multi-byte UTF-8) alongside full libhegel text generation."
+  ([tc] (draw-string-targeted tc {}))
+  ([tc {:keys [min-size max-size ascii-only? codec]
+        :or {min-size 0 max-size 16 ascii-only? false}
+        :as opts}]
+   (with-span tc :string-targeted
+     (fn []
+       (if (and (zero? min-size) (not ascii-only?) (draw-bool tc 0.15))
+         (let [cands (filterv (fn [s] (<= (count s) max-size)) boundary-strings)]
+           (if (seq cands)
+             (nth cands (draw-int tc 0 (dec (count cands))))
+             (draw-string tc opts)))
+         (draw-string tc (cond-> (assoc opts :min-size min-size :max-size max-size)
+                           ascii-only? (assoc :codec "ascii" :min-cp 32 :max-cp 126)
+                           (and (not ascii-only?) (nil? codec)) (assoc :codec "utf-8"))))))))
+
+(def ^:private kw-alphabet "abcdefghijklmnopqrstuvwxyz0123456789-_")
+
+(defn draw-keyword
+  "Draw a valid non-empty ASCII keyword."
+  ([tc] (draw-keyword tc {:min-size 1 :max-size 10}))
+  ([tc {:keys [min-size max-size] :or {min-size 1 max-size 10}}]
+   (with-span tc :keyword
+     (fn []
+       (let [first-ch (draw-string tc {:min-size 1 :max-size 1 :codec "ascii"
+                                       :min-cp 97 :max-cp 122})
+             rest-s (if (> max-size 1)
+                      (draw-string tc {:min-size (max 0 (dec min-size))
+                                       :max-size (dec max-size)
+                                       :codec "ascii"
+                                       :min-cp 97 :max-cp 122
+                                       :include "0123456789-_"})
+                      "")]
+         (keyword (str first-ch rest-s)))))))
+
+(defn draw-one-of
+  "Draw one element uniformly from non-empty collection `coll`."
+  [tc coll]
+  (let [v (vec coll)
+        n (count v)]
+    (when (zero? n)
+      (throw (ex-info "draw-one-of: collection must be non-empty" {:coll coll})))
+    (nth v (draw-int tc 0 (dec n)))))
+
+(defn draw-choice
+  "Pick one generator function from non-empty vector `gen-fns` and invoke it."
+  [tc gen-fns]
+  (let [v (vec gen-fns)
+        n (count v)]
+    (when (zero? n)
+      (throw (ex-info "draw-choice: gen-fns must be non-empty" {})))
+    (with-span tc :choice
+      (fn []
+        (let [idx (draw-int tc 0 (dec n))]
+          ((nth v idx) tc))))))
+
+(defn draw-vec
+  "Draw a persistent vector using libhegel's native variable-length collection
+  protocol so the shrinker can delete and simplify individual elements."
+  ([tc elem-fn] (draw-vec tc elem-fn {}))
+  ([tc elem-fn {:keys [min-size max-size] :or {min-size 0 max-size 8}}]
+   (let [sid (sid-of tc)
+         cid (cpp/jank2lean.hegel.collection_new sid (as-i64 min-size) (as-i64 max-size))]
+     (when (< cid 0)
+       (check-rc! sid cid))
+     (try
+       (loop [acc (transient [])]
+         (check-rc! sid (cpp/jank2lean.hegel.collection_more sid cid))
+         (if (boolean (cpp/jank2lean.hegel.last_bool sid))
+           (let [elem (with-span tc :vec-elem (fn [] (elem-fn tc)))]
+             (recur (conj! acc elem)))
+           (persistent! acc)))
+       (finally
+         (cpp/jank2lean.hegel.collection_free sid cid))))))
+
+(defn draw-set
+  "Draw a persistent set of unique elements using libhegel's collection
+  duplicate-rejection protocol."
+  ([tc elem-fn] (draw-set tc elem-fn {}))
+  ([tc elem-fn {:keys [min-size max-size] :or {min-size 0 max-size 8}}]
+   (let [sid (sid-of tc)
+         cid (cpp/jank2lean.hegel.collection_new sid (as-i64 min-size) (as-i64 max-size))]
+     (when (< cid 0)
+       (check-rc! sid cid))
+     (try
+       (loop [acc #{}]
+         (check-rc! sid (cpp/jank2lean.hegel.collection_more sid cid))
+         (if (boolean (cpp/jank2lean.hegel.last_bool sid))
+           (let [elem (with-span tc :set-elem (fn [] (elem-fn tc)))]
+             (if (contains? acc elem)
+               (do
+                 (check-rc! sid (cpp/jank2lean.hegel.collection_reject sid cid "duplicate set element"))
+                 (recur acc))
+               (recur (conj acc elem))))
+           acc))
+       (finally
+         (cpp/jank2lean.hegel.collection_free sid cid))))))
+
+(defn draw-map
+  "Draw a persistent map of unique keys using libhegel's collection
+  duplicate-rejection protocol."
+  ([tc key-fn val-fn] (draw-map tc key-fn val-fn {}))
+  ([tc key-fn val-fn {:keys [min-size max-size] :or {min-size 0 max-size 6}}]
+   (let [sid (sid-of tc)
+         cid (cpp/jank2lean.hegel.collection_new sid (as-i64 min-size) (as-i64 max-size))]
+     (when (< cid 0)
+       (check-rc! sid cid))
+     (try
+       (loop [acc {}]
+         (check-rc! sid (cpp/jank2lean.hegel.collection_more sid cid))
+         (if (boolean (cpp/jank2lean.hegel.last_bool sid))
+           (let [k (with-span tc :map-key (fn [] (key-fn tc)))]
+             (if (contains? acc k)
+               (do
+                 (check-rc! sid (cpp/jank2lean.hegel.collection_reject sid cid "duplicate map key"))
+                 (recur acc))
+               (let [v (with-span tc :map-val (fn [] (val-fn tc)))]
+                 (recur (assoc acc k v)))))
+           acc))
+       (finally
+         (cpp/jank2lean.hegel.collection_free sid cid))))))
+
+(defn draw-pair
+  "Draw a 2-element vector `[a b]`."
+  [tc a-fn b-fn]
+  (with-span tc :pair
+    (fn []
+      [(a-fn tc) (b-fn tc)])))
+
+(defn draw-maybe
+  "Draw `nil` or `(elem-fn tc)`."
+  ([tc elem-fn] (draw-maybe tc elem-fn 0.75))
+  ([tc elem-fn some-prob]
+   (with-span tc :maybe
+     (fn []
+       (when (draw-bool tc some-prob)
+         (elem-fn tc))))))
+
+;; ---- Automatic schema-derived generators (jank2lean.schema) ----
+
+(declare draw-type)
+
+(defn- draw-any-val [tc {:keys [depth max-depth max-size]
+                         :or {depth 0 max-depth 2 max-size 4}
+                         :as opts}]
+  (let [leaf? (>= depth max-depth)
+        kind (draw-int tc 0 (if leaf? 4 6))
+        child-opts (assoc opts :depth (inc depth) :max-size (max 2 (quot max-size 2)))]
+    (case kind
+      0 nil
+      1 (draw-bool tc)
+      2 (draw-int-targeted tc i32-min i32-max)
+      3 (draw-string-targeted tc {:min-size 0 :max-size 12})
+      4 (draw-keyword tc {:min-size 1 :max-size 8})
+      5 (draw-vec tc (fn [t] (draw-any-val t child-opts)) {:min-size 0 :max-size max-size})
+      6 (draw-map tc (fn [t] (draw-keyword t {:min-size 1 :max-size 6}))
+                  (fn [t] (draw-any-val t child-opts))
+                  {:min-size 0 :max-size max-size}))))
+
+(defn- lookup-struct [t]
+  (let [nm (if (symbol? t) (name t) (str t))]
+    (or (get @schema/structs nm)
+        (get @schema/structs (str t)))))
+
+(defn- lookup-adt [t]
+  (let [nm (if (symbol? t) (name t) (str t))]
+    (or (get @schema/adts nm)
+        (get @schema/adts (str t)))))
+
+(defn- ctor-recursive? [adt-name ctor]
+  (some (fn [[_ ft]]
+          (letfn [(mentions? [x]
+                    (cond
+                      (or (symbol? x) (string? x)) (= (if (symbol? x) (name x) x) adt-name)
+                      (vector? x) (some mentions? (rest x))
+                      :else false))]
+            (mentions? ft)))
+        (:fields ctor)))
+
+(defn- draw-adt [tc adt {:keys [depth max-depth] :or {depth 0 max-depth 3} :as opts}]
+  (let [adt-name (:name adt)
+        ctors (:ctors adt)
+        base-ctors (filterv (fn [c] (not (ctor-recursive? adt-name c))) ctors)
+        pool (if (and (>= depth max-depth) (seq base-ctors)) base-ctors ctors)
+        ctor (draw-one-of tc pool)
+        child-opts (assoc opts :depth (inc depth))
+        fields (:fields ctor)]
+    (with-span tc (keyword "adt" (str adt-name "-" (:name ctor)))
+      (fn []
+        (reduce
+          (fn [m [i [fname ftype]]]
+            (let [v (draw-type tc ftype child-opts)]
+              (assoc m (keyword (str "__f" i)) v (keyword (name fname)) v)))
+          {:__adt (keyword adt-name) :__tag (:kw ctor)}
+          (map-indexed vector fields))))))
+
+(defn- draw-struct [tc sname sdef {:keys [depth] :or {depth 0} :as opts}]
+  (let [child-opts (assoc opts :depth (inc depth))
+        fields (:fields sdef)]
+    (with-span tc (keyword "struct" (str sname))
+      (fn []
+        (reduce
+          (fn [m [fname ftype]]
+            (assoc m (keyword (name fname)) (draw-type tc ftype child-opts)))
+          {}
+          fields)))))
+
+(defn draw-type
+  "Automatically derive and draw a live jank value from any `jank2lean.schema`
+  type expression: scalars (`:bool`, `:nat`, `:i8`..`:i64`, `:u8`..`:u64`,
+  `:f32`, `:f64`, `:string`, `:keyword`, `:char`, `:nil`), collections
+  (`[:vec T]`, `[:set T]`, `[:map K V]`, `[:pair A B]`, `[:maybe T]`, plus
+  shorthand keywords like `:vec`, `:map`), `:any`, `l/defstruct-model` structs,
+  and `l/defdata` recursive ADTs.
+
+  Options: `{:depth 0 :max-depth 3 :max-size 6 :boundary? true
+             :ascii-only? false :nat-max 10000}`."
+  ([tc type-spec] (draw-type tc type-spec {}))
+  ([tc type-spec {:keys [depth max-depth max-size boundary? ascii-only? nat-max]
+                  :or {depth 0 max-depth 3 max-size 6 boundary? true
+                       ascii-only? false nat-max 10000}
+                  :as opts}]
+   (let [opts (assoc opts :depth depth :max-depth max-depth :max-size max-size
+                     :boundary? boundary? :ascii-only? ascii-only? :nat-max nat-max)
+         draw-int-range (fn [lo hi]
+                          (if boundary?
+                            (draw-int-targeted tc lo hi)
+                            (draw-int tc lo hi)))
+         child-max (if (>= depth max-depth) 0 max-size)
+         child-opts (assoc opts :depth (inc depth))]
+     (cond
+       (keyword? type-spec)
+       (case type-spec
+         :bool (draw-bool tc)
+         :nil nil
+         :char (let [s (draw-string tc {:min-size 1 :max-size 1 :codec "ascii"
+                                        :min-cp 32 :max-cp 126})]
+                 (first s))
+         :nat (draw-int-range 0 nat-max)
+         :i32 (draw-int-range i32-min i32-max)
+         :f32 (draw-float tc {:width 32 :min -1e6 :max 1e6})
+         :f64 (draw-float tc {:width 64 :min -1e9 :max 1e9})
+         :string (if boundary?
+                   (draw-string-targeted tc {:min-size 0 :max-size 16 :ascii-only? ascii-only?})
+                   (draw-string tc {:min-size 0 :max-size 16
+                                    :codec (if ascii-only? "ascii" "utf-8")}))
+         :keyword (draw-keyword tc)
+         :any (draw-any-val tc opts)
+         :vec (draw-vec tc (fn [t] (draw-type t :i32 child-opts)) {:min-size 0 :max-size child-max})
+         :vec-string (draw-vec tc (fn [t] (draw-type t :string child-opts)) {:min-size 0 :max-size child-max})
+         :set (draw-set tc (fn [t] (draw-type t :i32 child-opts)) {:min-size 0 :max-size child-max})
+         :set-string (draw-set tc (fn [t] (draw-type t :string child-opts)) {:min-size 0 :max-size child-max})
+         :map (draw-map tc (fn [t] (draw-keyword t)) (fn [t] (draw-type t :i32 child-opts))
+                        {:min-size 0 :max-size child-max})
+         :map-string (draw-map tc (fn [t] (draw-keyword t)) (fn [t] (draw-type t :string child-opts))
+                               {:min-size 0 :max-size child-max})
+         :map-vec (draw-map tc (fn [t] (draw-keyword t)) (fn [t] (draw-type t :vec child-opts))
+                            {:min-size 0 :max-size child-max})
+         :map-set (draw-map tc (fn [t] (draw-keyword t)) (fn [t] (draw-type t :set child-opts))
+                            {:min-size 0 :max-size child-max})
+         :map-map (draw-map tc (fn [t] (draw-keyword t)) (fn [t] (draw-type t :map child-opts))
+                            {:min-size 0 :max-size child-max})
+         :vec-vec (draw-vec tc (fn [t] (draw-type t :vec child-opts)) {:min-size 0 :max-size child-max})
+         :set-vec (draw-set tc (fn [t] (draw-type t :vec child-opts)) {:min-size 0 :max-size child-max})
+         (if-let [[lo hi] (get schema/width-ranges type-spec)]
+           (draw-int-range lo hi)
+           (throw (ex-info (str "jank2lean.hegel/draw-type: unsupported schema keyword " type-spec)
+                           {:type type-spec}))))
+
+       (vector? type-spec)
+       (let [head (first type-spec)]
+         (case head
+           (:vec :vector)
+           (draw-vec tc (fn [t] (draw-type t (second type-spec) child-opts))
+                     {:min-size 0 :max-size child-max})
+           :set
+           (draw-set tc (fn [t] (draw-type t (second type-spec) child-opts))
+                     {:min-size 0 :max-size child-max})
+           :map
+           (draw-map tc
+                     (fn [t] (draw-type t (second type-spec) child-opts))
+                     (fn [t] (draw-type t (nth type-spec 2) child-opts))
+                     {:min-size 0 :max-size child-max})
+           :pair
+           (draw-pair tc
+                      (fn [t] (draw-type t (second type-spec) child-opts))
+                      (fn [t] (draw-type t (nth type-spec 2) child-opts)))
+           :maybe
+           (draw-maybe tc (fn [t] (draw-type t (second type-spec) child-opts)))
+           (throw (ex-info (str "jank2lean.hegel/draw-type: unsupported compound schema " (pr-str type-spec))
+                           {:type type-spec}))))
+
+       (or (symbol? type-spec) (string? type-spec))
+       (cond
+         (lookup-adt type-spec)
+         (draw-adt tc (lookup-adt type-spec) opts)
+
+         (lookup-struct type-spec)
+         (draw-struct tc type-spec (lookup-struct type-spec) opts)
+
+         :else
+         (throw (ex-info (str "jank2lean.hegel/draw-type: unknown named type " (pr-str type-spec))
+                         {:type type-spec})))
+
+       :else
+       (throw (ex-info (str "jank2lean.hegel/draw-type: invalid type spec " (pr-str type-spec))
+                       {:type type-spec}))))))
+
+(defn gen-for-type
+  "Return a 1-arg generator `(fn [tc] ...)` derived from schema `type-spec`."
+  ([type-spec] (gen-for-type type-spec {}))
+  ([type-spec opts]
+   (fn [tc] (draw-type tc type-spec opts))))
+
+(defn schema-for-fn
+  "Look up the registered `jank2lean.schema` entry for `fn-key` (string, symbol,
+  or var). Optional `arity` selects a specific arity for multi-arity functions.
+  Returns `{:params [[arg T] ...] :ret R}` or nil."
+  ([fn-key] (schema-for-fn fn-key nil))
+  ([fn-key arity]
+   (let [k (cond
+             (string? fn-key) fn-key
+             (var? fn-key) (subs (str fn-key) 2)
+             (symbol? fn-key)
+             (if (namespace fn-key)
+               (if-let [v (resolve fn-key)]
+                 (subs (str v) 2)
+                 (str fn-key))
+               (if-let [v (resolve fn-key)]
+                 (subs (str v) 2)
+                 (str *ns* "/" fn-key)))
+             :else (str fn-key))
+         entry (get @schema/schemas k)
+         arities (:arities entry)]
+     (when (seq arities)
+       (if (some? arity)
+         (get arities arity)
+         (second (first (sort-by first arities))))))))
+
+(defn draw-args-for-params
+  "Draw a vector of argument values matching `params` (`[[arg T] ...]`)."
+  ([tc params] (draw-args-for-params tc params {}))
+  ([tc params opts]
+   (mapv (fn [[pname ptype]]
+           (with-span tc (keyword "param" (name pname))
+             (fn [] (draw-type tc ptype opts))))
+         params)))
+
+(defn draw-args-map-for-params
+  "Draw a `{arg-sym val ...}` map matching `params` (`[[arg T] ...]`)."
+  ([tc params] (draw-args-map-for-params tc params {}))
+  ([tc params opts]
+   (reduce (fn [m [pname ptype]]
+             (assoc m pname
+                    (with-span tc (keyword "param" (name pname))
+                      (fn [] (draw-type tc ptype opts)))))
+           {}
+           params)))
+
+;; ---- Main property runner & blob replay ----
+
+(defn- sanitize-line [s]
+  (str/replace (str (or s "")) #"[\r\n]+" " "))
+
+(defn check!
+  "Run a native libhegel property test loop with automatic shrinking.
+
+  `body-fn` receives a test-case handle `tc` and may:
+  - return a truthy value (passing test case),
+  - return `false` / `nil` or `{:fail true :value counterexample :origin \"...\" :summary \"...\"}`
+    to report a counterexample,
+  - call `(assume! tc pred)` / `(reject! tc)` to discard invalid inputs,
+  - call `(target! tc score label)` for hill-climbing,
+  - throw an exception (caught and treated as an interesting failure).
+
+  Options:
+  - `:cases` (default 100)
+  - `:seed` (optional int64 for deterministic replay)
+  - `:derandomize` (default false)
+  - `:database` (default \"\", disables disk example DB)
+  - `:phases` (default `phase-all`)
+  - `:suppress-health-check` (default `hc-all`)
+  - `:stop-on-first` (default true)
+  - `:blob` (optional base64 reproduction blob from a previous failure)
+
+  Returns:
+  `{:status :passed|:failed|:error
+    :cases-run N :valid-count N :invalid-count N :overrun-count N :failing-attempts N
+    :counterexample ... :blob \"...\" :origin \"...\" :diagnostic \"...\" :error \"...\"}`."
+  ([body-fn] (check! {} body-fn))
+  ([{:keys [cases seed derandomize database phases suppress-health-check
+            stop-on-first blob]
+     :or {cases 100 derandomize false database "" phases phase-all
+          suppress-health-check hc-all stop-on-first true}}
+    body-fn]
+   (let [has-seed (some? seed)
+         seed-val (if has-seed (as-i64 seed) 0)
+         sid (cpp/jank2lean.hegel.session_start
+               (as-i64 cases) seed-val (boolean has-seed) (boolean derandomize)
+               (str (or database "")) (as-i64 phases) (as-i64 suppress-health-check)
+               (boolean stop-on-first) (str (or blob "")))
+         tc {:hegel/sid sid}
+         stats (atom {:cases-run 0 :valid 0 :invalid 0 :overrun 0 :failing 0
+                      :last-counterexample nil :has-counterexample false})]
+     (try
+       (while (boolean (cpp/jank2lean.hegel.session_next_case sid))
+         (swap! stats update :cases-run inc)
+         (try
+           (let [res (body-fn tc)]
+             (cond
+               (and (map? res) (:fail res))
+               (let [orig (str (or (:origin res) "property-failed"))
+                     summ (sanitize-line (or (:summary res) (pr-str (:value res))))
+                     det (str (or (:detail res) (pr-str (:value res))))]
+                 (swap! stats assoc
+                        :failing (inc (:failing @stats))
+                        :last-counterexample (:value res)
+                        :has-counterexample true)
+                 (cpp/jank2lean.hegel.session_mark_complete sid status-interesting orig summ det))
+
+               (not res)
+               (do
+                 (swap! stats update :failing inc)
+                 (cpp/jank2lean.hegel.session_mark_complete
+                   sid status-interesting "property-returned-falsy" "property returned falsy" "false"))
+
+               :else
+               (do
+                 (swap! stats update :valid inc)
+                 (cpp/jank2lean.hegel.session_mark_complete sid status-valid "" "" ""))))
+           (catch cpp/jank.runtime.object_ref e
+             (let [data (safe-ex-data e)
+                   sig (:hegel/signal data)]
+               (case sig
+                 :overrun
+                 (do
+                   (swap! stats update :overrun inc)
+                   (cpp/jank2lean.hegel.session_mark_complete sid status-overrun "" "" ""))
+
+                 :invalid
+                 (do
+                   (swap! stats update :invalid inc)
+                   (cpp/jank2lean.hegel.session_mark_complete sid status-invalid "" "" ""))
+
+                 :error
+                 (throw e)
+
+                 (let [msg (safe-ex-message e)
+                       orig (str (or (:origin data) (sanitize-line msg) "exception"))
+                       summ (sanitize-line msg)
+                       val (if (contains? data :value) (:value data) msg)]
+                   (swap! stats assoc
+                          :failing (inc (:failing @stats))
+                          :last-counterexample val
+                          :has-counterexample true)
+                   (cpp/jank2lean.hegel.session_mark_complete sid status-interesting orig summ (str msg))))))
+           (catch cpp/jank.error_ref _
+             (let [msg "jank runtime error"
+                   orig "jank-error"]
+               (swap! stats assoc
+                      :failing (inc (:failing @stats))
+                      :last-counterexample msg
+                      :has-counterexample true)
+               (cpp/jank2lean.hegel.session_mark_complete sid status-interesting orig orig msg)))
+           (catch cpp/std.exception e
+             (let [msg (str (.what e))
+                   orig (sanitize-line msg)]
+               (swap! stats assoc
+                      :failing (inc (:failing @stats))
+                      :last-counterexample msg
+                      :has-counterexample true)
+               (cpp/jank2lean.hegel.session_mark_complete sid status-interesting orig orig msg)))))
+       (let [rstatus (cpp/jank2lean.hegel.session_finish sid)
+             nfail (cpp/jank2lean.hegel.result_failure_count sid)
+             st @stats
+             base {:status (cond
+                             (= rstatus run-passed) :passed
+                             (= rstatus run-failed) :failed
+                             :else :error)
+                   :cases-run (:cases-run st)
+                   :valid-count (:valid st)
+                   :invalid-count (:invalid st)
+                   :overrun-count (:overrun st)
+                   :failing-attempts (:failing st)}]
+         (cond
+           (= rstatus run-failed)
+           (let [orig (if (pos? nfail) (cpp/jank2lean.hegel.failure_origin sid 0) "")
+                 rblob (if (pos? nfail) (cpp/jank2lean.hegel.failure_blob sid 0) "")
+                 diag (if (pos? nfail) (cpp/jank2lean.hegel.failure_diagnostic sid 0) "")]
+             (cond-> (assoc base
+                            :failure-count nfail
+                            :origin orig
+                            :blob rblob
+                            :diagnostic diag)
+               (:has-counterexample st) (assoc :counterexample (:last-counterexample st))))
+
+           (= rstatus run-error)
+           (assoc base :error (cpp/jank2lean.hegel.result_error sid))
+
+           :else base))
+       (finally
+         (cpp/jank2lean.hegel.session_close sid))))))
+
+(defn for-all!
+  "Ergonomic generator + property driver.
+  Draws `val = (gen-fn tc)` and checks `(prop-fn val)`. If `prop-fn` returns
+  falsy or throws, Hegel shrinks `val` automatically and returns the minimal
+  shrunk `:counterexample` together with its `:blob`."
+  ([gen-fn prop-fn] (for-all! {} gen-fn prop-fn))
+  ([opts gen-fn prop-fn]
+   (check! opts
+           (fn [tc]
+             (let [val (gen-fn tc)]
+               (try
+                 (let [ok (prop-fn val)]
+                   (if ok
+                     true
+                     {:fail true
+                      :value val
+                      :origin "property-falsified"
+                      :summary (str "falsified on " (pr-str val))
+                      :detail (pr-str val)}))
+                 (catch cpp/jank.runtime.object_ref e
+                   (let [data (safe-ex-data e)]
+                     (if (contains? #{:overrun :invalid :error} (:hegel/signal data))
+                       (throw e)
+                       (let [msg (safe-ex-message e)]
+                         {:fail true
+                          :value val
+                          :origin (sanitize-line msg)
+                          :summary (str msg " on " (pr-str val))
+                          :detail (str msg " | value=" (pr-str val))}))))
+                 (catch cpp/jank.error_ref e
+                   {:fail true
+                    :value val
+                    :origin "jank-error"
+                    :summary (str "jank error on " (pr-str val))
+                    :detail (str "jank error | value=" (pr-str val))})
+                 (catch cpp/std.exception e
+                   (let [msg (str (.what e))]
+                     {:fail true
+                      :value val
+                      :origin (sanitize-line msg)
+                      :summary (str msg " on " (pr-str val))
+                      :detail (str msg " | value=" (pr-str val))}))))))))
+
+(defn replay-blob!
+  "Replay a previously captured failure `:blob` against `gen-fn` and `prop-fn`
+  (or single-arg `body-fn`)."
+  ([blob body-fn]
+   (check! {:blob blob} body-fn))
+  ([blob gen-fn prop-fn]
+   (for-all! {:blob blob} gen-fn prop-fn)))
+
+(defn for-schema!
+  "Run a Hegel property test whose inputs are automatically derived from a
+  vector of schema parameters `[[arg T] ...]` (or a registered function's
+  `l/defschema`). `prop-fn` receives the drawn arguments (`apply prop-fn args`)."
+  ([params-or-fn prop-fn] (for-schema! {} params-or-fn prop-fn))
+  ([opts params-or-fn prop-fn]
+   (let [params (if (vector? params-or-fn)
+                  params-or-fn
+                  (or (:params (schema-for-fn params-or-fn))
+                      (throw (ex-info (str "for-schema!: no schema registered for " (pr-str params-or-fn))
+                                      {:target params-or-fn}))))
+         gen-opts (select-keys opts [:max-depth :max-size :boundary? :ascii-only? :nat-max])]
+     (for-all! opts
+               (fn [tc] (draw-args-for-params tc params gen-opts))
+               (fn [args] (apply prop-fn args))))))
+
+;; ---- Executable statement falsification for l/defsearch, l/defthm, l/defmutant ----
+
+(defn- rewrite-stmt-form
+  "Rewrite jank2lean logic combinators (`l/=>`, `l/implies`, `l/and`, `l/or`,
+  `l/not`, `l/same-fields`) inside a theorem/search conclusion into executable
+  jank boolean expressions."
+  [form]
+  (cond
+    (seq? form)
+    (let [op (first form)
+          op-name (when (symbol? op) (name op))
+          op-ns (when (symbol? op) (namespace op))
+          j2l-op? (or (= op-ns "jank2lean") (= op-ns "l"))
+          args (map rewrite-stmt-form (rest form))]
+      (cond
+        (and j2l-op? (or (= op-name "=>") (= op-name "implies")))
+        (let [xs (vec args)]
+          (if (= 2 (count xs))
+            (list 'if (first xs) (second xs) true)
+            (reduce (fn [acc prem] (list 'if prem acc true))
+                    (peek xs)
+                    (reverse (pop xs)))))
+
+        (and j2l-op? (= op-name "and"))
+        (cons 'and args)
+
+        (and j2l-op? (= op-name "or"))
+        (cons 'or args)
+
+        (and j2l-op? (= op-name "not"))
+        (cons 'not args)
+
+        (and j2l-op? (= op-name "same-fields"))
+        (let [[m1 m2 ks] (vec args)]
+          (list 'clojure.core/every?
+                (list 'fn ['__k] (list '= (list 'clojure.core/get m1 '__k)
+                                       (list 'clojure.core/get m2 '__k)))
+                ks))
+
+        (and j2l-op? (= op-name "iff"))
+        (let [[a b] (vec args)]
+          (list '= (list 'clojure.core/boolean a) (list 'clojure.core/boolean b)))
+
+        :else
+        (apply list (rewrite-stmt-form op) args)))
+
+    (vector? form)
+    (mapv rewrite-stmt-form form)
+
+    (map? form)
+    (into {} (map (fn [[k v]] [(rewrite-stmt-form k) (rewrite-stmt-form v)]) form))
+
+    (set? form)
+    (into #{} (map rewrite-stmt-form form))
+
+    :else form))
+
+(defn- normalize-given-pred [g]
+  (let [p (second g)]
+    (if (and (vector? p) (= 2 (count p)) (string? (second p)))
+      (first p)
+      p)))
+
+(defn falsify-spec!
+  "Fast-falsify a `l/defsearch`, `l/defthm`, or `l/deflemma` spec map using
+  native libhegel over its declared `:inputs`, `:givens`, and `:conclusion`.
+  Returns `{:status :counterexample :values {sym val ...} :blob \"...\" :checked N :name ...}`
+  or `{:status :none-found :checked N :name ...}`."
+  ([spec] (falsify-spec! spec {}))
+  ([{:keys [name ns inputs givens conclusion] :as spec} opts]
+   (let [opts (if (map? opts) opts {})
+         ns-obj (or (when ns (find-ns (symbol (str ns)))) *ns*)
+         params (vec (or inputs []))
+         given-preds (mapv (fn [g] (rewrite-stmt-form (normalize-given-pred g))) (or givens []))
+         concl-form (rewrite-stmt-form conclusion)
+         param-syms (mapv first params)
+         eval-fn (binding [*ns* ns-obj]
+                   (eval `(fn [~@param-syms]
+                            (if (and ~@(if (seq given-preds) given-preds [true]))
+                              (if ~concl-form :pass :fail)
+                              :skip))))
+         gen-opts (select-keys opts [:max-depth :max-size :boundary? :ascii-only? :nat-max])
+         run-opts (merge {:cases 100} (dissoc opts :max-depth :max-size :boundary? :ascii-only? :nat-max))
+         res (check! run-opts
+                     (fn [tc]
+                       (let [vals-vec (draw-args-for-params tc params gen-opts)
+                             val-map (zipmap param-syms vals-vec)
+                             verdict (try
+                                       (apply eval-fn vals-vec)
+                                       (catch cpp/jank.runtime.object_ref e
+                                         (let [d (safe-ex-data e)]
+                                           (if (contains? #{:overrun :invalid :error} (:hegel/signal d))
+                                             (throw e)
+                                             [:throw (safe-ex-message e)])))
+                                       (catch cpp/std.exception e
+                                         [:throw (str (.what e))]))]
+                         (cond
+                           (= verdict :pass) true
+                           (= verdict :skip) (reject! tc)
+                           (= verdict :fail)
+                           {:fail true
+                            :value val-map
+                            :origin "spec-falsified"
+                            :summary (str "falsified on " (pr-str val-map))
+                            :detail (pr-str val-map)}
+                           (and (vector? verdict) (= :throw (first verdict)))
+                           {:fail true
+                            :value val-map
+                            :origin (sanitize-line (second verdict))
+                            :summary (str "threw " (second verdict) " on " (pr-str val-map))
+                            :detail (str (second verdict) " | values=" (pr-str val-map))}
+                           :else true))))]
+     (case (:status res)
+       :failed (cond-> {:status :counterexample
+                        :values (:counterexample res)
+                        :checked (:cases-run res)
+                        :valid-count (:valid-count res)
+                        :blob (:blob res)
+                        :origin (:origin res)}
+                 name (assoc :name name))
+       :passed (cond-> {:status :none-found
+                        :checked (:valid-count res)
+                        :cases-run (:cases-run res)}
+                 name (assoc :name name))
+       (cond-> {:status :error
+                :reason (or (:error res) "hegel error")
+                :checked (:cases-run res)}
+         name (assoc :name name))))))
+
+;; ---- In-process dynamic C-ABI helpers for fast Zig differential fuzzing ----
+
+(defn dyn-open!
+  "Open a dynamic shared library at `path` and resolve C-ABI symbol `sym-name`."
+  [path sym-name]
+  (cpp/jank2lean.hegel.dyn_open (str path) (str sym-name)))
+
+(defn dyn-call-i64-6
+  "Invoke an open C-ABI `int64_t(int64_t x 6)` symbol."
+  [did a0 a1 a2 a3 a4 a5]
+  (cpp/jank2lean.hegel.dyn_call_i64_6
+    (as-i64 did) (as-i64 a0) (as-i64 a1) (as-i64 a2) (as-i64 a3) (as-i64 a4) (as-i64 a5)))
+
+(defn dyn-close!
+  "Close a dynamic shared library opened with `dyn-open!`."
+  [did]
+  (cpp/jank2lean.hegel.dyn_close (as-i64 did))
+  nil)
