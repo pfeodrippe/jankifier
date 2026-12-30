@@ -556,7 +556,12 @@
       (str "try jankFromVal(" (schema-type->zig to-t) ", alloc, JankVal{ .map_v = (" code ").entries })")
     (= to-t :bool)
       (cond
-        (maybe-schema? from-t) (str "(" code " != null)")
+        (maybe-schema? from-t)
+          (let [inner (maybe-inner-schema from-t)]
+            (cond
+              (= inner :bool) (str "(" code " orelse false)")
+              (= inner :any) (str "(if (" code ") |__ov| (__ov).isTruthy() else false)")
+              :else (str "(" code " != null)")))
         (= from-t :any) (str "(" code ").isTruthy()")
         (or (= from-t :nil) (= from-t :void))
           (if (trivial-nil-zig? code)
@@ -1519,6 +1524,8 @@
                 (= tt et) tt
                 (and (= tt :nil) et) (if (maybe-schema? et) et [:maybe et])
                 (and (= et :nil) tt) (if (maybe-schema? tt) tt [:maybe tt])
+                (and (maybe-schema? et) (= (maybe-inner-schema et) tt)) et
+                (and (maybe-schema? tt) (= (maybe-inner-schema tt) et)) tt
                 (and (int-schema? tt) (int-schema? et)) (wider-int-schema tt et)
                 :else (or tt et)))
 
@@ -5336,6 +5343,8 @@
                         (= tt et) tt
                         (and (= tt :nil) et) (if (maybe-schema? et) et [:maybe et])
                         (and (= et :nil) tt) (if (maybe-schema? tt) tt [:maybe tt])
+                        (and (maybe-schema? et) (= (maybe-inner-schema et) tt)) et
+                        (and (maybe-schema? tt) (= (maybe-inner-schema tt) et)) tt
                         (and (vec-schema? tt) (vec-schema? et) (ir-empty-vec-lit? then-u)) et
                         (and (vec-schema? tt) (vec-schema? et) (ir-empty-vec-lit? else-u)) tt
                         (and (int-schema? tt) (int-schema? et)) (wider-int-schema tt et)
@@ -8221,6 +8230,26 @@ namespace jank::runtime {
       :cpp-ffi cpp-ffi
       :fbip-sites fbip-sites})))
 
+(defn- collect-zig-idents
+  "Collect all identifier tokens present in Zig source string `code` in one pass."
+  [code]
+  (let [n (count code)]
+    (loop [i 0
+           acc (transient #{})]
+      (if (>= i n)
+        (persistent! acc)
+        (let [c (nth code i)
+              b (int c)]
+          (if (or (and (>= b 65) (<= b 90))
+                  (and (>= b 97) (<= b 122))
+                  (= b 95))
+            (let [j (loop [k (inc i)]
+                      (if (and (< k n) (zig-ident-byte? (nth code k)))
+                        (recur (inc k))
+                        k))]
+              (recur j (conj! acc (subs code i j))))
+            (recur (inc i) acc)))))))
+
 (defn emit-zig-modules
   "Phase L.8 — Emit per-namespace Zig 0.17 modules (`jank_rt.zig`, `jank_types.zig`,
   one `ns_<sanitized>.zig` per Clojure namespace, plus `<name>.zig` entry when
@@ -8229,7 +8258,9 @@ namespace jank::runtime {
   ([root-syms] (emit-zig-modules root-syms {}))
   ([root-syms opts]
    (let [{:keys [fn-order fn-items structs adts struct-decls adt-decls
-                 ffi-decls effects cpp-ffi extra fbip-sites]} (compile-zig-ir root-syms opts)
+                 ffi-decls effects cpp-ffi extra fbip-sites]}
+         (or (:compiled opts) (compile-zig-ir root-syms opts))
+         extra (or (:extra-zig opts) extra "")
          rt-src (str (str/join "\n\n"
                                (remove empty?
                                        (concat [zig-prelude]
@@ -8241,7 +8272,8 @@ namespace jank::runtime {
          rt-vars (vec (distinct vars))
          type-names (vec (distinct (concat (map zig-ident structs) (map zig-ident adts))))
          types-body (str/join "\n\n" (concat struct-decls adt-decls))
-         types-rt-imports (keep (fn [s] (when (zig-ident-used? types-body s)
+         types-idents (collect-zig-idents types-body)
+         types-rt-imports (keep (fn [s] (when (contains? types-idents s)
                                           (str "const " s " = __rt." s ";")))
                                 rt-consts)
          types-src (str "const std = @import(\"std\");\n"
@@ -8258,31 +8290,36 @@ namespace jank::runtime {
          ns-order (vec (distinct (map (fn [item] (or (:ns item) "user")) fn-items)))
          ns->file (into {} (map (fn [n] [n (str "ns_" (zig-ident n) ".zig")]) ns-order))
          ns->alias (into {} (map (fn [n] [n (str "__ns_" (zig-ident n))]) ns-order))
+         global-atom-items (vec (filter #(= (:kind %) :global-atom) fn-items))
          ;; Helper to build selective imports and qualify mutable globals for a Zig source chunk
          build-module
          (fn [self-ns body-text include-ffi-keep?]
-           (let [;; Rewrite mutable runtime vars `jank_c_alloc` -> `__rt.jank_c_alloc`
-                 body1 (reduce (fn [s v] (replace-zig-ident s v (str "__rt." v)))
+           (let [idents0 (collect-zig-idents body-text)
+                 ;; Rewrite mutable runtime vars `jank_c_alloc` -> `__rt.jank_c_alloc`
+                 body1 (reduce (fn [s v]
+                                 (if (contains? idents0 v)
+                                   (replace-zig-ident s v (str "__rt." v))
+                                   s))
                                body-text
                                rt-vars)
                  ;; Rewrite cross-namespace global atoms `__g_...` -> `__ns_owner.__g_...`
                  cross-g-owners (atom #{})
                  body2 (reduce (fn [s item]
-                                 (if (and (= (:kind item) :global-atom)
-                                          (not= (or (:ns item) "user") self-ns)
-                                          (zig-ident-used? s (:zsym item)))
+                                 (if (and (not= (or (:ns item) "user") self-ns)
+                                          (contains? idents0 (:zsym item)))
                                    (let [owner (or (:ns item) "user")
                                          al (get ns->alias owner)]
                                      (swap! cross-g-owners conj owner)
                                      (replace-zig-ident s (:zsym item) (str al "." (:zsym item))))
                                    s))
                                body1
-                               fn-items)
-                 used-rt-consts (vec (filter (fn [s] (zig-ident-used? body2 s)) rt-consts))
+                               global-atom-items)
+                 idents (collect-zig-idents body2)
+                 used-rt-consts (vec (filter (fn [s] (contains? idents s)) rt-consts))
                  needs-rt? (or include-ffi-keep?
                                (seq used-rt-consts)
-                               (str/includes? body2 "__rt."))
-                 used-types (vec (filter (fn [t] (zig-ident-used? body2 t)) type-names))
+                               (contains? idents "__rt"))
+                 used-types (vec (filter (fn [t] (contains? idents t)) type-names))
                  ;; Cross-namespace function imports
                  ns-imports
                  (keep (fn [other-ns]
@@ -8290,7 +8327,7 @@ namespace jank::runtime {
                            (let [items (get ns-groups other-ns)
                                  used-fns (vec (keep (fn [it]
                                                        (when (and (not= (:kind it) :global-atom)
-                                                                  (zig-ident-used? body2 (:zsym it)))
+                                                                  (contains? idents (:zsym it)))
                                                          (:zsym it)))
                                                      items))
                                  has-g? (contains? (deref cross-g-owners) other-ns)]
@@ -8301,7 +8338,7 @@ namespace jank::runtime {
                                       (str/join "\n" (map (fn [fnm] (str "const " fnm " = " al "." fnm ";"))
                                                           used-fns))))))))
                        ns-order)]
-             (str (when (zig-ident-used? body2 "std") "const std = @import(\"std\");\n")
+             (str (when (contains? idents "std") "const std = @import(\"std\");\n")
                   (when needs-rt?
                     (str "const __rt = @import(\"jank_rt.zig\");\n"
                          (when (seq used-rt-consts)
@@ -8714,16 +8751,17 @@ namespace jank::runtime {
   ([entry-fn-sym] (build-cli-exe! entry-fn-sym {}))
   ([entry-fn-sym opts]
    (let [k (if (string? entry-fn-sym) entry-fn-sym (resolve-callee-key entry-fn-sym (str *ns*)))
-         emitted0 (emit-zig [k] opts)
+         compiled (compile-zig-ir [k] opts)
+         effects (:effects compiled)
          f (or (some (fn [x] (when (and (= (or (:base-key x) (:key x)) k) (= (:argc x) 1)) x))
-                     (:fn-order emitted0))
+                     (:fn-order compiled))
                (some (fn [x] (when (= (or (:base-key x) (:key x)) k) x))
-                     (:fn-order emitted0)))
+                     (:fn-order compiled)))
          _ (when-not f (throw (ex-info (str "jank2lean.zig/build-cli-exe!: cannot find entry fn " k) {:fn k})))
          fkey (:key f)
          zfn (zig-fn-name k (:argc f) (:multi? f))
-         needs-a? (contains? (:alloc-fns emitted0) fkey)
-         throws? (contains? (:throw-fns emitted0) fkey)
+         needs-a? (contains? (:alloc-fns effects) fkey)
+         throws? (contains? (:throw-fns effects) fkey)
          ret-t (:ret (:schema f))
          pool-bytes (or (:pool-bytes opts) (* 64 1024 1024))
          call-args (cond
@@ -8749,7 +8787,7 @@ namespace jank::runtime {
          cli-elem-zig (if (= arg0-ty [:vec [:maybe :string]]) "?[]const u8" "[]const u8")
          use-lifecycle? (boolean (or (:tick-reset? opts)
                                      (seq (:tick-reset-fns opts))
-                                     (:uses-tick-reset? emitted0)))
+                                     (:uses-tick-reset? effects)))
          cli-alloc (if use-lifecycle? "std.heap.smp_allocator" "alloc")
          lifecycle-setup (when use-lifecycle?
                            (str "    var lc = TigerLifecycle.init(&pool, std.heap.smp_allocator);\n"
@@ -8773,7 +8811,7 @@ namespace jank::runtime {
                        call-line
                        exit-line
                        "}\n")]
-     (build-exe! [k] main-zig opts))))
+     (build-exe! [k] main-zig (assoc opts :compiled compiled)))))
 
 (defn bench-diff!
   "Benchmark `iters` iterations of `fn-sym` on `args` in live jank vs `-O ReleaseFast`

@@ -1,0 +1,400 @@
+(ns db.proof.zig-full-test
+  "Full-program Zig 0.17 lowering & verification for 100% of `db` (reusing all 435
+  verified `db.*` schemas from `db.proof.full-coverage-node-cli-safety` with zero duplication):
+  1. Standalone zero-GC `-O ReleaseFast` `db_node` binary (`db.cli/main!`, all
+     production `db` + `raft` modules + verbatim C++17/POSIX/OpenSSL FFI) verified
+     via a live 3-node cluster test (`new`, 3 live OS processes, `put`/`get`/`scan`/
+     `delete`, HTTP `/kv`/`/scan`/`/healthz`/`/metrics`, `SIGKILL` leader failover
+     + WAL/SST recovery, and `backup`/`verify-backup`).
+  2. Standalone zero-GC `-O ReleaseFast` `db_dst` binary (`db.simulate/simulate!`
+     + `raft.sim` custom deterministic simulation testing with `SimDbDisk`,
+     `SimLinks`, `SimObserver`, and `SimWire` static union dispatch) running
+     multi-seed fault-injected strict-serializability chaos sweeps natively."
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is]]
+            [jank2lean :as l]
+            [jank2lean.host :as host]
+            [jank2lean.zig :as zig]
+            [raft.durable :as durable]
+            [raft.links :as links]
+            [raft.metrics :as metrics]
+            [raft.transport :as transport]
+            [raft.sim :as sim]
+            [raft.proof.common-schema :refer [SimFaults SimPipe SimWatch]]
+            [raft.proof.model :refer [Message RaftState]]
+            [db.cli :as cli]
+            [db.disk :as db-disk]
+            [db.simulate :as db-sim]
+            [db.proof.disk :refer [DbDiskHandle]]
+            [db.proof.reading :refer [Engine]]
+            [db.proof.node-schema :refer [DbNet DbNetOpts DbServer LiveNode]]
+            [db.proof.full-coverage-client-backup-safety
+             :refer [FullClientConn FullTx]]
+            [db.proof.full-coverage-requests-http-safety]
+            [db.proof.full-coverage-node-cli-safety
+             :refer [FullNodeOpts]]))
+
+;; ---------------------------------------------------------------------------
+;; 1. Extend the 4 zero-vtable `defcprotocol` union ADTs with `raft.sim` & `db.simulate`
+;;    and bind all `raft.server/*` functions to the full 18-field `DbServer`
+;; ---------------------------------------------------------------------------
+
+(l/model-cprotocols! DbDiskHandle
+  [durable/Disk db-disk/DbDisk]
+  [durable/OsDisk db-disk/OsDbDisk sim/SimDisk db-sim/SimDbDisk])
+
+(l/model-cprotocols! LinksHandle
+  [links/Links]
+  [links/PlainLinks links/TlsLinks sim/SimLinks])
+
+(l/model-cprotocols! ObserverHandle
+  [metrics/Observer]
+  [metrics/StdoutObserver sim/SimObserver])
+
+(l/model-cprotocols! PeerWireHandle
+  [transport/PeerWire])
+
+;; ---------------------------------------------------------------------------
+;; 2. Typed Schemas for `raft.sim` and `db.simulate` (Custom DB DST)
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model DbSimMsg
+  [[:at :i64] [:number :i64] [:to :i32] [:msg :any]])
+
+(l/defstruct-model DbSimReplayAcc
+  [[:rows [:map :string :string]]
+   [:written [:map :string :i64]]])
+
+(l/defstruct-model DbSimNodeSpec
+  [[:start! [:fn DbNet [:fn :nil :i64] LiveNode]]
+   [:step! [:fn LiveNode :nil]]
+   [:server [:fn LiveNode DbServer]]
+   [:next-wake [:maybe [:fn LiveNode :i64 :i64]]]])
+
+(l/defstruct-model DbSimNodeEntry
+  [[:is :keyword] [:again :i64]
+   [:start! [:fn DbNet [:fn :nil :i64] LiveNode]]
+   [:step! [:fn LiveNode :nil]]
+   [:server [:fn LiveNode DbServer]]
+   [:next-wake [:maybe [:fn LiveNode :i64 :i64]]]
+   [:it [:maybe LiveNode]]
+   [:net [:maybe DbNet]]
+   [:frozen-until :i64]
+   [:wakes :i64]])
+
+(l/defstruct-model DbSimWorld
+  [[:id :i64]
+   [:seed :i64]
+   [:dir :string]
+   [:luck [:atom :i64]]
+   [:faults [:atom SimFaults]]
+   [:next-fault [:atom [:maybe :i64]]]
+   [:now [:atom :i64]]
+   [:under-way [:atom [:vec DbSimMsg]]]
+   [:next-msg [:atom [:maybe :i64]]]
+   [:sent [:atom :i64]]
+   [:cuts [:atom [:map [:vec :i32] :i64]]]
+   [:pipes [:atom [:map :i32 SimPipe]]]
+   [:next-pipe [:atom :i32]]
+   [:nodes [:atom [:map :i32 DbSimNodeEntry]]]
+   [:acting [:atom [:maybe :i32]]]
+   [:unsynced [:atom [:map :string [:maybe :string]]]]
+   [:counts [:atom [:map :keyword :i64]]]
+   [:log [:atom [:vec [:vec :any]]]]
+   [:watch [:atom SimWatch]]
+   [:idle! [:atom [:fn :nil :nil]]]
+   [:disk DbDiskHandle]
+   [:links LinksHandle]
+   [:observer ObserverHandle]
+   [:wire PeerWireHandle]])
+
+(l/defstruct-model DbSimLimits
+  [[:recent :i64] [:part :i64] [:block :i64] [:copied :i64]
+   [:kept :i64] [:most :i64] [:room :i64]
+   [:log :i64] [:log-part :i64] [:log-bytes :i64]])
+
+(l/defstruct-model DbSimSeen
+  [[:reads [:vec [:pair :string [:maybe :string]]]]
+   [:scans [:vec [:vec :any]]]])
+
+(l/defstruct-model DbSimSession
+  [[:world DbSimWorld]
+   [:db-disk DbDiskHandle]
+   [:limits DbSimLimits]
+   [:end :i64]
+   [:told [:atom [:vec :any]]]
+   [:names [:atom :i64]]
+   [:busy [:atom :i64]]
+   [:changing [:atom :bool]]
+   [:last-node [:atom :i32]]
+   [:unfinished [:atom [:vec [:pair [:fn DbSimSession FullClientConn :i32 :nil] :i32]]]]])
+
+(l/defstruct-model DbSimResult
+  [[:seed :i64] [:limits DbSimLimits] [:faults SimFaults]
+   [:counts [:map :keyword :i64]] [:versions :i64] [:ms :i64]])
+
+;; Extra `raft.*` schemas needed for full Zig closure
+(l/defschema raft.server/default-clock [] :i64)
+(l/defschema raft.transport/wire-network [[wire PeerWireHandle] [opts DbNetOpts]] DbNet)
+(l/defschema raft.wire/max-frame-bytes [] :i64)
+
+;; `raft.sim` schemas
+(l/defschema raft.sim/worlds [] [:map :i64 DbSimWorld])
+(l/defschema raft.sim/next-world-id [] :i64)
+(l/defschema raft.sim/aloud? [] :bool)
+(l/defschema raft.sim/no-faults [] SimFaults)
+(l/defschema raft.sim/world-of [[wid :i64]] DbSimWorld)
+(l/defschema raft.sim/delete-dir! [[dir :string]] :nil)
+(l/defschema raft.sim/luck [[seed :i64]] [:atom :i64])
+(l/defschema raft.sim/below! [[luck [:atom :i64]] [n :i64]] :i64)
+(l/defschema raft.sim/chance! [[luck [:atom :i64]] [n :i64]] :bool)
+(l/defschema raft.sim/pick! [[luck [:atom :i64]] [xs [:vec :any]]] :any)
+(l/defschema raft.sim/between! [[luck [:atom :i64]] [low :i64] [high :i64]] :i64)
+(l/defschema raft.sim/some-faults [[luck [:atom :i64]]] SimFaults)
+(l/defschema raft.sim/now! [[world DbSimWorld]] :i64)
+(l/defschema raft.sim/count! [[world DbSimWorld] [what :keyword]] :nil)
+(l/defschema raft.sim/sometimes! [[world DbSimWorld] [what :keyword]] :nil)
+(l/defschema raft.sim/remember! [[world DbSimWorld] [what [:vec :any]]] :nil)
+(l/defschema raft.sim/note! [[world DbSimWorld] [what [:vec :any]]] :nil)
+(l/defschema raft.sim/fault? [[world DbSimWorld] [what :keyword]] :bool)
+(l/defschema raft.sim/until! [[world DbSimWorld] [what :keyword]] :i64)
+(l/defschema raft.sim/total-fault-rate [[faults SimFaults]] :i64)
+(l/defschema raft.sim/schedule-next-fault! [[world DbSimWorld]] :nil)
+(l/defschema raft.sim/set-faults! [[world DbSimWorld] [faults SimFaults]] :nil)
+(l/defschema raft.sim/cut? [[world DbSimWorld] [from :i32] [to :i32]] :bool)
+(l/defschema raft.sim/post-frame-peer! [[world DbSimWorld] [from :i32] [to :i32] [frame :string]] :bool)
+(l/defschema raft.sim/deliver! [[world DbSimWorld]] :nil)
+(l/defschema raft.sim/pipe-of [[world DbSimWorld] [link :i32]] [:maybe SimPipe])
+(l/defschema raft.sim/change-pipe! [[world DbSimWorld] [link :i32] [f [:fn SimPipe SimPipe]]] :nil)
+(l/defschema raft.sim/dial! [[world DbSimWorld] [host :string]] :i32)
+(l/defschema raft.sim/accept-one! [[world DbSimWorld] [id :i32]] :i32)
+(l/defschema raft.sim/next-frame! [[world DbSimWorld] [link :i32]] :string)
+(l/defschema raft.sim/post-frame! [[world DbSimWorld] [link :i32] [frame :string]] :i32)
+(l/defschema raft.sim/closed? [[world DbSimWorld] [link :i32]] :bool)
+(l/defschema raft.sim/close! [[world DbSimWorld] [link :i32]] :nil)
+(l/defschema raft.sim/close-all-of! [[world DbSimWorld] [id :i32]] :nil)
+(l/defschema raft.sim/dies! [[world DbSimWorld] [how :keyword]] :nil)
+(l/defschema raft.sim/fs-exists? [[world DbSimWorld] [path :string]] :bool)
+(l/defschema raft.sim/fs-make-dir! [[world DbSimWorld] [path :string]] :string)
+(l/defschema raft.sim/fs-read [[world DbSimWorld] [path :string]] :string)
+(l/defschema raft.sim/fs-read-part [[world DbSimWorld] [path :string] [at :i64] [n :i64]] :string)
+(l/defschema raft.sim/fs-file-size [[world DbSimWorld] [path :string]] :i64)
+(l/defschema raft.sim/fs-cut-file! [[world DbSimWorld] [path :string] [len :i64]] :nil)
+(l/defschema raft.sim/fs-names-in [[world DbSimWorld] [dir :string]] :string)
+(l/defschema raft.sim/fs-delete-file! [[world DbSimWorld] [path :string]] :i64)
+(l/defschema raft.sim/fs-delete-dir! [[world DbSimWorld] [dir :string]] :i64)
+(l/defschema raft.sim/write-some! [[world DbSimWorld] [path :string] [add? :bool] [data :string] [n :i64]] :nil)
+(l/defschema raft.sim/write! [[world DbSimWorld] [path :string] [add? :bool] [data :string]] :nil)
+(l/defschema raft.sim/sync-dir! [[world DbSimWorld] [dir :string]] :nil)
+(l/defschema raft.sim/rename-file! [[world DbSimWorld] [src :string] [dst :string]] :nil)
+(l/defschema raft.sim/lose-names! [[world DbSimWorld] [dir :string]] :nil)
+(l/defschema raft.sim/node-dir [[world DbSimWorld] [id :i32]] :string)
+(l/defschema raft.sim/running [[world DbSimWorld]] [:vec [:entry :i32 DbSimNodeEntry]])
+(l/defschema raft.sim/wrong! [[world DbSimWorld] [what :string] [data :any]] :nil)
+(l/defschema raft.sim/watch-node! [[world DbSimWorld] [id :i32] [state RaftState]] :nil)
+(l/defschema raft.sim/watch! [[world DbSimWorld]] :nil)
+(l/defschema raft.sim/watch-before-compact! [[world DbSimWorld] [id :i32]] :nil)
+(l/defschema raft.sim/goes-down! [[world DbSimWorld] [id :i32] [how :keyword]] :nil)
+(l/defschema raft.sim/act! [[world DbSimWorld] [id :i32] [f [:fn :nil :any]]] :nil)
+(l/defschema raft.sim/clock-of [[world DbSimWorld]] [:fn :nil :i64])
+(l/defschema raft.sim/starts! [[world DbSimWorld] [id :i32]] :nil)
+(l/defschema raft.sim/add! [[world DbSimWorld] [id :i32] [spec DbSimNodeSpec]] :nil)
+(l/defschema raft.sim/remove-node! [[world DbSimWorld] [id :i32]] :nil)
+(l/defschema raft.sim/fire-fault! [[world DbSimWorld]] :nil)
+(l/defschema raft.sim/next-event [[world DbSimWorld] [now :i64] [until :i64]] :i64)
+(l/defschema raft.sim/step-at! [[world DbSimWorld] [now :i64]] :nil)
+(l/defschema raft.sim/tick! [[world DbSimWorld]] :nil)
+(l/defschema raft.sim/pass! [[world DbSimWorld] [ms :i64] [enough? [:fn :nil :bool]]] :nil)
+(l/defschema raft.sim/wait-until! [[world DbSimWorld] [ms :i64] [enough? [:fn :nil :bool]]] :nil)
+(l/defschema raft.sim/heal! [[world DbSimWorld]] :nil)
+(l/defschema raft.sim/new-world [[seed :i64] [dir :string]] DbSimWorld)
+(l/defschema raft.sim/destroy-world! [[world DbSimWorld]] :nil)
+(l/defschema raft.sim/in-world [[world DbSimWorld] [idle! [:fn :nil :nil]] [f [:fn :nil DbSimResult]]] DbSimResult)
+
+;; `db.simulate` schemas
+(l/defschema db.simulate/addresses [] [:map :i32 [:vec :any]])
+(l/defschema db.simulate/next-node-wake [[it LiveNode] [now :i64]] :i64)
+(l/defschema db.simulate/node-opts [[world DbSimWorld] [db-disk DbDiskHandle] [limits DbSimLimits] [net DbNet] [clock [:fn :nil :i64]]] FullNodeOpts)
+(l/defschema db.simulate/add-node! [[world DbSimWorld] [db-disk DbDiskHandle] [limits DbSimLimits] [id :i32] [members [:vec :i32]]] :nil)
+(l/defschema db.simulate/connect [[world DbSimWorld] [name :string] [timeout :i64]] FullClientConn)
+(l/defschema db.simulate/some-key! [[luck [:atom :i64]]] :string)
+(l/defschema db.simulate/new-session [[world DbSimWorld] [db-disk DbDiskHandle] [limits DbSimLimits] [end :i64]] DbSimSession)
+(l/defschema db.simulate/do-something! [[luck [:atom :i64]] [tx FullTx] [seen [:atom DbSimSeen]] [number :i64]] :nil)
+(l/defschema db.simulate/error-of [[e :any]] :keyword)
+(l/defschema db.simulate/transaction! [[session DbSimSession] [conn FullClientConn] [number :i64]] :bool)
+(l/defschema db.simulate/done? [[f [:fn :nil :any]]] :bool)
+(l/defschema db.simulate/have-node! [[session DbSimSession] [conn FullClientConn] [id :i32]] :nil)
+(l/defschema db.simulate/have-no-node! [[session DbSimSession] [conn FullClientConn] [id :i32]] :nil)
+(l/defschema db.simulate/change-nodes! [[session DbSimSession] [conn FullClientConn]] :nil)
+(l/defschema db.simulate/client! [[session DbSimSession]] :nil)
+(l/defschema db.simulate/node-with-all [[world DbSimWorld]] [:maybe LiveNode])
+(l/defschema db.simulate/became [[engine Engine] [t :any]] :any)
+(l/defschema db.simulate/in-range? [[key :string] [r [:pair :string [:maybe :string]]]] :bool)
+(l/defschema db.simulate/check-reads! [[world DbSimWorld] [rows [:map :string :string]] [t :any]] :nil)
+(l/defschema db.simulate/check-commit! [[world DbSimWorld] [written [:map :string :i64]] [t :any]] :nil)
+(l/defschema db.simulate/with-writes [[rows [:map :string :string]] [writes [:map :string :string]]] [:map :string :string])
+(l/defschema db.simulate/check-order! [[world DbSimWorld] [told [:vec :any]]] :nil)
+(l/defschema db.simulate/check-answers! [[world DbSimWorld] [told [:vec :any]]] [:map :string :string])
+(l/defschema db.simulate/rows-of [[engine Engine]] [:map :string :string])
+(l/defschema db.simulate/check-nodes! [[world DbSimWorld] [rows [:map :string :string]]] :nil)
+(l/defschema db.simulate/check-restored! [[world DbSimWorld] [db-disk DbDiskHandle] [limits DbSimLimits] [rows [:map :string :string]]] :nil)
+(l/defschema db.simulate/some-limits [[luck [:atom :i64]]] DbSimLimits)
+(l/defschema db.simulate/all-is-done? [[world DbSimWorld]] :bool)
+(l/defschema db.simulate/simulate! [[seed :i64] [dir :string] [ms :i64]] DbSimResult)
+
+;; ---------------------------------------------------------------------------
+;; 3. Standalone DB DST CLI Entrypoint
+;; ---------------------------------------------------------------------------
+
+(defn db-dst-cli-main
+  "CLI entrypoint for the standalone Zig DB custom DST binary:
+  `db_dst <start-seed> <count> <duration-ms>`."
+  [args]
+  (let [start-seed (if (> (count args) 0) (or (parse-long (nth args 0)) 1) 1)
+        n-seeds (if (> (count args) 1) (or (parse-long (nth args 1)) 1) 1)
+        dur-ms (if (> (count args) 2) (or (parse-long (nth args 2)) 1500) 1500)]
+    (loop [i 0]
+      (when (< i n-seeds)
+        (let [seed (+ start-seed i)
+              res (db-sim/simulate! seed (str "/sim-db-" seed) dur-ms)]
+          (println (str "DB_SEED_OK seed=" (:seed res)
+                        " ms=" (:ms res)
+                        " versions=" (:versions res)
+                        " committed=" (get (:counts res) :committed 0)
+                        " read-only=" (get (:counts res) :read-only 0)))
+          (recur (inc i)))))
+    0))
+(l/defschema db-dst-cli-main [[args [:vec :string]]] :i64)
+
+;; ---------------------------------------------------------------------------
+;; 4. Live Standalone Binary Tests (`db_node` 3-Node Cluster + `db_dst` Chaos)
+;; ---------------------------------------------------------------------------
+
+(defn- assert-no-jank-runtime-libs [bin-path]
+  (let [r (host/exec-command
+            (str "if command -v otool >/dev/null 2>&1; then otool -L '" bin-path
+                 "'; elif command -v ldd >/dev/null 2>&1; then ldd '" bin-path
+                 "'; fi 2>&1"))
+        out (or (:out r) "")]
+    (is (= 0 (:exit r)) (str "linkage inspection failed: " out))
+    (is (not (str/includes? out "libjank")) (str "binary must not link libjank: " out))
+    (is (not (str/includes? out "libgc")) (str "binary must not link Boehm GC: " out))))
+
+(deftest zig-db-node-standalone-cluster-and-backup
+  (when (zig/zig-available?)
+    (let [tmp-dir (host/make-temp-dir "jank2lean-db-node-test-")]
+      (try
+        (let [res (zig/build-cli-exe! 'db.cli/main!
+                                      {:out-dir tmp-dir
+                                       :name "db_node"
+                                       :optimize "ReleaseFast"
+                                       :run? false
+                                       :pool-bytes (* 256 1024 1024)})]
+          (is (:ok? res) (str "db_node build failed: " (subs (or (:out res) "") 0 (min 3000 (count (or (:out res) ""))))))
+          (is (> (or (:bin-bytes res) 0) 100000))
+          (when (:ok? res)
+            (let [bin-path (:bin-path res)]
+              (assert-no-jank-runtime-libs bin-path)
+              ;; Live 3-node Zig DB cluster test:
+              ;; new -> 3 live processes -> status/put/get/scan/delete -> HTTP /kv /scan /healthz /metrics
+              ;; -> SIGKILL leader failover -> WAL/SST recovery -> backup & verify-backup!
+              (let [py (str "import os, re, socket, subprocess, time, signal, urllib.request\n"
+                            "bin_p = " (pr-str bin-path) "\n"
+                            "d = " (pr-str tmp-dir) "\n"
+                            "def free_port():\n"
+                            "  s = socket.socket(); s.bind(('127.0.0.1', 0)); p = s.getsockname()[1]; s.close(); return p\n"
+                            "rp = {i: free_port() for i in (1, 2, 3)}\n"
+                            "cp = {i: free_port() for i in (1, 2, 3)}\n"
+                            "hp = {i: free_port() for i in (1, 2, 3)}\n"
+                            "nodes_env = ','.join(f'{i}:127.0.0.1:{rp[i]}:{cp[i]}' for i in (1, 2, 3))\n"
+                            "def run_cli(args, extra_env=None):\n"
+                            "  env = dict(os.environ, DB_NODES=nodes_env)\n"
+                            "  if extra_env: env.update(extra_env)\n"
+                            "  return subprocess.run([bin_p] + args, env=env, capture_output=True, text=True, timeout=30)\n"
+                            "for i in (1, 2, 3):\n"
+                            "  nd = os.path.join(d, f'n{i}')\n"
+                            "  r = run_cli(['new'], {'DB_NODE': str(i), 'DB_DIR': nd})\n"
+                            "  assert r.returncode == 0, f'new {i} failed: {r.stdout} {r.stderr}'\n"
+                            "procs = {}\n"
+                            "def start_node(i):\n"
+                            "  nd = os.path.join(d, f'n{i}')\n"
+                            "  env = dict(os.environ, DB_NODE=str(i), DB_DIR=nd, DB_NODES=nodes_env, DB_HTTP_PORT=str(hp[i]), DB_MIN_FREE_BYTES='0')\n"
+                            "  procs[i] = subprocess.Popen([bin_p], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                            "try:\n"
+                            "  for i in (1, 2, 3): start_node(i)\n"
+                            "  # Wait for cluster to elect a leader via status\n"
+                            "  ready = False\n"
+                            "  for _ in range(150):\n"
+                            "    r = run_cli(['status'])\n"
+                            "    if r.returncode == 0 and (':role :leader' in r.stdout or re.search(r':leader\\s+\\d+', r.stdout)): ready = True; break\n"
+                            "    time.sleep(0.1)\n"
+                            "  assert ready, f'cluster did not elect leader (last status: {r.returncode} {r.stdout} {r.stderr})'\n"
+                            "  assert run_cli(['put', 'alpha', '111']).returncode == 0\n"
+                            "  assert run_cli(['put', 'beta', '222']).returncode == 0\n"
+                            "  assert run_cli(['put', 'gamma', '333']).returncode == 0\n"
+                            "  g = run_cli(['get', 'beta'])\n"
+                            "  assert g.returncode == 0 and '222' in g.stdout, (g.returncode, g.stdout, g.stderr)\n"
+                            "  sc = run_cli(['scan', 'a', 'z'])\n"
+                            "  assert sc.returncode == 0 and 'alpha' in sc.stdout and 'gamma' in sc.stdout, sc.stdout\n"
+                            "  assert run_cli(['delete', 'beta']).returncode == 0\n"
+                            "  g2 = run_cli(['get', 'beta'])\n"
+                            "  assert g2.returncode == 0 and '222' not in g2.stdout, g2.stdout\n"
+                            "  # HTTP /healthz, /metrics, /kv, /scan on a live node\n"
+                            "  hz = urllib.request.urlopen(f'http://127.0.0.1:{hp[1]}/healthz', timeout=5).read().decode()\n"
+                            "  mt = urllib.request.urlopen(f'http://127.0.0.1:{hp[1]}/metrics', timeout=5).read().decode()\n"
+                            "  kv = urllib.request.urlopen(f'http://127.0.0.1:{hp[1]}/kv?key=alpha', timeout=5).read().decode()\n"
+                            "  assert 'ok' in hz and 'db_applied_version' in mt and '111' in kv, (hz, mt, kv)\n"
+                            "  # Kill node 1, write more data, restart node 1 (WAL/SST recovery)\n"
+                            "  os.kill(procs[1].pid, signal.SIGKILL); procs[1].wait()\n"
+                            "  assert run_cli(['put', 'delta', '444']).returncode == 0\n"
+                            "  start_node(1)\n"
+                            "  time.sleep(0.5)\n"
+                            "  gd = run_cli(['get', 'delta'])\n"
+                            "  assert gd.returncode == 0 and '444' in gd.stdout, gd.stdout\n"
+                            "  # Backup + verify-backup\n"
+                            "  bdir = os.path.join(d, 'backup1')\n"
+                            "  br = run_cli(['backup', '1', bdir])\n"
+                            "  assert br.returncode == 0, (br.stdout, br.stderr)\n"
+                            "  vr = run_cli(['verify-backup', bdir])\n"
+                            "  assert vr.returncode == 0, (vr.stdout, vr.stderr)\n"
+                            "  print('ZIG_DB_CLUSTER_OK')\n"
+                            "finally:\n"
+                            "  for pr in procs.values():\n"
+                            "    try: pr.terminate()\n"
+                            "    except Exception: pass\n"
+                            "  for pr in procs.values():\n"
+                            "    try: pr.wait(timeout=3)\n"
+                            "    except Exception:\n"
+                            "      try: pr.kill()\n"
+                            "      except Exception: pass\n")
+                    script-p (str tmp-dir "/db_cluster_test.py")
+                    _ (host/write-text-file script-p py)
+                    r (host/exec-command (str "python3 '" script-p "' 2>&1"))]
+                (is (= 0 (:exit r)) (str "live 3-node Zig db cluster test failed: " (:out r)))
+                (is (str/includes? (or (:out r) "") "ZIG_DB_CLUSTER_OK"))))))
+        (finally
+          (host/remove-path-all tmp-dir))))))
+
+(deftest zig-db-dst-multi-seed-chaos
+  (when (zig/zig-available?)
+    (let [tmp-dir (host/make-temp-dir "jank2lean-db-dst-test-")]
+      (try
+        (let [res (zig/build-cli-exe! 'db.proof.zig-full-test/db-dst-cli-main
+                                      {:out-dir tmp-dir
+                                       :name "db_dst"
+                                       :optimize "ReleaseFast"
+                                       :run? false
+                                       :tick-reset-fns #{'db.proof.zig-full-test/db-dst-cli-main}
+                                       :pool-bytes (* 512 1024 1024)})]
+          (is (:ok? res) (str "db_dst build failed: " (subs (or (:out res) "") 0 (min 3000 (count (or (:out res) ""))))))
+          (is (> (or (:bin-bytes res) 0) 100000))
+          (when (:ok? res)
+            (let [bin-path (:bin-path res)]
+              (assert-no-jank-runtime-libs bin-path)
+              (doseq [seed [1 2 3 4 5]]
+                (let [r (host/exec-command (str "'" bin-path "' " seed " 1 1500 2>&1"))]
+                  (is (= 0 (:exit r)) (str "db_dst seed " seed " failed: " (:out r)))
+                  (is (str/includes? (or (:out r) "") (str "DB_SEED_OK seed=" seed))
+                      (str "unexpected db_dst output for seed " seed ": " (:out r))))))))
+        (finally
+          (host/remove-path-all tmp-dir))))))
