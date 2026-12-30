@@ -224,8 +224,8 @@
          :vec-string "[]const []const u8"
          :set "[]const i32"
          :set-string "[]const []const u8"
-         :map "[]const JankEntry([]const u8, i32)"
-         :map-string "[]const JankEntry([]const u8, []const u8)"
+         :map "JankMap([]const u8, i32)"
+         :map-string "JankMap([]const u8, []const u8)"
          :vec-vec "[]const []const i32"
          (throw (ex-info (str "jank2lean.zig: unsupported scalar schema type " t) {:type t})))
      (symbol? t)
@@ -244,7 +244,7 @@
            (:vec :vector :set) (str "[]const " (schema-type->zig (second t) self-adt))
            :maybe (str "?" (schema-type->zig (second t) self-adt))
            :atom (str "*JankAtom(" (schema-type->zig (second t) self-adt) ")")
-           :map (str "[]const JankEntry("
+           :map (str "JankMap("
                      (schema-type->zig (second t) self-adt) ", "
                      (schema-type->zig (nth t 2) self-adt) ")")
            :pair (str "JankPair("
@@ -352,7 +352,7 @@
     (= t :keyword) "\":\""
     (= t :any) "JankVal{ .nil_v = {} }"
     (vec-schema? t) (str "@as(" (schema-type->zig t) ", &.{})")
-    (map-schema? t) (str "@as(" (schema-type->zig t) ", &.{})")
+    (map-schema? t) (str (schema-type->zig t) "{}")
     (maybe-schema? t) "null"
     (pair-schema? t) (str "JankPair(" (schema-type->zig (second t)) ", " (schema-type->zig (nth t 2)) "){ ._0 = " (zero-value-zig (second t))
                           ", ._1 = " (zero-value-zig (nth t 2)) " }")
@@ -410,9 +410,13 @@
         (let [lbl (fresh-coerce-lbl "cvoid")]
           (str lbl ": { jankDiscard(" code "); break :" lbl " {}; }")))
     ;; Empty slice/map literal coercion to target slice/map type
-    (and (or (vec-schema? to-t) (map-schema? to-t))
+    (and (vec-schema? to-t)
          (or (= code "&.{}") (and (str/starts-with? code "@as([]const ") (str/ends-with? code ", &.{})"))))
       (str "@as(" (schema-type->zig to-t) ", &.{})")
+    (and (map-schema? to-t)
+         (or (= code "&.{}")
+             (and (str/starts-with? code "JankMap(") (str/ends-with? code "){}"))))
+      (str (schema-type->zig to-t) "{}")
     ;; `[]const T` -> `[]const JankVal`
     (and (vec-schema? from-t) (= to-t [:vec :any]) (not= from-t [:vec :any]))
       (str "try jankSliceToVals(alloc, " code ")")
@@ -445,7 +449,7 @@
              "__out[__i] = .{ ._0 = " (coerce-zig (str "jankNth(" zet ", __row, 0, " z0 ")") et pa)
              ", ._1 = " (coerce-zig (str "jankNth(" zet ", __row, 1, " z0 ")") et pb) " }; } "
              "break :" lbl " __out; }"))
-    ;; `[]const []const JankVal` -> `[]const JankEntry(K, V)` (seq of `[k v]` pairs -> map)
+    ;; `[]const []const JankVal` -> `JankMap(K, V)` (seq of `[k v]` pairs -> map)
     (and (= from-t [:vec [:vec :any]]) (map-schema? to-t))
       (let [[kt vt] (map-kv-schema to-t)
             zkt (schema-type->zig kt)
@@ -455,7 +459,7 @@
              "for (" code ", 0..) |__row, __i| { "
              "__out[__i] = .{ .key = " (coerce-zig "jankNth(JankVal, __row, 0, JankVal.nil_v)" :any kt)
              ", .val = " (coerce-zig "jankNth(JankVal, __row, 1, JankVal.nil_v)" :any vt) " }; } "
-             "break :" lbl " __out; }"))
+             "break :" lbl " try jankMapFromEntries(" zkt ", " zvt ", alloc, __out); }"))
     ;; `[]const E` -> `[:pair A B]` (2-element slice -> typed pair)
     (and (vec-schema? from-t) (pair-schema? to-t))
       (let [et (vec-elem-schema from-t)
@@ -476,7 +480,7 @@
         (str lbl ": { const " pv " = " code "; break :" lbl " try jankVecLit(JankVal, alloc, &[_]JankVal{ "
              (coerce-zig (str pv "._0") (second from-t) :any) ", "
              (coerce-zig (str pv "._1") (nth from-t 2) :any) " }); }"))
-    ;; `[]const JankEntry(K, V1)` -> `[]const JankEntry(K, V2)`
+    ;; `JankMap(K, V1)` -> `JankMap(K, V2)`
     (and (map-schema? from-t) (map-schema? to-t)
          (= (first (map-kv-schema from-t)) (first (map-kv-schema to-t)))
          (not= (second (map-kv-schema from-t)) (second (map-kv-schema to-t))))
@@ -485,9 +489,9 @@
             zkt (schema-type->zig kt)
             zv2 (schema-type->zig v2)
             lbl (fresh-coerce-lbl "cmap")]
-        (str lbl ": { var __out = try alloc.alloc(JankEntry(" zkt ", " zv2 "), (" code ").len); "
-             "for (" code ", 0..) |__e, __i| { __out[__i] = .{ .key = __e.key, .val = "
-             (coerce-zig "__e.val" v1 v2) " }; } break :" lbl " __out; }"))
+        (str lbl ": { const __src = (" code ").entries; var __out = try alloc.alloc(JankEntry(" zkt ", " zv2 "), __src.len); "
+             "for (__src, 0..) |__e, __i| { __out[__i] = .{ .key = __e.key, .val = "
+             (coerce-zig "__e.val" v1 v2) " }; } break :" lbl " try jankMapFromEntries(" zkt ", " zv2 ", alloc, __out); }"))
     ;; `Struct` -> `[:map K V]` (emit typed map entries directly from struct fields, zero JankVal boxing)
     (and (struct-schema-name from-t) (map-schema? to-t))
       (let [sn (struct-schema-name from-t)
@@ -549,7 +553,7 @@
         (str "try jankMapUnwrapVals(" (schema-type->zig kt) ", " (schema-type->zig vt) ", alloc, " code ")"))
     ;; Narrowed `[:map :any :any]` (from `map?` on JankVal) -> typed struct
     (and (= from-t [:map :any :any]) (struct-schema-name to-t))
-      (str "try jankFromVal(" (schema-type->zig to-t) ", alloc, JankVal{ .map_v = " code " })")
+      (str "try jankFromVal(" (schema-type->zig to-t) ", alloc, JankVal{ .map_v = (" code ").entries })")
     (= to-t :bool)
       (cond
         (maybe-schema? from-t) (str "(" code " != null)")
@@ -575,7 +579,7 @@
         (= from-t :keyword) (str "JankVal{ .kw_v = " code " }")
         (int-schema? from-t) (str "JankVal{ .int_v = " (coerce-zig code from-t :i64) " }")
         (= from-t [:vec :any]) (str "JankVal{ .vec_v = " code " }")
-        (= from-t [:map :any :any]) (str "JankVal{ .map_v = " code " }")
+        (= from-t [:map :any :any]) (str "JankVal{ .map_v = (" code ").entries }")
         :else (str "try jankToVal(alloc, " code ")"))
     (= from-t :any)
       (cond
@@ -1747,6 +1751,121 @@
          (or (and (= (get e "kind") "vector") (empty? (get e "items")))
              (and (= (get e "kind") "primitive_literal") (vector? (get e "data")) (empty? (get e "data")))))))
 
+(defn ir-empty-map-lit? [e]
+  (let [e (unwrap-ir e)]
+    (and (map? e)
+         (or (and (= (get e "kind") "map") (empty? (get e "pairs")))
+             (and (= (get e "kind") "primitive_literal") (map? (get e "data")) (empty? (get e "data")))))))
+
+(defn fbip-recur-map-update
+  "Check if `recur-arg` for map accumulator `nm` is `nm` unchanged (`:keep`),
+  `(assoc nm k v)` (`{:op :put :key k :val v}`), or `(dissoc nm k)` (`{:op :remove :key k}`)."
+  [arg nm env]
+  (let [a (unwrap-ir arg)]
+    (cond
+      (and (= (get a "kind") "local_reference") (= (name (get a "name")) nm))
+        {:op :keep}
+      (and (contains? #{"call" "cpp_call"} (get a "kind"))
+           (= "assoc" (ir-short-op a env)))
+        (let [cargs (vec (rt/ir-expand-args (get a "args")))]
+          (when (and (= 3 (count cargs))
+                     (= (get (unwrap-ir (first cargs)) "kind") "local_reference")
+                     (= (name (get (unwrap-ir (first cargs)) "name")) nm)
+                     (= 0 (count-local-uses (second cargs) nm))
+                     (= 0 (count-local-uses (nth cargs 2) nm)))
+            {:op :put :key (second cargs) :val (nth cargs 2)}))
+      (and (contains? #{"call" "cpp_call"} (get a "kind"))
+           (= "dissoc" (ir-short-op a env)))
+        (let [cargs (vec (rt/ir-expand-args (get a "args")))]
+          (when (and (= 2 (count cargs))
+                     (= (get (unwrap-ir (first cargs)) "kind") "local_reference")
+                     (= (name (get (unwrap-ir (first cargs)) "name")) nm)
+                     (= 0 (count-local-uses (second cargs) nm)))
+            {:op :remove :key (second cargs)}))
+      :else nil)))
+
+(defn detect-fbip-loop-map-accs
+  "Identify loop parameters initialized to `{}` (`[:map K V]`) that are ONLY
+  updated via `assoc`/`dissoc`/identity in `recur` (FBIP `std.HashMapUnmanaged`!)."
+  [pairs body env]
+  (let [recurs (collect-recurs body)]
+    (if (empty? recurs)
+      {}
+      (reduce (fn [acc [idx [b init]]]
+                (let [nm (name b)
+                      ty (get (:local-types env) nm)]
+                  (if (and (ir-empty-map-lit? init)
+                           (map-schema? ty)
+                           (every? (fn [r]
+                                     (let [rargs (vec (get r "args"))]
+                                       (and (< idx (count rargs))
+                                            (some? (fbip-recur-map-update (nth rargs idx) nm env))
+                                            (every? (fn [[j rarg]]
+                                                      (or (= j idx)
+                                                          (not (and (= "local_reference" (get (unwrap-ir rarg) "kind"))
+                                                                    (= nm (name (get (unwrap-ir rarg) "name")))))))
+                                                    (map-indexed vector rargs)))))
+                                   recurs)
+                           (some (fn [r]
+                                   (contains? #{:put :remove}
+                                              (:op (fbip-recur-map-update (nth (vec (get r "args")) idx) nm env))))
+                                 recurs)
+                           (<= (count-local-uses body nm) (+ 2 (count recurs))))
+                    (let [[kt vt] (map-kv-schema ty)]
+                      (assoc acc nm {:kind :map :idx idx :key-schema kt :val-schema vt :map-schema ty}))
+                    acc)))
+              {}
+              (map-indexed vector pairs)))))
+
+(defn resolve-fbip-reduce-map-step
+  "Recognize `(fn [m x] (assoc m k v))` or `(fn [m x] (if c (assoc m k v) m))`
+  for FBIP Pass 5a in-place `std.HashMapUnmanaged` map accumulation."
+  [f-ir env]
+  (let [fu (unwrap-ir f-ir)]
+    (when (and (map? fu) (= (get fu "kind") "function"))
+      (let [ar (first (get fu "arities"))
+            ps (vec (get ar "params"))]
+        (when (= 2 (count ps))
+          (let [acc-nm (name (first ps))
+                item-nm (name (second ps))
+                unwrap-do (fn [x]
+                            (loop [u (unwrap-ir x)]
+                              (if (and (map? u) (= (get u "kind") "do_") (= 1 (count (get u "body"))))
+                                (recur (unwrap-ir (first (get u "body"))))
+                                u)))
+                body (unwrap-do (get ar "body"))
+                match-assoc
+                (fn [expr]
+                  (let [eu (unwrap-do expr)]
+                    (when (and (map? eu) (contains? #{"call" "cpp_call"} (get eu "kind"))
+                               (= "assoc" (ir-short-op eu env)))
+                      (let [cargs (vec (rt/ir-expand-args (get eu "args")))]
+                        (when (and (= 3 (count cargs))
+                                   (= (get (unwrap-ir (first cargs)) "kind") "local_reference")
+                                   (= (name (get (unwrap-ir (first cargs)) "name")) acc-nm)
+                                   (= 0 (count-local-uses (second cargs) acc-nm))
+                                   (= 0 (count-local-uses (nth cargs 2) acc-nm)))
+                          {:key (second cargs) :val (nth cargs 2)})))))]
+            (cond
+              (match-assoc body)
+                (assoc (match-assoc body) :acc-nm acc-nm :item-nm item-nm :cond nil :negate? false)
+              (= (get body "kind") "if_")
+                (let [c (get body "condition")
+                      t (unwrap-do (get body "then"))
+                      e (unwrap-do (get body "else"))]
+                  (when (= 0 (count-local-uses c acc-nm))
+                    (cond
+                      (and (match-assoc t)
+                           (= (get e "kind") "local_reference")
+                           (= (name (get e "name")) acc-nm))
+                        (assoc (match-assoc t) :acc-nm acc-nm :item-nm item-nm :cond c :negate? false)
+                      (and (match-assoc e)
+                           (= (get t "kind") "local_reference")
+                           (= (name (get t "name")) acc-nm))
+                        (assoc (match-assoc e) :acc-nm acc-nm :item-nm item-nm :cond c :negate? true)
+                      :else nil)))
+              :else nil)))))))
+
 (defn fbip-recur-update
   "Check if `recur-arg` for accumulator `nm` is either `nm` unchanged (`:keep`)
   or `(conj nm elem)` (`{:append elem}`), with `nm` not referenced inside `elem`."
@@ -2204,7 +2323,7 @@
         has-init? (= 3 (count args))
         [xsc0 xst] (emit-expr (if has-init? (nth args 2) (second args)) (dissoc env :expect))
         [xsc elt] (cond
-                    (map-schema? xst) (let [[kt vt] (map-kv-schema xst)] [xsc0 [:entry kt vt]])
+                    (map-schema? xst) (let [[kt vt] (map-kv-schema xst)] [(str "(" xsc0 ").entries") [:entry kt vt]])
                     (= xst :any) [(str "try jankValSeq(alloc, " xsc0 ")") :any]
                     :else [xsc0 (or (vec-elem-schema xst) :i32)])
         init-ir (when has-init? (second args))
@@ -2287,8 +2406,11 @@
                     :else (or it :i64)))
                 elt)
         fbip-step (when (and (:fbip? env) empty-vec-init? (vec-schema? acc-t) (not (set-schema? acc-t)))
-                    fbip-cand)]
-    (if fbip-step
+                    fbip-cand)
+        fbip-map-step (when (and (:fbip? env) has-init? (map-schema? acc-t))
+                        (resolve-fbip-reduce-map-step (first args) env))]
+    (cond
+      fbip-step
       (let [{:keys [acc-nm item-nm cond negate? elem ns]} fbip-step
             acc-buf (fresh-blk! env "__acc_buf")
             item (fresh-blk! env "__e")
@@ -2314,6 +2436,38 @@
               "    }\n"
               "    break :" blk " " acc-buf ".items;\n}")
          acc-t])
+      fbip-map-step
+      (let [{:keys [acc-nm item-nm cond negate? key val]} fbip-map-step
+            [kt vt] (map-kv-schema acc-t)
+            zkt (schema-type->zig kt)
+            zvt (schema-type->zig vt)
+            hm-buf (fresh-blk! env "__hm_buf")
+            item (fresh-blk! env "__e")
+            empty-init? (ir-empty-map-lit? init-ir)
+            init-hm (if empty-init?
+                      ".empty"
+                      (str "try jankMapToHashMap(" zkt ", " zvt ", alloc, " (emit-typed init-ir env acc-t) ")"))
+            step-env (-> env
+                         (dissoc :expect)
+                         (assoc-in [:local-types acc-nm] acc-t)
+                         (assoc-in [:local-types item-nm] elt)
+                         (assoc-in [:local-aliases item-nm] item))
+            kc (emit-typed key step-env kt)
+            vc (emit-typed val step-env vt)
+            put-stmt (str "try " hm-buf ".put(alloc, " kc ", " vc ");")
+            body-stmt (if cond
+                        (let [cc (emit-typed cond step-env :bool)]
+                          (str "if (" (if negate? (str "!(" cc ")") cc) ") " put-stmt))
+                        put-stmt)]
+        (note-fbip! env :reduce-map-acc {:key kt :val vt})
+        [(str blk ": {\n"
+              "    var " hm-buf ": std.HashMapUnmanaged(" zkt ", " zvt ", JankHashContext(" zkt "), 80) = " init-hm ";\n"
+              "    for (" xsc ") |" item "| {\n"
+              "        " body-stmt "\n"
+              "    }\n"
+              "    break :" blk " try jankMapFromHashMap(" zkt ", " zvt ", alloc, &" hm-buf ");\n}")
+         acc-t])
+      :else
       (let [accv (fresh-blk! env "__acc")
             item (fresh-blk! env "__e")
             init-c (if has-init?
@@ -2371,9 +2525,10 @@
                       ", " tcode ", " kcode ")")
                  (maybe-of vt)]))
           (and (maybe-schema? tt) (map-schema? (maybe-inner-schema tt)))
-            (let [[kt vt] (map-kv-schema (maybe-inner-schema tt))
+            (let [mt-inner (maybe-inner-schema tt)
+                  [kt vt] (map-kv-schema mt-inner)
                   kcode (zig-keyword-lit kw)
-                  mt (str "(" tcode " orelse &.{})")]
+                  mt (str "(" tcode " orelse " (zero-value-zig mt-inner) ")")]
               (if def-ir
                 [(str "jankMapGetDefault(" (schema-type->zig kt) ", " (schema-type->zig vt)
                       ", " mt ", " kcode ", " (emit-typed def-ir env vt) ")")
@@ -2937,6 +3092,10 @@
               (cond
                 (= t :any)
                   [(coerce-zig (str "jankValCount(" c ")") :i64 rt) rt]
+                (map-schema? t)
+                  [(str "@as(" (schema-type->zig rt) ", @intCast((" c ").entries.len))") rt]
+                (and (maybe-schema? t) (map-schema? (maybe-inner-schema t)))
+                  [(str "@as(" (schema-type->zig rt) ", @intCast((if (" c ") |__c| __c.entries.len else 0)))") rt]
                 (maybe-schema? t)
                   [(str "@as(" (schema-type->zig rt) ", @intCast((if (" c ") |__c| __c.len else 0)))") rt]
                 :else
@@ -2946,6 +3105,9 @@
             (let [[c t] (emit-expr (first args) (dissoc env :expect))]
               (cond
                 (= t :any) [(str "(jankValCount(" c ") == 0)") :bool]
+                (map-schema? t) [(str "((" c ").entries.len == 0)") :bool]
+                (and (maybe-schema? t) (map-schema? (maybe-inner-schema t)))
+                  [(str "(if (" c ") |__c| __c.entries.len == 0 else true)") :bool]
                 (maybe-schema? t) [(str "(if (" c ") |__c| __c.len == 0 else true)") :bool]
                 :else [(str "((" c ").len == 0)") :bool]))
 
@@ -3204,9 +3366,10 @@
                       [(str "jankValGetDefault(" c ", " kc ", " (emit-typed (nth args 2) env :any) ")") :any]
                       [(str "jankValGet(" c ", " kc ")") :any]))
                 (and (maybe-schema? t) (map-schema? (maybe-inner-schema t)))
-                  (let [[kt vt] (map-kv-schema (maybe-inner-schema t))
+                  (let [mt-inner (maybe-inner-schema t)
+                        [kt vt] (map-kv-schema mt-inner)
                         kc (emit-typed (second args) env kt)
-                        mt (str "(" c " orelse &.{})")]
+                        mt (str "(" c " orelse " (zero-value-zig mt-inner) ")")]
                     (if (>= (count args) 3)
                       [(str "jankMapGetDefault(" (schema-type->zig kt) ", " (schema-type->zig vt)
                             ", " mt ", " kc ", " (emit-typed (nth args 2) env vt) ")")
@@ -3333,7 +3496,7 @@
                 (and (maybe-schema? t0) (map-schema? (maybe-inner-schema t0)))
                   (let [inner (maybe-inner-schema t0)
                         [kt vt] (map-kv-schema inner)
-                        c0 (str "(" (emit-typed (first args) env t0) " orelse &.{})")
+                        c0 (str "(" (emit-typed (first args) env t0) " orelse " (zero-value-zig inner) ")")
                         pairs (partition 2 (rest args))]
                     [(reduce (fn [acc [k v]]
                                (str "try jankMapAssoc(" (schema-type->zig kt) ", " (schema-type->zig vt)
@@ -3395,7 +3558,7 @@
                     [(reduce (fn [acc k]
                                (str "try jankMapDissoc(" (schema-type->zig kt) ", " (schema-type->zig vt)
                                     ", alloc, " acc ", " (emit-typed k env kt) ")"))
-                             (str "(" c " orelse &.{})") (rest args))
+                             (str "(" c " orelse " (zero-value-zig mt) ")") (rest args))
                      mt])
                 (= t :any)
                   [(reduce (fn [acc k]
@@ -3411,8 +3574,9 @@
                   (let [[kt vt] (map-kv-schema t)]
                     [(str "try jankMapKeys(" (schema-type->zig kt) ", " (schema-type->zig vt) ", alloc, " c ")") [:vec kt]])
                 (and (maybe-schema? t) (map-schema? (maybe-inner-schema t)))
-                  (let [[kt vt] (map-kv-schema (maybe-inner-schema t))]
-                    [(str "try jankMapKeys(" (schema-type->zig kt) ", " (schema-type->zig vt) ", alloc, (" c " orelse &.{}))") [:vec kt]])
+                  (let [mt (maybe-inner-schema t)
+                        [kt vt] (map-kv-schema mt)]
+                    [(str "try jankMapKeys(" (schema-type->zig kt) ", " (schema-type->zig vt) ", alloc, (" c " orelse " (zero-value-zig mt) "))") [:vec kt]])
                 (= t :any)
                   [(str "try jankValKeys(alloc, " c ")") [:vec :any]]
                 :else ["&.{}" [:vec :any]]))
@@ -3424,8 +3588,9 @@
                   (let [[kt vt] (map-kv-schema t)]
                     [(str "try jankMapVals(" (schema-type->zig kt) ", " (schema-type->zig vt) ", alloc, " c ")") [:vec vt]])
                 (and (maybe-schema? t) (map-schema? (maybe-inner-schema t)))
-                  (let [[kt vt] (map-kv-schema (maybe-inner-schema t))]
-                    [(str "try jankMapVals(" (schema-type->zig kt) ", " (schema-type->zig vt) ", alloc, (" c " orelse &.{}))") [:vec vt]])
+                  (let [mt (maybe-inner-schema t)
+                        [kt vt] (map-kv-schema mt)]
+                    [(str "try jankMapVals(" (schema-type->zig kt) ", " (schema-type->zig vt) ", alloc, (" c " orelse " (zero-value-zig mt) "))") [:vec vt]])
                 (= t :any)
                   [(str "try jankValVals(alloc, " c ")") [:vec :any]]
                 :else ["&.{}" [:vec :any]]))
@@ -3435,10 +3600,10 @@
             (let [blk (fresh-blk! env "blk")
                   out (fresh-blk! env "__out")
                   item (fresh-blk! env "__v")
-                  [xsc xst] (emit-expr (second args) (dissoc env :expect))
-                  elt (if (map-schema? xst)
-                        (let [[kt vt] (map-kv-schema xst)] [:entry kt vt])
-                        (or (vec-elem-schema xst) :i32))
+                  [xsc0 xst] (emit-expr (second args) (dissoc env :expect))
+                  [xsc elt] (if (map-schema? xst)
+                              (let [[kt vt] (map-kv-schema xst)] [(str "(" xsc0 ").entries") [:entry kt vt]])
+                              [xsc0 (or (vec-elem-schema xst) :i32)])
                   [pcode _] (emit-inline-lambda-call (first args) [[item elt]] env :bool)]
               [(str blk ": {\n"
                     "    var " out ": std.ArrayList(" (schema-type->zig elt) ") = .empty;\n"
@@ -3457,7 +3622,7 @@
                     colls (mapv (fn [a]
                                   (let [[c0 t0] (emit-expr a (dissoc env :expect))]
                                     (cond
-                                      (map-schema? t0) (let [[kt vt] (map-kv-schema t0)] [c0 [:entry kt vt]])
+                                      (map-schema? t0) (let [[kt vt] (map-kv-schema t0)] [(str "(" c0 ").entries") [:entry kt vt]])
                                       (= t0 :any) [(str "try jankValSeq(alloc, " c0 ")") :any]
                                       :else [c0 (or (vec-elem-schema t0) :i32)])))
                                 (rest args))
@@ -3485,7 +3650,7 @@
                     item (fresh-blk! env "__v")
                     [xsc0 xst] (emit-expr (second args) (dissoc env :expect))
                     [xsc elt] (cond
-                                (map-schema? xst) (let [[kt vt] (map-kv-schema xst)] [xsc0 [:entry kt vt]])
+                                (map-schema? xst) (let [[kt vt] (map-kv-schema xst)] [(str "(" xsc0 ").entries") [:entry kt vt]])
                                 (= xst :any) [(str "try jankValSeq(alloc, " xsc0 ")") :any]
                                 :else [xsc0 (or (vec-elem-schema xst) :i32)])
                     exp-el (when (vec-schema? (:expect env)) (vec-elem-schema (:expect env)))
@@ -3522,7 +3687,7 @@
                   [step-c _] (emit-inline-lambda-call f-ir [[accv acc-t] [(str item ".key") kt] [(str item ".val") vt]] env acc-t)]
               [(str blk ": {\n"
                     "    var " accv ": " (schema-type->zig acc-t) " = " init-c ";\n"
-                    "    for (" mc ") |" item "| {\n"
+                    "    for ((" mc ").entries) |" item "| {\n"
                     "        " accv " = " step-c ";\n"
                     "    }\n"
                     "    break :" blk " " accv ";\n}")
@@ -3535,7 +3700,7 @@
                   sub (fresh-blk! env "__sv")
                   [xsc0 xst] (emit-expr (second args) (dissoc env :expect))
                   [xsc elt] (cond
-                              (map-schema? xst) (let [[kt vt] (map-kv-schema xst)] [xsc0 [:entry kt vt]])
+                              (map-schema? xst) (let [[kt vt] (map-kv-schema xst)] [(str "(" xsc0 ").entries") [:entry kt vt]])
                               (= xst :any) [(str "try jankValSeq(alloc, " xsc0 ")") :any]
                               :else [xsc0 (or (vec-elem-schema xst) :i32)])
                   [bcode bt] (emit-inline-lambda-call (first args) [[item elt]] env nil)
@@ -3589,7 +3754,7 @@
                   [xsc xst] (emit-expr (second args) (dissoc env :expect))
                   [iter-c elt] (cond
                                  (map-schema? xst)
-                                   (let [[kt vt] (map-kv-schema xst)] [xsc [:entry kt vt]])
+                                   (let [[kt vt] (map-kv-schema xst)] [(str "(" xsc ").entries") [:entry kt vt]])
                                  (= xst :any)
                                    [(str "jankValSlice(" xsc ")") :any]
                                  :else
@@ -3837,8 +4002,10 @@
           (= op "remove")
             (let [pred (first args)
                   xs (second args)
-                  [xsc xst] (emit-expr xs (dissoc env :expect))
-                  elt (or (vec-elem-schema xst) :i32)
+                  [xsc0 xst] (emit-expr xs (dissoc env :expect))
+                  [xsc elt] (if (map-schema? xst)
+                              (let [[kt vt] (map-kv-schema xst)] [(str "(" xsc0 ").entries") [:entry kt vt]])
+                              [xsc0 (or (vec-elem-schema xst) :i32)])
                   zt (schema-type->zig elt)
                   blk (fresh-blk! env "rem_blk")
                   buf (fresh-blk! env "out")
@@ -3868,7 +4035,7 @@
                   xs (second args)
                   [xsc0 xst] (emit-expr xs (dissoc env :expect))
                   [xsc elt] (cond
-                              (map-schema? xst) (let [[kt vt] (map-kv-schema xst)] [xsc0 [:entry kt vt]])
+                              (map-schema? xst) (let [[kt vt] (map-kv-schema xst)] [(str "(" xsc0 ").entries") [:entry kt vt]])
                               (= xst :any) [(str "try jankValSeq(alloc, " xsc0 ")") :any]
                               :else [xsc0 (or (vec-elem-schema xst) :i32)])
                   zt (schema-type->zig elt)
@@ -3964,7 +4131,7 @@
                   xs (second args)
                   [xsc0 xst] (emit-expr xs (dissoc env :expect))
                   [xsc elt] (cond
-                              (map-schema? xst) (let [[kt vt] (map-kv-schema xst)] [xsc0 [:entry kt vt]])
+                              (map-schema? xst) (let [[kt vt] (map-kv-schema xst)] [(str "(" xsc0 ").entries") [:entry kt vt]])
                               (= xst :any) [(str "try jankValSeq(alloc, " xsc0 ")") :any]
                               :else [xsc0 (or (vec-elem-schema xst) :i32)])
                   blk (fresh-blk! env "keep_blk")
@@ -3987,7 +4154,7 @@
             (let [[xsc xst] (emit-expr (first args) (dissoc env :expect))]
               (if (map-schema? xst)
                 (let [[kt vt] (map-kv-schema xst)]
-                  [(str "try jankSort(JankEntry(" (schema-type->zig kt) ", " (schema-type->zig vt) "), alloc, " xsc ")") xst])
+                  [(str "try jankMapFromEntries(" (schema-type->zig kt) ", " (schema-type->zig vt) ", alloc, try jankSort(JankEntry(" (schema-type->zig kt) ", " (schema-type->zig vt) "), alloc, (" xsc ").entries))") xst])
                 (let [elt (or (vec-elem-schema xst) :i32)]
                   [(str "try jankSort(" (schema-type->zig elt) ", alloc, " xsc ")") [:vec elt]])))
 
@@ -3995,7 +4162,7 @@
             (let [kfn (first args)
                   [xsc0 xst] (emit-expr (second args) (dissoc env :expect))
                   [xsc elt] (cond
-                              (map-schema? xst) (let [[kt vt] (map-kv-schema xst)] [xsc0 [:entry kt vt]])
+                              (map-schema? xst) (let [[kt vt] (map-kv-schema xst)] [(str "(" xsc0 ").entries") [:entry kt vt]])
                               :else [xsc0 (or (vec-elem-schema xst) :i32)])
                   blk (fresh-blk! env "sb_blk")
                   arr (fresh-blk! env "__arr")
@@ -4066,11 +4233,15 @@
               (cond
                 (= (:expect env) :bool)
                   (cond
+                    (and (maybe-schema? t) (map-schema? (maybe-inner-schema t))) [(str "(if (" c ") |__s| __s.entries.len > 0 else false)") :bool]
                     (maybe-schema? t) [(str "(if (" c ") |__s| __s.len > 0 else false)") :bool]
-                    (or (= t :string) (vec-schema? t) (map-schema? t)) [(str "((" c ").len > 0)") :bool]
+                    (map-schema? t) [(str "((" c ").entries.len > 0)") :bool]
+                    (or (= t :string) (vec-schema? t)) [(str "((" c ").len > 0)") :bool]
                     (= t :nil) ["false" :bool]
                     :else ["true" :bool])
-                (or (= t :string) (vec-schema? t) (map-schema? t))
+                (map-schema? t)
+                  [(str "(if ((" c ").entries.len > 0) @as(?" (schema-type->zig t) ", " c ") else null)") [:maybe t]]
+                (or (= t :string) (vec-schema? t))
                   [(str "(if ((" c ").len > 0) @as(?" (schema-type->zig t) ", " c ") else null)") [:maybe t]]
                 (maybe-schema? t)
                   [c t]
@@ -4161,7 +4332,7 @@
         [cc0 ct] (emit-expr coll (dissoc env :expect))
         [cc et] (cond
                   (= ct :string) [cc0 :char]
-                  (map-schema? ct) (let [[kt vt] (map-kv-schema ct)] [cc0 [:entry kt vt]])
+                  (map-schema? ct) (let [[kt vt] (map-kv-schema ct)] [(str "(" cc0 ").entries") [:entry kt vt]])
                   (= ct :any) [(str "try jankValSeq(alloc, " cc0 ")") :any]
                   :else [cc0 (or (vec-elem-schema ct) :any)])
         bnm (name binding)
@@ -4208,15 +4379,22 @@
                 env
                 pairs)
         fbip-accs (if (:fbip? env) (detect-fbip-loop-accs pairs body init-env) {})
+        fbip-map-accs (if (:fbip? env) (detect-fbip-loop-map-accs pairs body init-env) {})
         _ (doseq [[nm info] fbip-accs]
             (note-fbip! env :loop-vec-acc {:var nm :elem (:elem-schema info)}))
+        _ (doseq [[nm info] fbip-map-accs]
+            (note-fbip! env :loop-map-acc {:var nm :key (:key-schema info) :val (:val-schema info)}))
         param-info (reduce (fn [[acc used] [b v]]
                              (let [nm (name b)
                                    ty (get-in init-env [:local-types nm])
-                                   fb (get fbip-accs nm)
-                                   zvar (if fb
-                                          (fresh-blk! env (str (zig-raw-ident nm) "_buf"))
-                                          (alloc-zid! (assoc env :used-zids used) nm))]
+                                   fb (or (get fbip-accs nm) (get fbip-map-accs nm))
+                                   zvar (cond
+                                          (and fb (= :map (:kind fb)))
+                                            (fresh-blk! env (str (zig-raw-ident nm) "_hm"))
+                                          fb
+                                            (fresh-blk! env (str (zig-raw-ident nm) "_buf"))
+                                          :else
+                                            (alloc-zid! (assoc env :used-zids used) nm))]
                                [(conj acc {:name nm :zvar zvar :ty ty :fbip fb :init v})
                                 (conj used zvar)]))
                            [[] (or (:used-zids env) #{})]
@@ -4225,17 +4403,29 @@
         param-info (first param-info)
         [init-stmts body-env]
         (reduce (fn [[ss cur] {:keys [name zvar ty fbip init]}]
-                  (let [stmt (if fbip
-                               (str "    var " zvar ": std.ArrayList("
-                                    (schema-type->zig (:elem-schema fbip)) ") = .empty;")
-                               (str "    var " zvar ": " (schema-type->zig ty) " = "
-                                    (emit-typed init cur ty) ";"))
+                  (let [stmt (cond
+                               (and fbip (= :map (:kind fbip)))
+                                 (let [zkt (schema-type->zig (:key-schema fbip))
+                                       zvt (schema-type->zig (:val-schema fbip))]
+                                   (str "    var " zvar ": std.HashMapUnmanaged(" zkt ", " zvt ", JankHashContext(" zkt "), 80) = .empty;"))
+                               fbip
+                                 (str "    var " zvar ": std.ArrayList("
+                                      (schema-type->zig (:elem-schema fbip)) ") = .empty;")
+                               :else
+                                 (str "    var " zvar ": " (schema-type->zig ty) " = "
+                                      (emit-typed init cur ty) ";"))
+                        alias (cond
+                                (and fbip (= :map (:kind fbip)))
+                                  (str "(try jankMapFromHashMap(" (schema-type->zig (:key-schema fbip)) ", "
+                                       (schema-type->zig (:val-schema fbip)) ", alloc, &" zvar "))")
+                                fbip (str zvar ".items")
+                                :else zvar)
                         cur2 (-> cur
                                  (assoc-in [:local-types name] ty)
-                                 (assoc-in [:local-aliases name] (if fbip (str zvar ".items") zvar)))]
+                                 (assoc-in [:local-aliases name] alias))]
                     [(conj ss stmt) cur2]))
                 [[] (assoc env :used-zids used2
-                           :loop {:blk blk :params param-info :fbip-accs fbip-accs})]
+                           :loop {:blk blk :params param-info :fbip-accs fbip-accs :fbip-map-accs fbip-map-accs})]
                 param-info)
         ret-t (or (:expect env) (infer-ir-schema body body-env) :i64)
         [bcode bty] (emit-expr body (assoc body-env :expect ret-t :tail-loop? true))]
@@ -4307,21 +4497,46 @@
                   (concat tmps assigns ["continue;"])
                   (let [{:keys [name zvar ty fbip]} (nth params i)
                         arg (nth rargs i)]
-                    (if fbip
-                      (let [upd (fbip-recur-update arg name eval-env)]
-                        (if (= :append (:op upd))
-                          (let [el-tmp (fresh-blk! env "__el")
-                                et (:elem-schema fbip)
-                                ec (emit-typed (:elem upd) eval-env et)]
-                            (recur (inc i)
-                                   (conj tmps (str "const " el-tmp ": " (schema-type->zig et) " = " ec ";"))
-                                   (conj assigns (str "try " zvar ".append(alloc, " el-tmp ");"))))
-                          (recur (inc i) tmps assigns)))
-                      (let [tmp (fresh-blk! env "__nxt")
-                            ac (emit-typed arg eval-env ty)]
-                        (recur (inc i)
-                               (conj tmps (str "const " tmp ": " (schema-type->zig ty) " = " ac ";"))
-                               (conj assigns (str zvar " = " tmp ";"))))))))]
+                    (cond
+                      (and fbip (= :map (:kind fbip)))
+                        (let [upd (fbip-recur-map-update arg name eval-env)]
+                          (case (:op upd)
+                            :put
+                              (let [k-tmp (fresh-blk! env "__mk")
+                                    v-tmp (fresh-blk! env "__mv")
+                                    kt (:key-schema fbip)
+                                    vt (:val-schema fbip)
+                                    kc (emit-typed (:key upd) eval-env kt)
+                                    vc (emit-typed (:val upd) eval-env vt)]
+                                (recur (inc i)
+                                       (conj tmps
+                                             (str "const " k-tmp ": " (schema-type->zig kt) " = " kc ";")
+                                             (str "const " v-tmp ": " (schema-type->zig vt) " = " vc ";"))
+                                       (conj assigns (str "try " zvar ".put(alloc, " k-tmp ", " v-tmp ");"))))
+                            :remove
+                              (let [k-tmp (fresh-blk! env "__mk")
+                                    kt (:key-schema fbip)
+                                    kc (emit-typed (:key upd) eval-env kt)]
+                                (recur (inc i)
+                                       (conj tmps (str "const " k-tmp ": " (schema-type->zig kt) " = " kc ";"))
+                                       (conj assigns (str "_ = " zvar ".remove(" k-tmp ");"))))
+                            (recur (inc i) tmps assigns)))
+                      fbip
+                        (let [upd (fbip-recur-update arg name eval-env)]
+                          (if (= :append (:op upd))
+                            (let [el-tmp (fresh-blk! env "__el")
+                                  et (:elem-schema fbip)
+                                  ec (emit-typed (:elem upd) eval-env et)]
+                              (recur (inc i)
+                                     (conj tmps (str "const " el-tmp ": " (schema-type->zig et) " = " ec ";"))
+                                     (conj assigns (str "try " zvar ".append(alloc, " el-tmp ");"))))
+                            (recur (inc i) tmps assigns)))
+                      :else
+                        (let [tmp (fresh-blk! env "__nxt")
+                              ac (emit-typed arg eval-env ty)]
+                          (recur (inc i)
+                                 (conj tmps (str "const " tmp ": " (schema-type->zig ty) " = " ac ";"))
+                                 (conj assigns (str zvar " = " tmp ";"))))))))]
           [(str/join "\n        " stmts) (or ret-t :void)])
 
       :else
@@ -4484,10 +4699,13 @@
                      nil)]
           (if spec
             (let [[nt field] spec
-                  cur-id (or (get (:local-aliases base-env) nm) (zig-ident nm))]
+                  cur-id (or (get (:local-aliases base-env) nm) (zig-ident nm))
+                  aliased (if (= cond-op "map?")
+                            (str "JankMap(JankVal, JankVal){ .entries = (" cur-id ").map_v }")
+                            (str "(" cur-id ")" field))]
               (-> base-env
                   (assoc-in [:local-types nm] nt)
-                  (assoc-in [:local-aliases nm] (str "(" cur-id ")" field))))
+                  (assoc-in [:local-aliases nm] aliased)))
             base-env))
         base-env))
     base-env))
@@ -4562,7 +4780,7 @@
                    ty])
               (and (map? d) (empty? d))
                 (let [ty (if (map-schema? exp) exp [:map :keyword :i32])]
-                  [(str "@as(" (schema-type->zig ty) ", &.{})") ty])
+                  [(str (schema-type->zig ty) "{}") ty])
               (set? d)
                 (let [ty (cond
                            (set-schema? exp) exp
@@ -5127,7 +5345,7 @@
                                    (str ".{ .key = " (emit-typed (first p) env :any)
                                         ", .val = " (emit-typed (second p) env :any) " }"))
                                  pairs)]
-                    [(str "JankVal{ .map_v = try jankMapLit(JankVal, JankVal, alloc, &[_]JankEntry(JankVal, JankVal){ "
+                    [(str "JankVal{ .map_v = try alloc.dupe(JankEntry(JankVal, JankVal), &[_]JankEntry(JankVal, JankVal){ "
                           (str/join ", " es) " }) }")
                      :any]))
                 (let [mty (if (map-schema? (:expect env))
@@ -5146,7 +5364,7 @@
                       zkt (schema-type->zig kt)
                       zvt (schema-type->zig vt)]
                   (if (empty? pairs)
-                    [(str "@as([]const JankEntry(" zkt ", " zvt "), &.{})") mty]
+                    [(str "JankMap(" zkt ", " zvt "){}") mty]
                     (let [es (mapv (fn [p]
                                      (str ".{ .key = " (emit-typed (first p) env kt)
                                           ", .val = " (emit-typed (second p) env vt) " }"))
@@ -5374,6 +5592,179 @@ pub fn JankEntry(comptime K: type, comptime V: type) type {
     };
 }
 
+pub const JANK_MAP_HASH_THRESHOLD: usize = 16;
+
+pub fn jankHashMix(h: u64, v: u64) u64 {
+    var x = (h ^ v) *% 0x9e3779b97f4a7c15;
+    x ^= x >> 30;
+    x *%= 0xbf58476d1ce4e5b9;
+    x ^= x >> 27;
+    return x;
+}
+
+pub fn jankHashBytes(bytes: []const u8) u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    for (bytes) |b| {
+        h = (h ^ @as(u64, b)) *% 0x100000001b3;
+    }
+    h ^= h >> 33;
+    h *%= 0xff51afd7ed558ccd;
+    h ^= h >> 33;
+    return h;
+}
+
+pub fn jankHash(a: anytype) u64 {
+    const T = @TypeOf(a);
+    return switch (@typeInfo(T)) {
+        .int => |ii| blk: {
+            const u: u64 = if (ii.signedness == .signed)
+                @bitCast(@as(i64, @intCast(a)))
+            else
+                @as(u64, @intCast(a));
+            break :blk jankHashMix(0x517cc1b727220a95, u);
+        },
+        .comptime_int => jankHashMix(0x517cc1b727220a95, @bitCast(@as(i64, a))),
+        .bool => if (a) 0x9e3779b97f4a7c15 else 0x517cc1b727220a95,
+        .float => blk: {
+            const u: u64 = if (T == f32) @as(u64, @as(u32, @bitCast(a))) else @bitCast(a);
+            break :blk jankHashMix(0x243f6a8885a308d3, u);
+        },
+        .void => 0,
+        .optional => if (a) |v| jankHashMix(0x13198a2e03707344, jankHash(v)) else 0xdeadbeef,
+        .pointer => |p| blk: {
+            if (p.size == .slice) {
+                if (p.child == u8) break :blk jankHashBytes(a);
+                var h: u64 = jankHashMix(0xa4093822299f31d0, @as(u64, @intCast(a.len)));
+                for (a) |x| h = jankHashMix(h, jankHash(x));
+                break :blk h;
+            }
+            break :blk jankHash(a.*);
+        },
+        .array => |ar| blk: {
+            if (ar.child == u8) break :blk jankHashBytes(&a);
+            var h: u64 = 0x082efa98ec4e6c89;
+            for (a) |x| h = jankHashMix(h, jankHash(x));
+            break :blk h;
+        },
+        .@\"struct\" => |st| blk: {
+            if (comptime @hasDecl(T, \"__jank_is_map\")) {
+                var h: u64 = @as(u64, @intCast(a.entries.len)) *% 0x9e3779b97f4a7c15;
+                for (a.entries) |e| {
+                    h ^= jankHashMix(jankHash(e.key), jankHash(e.val));
+                }
+                break :blk h;
+            }
+            var h: u64 = 0x452821e638d01377;
+            inline for (st.field_names) |fname| {
+                h = jankHashMix(h, jankHash(@field(a, fname)));
+            }
+            break :blk h;
+        },
+        .@\"union\" => |un| blk: {
+            if (un.tag_type == null) break :blk 0;
+            const tag_h = @as(u64, @intFromEnum(a));
+            switch (a) {
+                inline else => |va| {
+                    if (@TypeOf(va) == void) break :blk jankHashMix(0xbe5466cf34e90c6c, tag_h);
+                    break :blk jankHashMix(tag_h, jankHash(va));
+                },
+            }
+        },
+        .@\"enum\" => jankHashMix(0xc0ac29b7c97c50dd, @as(u64, @intFromEnum(a))),
+        else => 0,
+    };
+}
+
+pub fn JankHashContext(comptime K: type) type {
+    return struct {
+        pub fn hash(_: @This(), k: K) u64 {
+            return jankHash(k);
+        }
+        pub fn eql(_: @This(), a: K, b: K) bool {
+            return jankEql(a, b);
+        }
+    };
+}
+
+pub fn JankMap(comptime K: type, comptime V: type) type {
+    return struct {
+        pub const __jank_is_map = true;
+        pub const Key = K;
+        pub const Val = V;
+        entries: []const JankEntry(K, V) = &.{},
+        buckets: []const u32 = &.{},
+    };
+}
+
+pub fn jankMapBuildBuckets(comptime K: type, comptime V: type, alloc: std.mem.Allocator, entries: []const JankEntry(K, V)) std.mem.Allocator.Error![]const u32 {
+    if (entries.len <= JANK_MAP_HASH_THRESHOLD) return &.{};
+    var cap: usize = 32;
+    while (cap < entries.len * 2) cap <<= 1;
+    var buckets = try alloc.alloc(u32, cap);
+    @memset(buckets, 0);
+    const mask: usize = cap - 1;
+    for (entries, 0..) |e, i| {
+        var slot: usize = @as(usize, @truncate(jankHash(e.key))) & mask;
+        while (buckets[slot] != 0) {
+            const prev_idx: usize = buckets[slot] - 1;
+            if (jankEql(entries[prev_idx].key, e.key)) break;
+            slot = (slot + 1) & mask;
+        }
+        buckets[slot] = @as(u32, @intCast(i + 1));
+    }
+    return buckets;
+}
+
+pub fn jankMapFromEntries(comptime K: type, comptime V: type, alloc: std.mem.Allocator, entries: []const JankEntry(K, V)) std.mem.Allocator.Error!JankMap(K, V) {
+    return .{
+        .entries = entries,
+        .buckets = try jankMapBuildBuckets(K, V, alloc, entries),
+    };
+}
+
+pub fn jankMapFindIndex(comptime K: type, comptime V: type, m: JankMap(K, V), k: K) ?usize {
+    if (m.buckets.len > 0) {
+        const mask: usize = m.buckets.len - 1;
+        var slot: usize = @as(usize, @truncate(jankHash(k))) & mask;
+        while (true) {
+            const b = m.buckets[slot];
+            if (b == 0) return null;
+            const idx: usize = b - 1;
+            if (jankEql(m.entries[idx].key, k)) return idx;
+            slot = (slot + 1) & mask;
+        }
+    }
+    var i: usize = m.entries.len;
+    while (i > 0) {
+        i -= 1;
+        if (jankEql(m.entries[i].key, k)) return i;
+    }
+    return null;
+}
+
+pub fn jankMapFromHashMap(comptime K: type, comptime V: type, alloc: std.mem.Allocator, hm: *const std.HashMapUnmanaged(K, V, JankHashContext(K), 80)) std.mem.Allocator.Error!JankMap(K, V) {
+    const cnt: usize = @intCast(hm.count());
+    if (cnt == 0) return .{};
+    var out = try alloc.alloc(JankEntry(K, V), cnt);
+    var it = hm.iterator();
+    var i: usize = 0;
+    while (it.next()) |e| : (i += 1) {
+        out[i] = .{ .key = e.key_ptr.*, .val = e.value_ptr.* };
+    }
+    return try jankMapFromEntries(K, V, alloc, out);
+}
+
+pub fn jankMapToHashMap(comptime K: type, comptime V: type, alloc: std.mem.Allocator, m: JankMap(K, V)) std.mem.Allocator.Error!std.HashMapUnmanaged(K, V, JankHashContext(K), 80) {
+    var hm: std.HashMapUnmanaged(K, V, JankHashContext(K), 80) = .empty;
+    if (m.entries.len > 0) {
+        try hm.ensureTotalCapacity(alloc, @intCast(m.entries.len));
+        for (m.entries) |e| {
+            try hm.put(alloc, e.key, e.val);
+        }
+    }
+    return hm;
+}
+
 pub fn JankPair(comptime A: type, comptime B: type) type {
     return struct { _0: A, _1: B };
 }
@@ -5568,6 +5959,17 @@ pub fn jankEql(a: anytype, b: @TypeOf(a)) bool {
         },
         .optional => if (a == null and b == null) true else if (a == null or b == null) false else jankEql(a.?, b.?),
         .@\"struct\" => |st| blk: {
+            if (comptime @hasDecl(T, \"__jank_is_map\")) {
+                if (a.entries.len != b.entries.len) break :blk false;
+                for (a.entries) |ea| {
+                    const idx = jankMapFindIndex(T.Key, T.Val, b, ea.key) orelse break :blk false;
+                    if (!jankEql(ea.val, b.entries[idx].val)) break :blk false;
+                }
+                for (b.entries) |eb| {
+                    if (jankMapFindIndex(T.Key, T.Val, a, eb.key) == null) break :blk false;
+                }
+                break :blk true;
+            }
             inline for (st.field_names) |fname| {
                 if (!jankEql(@field(a, fname), @field(b, fname))) break :blk false;
             }
@@ -5885,32 +6287,25 @@ pub fn jankSliceContains(comptime T: type, xs: []const T, target: T) bool {
     return false;
 }
 
-pub fn jankMapLit(comptime K: type, comptime V: type, alloc: std.mem.Allocator, items: []const JankEntry(K, V)) std.mem.Allocator.Error![]const JankEntry(K, V) {
-    return try alloc.dupe(JankEntry(K, V), items);
+pub fn jankMapLit(comptime K: type, comptime V: type, alloc: std.mem.Allocator, items: []const JankEntry(K, V)) std.mem.Allocator.Error!JankMap(K, V) {
+    if (items.len == 0) return .{};
+    return try jankMapFromEntries(K, V, alloc, try alloc.dupe(JankEntry(K, V), items));
 }
 
-pub fn jankMapGet(comptime K: type, comptime V: type, m: []const JankEntry(K, V), k: K) if (@typeInfo(V) == .optional) V else ?V {
-    var i: usize = m.len;
-    while (i > 0) {
-        i -= 1;
-        if (jankEql(m[i].key, k)) return m[i].val;
-    }
+pub fn jankMapGet(comptime K: type, comptime V: type, m: JankMap(K, V), k: K) if (@typeInfo(V) == .optional) V else ?V {
+    if (jankMapFindIndex(K, V, m, k)) |idx| return m.entries[idx].val;
     return null;
 }
 
-pub fn jankMapGetDefault(comptime K: type, comptime V: type, m: []const JankEntry(K, V), k: K, def: V) V {
+pub fn jankMapGetDefault(comptime K: type, comptime V: type, m: JankMap(K, V), k: K, def: V) V {
     if (@typeInfo(V) == .optional) {
         return jankMapGet(K, V, m, k) orelse def;
     }
     return jankMapGet(K, V, m, k) orelse def;
 }
 
-pub fn jankMapFind(comptime K: type, comptime V: type, m: []const JankEntry(K, V), k: K) ?JankEntry(K, V) {
-    var i: usize = m.len;
-    while (i > 0) {
-        i -= 1;
-        if (jankEql(m[i].key, k)) return m[i];
-    }
+pub fn jankMapFind(comptime K: type, comptime V: type, m: JankMap(K, V), k: K) ?JankEntry(K, V) {
+    if (jankMapFindIndex(K, V, m, k)) |idx| return m.entries[idx];
     return null;
 }
 
@@ -5957,26 +6352,40 @@ pub fn jankCastSlice(comptime To: type, alloc: std.mem.Allocator, xs: anytype) s
     return out;
 }
 
-pub fn jankMapUnwrapVals(comptime K: type, comptime V: type, alloc: std.mem.Allocator, m: []const JankEntry(K, ?V)) std.mem.Allocator.Error![]const JankEntry(K, V) {
+pub fn jankMapUnwrapVals(comptime K: type, comptime V: type, alloc: std.mem.Allocator, m: JankMap(K, ?V)) std.mem.Allocator.Error!JankMap(K, V) {
     var out: std.ArrayList(JankEntry(K, V)) = .empty;
-    for (m) |e| {
+    for (m.entries) |e| {
         if (e.val) |v| try out.append(alloc, .{ .key = e.key, .val = v });
     }
-    return out.items;
+    return try jankMapFromEntries(K, V, alloc, out.items);
 }
 
-pub fn jankVecPairsToMap(comptime E: type, alloc: std.mem.Allocator, xs: []const []const E) std.mem.Allocator.Error![]const JankEntry(E, E) {
-    var out: std.ArrayList(JankEntry(E, E)) = .empty;
-    for (xs) |p| {
-        if (p.len >= 2) try out.append(alloc, .{ .key = p[0], .val = p[1] });
+pub fn jankVecPairsToMap(comptime E: type, alloc: std.mem.Allocator, xs: []const []const E) std.mem.Allocator.Error!JankMap(E, E) {
+    if (xs.len > JANK_MAP_HASH_THRESHOLD) {
+        var hm: std.HashMapUnmanaged(E, E, JankHashContext(E), 80) = .empty;
+        try hm.ensureTotalCapacity(alloc, @intCast(xs.len));
+        for (xs) |p| {
+            if (p.len >= 2) try hm.put(alloc, p[0], p[1]);
+        }
+        return try jankMapFromHashMap(E, E, alloc, &hm);
     }
-    return out.items;
+    var out = JankMap(E, E){};
+    for (xs) |p| {
+        if (p.len >= 2) out = try jankMapAssoc(E, E, alloc, out, p[0], p[1]);
+    }
+    return out;
 }
 
-pub fn jankPairsToMap(comptime K: type, comptime V: type, alloc: std.mem.Allocator, xs: []const JankPair(K, V)) std.mem.Allocator.Error![]const JankEntry(K, V) {
-    var out = try alloc.alloc(JankEntry(K, V), xs.len);
-    for (xs, 0..) |p, i| {
-        out[i] = .{ .key = p._0, .val = p._1 };
+pub fn jankPairsToMap(comptime K: type, comptime V: type, alloc: std.mem.Allocator, xs: []const JankPair(K, V)) std.mem.Allocator.Error!JankMap(K, V) {
+    if (xs.len > JANK_MAP_HASH_THRESHOLD) {
+        var hm: std.HashMapUnmanaged(K, V, JankHashContext(K), 80) = .empty;
+        try hm.ensureTotalCapacity(alloc, @intCast(xs.len));
+        for (xs) |p| try hm.put(alloc, p._0, p._1);
+        return try jankMapFromHashMap(K, V, alloc, &hm);
+    }
+    var out = JankMap(K, V){};
+    for (xs) |p| {
+        out = try jankMapAssoc(K, V, alloc, out, p._0, p._1);
     }
     return out;
 }
@@ -6108,6 +6517,13 @@ pub fn jankToVal(alloc: std.mem.Allocator, x: anytype) std.mem.Allocator.Error!J
             return JankVal.nil_v;
         },
         .@\"struct\" => |st| {
+            if (comptime @hasDecl(T, \"__jank_is_map\")) {
+                var out = try alloc.alloc(JankEntry(JankVal, JankVal), x.entries.len);
+                for (x.entries, 0..) |e, i| {
+                    out[i] = .{ .key = try jankToVal(alloc, e.key), .val = try jankToVal(alloc, e.val) };
+                }
+                return JankVal{ .map_v = out };
+            }
             if (comptime @hasDecl(T, \"invoke\")) return JankVal.nil_v;
             const fnames = st.field_names;
             if (comptime (fnames.len == 2 and std.mem.eql(u8, fnames[0], \"_0\") and std.mem.eql(u8, fnames[1], \"_1\"))) {
@@ -6174,6 +6590,20 @@ pub fn jankFromVal(comptime T: type, alloc: std.mem.Allocator, v: JankVal) JankE
             return error.JankThrow;
         },
         .@\"struct\" => |st| {
+            if (comptime @hasDecl(T, \"__jank_is_map\")) {
+                const entries = switch (v) {
+                    .map_v => |m| m,
+                    else => return T{},
+                };
+                var out = try alloc.alloc(JankEntry(T.Key, T.Val), entries.len);
+                for (entries, 0..) |e, i| {
+                    out[i] = .{
+                        .key = try jankFromVal(T.Key, alloc, e.key),
+                        .val = try jankFromVal(T.Val, alloc, e.val),
+                    };
+                }
+                return try jankMapFromEntries(T.Key, T.Val, alloc, out);
+            }
             if (comptime @hasDecl(T, \"invoke\")) {
                 return error.JankThrow;
             }
@@ -6198,51 +6628,66 @@ pub fn jankFromVal(comptime T: type, alloc: std.mem.Allocator, v: JankVal) JankE
     }
 }
 
-pub fn jankMapContains(comptime K: type, comptime V: type, m: []const JankEntry(K, V), k: K) bool {
-    return jankMapGet(K, V, m, k) != null;
+pub fn jankMapContains(comptime K: type, comptime V: type, m: JankMap(K, V), k: K) bool {
+    return jankMapFindIndex(K, V, m, k) != null;
 }
 
-pub fn jankMapAssoc(comptime K: type, comptime V: type, alloc: std.mem.Allocator, m: []const JankEntry(K, V), k: K, v: V) std.mem.Allocator.Error![]const JankEntry(K, V) {
-    var out: std.ArrayList(JankEntry(K, V)) = .empty;
-    try out.ensureTotalCapacity(alloc, m.len + 1);
-    var replaced = false;
-    for (m) |e| {
-        if (jankEql(e.key, k)) {
-            out.appendAssumeCapacity(.{ .key = k, .val = v });
-            replaced = true;
-        } else {
-            out.appendAssumeCapacity(e);
-        }
+pub fn jankMapAssoc(comptime K: type, comptime V: type, alloc: std.mem.Allocator, m: JankMap(K, V), k: K, v: V) std.mem.Allocator.Error!JankMap(K, V) {
+    if (jankMapFindIndex(K, V, m, k)) |idx| {
+        var out = try alloc.dupe(JankEntry(K, V), m.entries);
+        out[idx] = .{ .key = k, .val = v };
+        return .{ .entries = out, .buckets = m.buckets };
     }
-    if (!replaced) out.appendAssumeCapacity(.{ .key = k, .val = v });
-    return out.items;
-}
-
-pub fn jankMapDissoc(comptime K: type, comptime V: type, alloc: std.mem.Allocator, m: []const JankEntry(K, V), k: K) std.mem.Allocator.Error![]const JankEntry(K, V) {
-    var out: std.ArrayList(JankEntry(K, V)) = .empty;
-    for (m) |e| {
-        if (!jankEql(e.key, k)) try out.append(alloc, e);
+    const new_len = m.entries.len + 1;
+    var out = try alloc.alloc(JankEntry(K, V), new_len);
+    if (m.entries.len > 0) @memcpy(out[0..m.entries.len], m.entries);
+    out[m.entries.len] = .{ .key = k, .val = v };
+    if (m.buckets.len > 0 and new_len * 2 <= m.buckets.len) {
+        var nb = try alloc.dupe(u32, m.buckets);
+        const mask: usize = nb.len - 1;
+        var slot: usize = @as(usize, @truncate(jankHash(k))) & mask;
+        while (nb[slot] != 0) slot = (slot + 1) & mask;
+        nb[slot] = @as(u32, @intCast(new_len));
+        return .{ .entries = out, .buckets = nb };
     }
-    return out.items;
+    return try jankMapFromEntries(K, V, alloc, out);
 }
 
-pub fn jankMapMerge(comptime K: type, comptime V: type, alloc: std.mem.Allocator, a: []const JankEntry(K, V), b: []const JankEntry(K, V)) std.mem.Allocator.Error![]const JankEntry(K, V) {
+pub fn jankMapDissoc(comptime K: type, comptime V: type, alloc: std.mem.Allocator, m: JankMap(K, V), k: K) std.mem.Allocator.Error!JankMap(K, V) {
+    const idx = jankMapFindIndex(K, V, m, k) orelse return m;
+    const new_len = m.entries.len - 1;
+    if (new_len == 0) return .{};
+    var out = try alloc.alloc(JankEntry(K, V), new_len);
+    if (idx > 0) @memcpy(out[0..idx], m.entries[0..idx]);
+    if (idx + 1 < m.entries.len) @memcpy(out[idx..], m.entries[idx + 1 ..]);
+    return try jankMapFromEntries(K, V, alloc, out);
+}
+
+pub fn jankMapMerge(comptime K: type, comptime V: type, alloc: std.mem.Allocator, a: JankMap(K, V), b: JankMap(K, V)) std.mem.Allocator.Error!JankMap(K, V) {
+    if (b.entries.len == 0) return a;
+    if (a.entries.len == 0) return b;
+    if (a.entries.len + b.entries.len > JANK_MAP_HASH_THRESHOLD) {
+        var hm = try jankMapToHashMap(K, V, alloc, a);
+        try hm.ensureTotalCapacity(alloc, @intCast(a.entries.len + b.entries.len));
+        for (b.entries) |e| try hm.put(alloc, e.key, e.val);
+        return try jankMapFromHashMap(K, V, alloc, &hm);
+    }
     var cur = a;
-    for (b) |e| {
+    for (b.entries) |e| {
         cur = try jankMapAssoc(K, V, alloc, cur, e.key, e.val);
     }
     return cur;
 }
 
-pub fn jankMapKeys(comptime K: type, comptime V: type, alloc: std.mem.Allocator, m: []const JankEntry(K, V)) std.mem.Allocator.Error![]const K {
-    var out = try alloc.alloc(K, m.len);
-    for (m, 0..) |e, i| out[i] = e.key;
+pub fn jankMapKeys(comptime K: type, comptime V: type, alloc: std.mem.Allocator, m: JankMap(K, V)) std.mem.Allocator.Error![]const K {
+    var out = try alloc.alloc(K, m.entries.len);
+    for (m.entries, 0..) |e, i| out[i] = e.key;
     return out;
 }
 
-pub fn jankMapVals(comptime K: type, comptime V: type, alloc: std.mem.Allocator, m: []const JankEntry(K, V)) std.mem.Allocator.Error![]const V {
-    var out = try alloc.alloc(V, m.len);
-    for (m, 0..) |e, i| out[i] = e.val;
+pub fn jankMapVals(comptime K: type, comptime V: type, alloc: std.mem.Allocator, m: JankMap(K, V)) std.mem.Allocator.Error![]const V {
+    var out = try alloc.alloc(V, m.entries.len);
+    for (m.entries, 0..) |e, i| out[i] = e.val;
     return out;
 }
 
@@ -6459,6 +6904,9 @@ pub fn jankPrStr(alloc: std.mem.Allocator, x: anytype) std.mem.Allocator.Error![
             break :blk try jankPrStr(alloc, x.*);
         },
         .@\"struct\" => |st| blk: {
+            if (comptime @hasDecl(T, \"__jank_is_map\")) {
+                break :blk try jankPrStr(alloc, x.entries);
+            }
             var out: std.ArrayList(u8) = .empty;
             try out.append(alloc, '{');
             inline for (st.field_names, 0..) |fname, i| {
@@ -6545,14 +6993,21 @@ pub fn jankSort(comptime T: type, alloc: std.mem.Allocator, xs: []const T) std.m
     return out;
 }
 
-pub fn jankSelectKeys(comptime K: type, comptime V: type, alloc: std.mem.Allocator, m: []const JankEntry(K, V), ks: []const K) std.mem.Allocator.Error![]const JankEntry(K, V) {
+pub fn jankSelectKeys(comptime K: type, comptime V: type, alloc: std.mem.Allocator, m: JankMap(K, V), ks: []const K) std.mem.Allocator.Error!JankMap(K, V) {
     var out: std.ArrayList(JankEntry(K, V)) = .empty;
-    for (m) |e| {
-        if (jankSliceContains(K, ks, e.key)) {
-            try out.append(alloc, e);
+    for (ks) |k| {
+        if (jankMapFind(K, V, m, k)) |e| {
+            var seen = false;
+            for (out.items) |prev| {
+                if (jankEql(prev.key, k)) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) try out.append(alloc, e);
         }
     }
-    return out.items;
+    return try jankMapFromEntries(K, V, alloc, out.items);
 }
 
 pub fn jankRepeat(comptime T: type, alloc: std.mem.Allocator, n: i64, v: T) std.mem.Allocator.Error![]const T {
@@ -7727,13 +8182,13 @@ namespace jank::runtime {
              zkt (schema-type->zig kt)
              zvt (schema-type->zig vt)]
          (if (empty? v)
-           (str "@as([]const JankEntry(" zkt ", " zvt "), &.{})")
-           (str "@as([]const JankEntry(" zkt ", " zvt "), &[_]JankEntry(" zkt ", " zvt "){ "
+           (str "JankMap(" zkt ", " zvt "){}")
+           (str "JankMap(" zkt ", " zvt "){ .entries = &[_]JankEntry(" zkt ", " zvt "){ "
                 (str/join ", " (map (fn [[k val]]
                                       (str ".{ .key = " (jank-val->zig-lit k kt)
                                            ", .val = " (jank-val->zig-lit val vt) " }"))
                                     v))
-                " })")))
+                " } }")))
      (fn-schema? t)
       (let [[arg-ts ret-t] (fn-schema-args-ret t)
             zargs (map (fn [a] (str "_: " (schema-type->zig a))) arg-ts)

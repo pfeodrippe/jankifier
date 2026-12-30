@@ -240,6 +240,10 @@
       (is-tok? toks i :kw "void")
       [[:ztype-prim "void"] (inc i)]
 
+      ;; Comptime integer arg inside generic type (e.g. `std.HashMapUnmanaged(K, V, Ctx, 80)`)
+      (= (:k t) :int)
+      [[:ztype-int (:v t)] (inc i)]
+
       ;; Dotted / parameterized type (e.g. `std.mem.Allocator`, `std.ArrayList(i32)`,
       ;; `JankEntry([]const u8, i32)`, `JankPair(i64, i64)`, `i32`, `ZNode`)
       (= (:k t) :ident)
@@ -419,9 +423,9 @@
       (let [[stmts j] (parse-block-stmts toks (+ i 2))]
         [{:op :block :label (:v t) :stmts stmts} j])
 
-      ;; Parameterized type constructor `JankPair(A, B){ ._0 = a, ._1 = b }`
+      ;; Parameterized type constructor `JankPair(A, B){ ._0 = a, ._1 = b }` / `JankMap(K, V){}`
       (and (= (:k t) :ident)
-           (contains? #{"JankPair" "JankEntry"} (:v t))
+           (contains? #{"JankPair" "JankEntry" "JankMap"} (:v t))
            (is-tok? toks (inc i) :op "("))
       (let [[ty j] (parse-type-atom toks i)]
         (if (is-tok? toks j :op "{")
@@ -470,7 +474,8 @@
               type-arg-count
               (cond
                 (contains? #{"jankMapLit" "jankMapGet" "jankMapGetDefault" "jankMapContains"
-                             "jankMapAssoc" "jankMapDissoc" "jankMapMerge" "jankMapKeys" "jankMapVals"} fn-path) 2
+                             "jankMapAssoc" "jankMapDissoc" "jankMapMerge" "jankMapKeys" "jankMapVals"
+                             "jankMapFromEntries" "jankMapFromHashMap" "jankMapToHashMap" "jankMapUnwrapVals"} fn-path) 2
                 (contains? #{"jankBox" "jankQuot" "jankRem" "jankMod" "jankShl" "jankShr" "jankUshr"
                              "jankIntCompare" "jankPeek" "jankFirstOpt" "jankFirst" "jankNthOpt" "jankNth"
                              "jankRest" "jankButlast" "jankTake" "jankDrop" "jankSubvec" "jankVecLit"
@@ -730,7 +735,9 @@
           [{:stmt :expr :expr e} j2])))))
 
 (def ^:private prelude-names
-  #{"std" "jank_builtin" "TigerPool" "JankError" "JankVal" "JankEntry" "JankPair"
+  #{"std" "jank_builtin" "TigerPool" "JankError" "JankVal" "JankEntry" "JankMap" "JankPair"
+    "JANK_MAP_HASH_THRESHOLD" "jankHashMix" "jankHashBytes" "jankHash" "JankHashContext"
+    "jankMapBuildBuckets" "jankMapFromEntries" "jankMapFindIndex" "jankMapFromHashMap" "jankMapToHashMap"
     "JankAtom" "jankAtomNew" "jankAtomReset" "jankDiscard" "jankSetErrMsg" "jankThrow"
     "JankCString" "jankToCStr" "JankCStrTmp" "jankFromCStr" "jankToJankCStr"
     "jankValGet" "jankValFind" "jankValNth" "jankValSeq" "jankValCount" "jankValSlice"
@@ -914,6 +921,10 @@
                           (ztype->schema-hint (second (nth zt 2)))]
         "JankEntry" [:entry (ztype->schema-hint (first (nth zt 2)))
                             (ztype->schema-hint (second (nth zt 2)))]
+        "JankMap" [:map (ztype->schema-hint (first (nth zt 2)))
+                        (ztype->schema-hint (second (nth zt 2)))]
+        "std.HashMapUnmanaged" [:map (ztype->schema-hint (first (nth zt 2)))
+                                     (ztype->schema-hint (second (nth zt 2)))]
         nil)
       :ztype-prim
       (case (second zt)
@@ -997,6 +1008,7 @@
             f (:field e)]
         (cond
           (and (= f "val") (zig/atom-schema? tt)) (zig/atom-inner-schema tt)
+          (and (= f "entries") (zig/map-schema? tt)) tt
           (= f "len") :i64
           (= f "items") tt
           (= f "_0") (when (zig/pair-schema? tt) (second tt))
@@ -1032,7 +1044,8 @@
           (= cn "jankToVal") :any
           (= cn "jankMapGet") [:maybe (ztype->schema-hint (second (:type-args e)))]
           (= cn "jankMapGetDefault") (ztype->schema-hint (second (:type-args e)))
-          (contains? #{"jankMapAssoc" "jankMapDissoc" "jankMapMerge" "jankMapLit"} cn)
+          (contains? #{"jankMapAssoc" "jankMapDissoc" "jankMapMerge" "jankMapLit"
+                       "jankMapFromEntries" "jankMapFromHashMap" "jankMapToHashMap" "jankMapUnwrapVals"} cn)
             [:map (ztype->schema-hint (first (:type-args e))) (ztype->schema-hint (second (:type-args e)))]
           (contains? #{"jankConj" "jankCons" "jankSetConj" "jankConcat" "jankReverse" "jankVecLit"
                        "jankRest" "jankButlast" "jankTake" "jankDrop" "jankSubvec"} cn)
@@ -1148,7 +1161,7 @@
         (if is-recur-seq?
           ;; Collect all `const` temps, `assign`s, and `append`s before `continue;`
           (let [all-s (cons s0 (butlast more))
-                {:keys [lets assigns appends]}
+                {:keys [lets assigns appends hm-ops]}
                 (reduce (fn [acc st]
                           (cond
                             (= (:stmt st) :const)
@@ -1158,8 +1171,30 @@
                             (translate-append-stmt st)
                             (let [[bn el] (translate-append-stmt st)]
                               (assoc-in acc [:appends bn] el))
+                            ;; `try hm.put(alloc, k, v);`
+                            (and (= (:stmt st) :expr)
+                                 (= (:op (:expr st)) :try)
+                                 (= (:op (:expr (:expr st))) :call)
+                                 (= (:op (:callee (:expr (:expr st)))) :field)
+                                 (= (:field (:callee (:expr (:expr st)))) "put")
+                                 (= (:op (:target (:callee (:expr (:expr st))))) :var)
+                                 (= 3 (count (:args (:expr (:expr st))))))
+                            (let [call (:expr (:expr st))
+                                  bn (:name (:target (:callee call)))
+                                  as (:args call)]
+                              (assoc-in acc [:hm-ops bn] [:put (second as) (nth as 2)]))
+                            ;; `_ = hm.remove(k);`
+                            (and (= (:stmt st) :discard)
+                                 (= (:op (:expr st)) :call)
+                                 (= (:op (:callee (:expr st))) :field)
+                                 (= (:field (:callee (:expr st))) "remove")
+                                 (= (:op (:target (:callee (:expr st)))) :var)
+                                 (= 1 (count (:args (:expr st)))))
+                            (let [call (:expr st)
+                                  bn (:name (:target (:callee call)))]
+                              (assoc-in acc [:hm-ops bn] [:remove (first (:args call))]))
                             :else acc))
-                        {:lets [] :assigns {} :appends {}}
+                        {:lets [] :assigns {} :appends {} :hm-ops {}}
                         all-s)
                 [bind-vec ctx2]
                 (reduce (fn [[bs c] [ln lt le]]
@@ -1173,11 +1208,18 @@
                         [[] ctx]
                         lets)
                 recur-args
-                (mapv (fn [{:keys [name sym ty array-list?]}]
+                (mapv (fn [{:keys [name sym ty array-list? hashmap?]}]
                         (cond
                           array-list?
                           (if-let [el (get appends name)]
                             (list 'conj sym (zexpr->jank el ctx2 (zig/vec-elem-schema ty)))
+                            sym)
+                          hashmap?
+                          (if-let [[hop a b] (get hm-ops name)]
+                            (let [[kt vt] (zig/map-kv-schema ty)]
+                              (if (= hop :put)
+                                (list 'assoc sym (zexpr->jank a ctx2 kt) (zexpr->jank b ctx2 vt))
+                                (list 'dissoc sym (zexpr->jank a ctx2 kt))))
                             sym)
                           (contains? assigns name)
                           (zexpr->jank (get assigns name) ctx2 ty)
@@ -1424,7 +1466,73 @@
             step-j (zexpr->jank (:rhs (first (:body fstmt))) ctx2 aty)]
         (list 'reduce (list 'fn [asym vsym] step-j) init-j xs-j))
 
-      ;; Pattern F: `while (true)` loop (`loop`/`recur`, with optional FBIP `ArrayList`s!)
+      ;; Pattern D3: FBIP `std.HashMapUnmanaged` `for` loop (`reduce-map-acc`)
+      ;;   var hm: std.HashMapUnmanaged(K, V, ...) = .empty / try jankMapToHashMap(...);
+      ;;   for (xs) |v| { [if (c)] try hm.put(alloc, k, val); }
+      ;;   break :blk try jankMapFromHashMap(K, V, alloc, &hm);
+      (and (>= n 3)
+           (= (:stmt (first stmts)) :var)
+           (vector? (:type (first stmts)))
+           (= (first (:type (first stmts))) :ztype-app)
+           (= (second (:type (first stmts))) "std.HashMapUnmanaged")
+           (= (:stmt (last stmts)) :break)
+           (some (fn [st] (= (:stmt st) :for)) stmts))
+      (let [vstmt (first stmts)
+            bnm (:name vstmt)
+            bsym (symbol bnm)
+            kt (ztype->schema-hint (first (nth (:type vstmt) 2)))
+            vt (ztype->schema-hint (second (nth (:type vstmt) 2)))
+            map-t [:map kt vt]
+            init-e (:init vstmt)
+            init-j (if (and (= (:op init-e) :enum-lit) (= (:name init-e) "empty"))
+                     {}
+                     (zexpr->jank init-e ctx map-t))
+            fstmt (first (filter (fn [st] (= (:stmt st) :for)) stmts))
+            xs-t (zexpr-schema-hint (:iter fstmt) ctx)
+            item-t (cond
+                     (= xs-t :string) :char
+                     (zig/map-schema? xs-t) (let [[k2 v2] (zig/map-kv-schema xs-t)] [:entry k2 v2])
+                     :else (or (zig/vec-elem-schema xs-t) :i32))
+            xs-raw (zexpr->jank (:iter fstmt) ctx xs-t)
+            xs-j (if (= xs-t :string) (list 'vec xs-raw) xs-raw)
+            vnm (:var fstmt)
+            vsym (symbol vnm)
+            ctx2 (-> ctx
+                     (assoc-in [:local-types bnm] map-t)
+                     (assoc-in [:local-syms bnm] bsym)
+                     (assoc-in [:hashmap-vars bnm] bsym)
+                     (assoc-in [:local-types vnm] item-t)
+                     (assoc-in [:local-syms vnm] vsym))
+            match-put (fn [st]
+                        (when (and (= (:stmt st) :expr)
+                                   (= (:op (:expr st)) :try)
+                                   (= (:op (:expr (:expr st))) :call)
+                                   (= (:op (:callee (:expr (:expr st)))) :field)
+                                   (= (:field (:callee (:expr (:expr st)))) "put")
+                                   (= 3 (count (:args (:expr (:expr st))))))
+                          (let [as (:args (:expr (:expr st)))]
+                            [(second as) (nth as 2)])))
+            fbody (:body fstmt)
+            s0 (first fbody)
+            step-j
+            (cond
+              (match-put s0)
+              (let [[ke ve] (match-put s0)]
+                (list 'assoc bsym (zexpr->jank ke ctx2 kt) (zexpr->jank ve ctx2 vt)))
+
+              (and (= (:stmt s0) :if) (= 1 (count (:then s0))) (nil? (:else s0))
+                   (match-put (first (:then s0))))
+              (let [[ke ve] (match-put (first (:then s0)))]
+                (list 'if (zexpr->jank (:cond s0) ctx2 :bool)
+                      (list 'assoc bsym (zexpr->jank ke ctx2 kt) (zexpr->jank ve ctx2 vt))
+                      bsym))
+
+              :else
+              (throw (ex-info (str "jank2lean.zig-verify: unsupported HashMapUnmanaged for-body: " (pr-str fbody))
+                              {:body fbody})))]
+        (list 'reduce (list 'fn [bsym vsym] step-j) init-j xs-j))
+
+      ;; Pattern F: `while (true)` loop (`loop`/`recur`, with optional FBIP `ArrayList`s / `HashMapUnmanaged`s!)
       (and (>= n 1) (= (:stmt (last stmts)) :while))
       (let [var-stmts (butlast stmts)
             wstmt (last stmts)
@@ -1435,15 +1543,24 @@
                             al? (and (vector? (:type vs))
                                      (= (first (:type vs)) :ztype-app)
                                      (= (second (:type vs)) "std.ArrayList"))
-                            ty (if al?
-                                 [:vec (ztype->schema-hint (first (nth (:type vs) 2)))]
-                                 (or (ztype->schema-hint (:type vs)) (zexpr-schema-hint (:init vs) c)))
-                            init-j (if al? [] (zexpr->jank (:init vs) c ty))
+                            hm? (and (vector? (:type vs))
+                                     (= (first (:type vs)) :ztype-app)
+                                     (= (second (:type vs)) "std.HashMapUnmanaged"))
+                            ty (cond
+                                 al? [:vec (ztype->schema-hint (first (nth (:type vs) 2)))]
+                                 hm? [:map (ztype->schema-hint (first (nth (:type vs) 2)))
+                                           (ztype->schema-hint (second (nth (:type vs) 2)))]
+                                 :else (or (ztype->schema-hint (:type vs)) (zexpr-schema-hint (:init vs) c)))
+                            init-j (cond
+                                     al? []
+                                     hm? {}
+                                     :else (zexpr->jank (:init vs) c ty))
                             c2 (-> c
                                    (assoc-in [:local-types nm] ty)
                                    (assoc-in [:local-syms nm] sym)
-                                   (cond-> al? (assoc-in [:arraylist-vars nm] sym)))]
-                        [(conj lvs {:name nm :sym sym :ty ty :array-list? al?})
+                                   (cond-> al? (assoc-in [:arraylist-vars nm] sym))
+                                   (cond-> hm? (assoc-in [:hashmap-vars nm] sym)))]
+                        [(conj lvs {:name nm :sym sym :ty ty :array-list? al? :hashmap? hm?})
                          (conj bs sym init-j)
                          c2]))
                     [[] [] ctx]
@@ -1608,6 +1725,14 @@
       (= cn "jankVecSet") (list 'assoc (zexpr->jank a1 ctx [:vec t0]) (zexpr->jank a2 ctx :i64) (zexpr->jank a3 ctx t0))
       (= cn "jankSliceContains") (list 'contains? (zexpr->jank a0 ctx [:set t0]) (zexpr->jank a1 ctx t0))
       (= cn "jankMapLit") (zexpr->jank a1 ctx [:map t0 t1])
+      (= cn "jankMapFromEntries") (zexpr->jank a1 ctx [:map t0 t1])
+      (= cn "jankMapToHashMap") (zexpr->jank a1 ctx [:map t0 t1])
+      (= cn "jankMapFromHashMap")
+        (let [inner (if (= (:op a1) :addr) (:expr a1) a1)]
+          (if (and (= (:op inner) :var) (contains? (:hashmap-vars ctx) (:name inner)))
+            (get (:hashmap-vars ctx) (:name inner))
+            (zexpr->jank inner ctx [:map t0 t1])))
+      (= cn "jankMapUnwrapVals") (zexpr->jank a1 ctx [:map t0 t1])
       (= cn "jankMapGet") (list 'get (zexpr->jank a0 ctx [:map t0 t1]) (zexpr->jank a1 ctx t0))
       (= cn "jankMapGetDefault") (list 'get (zexpr->jank a0 ctx [:map t0 t1]) (zexpr->jank a1 ctx t0) (zexpr->jank a2 ctx t1))
       (= cn "jankMapContains") (list 'contains? (zexpr->jank a0 ctx [:map t0 t1]) (zexpr->jank a1 ctx t0))
@@ -1702,6 +1827,8 @@
           (cond
             (and (= f "val") (zig/atom-schema? tt))
               (list 'deref (zexpr->jank tgt ctx tt))
+            (and (= f "entries") (zig/map-schema? tt))
+              (zexpr->jank tgt ctx tt)
             (and sinfo (contains? (:fields sinfo) f))
               (list (or (:kw (get-in sinfo [:fields f])) (keyword f)) (zexpr->jank tgt ctx tt))
             (and (= f "key") (zig/entry-schema? tt))
@@ -1732,6 +1859,14 @@
   (let [zt (:type e)
         fields (:fields e)]
     (cond
+      (and (vector? zt) (= (first zt) :ztype-app) (= (second zt) "JankMap"))
+        (let [fm (into {} fields)
+              t0 (if (zig/map-schema? expect) (first (zig/map-kv-schema expect)) (ztype->schema-hint (first (nth zt 2))))
+              t1 (if (zig/map-schema? expect) (second (zig/map-kv-schema expect)) (ztype->schema-hint (second (nth zt 2))))]
+          (if-let [ent (get fm "entries")]
+            (zexpr->jank ent ctx [:map t0 t1])
+            {}))
+
       (and (vector? zt) (= (first zt) :ztype-app) (= (second zt) "JankPair"))
         (let [fm (into {} fields)
               t0 (if (zig/pair-schema? expect) (second expect) (ztype->schema-hint (first (nth zt 2))))

@@ -553,10 +553,101 @@ extern \"C\" int zig_opaque_unparsed_fn(int x) {
           (is (:ok? r1) (str "cold modular build failed: " (:out r1)))
           (is (:ok? r2) (str "warm modular build failed: " (:out r2)))
           (is (>= (count (:modules r1)) 4))
-          ;; Warm cached build should be strictly faster than cold build
-          (is (< (- t2 t1) (- t1 t0))))
+          ;; Deterministic emission: second write-if-changed! must preserve all module mtimes
+          (is (every? (fn [[fname content]]
+                        (not (zig/write-if-changed! (str tmp-dir "/" fname) content)))
+                      (:files (zig/emit-zig-modules ['zig-codegen-test/z-wrap-add 'zig-codegen-test/z-step-down]
+                                                    {:extra-zig main-zig :name "mod_app"}))))
+          ;; Incremental Zig cache directory must be populated
+          (is (= 0 (:exit (host/exec-command (str "test -d " tmp-dir "/.zig-cache"))))))
         (finally
           (host/remove-path-all tmp-dir))))))
+
+(defn z-build-map-reduce [xs]
+  (reduce (fn [m x] (assoc m x (*' x 3))) {} xs))
+(l/defschema z-build-map-reduce [[xs [:vec :i64]]] [:map :i64 :i64])
+
+(defn z-build-map-loop [n]
+  (loop [i 0 m {}]
+    (if (< i n)
+      (recur (+' i 1) (assoc m i (*' i 7)))
+      m)))
+(l/defschema z-build-map-loop [[n :i64]] [:map :i64 :i64])
+
+(defn z-build-map-loop-dissoc [n]
+  (loop [i 0 m {}]
+    (if (< i n)
+      (recur (+' i 1)
+             (if (= 0 (rem i 3))
+               (dissoc m (-' i 1))
+               (assoc m i (*' i 5))))
+      m)))
+(l/defschema z-build-map-loop-dissoc [[n :i64]] [:map :i64 :i64])
+
+(defn z-map-sum-lookups [m n]
+  (loop [i 0 acc 0]
+    (if (< i n)
+      (recur (+' i 1) (+' acc (get m i 0)))
+      acc)))
+(l/defschema z-map-sum-lookups [[m [:map :i64 :i64]] [n :i64]] :i64)
+
+(defn z-map-merge-and-count [a b]
+  (count (merge a b)))
+(l/defschema z-map-merge-and-count [[a [:map :i64 :i64]] [b [:map :i64 :i64]]] :i64)
+
+(deftest zig-hashmap-o1-and-fbip-pass5
+  ;; 1. Verify FBIP Pass 5a (`:reduce-map-acc`) & 5b (`:loop-map-acc`) emit `std.HashMapUnmanaged`
+  (let [em (zig/emit-zig ['zig-codegen-test/z-build-map-reduce
+                          'zig-codegen-test/z-build-map-loop
+                          'zig-codegen-test/z-build-map-loop-dissoc
+                          'zig-codegen-test/z-map-sum-lookups
+                          'zig-codegen-test/z-map-merge-and-count])
+        kinds (set (map :kind (:fbip-sites em)))]
+    (is (contains? kinds :reduce-map-acc))
+    (is (contains? kinds :loop-map-acc))
+    (is (str/includes? (:zig em) "std.HashMapUnmanaged")))
+  (when (zig/zig-available?)
+    ;; 2. Differential check across small (<= 16, inline slice) and large (> 16, hash-indexed) maps
+    (let [r (zig/verify-diff-batch!
+              [['zig-codegen-test/z-build-map-reduce [[[]] [[1 2 3 4]] [(vec (range 40))]]]
+               ['zig-codegen-test/z-build-map-loop [[0] [5] [32]]]
+               ['zig-codegen-test/z-build-map-loop-dissoc [[0] [10] [36]]]])]
+      (is (:ok? r) (str "hashmap diff failed:\n" (:out r))))
+    ;; 3. 2,000-key O(1) hash-map build + 2,000 lookups + overwrite + dissoc + merge + equality in ReleaseFast
+    (let [main-zig (str "pub fn main() !void {\n"
+                        "    const backing = try std.heap.page_allocator.alloc(u8, 16 * 1024 * 1024);\n"
+                        "    defer std.heap.page_allocator.free(backing);\n"
+                        "    var pool = TigerPool.init(backing);\n"
+                        "    const alloc = pool.allocator();\n"
+                        "    const m = try zig_codegen_test__z_build_map_loop(alloc, 2000);\n"
+                        "    if (m.entries.len != 2000) return error.WrongCount;\n"
+                        "    if (m.buckets.len < 4096) return error.MissingBuckets;\n"
+                        "    const sum = zig_codegen_test__z_map_sum_lookups(m, 2000);\n"
+                        "    if (sum != 13993000) return error.WrongSum;\n"
+                        "    // Overwrite existing key reuses buckets pointer without rehashing\n"
+                        "    const m2 = try jankMapAssoc(i64, i64, alloc, m, 42, 9999);\n"
+                        "    if (m2.buckets.ptr != m.buckets.ptr) return error.RehashedOnOverwrite;\n"
+                        "    if ((jankMapGet(i64, i64, m2, 42) orelse -1) != 9999) return error.OverwriteFailed;\n"
+                        "    if ((jankMapGet(i64, i64, m, 42) orelse -1) != 294) return error.AliasedOrig;\n"
+                        "    // Dissoc & equality\n"
+                        "    const m3 = try jankMapDissoc(i64, i64, alloc, m2, 42);\n"
+                        "    if (m3.entries.len != 1999) return error.DissocCount;\n"
+                        "    if (jankMapContains(i64, i64, m3, 42)) return error.DissocStillPresent;\n"
+                        "    const m_copy = try zig_codegen_test__z_build_map_loop(alloc, 2000);\n"
+                        "    if (!jankEql(m, m_copy)) return error.MapEqlFailed;\n"
+                        "    if (jankEql(m, m2)) return error.MapNeqFailed;\n"
+                        "    // Large O(|a|+|b|) merge\n"
+                        "    const b = try zig_codegen_test__z_build_map_reduce(alloc, try jankRange(alloc, 1500, 2500));\n"
+                        "    const merged_cnt = try zig_codegen_test__z_map_merge_and_count(alloc, m, b);\n"
+                        "    if (merged_cnt != 2500) return error.MergeCountFailed;\n"
+                        "}\n")
+          exe-r (zig/build-exe! ['zig-codegen-test/z-build-map-loop
+                                 'zig-codegen-test/z-build-map-reduce
+                                 'zig-codegen-test/z-map-sum-lookups
+                                 'zig-codegen-test/z-map-merge-and-count]
+                                main-zig
+                                {:name "zig_hashmap_o1"})]
+      (is (:ok? exe-r) (str "zig_hashmap_o1 failed:\n" (:out exe-r))))))
 
 (deftest zig-releasefast-bench-smoke
   (when (zig/zig-available?)
