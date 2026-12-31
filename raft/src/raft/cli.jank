@@ -20,6 +20,7 @@
                              and then a client can pass for a node)
     RAFT_SNAPSHOT_THRESHOLD (optional auto-compaction log length threshold, default 512)"
   (:require [clojure.string :as str]
+            [jankifier.math :as math]
             [raft.cluster :as cluster]
             [raft.core :as core]
             [raft.ops :as ops]
@@ -90,25 +91,25 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
        (> current-term last-noop-term)))
 
 (defn should-auto-compact?
-  "Bug #25 fix: trigger snapshot compaction iff committed entries beyond the
-  last snapshot reach at least `threshold` (and `threshold > 0`), guaranteeing
-  we never compact past `commit-index`."
+  "Trigger snapshot compaction iff committed entries beyond the last snapshot reach
+  at least `threshold` (and `threshold > 0`), guaranteeing we never compact past
+  `commit-index`."
   [commit-idx snap-idx threshold]
   (and (> threshold 0)
        (> commit-idx snap-idx)
        (>= (- commit-idx snap-idx) threshold)))
 
 (defn valid-node-config?
-  "Bug #28 fix: validate that node id is positive and belongs to peer-ids
-  before binding network listeners or starting consensus."
+  "Validate that node id is positive and belongs to peer-ids before binding network
+  listeners or starting consensus."
   [node-id peer-ids]
   (and (> node-id 0)
        (core/member? peer-ids node-id)))
 
 (defn valid-port?
-  "Bug #35 fix: TCP/TLS listen port must lie in the valid 1..65535 range."
+  "TCP/TLS listen port must lie in the valid 1..65535 range."
   [port]
-  (and (>= port 1) (<= port 65535)))
+  (<= 1 port math/u16-max))
 
 (defn valid-optional-port?
   "Optional service port (RAFT_CLIENT_PORT / RAFT_HTTP_PORT): 0 disables the
@@ -170,8 +171,22 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
         cert (env-str "RAFT_TLS_CERT" "")
         key (env-str "RAFT_TLS_KEY" "")
         ca (env-str "RAFT_TLS_CA" "")
-        client-ca (env-str "RAFT_TLS_CLIENT_CA" ca)
-        verify-host? (= "1" (env-str "RAFT_TLS_VERIFY_HOST" ""))]
+        raw-client-ca (env-str "RAFT_TLS_CLIENT_CA" "")
+        client-ca (if (empty? raw-client-ca) ca raw-client-ca)
+        raw-verify-host (env-str "RAFT_TLS_VERIFY_HOST" "")
+        any-tls? (or (not (empty? cert))
+                     (not (empty? key))
+                     (not (empty? ca))
+                     (not (empty? raw-client-ca))
+                     (not (empty? raw-verify-host)))
+        all-tls? (and (not (empty? cert))
+                      (not (empty? key))
+                      (not (empty? ca)))
+        verify-host? (cond
+                       (or (= raw-verify-host "") (= raw-verify-host "0") (= raw-verify-host "false")) false
+                       (or (= raw-verify-host "1") (= raw-verify-host "true")) true
+                       :else (throw (ex-info "RAFT_TLS_VERIFY_HOST must be one of 0, 1, false, true"
+                                             {:value raw-verify-host})))]
     (when-not (valid-node-config? id peers)
       (throw (ex-info "RAFT_NODE_ID must be positive and present in RAFT_PEERS" {:id id :peers peers})))
     (when-not (every? (fn [[_ [_ port]]] (valid-port? port)) addresses)
@@ -182,6 +197,11 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
       (throw (ex-info "RAFT_HTTP_PORT must be 0 or in 1..65535" {:http-port http-port})))
     (when (empty? dir)
       (throw (ex-info "RAFT_DATA_DIR must name the directory where this node keeps its data" {:id id})))
+    (when (and any-tls? (not all-tls?))
+      (throw (ex-info "Incomplete TLS configuration: RAFT_TLS_CERT, RAFT_TLS_KEY, and RAFT_TLS_CA must all be set together"
+                      {:cert-set (not (empty? cert))
+                       :key-set (not (empty? key))
+                       :ca-set (not (empty? ca))})) )
     {:id id
      :addresses addresses
      :peers peers
@@ -190,7 +210,7 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
      :http-port http-port
      :election-timeout (if (> timeout 0) (+ timeout (* 300 id)) (+ 400 (* 120 id)))
      :token (if (empty? token) nil token)
-     :tls? (and (not (empty? cert)) (not (empty? key)) (not (empty? ca)))
+     :tls? all-tls?
      :cert cert
      :key key
      :ca ca
@@ -371,11 +391,11 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
 
 (defn stop!
   "Close all links. What the node has is on its disk already."
-  [{:keys [http-server rpc-server net settings server] :raft.io/keys [observer]}]
+  [{:keys [http-server rpc-server rpc net settings server] :raft.io/keys [observer]}]
   (when (some? http-server)
     (http-obs/close-http-server! http-server))
   (when (some? rpc-server)
-    (rpc/close-rpc-server! rpc-server))
+    (rpc/close-rpc-server! rpc-server rpc))
   (transport/close-network! net)
   (metrics/emit-event! observer :info (:id settings) :node-stop
                        {:commit (:commit-index (deref (:state server)))})

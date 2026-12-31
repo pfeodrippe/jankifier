@@ -177,7 +177,7 @@
   (let [rs (expanded-regimes)]
     (nth rs (mod (Math/abs branch-idx) (count rs)))))
 
-(def ^:const ms-ns 1000000)
+(def ms-ns 1000000)
 
 (defn- room-end [{:keys [start_ns end_ns]}]
   (+ (long start_ns) (quot (* 4 (- (long end_ns) (long start_ns))) 5)))

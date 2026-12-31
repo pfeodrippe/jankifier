@@ -18,7 +18,12 @@
             [raft.bin :as bin]
             [raft.cluster :as cluster]
             [raft.core :as core]
+            [raft.http-obs :as http-obs]
             [raft.lz4 :as lz4]
+            [raft.rpc :as rpc]
+            [raft.server :as server]
+            [raft.sm :as sm]
+            [raft.transport :as transport]
             [raft.wire :as wire]))
 
 ;; ---------------------------------------------------------------------------
@@ -404,13 +409,99 @@
                 (boolean? (:ok lz-junk))
                 flipped-ok?)))))))
 
+(defn fuzz-protocol-regressions!
+  "Phase P.7 Hegel regression fuzzer covering all Phase P.1/P.2 real bugs:
+  1. Self-removal refused by `core/can-remove-peer?` (never empties peers).
+  2. Learner majority-ack wait (`rpc/wait-done?` for `:add-learner`) and
+     failover probe preservation (`server/apply-learner-sync!`).
+  3. Leader-lease refusal of disruptive `:round 0` `RequestVote` while
+     hearing a leader (`server/handle-ext!`).
+  4. 1-byte HTTP fragmentation (`http-obs/http-request-complete?`) stays false
+     on every strict prefix and parses cleanly once complete.
+  5. Large `sm/encode-put` keys round-trip without overflow and malformed
+     `:kv-get` requests are rejected cleanly by `rpc/valid-rpc-request?`."
+  ([] (fuzz-protocol-regressions! {}))
+  ([{:keys [cases seed] :or {cases 80}}]
+   (let [run-opts (cond-> {:cases cases}
+                    (some? seed) (assoc :seed seed))]
+     (h/for-all!
+       run-opts
+       (fn [tc]
+         {:ids (draw-cluster-ids tc)
+          :learner (h/draw-int-targeted tc 10000 99999)
+          :key (h/draw-int-targeted tc 0 9000000000000000)
+          :val (h/draw-int tc 0 999)
+          :method (h/draw-one-of tc ["GET" "POST" "DELETE"])
+          :path (h/draw-one-of tc ["/metrics" "/healthz" "/readyz" "/nope"])
+          :bad-key (h/draw-one-of tc [nil "abc" :k [] {}])
+          :hi-term (h/draw-int tc 2 1000)})
+       (fn [{:keys [ids learner key val method path bad-key hi-term]}]
+         (let [;; 1. Self-removal refused & 1-node cluster cannot remove itself (P.1 D-1).
+               leader-id (first ids)
+               s1 (-> (core/new-state leader-id ids)
+                      (assoc :role :leader :current-term 1 :voted-for leader-id :commit-index 1
+                             :log [(core/entry 0 0 nil) (core/entry 1 1 42)]))
+               solo (-> (core/new-state leader-id [leader-id])
+                        (assoc :role :leader :current-term 1 :voted-for leader-id :commit-index 1
+                               :log [(core/entry 0 0 nil) (core/entry 1 1 42)]))
+               no-self-rem? (and (not (core/can-remove-peer? s1 leader-id))
+                                 (not (core/can-remove-peer? solo leader-id)))
+
+               ;; 2. Learner majority-ack wait & failover probe preservation (P.1 D-4).
+               w-solo (assoc (rpc/make-wait 1 :add-learner 1 0 learner 0 1 9999) :acks [leader-id])
+               w-all  (assoc w-solo :acks ids)
+               learner-wait-ok? (and (not (rpc/wait-done? s1 w-solo))
+                                     (rpc/wait-done? s1 w-all))
+
+               ;; 3. Disruptive :round 0 RequestVote refused while hearing leader (P.6 C-1).
+               net (transport/memory-network)
+               now (atom 100)
+               fol (server/new-server (second ids) ids net
+                                      {:clock (fn [] (deref now))
+                                       :election-timeout 150})
+               _ (reset! (:election-deadline fol) 250)
+               term-before (:current-term (deref (:state fol)))
+               rv0 (assoc (core/vote-request leader-id (second ids) (+ term-before hi-term)
+                                             leader-id 10 10)
+                          :round 0)
+               _ (server/handle-ext! fol rv0)
+               lease-ok? (= term-before (:current-term (deref (:state fol))))
+
+               ;; 4. 1-byte HTTP fragmentation (P.2 D-4).
+               req-str (str method " " path " HTTP/1.1\r\nHost: x\r\n\r\n")
+               n (count req-str)
+               prefixes-incomplete?
+               (every? (fn [k] (not (http-obs/http-request-complete? (subs req-str 0 k))))
+                       (range 1 n))
+               complete-ok? (and (http-obs/http-request-complete? req-str)
+                                 (= {:method method :path path}
+                                    (http-obs/parse-http-request-line req-str)))
+
+               ;; 5. Large encode-put keys & malformed :kv-get rejection (P.2).
+               enc-cmd (sm/encode-put key val)
+               kv-ok? (and (sm/kv-put? enc-cmd)
+                           (= key (sm/decode-key enc-cmd))
+                           (= val (sm/decode-val enc-cmd))
+                           (not (rpc/valid-rpc-request? {:op :kv-get :key bad-key}))
+                           (rpc/valid-rpc-request? {:op :kv-get :key key}))]
+           (and no-self-rem?
+                learner-wait-ok?
+                lease-ok?
+                prefixes-incomplete?
+                complete-ok?
+                kv-ok?)))))))
+
 (defn -main
   "Standalone Hegel stateful Raft DST runner (`lein run -m raft.hegel-dst [cases]`)."
   [& args]
   (let [cases (if (seq args) (read-string (first args)) 200)
         r1 (fuzz-cluster-safety! {:cases cases})
-        r2 (fuzz-bin-wire-lz4! {:cases cases})]
+        r2 (fuzz-bin-wire-lz4! {:cases cases})
+        r3 (fuzz-protocol-regressions! {:cases cases})]
     (println "raft.hegel-dst cluster:" (select-keys r1 [:status :valid-count :cases-run :origin]))
     (println "raft.hegel-dst bin/lz4:" (select-keys r2 [:status :valid-count :cases-run :origin]))
-    (when (or (not= :passed (:status r1)) (not= :passed (:status r2)))
-      (throw (ex-info "raft.hegel-dst failed" {:cluster r1 :bin-lz4 r2})))))
+    (println "raft.hegel-dst regressions:" (select-keys r3 [:status :valid-count :cases-run :origin]))
+    (when (or (not= :passed (:status r1))
+              (not= :passed (:status r2))
+              (not= :passed (:status r3)))
+      (throw (ex-info "raft.hegel-dst failed" {:cluster r1 :bin-lz4 r2 :regressions r3})))))

@@ -1,0 +1,2945 @@
+(ns raft.proof.learner-safety
+  "Formal verification of the versioned quorum-read learner register and joint-quorum
+  voter-reconfiguration barrier (`raft.ops`, `raft.rpc`).
+
+  What is proved over the real production `raft.ops` and `raft.rpc` code:
+  1. `stale-write-never-overwrites-newer-learner`: `ops/apply-learner-sync-step`
+     never lets a probe (`seq < 0`) or a stale/equal `(ver-term, ver-seq)` write
+     overwrite a follower's newer durable learner state.
+  2. `removed-peer-empty-write-overwrites-stale-learner`: `ops/apply-learner-sync-step`
+     applies an empty-list write (`[]`, `seq >= 0`) with strictly newer `(ver-term, ver-seq)`,
+     so a promoted-then-removed peer cannot return as a learner.
+  3. `acknowledged-learner-survives-failover-and-reconfig`: starting directly from a
+     `fresh-cluster` (term 0, empty learner maps, empty network), across ANY finite pre-history
+     of elections, crashes, lost/reordered messages, prior writes, and voter reconfigs, once a
+     synced alive leader in `t0 > 0` runs real `ops/add-learner` + `ops/bump-learner-ver` and
+     collects majority durable `:sync-learners-ack` replies through real
+     `raft.rpc/{make-wait,read-check-answer?,add-learner-ack,wait-done?}` (answering `:ok`),
+     across ANY finite subsequent sequence of:
+     - follower & leader crashes (wiping volatile state, keeping durable `raft.learners`),
+     - arbitrary lost, reordered, or duplicated `:sync-learners` / `:sync-learners-ack` messages,
+     - arbitrary leader elections (including new leaders starting with non-empty stale lists),
+     - subsequent `add-learner` writes, and
+     - arbitrary dynamic voter reconfigurations (`V0 -> V1 -> ... -> Vk`) gated by real
+       `ops/learners-reconfig-safe?` (no fixed voter set assumption!),
+     every later alive leader that completes its majority read (`ops/learner-synced?`) STILL
+     has the acknowledged learner until it is promoted or removed.
+     Modeling scope: `step-reconfig` models committed voter-set transitions cluster-wide;
+     per-node log-driven uncommitted config rollbacks are outside this theorem's model
+     (one-at-a-time reconfig and `core/can-remove-peer?` refusing leader self-removal are
+     proved separately in `raft.proof.membership-safety` and `raft.proof.prod-features-safety`).
+  4. Five real production `l/defmutant`s (`:caught`) directly on `ops/learners-reconfig-safe?`,
+     `ops/apply-learner-ack-step`, `ops/apply-learner-sync-step`, and `rpc/add-learner-ack`."
+  (:require [jank2lean :as l :refer [by <- ?_]]
+            [raft.core :as core]
+            [raft.ops :as ops]
+            [raft.protocol :as protocol]
+            [raft.rpc :as rpc]
+            [raft.proof.model :refer [LearnerAckResult LearnerMeta LearnerSyncResult Message RaftState]]
+            [raft.proof.votes :as votes]
+            [raft.proof.world]
+            [lean.and :as And]
+            [lean.bool :as Bool]
+            [lean.eq :as Eq]
+            [lean.false :as False]
+            [lean.iff :as Iff]
+            [lean.list :as List]
+            [lean.nat :as Nat]
+            [lean.or :as Or]
+            [lean.core :refer [Int Int32 Bool False absurd if-fails if-holds rfl]]))
+
+(l/defstruct-model LearnerReadIndexRes
+  [[:ok :bool] [:read-index :i64] [:term :nat]])
+
+(l/defstruct-model LearnerWait
+  [[:fd :i32]
+   [:op :keyword]
+   [:term :nat]
+   [:index Int]
+   [:client-id :i32]
+   [:request-id :i32]
+   [:seq Int]
+   [:acks [:vec :i32]]
+   [:deadline :i64]])
+
+(l/defschema raft.protocol/member-acks [[peers [:vec :i32]] [acks [:vec :i32]]] [:vec :i32])
+(l/defschema raft.protocol/read-index-ready? [[state RaftState]] :bool)
+(l/defschema raft.protocol/confirm-read-index [[state RaftState] [acks [:vec :i32]]] LearnerReadIndexRes)
+(l/defschema raft.rpc/make-wait
+  [[fd :i32] [op :keyword] [term :nat] [index Int] [client-id :i32] [request-id :i32] [seq Int] [deadline :i64]]
+  LearnerWait)
+(l/defschema raft.rpc/read-check-answer? [[state RaftState] [msg Message]] :bool)
+(l/defschema raft.rpc/add-learner-ack [[w LearnerWait] [msg Message]] LearnerWait)
+(l/defschema raft.rpc/wait-done? [[state RaftState] [w LearnerWait]] :bool)
+
+;; ---------------------------------------------------------------------------
+;; 1. Lexicographic version order properties on real `ops/learner-ver-{gt?,ge?}`
+;; ---------------------------------------------------------------------------
+
+(l/deflemma ver-ge-refl
+  [[t :nat] [s Int]]
+  (= (ops/learner-ver-ge? t s t s) true)
+  {:proof [(l/simp [ops/learner-ver-ge?])]})
+
+(l/deflemma ver-ge-of-gt
+  [[t1 :nat] [s1 Int] [t2 :nat] [s2 Int]]
+  (l/given [h [(= (ops/learner-ver-gt? t1 s1 t2 s2) true) "reflexive order >= only follows from strict > when strict order holds"]]
+    (= (ops/learner-ver-ge? t1 s1 t2 s2) true))
+  {:proof [(l/simp [ops/learner-ver-gt? ops/learner-ver-ge?] :at [h :goal]) l/omega]})
+
+(l/deflemma ver-ge-trans
+  [[t1 :nat] [s1 Int] [t2 :nat] [s2 Int] [t3 :nat] [s3 Int]]
+  (l/given [h12 [(= (ops/learner-ver-ge? t1 s1 t2 s2) true) "first link of the monotonic version chain needed for transitivity"]
+            h23 [(= (ops/learner-ver-ge? t2 s2 t3 s3) true) "second link of the monotonic version chain needed for transitivity"]]
+    (= (ops/learner-ver-ge? t1 s1 t3 s3) true))
+  {:proof [(l/simp [ops/learner-ver-ge?] :at [h12 h23 :goal]) l/omega]})
+
+(l/deflemma ver-ge-or-gt
+  [[t1 :nat] [s1 Int] [t2 :nat] [s2 Int]]
+  (or (= (ops/learner-ver-ge? t1 s1 t2 s2) true)
+      (= (ops/learner-ver-gt? t2 s2 t1 s1) true))
+  {:proof [(l/simp [ops/learner-ver-ge? ops/learner-ver-gt?]) l/omega]})
+
+(l/deflemma ver-ge-pos-term
+  [[t :nat] [s Int] [t0 :nat] [s0 Int]]
+  (l/given [hge [(= (ops/learner-ver-ge? t s t0 s0) true) "bounds (t, s) above the acknowledged version (t0, s0)"]
+            ht0 [(< 0 t0) "only writes in term >= 1 carry a positive term; term 0 allows (0, s) with s >= s0"]]
+    (< 0 t))
+  {:proof [(l/simp [ops/learner-ver-ge?] :at hge) l/omega]})
+
+(l/deflemma bump-learner-ver-ge
+  "Bumping a leader's learner version in term `(:current-term st) >= (:ver-term m)`
+  never decreases `(ver-term, ver-seq)` and sets `:synced-term = (:current-term st)`."
+  [[st RaftState] [m LearnerMeta]]
+  (l/given [hle [(<= (:ver-term m) (:current-term st)) "a stale-term leader would lower ver-term when overwriting with current-term"]
+            hfit [(l/implies (= (:ver-term m) (:current-term st)) (< (:ver-seq m) 9223372036854775807))
+                  "prevents signed 64-bit wraparound when incrementing ver-seq within the same term"]]
+    (let [m2 (ops/bump-learner-ver st m)]
+      (and (= (ops/learner-ver-ge? (:ver-term m2) (:ver-seq m2) (:ver-term m) (:ver-seq m)) true)
+           (= (:ver-term m2) (:current-term st))
+           (= (:synced-term m2) (:current-term st))
+           (= (:write-acks m2) [(:id st)]))))
+  {:proof [(l/unfold ops/bump-learner-ver)
+           (l/simp [ops/learner-ver-ge?])
+           (l/if [heq (= (:ver-term m) (:current-term st))]
+             [(l/have hf := (hfit heq))
+              (l/simp [heq]) l/omega]
+             [(l/simp [heq]) l/omega])]})
+
+;; ---------------------------------------------------------------------------
+;; 2. List membership, `clean-learners`, `add-learner`, and quorum overlap
+;; ---------------------------------------------------------------------------
+
+(l/deflemma member-iff-in
+  [[xs [:vec :i32]] [x :i32]]
+  (l/iff (= (core/member? xs x) true) (l/in? x xs))
+  {:proof [(l/simp [core/member?])]})
+
+(l/deflemma add-vote-mem-iff
+  [[xs [:vec :i32]] [y :i32] [x :i32]]
+  (l/iff (l/in? x (core/add-vote xs y)) (or (l/in? x xs) (= x y)))
+  {:proof [(l/unfold core/add-vote)
+           (l/if [hm (= (core/member? xs y) true)]
+             [(l/have hy (l/in? y xs) := ((Iff/forward (member-iff-in xs y)) hm))
+              (l/simp [hm])
+              (l/intro heq) (l/rw [heq]) (l/exact hy)]
+             [(l/simp [hm])])]})
+
+(l/deflemma add-vote-acc-len-ge
+  [[xs [:vec :i32]] [acc [:vec :i32]]]
+  (<= (l/len acc) (l/len (reduce core/add-vote-acc acc xs)))
+  {:proof [(l/induction xs :generalizing [acc] :ih ih
+             [] [(l/simp)]
+             [y & ys]
+             [(l/simp :only [List/foldl])
+              (l/have hstep (<= (l/len acc) (l/len (core/add-vote-acc acc y)))
+                :by [(l/unfold core/add-vote-acc core/add-vote) (l/split) [l/omega] [(l/simp)]])
+              (l/have hr := (ih (core/add-vote-acc acc y)))
+              l/omega])]})
+
+(l/deflemma distinct-votes-nonempty-of-ne
+  [[vs [:vec :i32]]]
+  (l/given [hne [(not= vs []) "empty vote lists deduplicate to length 0, so at least one vote is required for length >= 1"]]
+    (<= 1 (l/len (core/distinct-votes vs))))
+  {:proof [(l/unfold core/distinct-votes)
+           (l/cases vs
+             [] [(l/exact (absurd rfl hne))]
+             [a & as]
+             [(l/simp :only [List/foldl])
+              (l/have h1 (<= 1 (l/len (core/add-vote-acc [] a)))
+                :by [(l/simp [core/add-vote-acc core/add-vote core/member?])])
+              (l/have h2 := (add-vote-acc-len-ge as (core/add-vote-acc [] a)))
+              l/omega])]})
+
+(l/deflemma distinct-votes-nonempty-len
+  [[xs [:vec :i32]] [y :i32]]
+  (<= 1 (l/len (core/distinct-votes (core/add-vote xs y))))
+  {:proof [(l/have hne (not= (core/add-vote xs y) [])
+             :by [(l/intro he)
+                  (l/have hm (l/in? y (core/add-vote xs y))
+                    :by [(l/apply (Iff/backward (add-vote-mem-iff xs y y))) (l/exact (Or/right rfl))])
+                  (l/rw [he] :at hm) (l/simp :at hm)])
+           (l/exact (distinct-votes-nonempty-of-ne (core/add-vote xs y) hne))]})
+
+(l/deflemma add-learner-preserves-member
+  [[st RaftState] [ls [:vec :i32]] [other :i32] [target :i32]]
+  (l/given [hin [(= (core/member? ls target) true) "monotonicity only preserves learners already present before adding another"]]
+    (= (core/member? (ops/add-learner st ls other) target) true))
+  {:proof [(l/unfold ops/add-learner)
+           (l/have ht (l/in? target ls) := ((Iff/forward (member-iff-in ls target)) hin))
+           (l/split)
+           [(l/apply (Iff/backward (member-iff-in _ target)))
+            (l/simp [ht])]
+           [(l/exact hin)]]})
+
+(l/deflemma clean-learners-fold-keeps
+  [[st RaftState] [ls [:vec :i32]] [acc [:vec :i32]] [target :i32]]
+  (l/given [hpos [(< 0 target) "clean-learners filters out non-positive sentinel IDs"]
+            hnotp [(= (core/member? (:peers st) target) false) "clean-learners strips any ID that has already been promoted into voting :peers"]
+            hin [(or (l/in? target acc) (l/in? target ls)) "loop invariant carrying witness of target across the fold boundary"]]
+    (l/in? target (reduce (fn [a p] (ops/add-learner st a p)) acc ls)))
+  {:proof [(l/induction ls :generalizing [acc] :ih ih
+             [] [(l/simp) (l/rcases hin [ha hl]) [(l/exact ha)] [(l/simp :at hl)]]
+             [p & ps]
+             [(l/simp :only [List/foldl])
+              (l/apply ih)
+              (l/rcases hin [ha hl])
+              [(l/apply Or/left)
+               (l/exact ((Iff/forward (member-iff-in _ target))
+                         (add-learner-preserves-member st acc p target ((Iff/backward (member-iff-in acc target)) ha))))]
+              [(l/simp :at hl)
+               (l/rcases hl [heq hrest])
+               [(l/apply Or/left)
+                (l/rw [(<- heq)])
+                (l/unfold ops/add-learner)
+                (l/if [halready (= (core/member? acc target) true)]
+                  [(l/simp [halready]) (l/exact ((Iff/forward (member-iff-in acc target)) halready))]
+                  [(l/simp [hpos hnotp halready])])]
+               [(l/exact (Or/right hrest))]]])]})
+
+(l/deflemma clean-learners-preserves-member
+  [[st RaftState] [ls [:vec :i32]] [target :i32]]
+  (l/given [hpos [(< 0 target) "clean-learners drops non-positive IDs"]
+            hnotp [(= (core/member? (:peers st) target) false) "clean-learners intentionally strips promoted voters from the learner list"]
+            hin [(= (core/member? ls target) true) "clean-learners never invents learners not present in the input list"]]
+    (= (core/member? (ops/clean-learners st ls) target) true))
+  {:proof [(l/unfold ops/clean-learners)
+           (l/simp)
+           (l/apply (Iff/backward (member-iff-in _ target)))
+           (l/exact (clean-learners-fold-keeps st ls [] target hpos hnotp
+                      (Or/right ((Iff/forward (member-iff-in ls target)) hin))))]})
+
+(l/deflemma majorities-have-common-member
+  "Any two subsets `a` and `b` of a duplicate-free voter set `peers` that each form a
+  `raft.core/majority?` share at least one voting peer `x`."
+  [[peers [:vec :i32]] [a [:vec :i32]] [b [:vec :i32]]]
+  (l/given [hnd [(l/nodup? peers) "pigeonhole over |peers| fails if duplicate voter IDs inflate |peers|"]
+            hsa [(l/forall [x :in a] (l/in? x peers)) "outsiders in a would bypass quorum intersection with voters in peers"]
+            hsb [(l/forall [x :in b] (l/in? x peers)) "outsiders in b would bypass quorum intersection with voters in peers"]
+            hma [(= (core/majority? peers a) true) "pigeonhole requires |a| > |peers|/2"]
+            hmb [(= (core/majority? peers b) true) "pigeonhole requires |b| > |peers|/2"]]
+    (l/exists [x :i32] (and (l/in? x a) (l/in? x b))))
+  {:proof [(l/if [hex (l/exists [x :i32] (and (l/in? x a) (l/in? x b)))]
+             [(l/exact hex)]
+             [(l/have hdisj (l/forall [x :i32] (l/implies (l/in? x a) (l/implies (l/in? x b) false)))
+                :by [(l/intro x hxa hxb) (l/exact (hex [x hxa hxb]))])
+              (l/exact (False/elim (votes/majority-intersection peers a b hnd hsa hsb hma hmb hdisj)))])]})
+
+;; ---------------------------------------------------------------------------
+;; 3. Universal theorems on real `ops/apply-learner-sync-step` (Bugs #1 & #2)
+;; ---------------------------------------------------------------------------
+
+(l/defthm stale-write-never-overwrites-newer-learner
+  "Universal safety on real `raft.ops/apply-learner-sync-step`:
+  1. Probes (`:seq < 0`) NEVER overwrite follower learner state.
+  2. Writes (`:seq >= 0`) with version `<=` the follower's current `(ver-term, ver-seq)`
+     NEVER overwrite follower learner state.
+  3. In all cases, a follower's durable `(ver-term, ver-seq)` never decreases."
+  [[state RaftState] [learners [:vec :i32]] [meta LearnerMeta] [msg Message]]
+  (let [r (ops/apply-learner-sync-step state learners meta msg)]
+    (and (= (ops/learner-ver-ge? (:ver-term (:meta r)) (:ver-seq (:meta r))
+                                 (:ver-term meta) (:ver-seq meta)) true)
+         (l/implies (< (:seq msg) 0)
+           (and (= (:changed r) false)
+                (= (:learners r) learners)
+                (= (:meta r) meta)))
+         (l/implies (= (ops/learner-ver-ge? (:ver-term meta) (:ver-seq meta)
+                                            (:last-log-term msg) (:last-log-index msg)) true)
+           (and (= (:changed r) false)
+                (= (:learners r) learners)
+                (= (:meta r) meta)))))
+  {:proof [(l/unfold ops/apply-learner-sync-step)
+           (l/if [hc (and (= (:type msg) :sync-learners)
+                          (not= (:role state) :leader)
+                          (>= (:term msg) (:current-term state)))]
+             [(l/if [hu (and (>= (:seq msg) 0)
+                             (= (ops/learner-ver-gt? (:last-log-term msg) (:last-log-index msg)
+                                                     (:ver-term meta) (:ver-seq meta)) true))]
+                [(l/refine [?_ ?_ ?_])
+                 [(l/simp [hc hu]) (l/exact (ver-ge-of-gt _ _ _ _ (And/right hu)))]
+                 [(l/intro hneg) (l/have h0 := (And/left hu)) l/omega]
+                 [(l/intro hge) (l/have hlt := (And/right hu))
+                  (l/simp [ops/learner-ver-ge? ops/learner-ver-gt?] :at [hge hlt])
+                  l/omega]]
+                [(l/simp [hc hu ver-ge-refl])])]
+             [(l/simp [hc ver-ge-refl])])]})
+
+(l/defthm removed-peer-empty-write-overwrites-stale-learner
+  "Universal regression theorem (Bug #2) on real `raft.ops/apply-learner-sync-step`:
+  when a leader sends an empty learner list `[]` (`:seq >= 0`) with strictly newer
+  `(ver-term, ver-seq)` to a non-leader holding stale learners, the follower overwrites
+  its learners with `[]` and replies `:sync-learners-ack` carrying `[]`."
+  [[state RaftState] [stale [:vec :i32]] [meta LearnerMeta] [msg Message]]
+  (l/given [htype [(= (:type msg) :sync-learners) "apply-learner-sync-step intentionally ignores non-:sync-learners messages"]
+            hfol  [(not= (:role state) :leader) "leaders never apply follower sync writes to themselves"]
+            hterm [(>= (:term msg) (:current-term state)) "stale-term leaders are ignored so deposed leaders cannot overwrite learners"]
+            hseq  [(>= (:seq msg) 0) "negative seq denotes a read-only probe that must not mutate follower state"]
+            hgt   [(= (ops/learner-ver-gt? (:last-log-term msg) (:last-log-index msg)
+                                           (:ver-term meta) (:ver-seq meta)) true)
+                   "older or equal versions are ignored to preserve register monotonicity"]
+            hemp  [(= (:snapshot-config msg) []) "models the post-promote/post-remove empty learner list regression case"]]
+    (let [r (ops/apply-learner-sync-step state stale meta msg)]
+      (and (= (:changed r) true)
+           (= (:learners r) [])
+           (= (:ver-term (:meta r)) (:last-log-term msg))
+           (= (:ver-seq (:meta r)) (:last-log-index msg))
+           (= (:reply r)
+              (l/some-val (ops/sync-learners-ack-msg (:id state) (:from msg) (:term msg) (:seq msg)
+                                                     (:last-log-term msg) (:last-log-index msg) []))))))
+  {:proof [(l/simp [ops/apply-learner-sync-step ops/clean-learners htype hfol hterm hseq hgt hemp])]})
+
+;; ---------------------------------------------------------------------------
+;; 4. Full multi-step distributed cluster model (crashes, lost/reordered msgs,
+;;    leader failovers with stale non-empty lists, and dynamic voter reconfigs)
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model NodeLearnerState
+  [[:learners [:vec :i32]]
+   [:meta LearnerMeta]])
+
+(l/defstruct-model LearnerCluster
+  [[:voters [:vec :i32]]
+   [:leader :i32]
+   [:leader-alive :bool]
+   [:term :nat]
+   [:nodes [:map :i32 NodeLearnerState]]
+   [:net [:vec Message]]])
+
+(l/defstruct-model LearnerStep
+  [[:kind :keyword]
+   [:node :i32]
+   [:msg Message]
+   [:other :i32]
+   [:new-term :nat]
+   [:new-voters [:vec :i32]]])
+
+(defn node-ls [cl id]
+  (get (:nodes cl) id {:learners [] :meta (ops/empty-learner-meta)}))
+(l/defschema node-ls [[cl LearnerCluster] [id :i32]] NodeLearnerState)
+
+(defn node-raft-state [cl id]
+  (assoc (core/new-state id (:voters cl))
+         :current-term (:term cl)
+         :role (if (and (:leader-alive cl) (= id (:leader cl))) :leader :follower)))
+(l/defschema node-raft-state [[cl LearnerCluster] [id :i32]] RaftState)
+
+(defn crash-meta [m]
+  (assoc m :synced-term 0 :probe-term 0 :probe-acks [] :write-acks []))
+(l/defschema crash-meta [[m LearnerMeta]] LearnerMeta)
+
+(defn append-opt-msg [net rep fallback]
+  (if (some? rep) (conj net (or rep fallback)) net))
+(l/defschema append-opt-msg [[net [:vec Message]] [rep [:maybe Message]] [fallback Message]] [:vec Message])
+
+(defn step-deliver-sync [cl id msg]
+  (let [st (node-raft-state cl id)
+        cur (node-ls cl id)
+        r (ops/apply-learner-sync-step st (:learners cur) (:meta cur) msg)
+        nodes' (assoc (:nodes cl) id {:learners (:learners r) :meta (:meta r)})
+        net' (append-opt-msg (:net cl) (:reply r) msg)]
+    (assoc cl :nodes nodes' :net net')))
+(l/defschema step-deliver-sync [[cl LearnerCluster] [id :i32] [msg Message]] LearnerCluster)
+
+(defn step-deliver-ack [cl msg other]
+  (if (:leader-alive cl)
+    (let [lid (:leader cl)
+          st (node-raft-state cl lid)
+          cur (node-ls cl lid)
+          r (ops/apply-learner-ack-step st (:learners cur) (:meta cur) msg)
+          nodes' (assoc (:nodes cl) lid {:learners (:learners r) :meta (:meta r)})
+          net' (if (:broadcast r)
+                 (conj (:net cl)
+                       (ops/sync-learners-msg lid other (:term cl) 0
+                                              (:ver-term (:meta r)) (:ver-seq (:meta r))
+                                              (:learners r)))
+                 (:net cl))]
+      (assoc cl :nodes nodes' :net net'))
+    cl))
+(l/defschema step-deliver-ack [[cl LearnerCluster] [msg Message] [other :i32]] LearnerCluster)
+
+(defn step-send-sync [cl other]
+  (if (:leader-alive cl)
+    (let [lid (:leader cl)
+          st (node-raft-state cl lid)
+          cur (node-ls cl lid)
+          m (:meta cur)
+          seq-n (if (ops/learner-synced? st m) 0 -1)
+          msg (ops/sync-learners-msg lid other (:term cl) seq-n
+                                     (:ver-term m) (:ver-seq m) (:learners cur))]
+      (assoc cl :net (conj (:net cl) msg)))
+    cl))
+(l/defschema step-send-sync [[cl LearnerCluster] [other :i32]] LearnerCluster)
+
+(defn step-crash [cl id]
+  (let [cur (node-ls cl id)
+        nodes' (assoc (:nodes cl) id {:learners (:learners cur) :meta (crash-meta (:meta cur))})]
+    (assoc cl
+           :nodes nodes'
+           :leader-alive (if (= id (:leader cl)) false (:leader-alive cl)))))
+(l/defschema step-crash [[cl LearnerCluster] [id :i32]] LearnerCluster)
+
+(defn step-elect [cl nid new-term]
+  (if (and (> new-term (:term cl))
+           (core/member? (:voters cl) nid))
+    (let [cur (node-ls cl nid)
+          nodes' (assoc (:nodes cl) nid {:learners (:learners cur) :meta (crash-meta (:meta cur))})]
+      (assoc cl :leader nid :leader-alive true :term new-term :nodes nodes'))
+    cl))
+(l/defschema step-elect [[cl LearnerCluster] [nid :i32] [new-term :nat]] LearnerCluster)
+
+(defn step-add-other [cl other]
+  (if (:leader-alive cl)
+    (let [lid (:leader cl)
+          st (node-raft-state cl lid)
+          cur (node-ls cl lid)]
+      (if (ops/learner-synced? st (:meta cur))
+        (let [ls' (ops/add-learner st (:learners cur) other)
+              m' (ops/bump-learner-ver st (:meta cur))
+              nodes' (assoc (:nodes cl) lid {:learners ls' :meta m'})]
+          (assoc cl :nodes nodes'))
+        cl))
+    cl))
+(l/defschema step-add-other [[cl LearnerCluster] [other :i32]] LearnerCluster)
+
+(defn step-reconfig [cl nv]
+  (if (:leader-alive cl)
+    (let [lid (:leader cl)
+          st (node-raft-state cl lid)
+          cur (node-ls cl lid)]
+      (if (and (ops/learners-reconfig-safe? st (:meta cur) nv)
+               (core/member? nv lid))
+        (assoc cl :voters nv)
+        cl))
+    cl))
+(l/defschema step-reconfig [[cl LearnerCluster] [nv [:vec :i32]]] LearnerCluster)
+
+(defn learner-step
+  "One cluster transition over real `raft.ops`."
+  [cl step]
+  (let [k (:kind step)]
+    (cond
+      (= k :deliver-sync) (step-deliver-sync cl (:node step) (:msg step))
+      (= k :deliver-ack)  (step-deliver-ack cl (:msg step) (:other step))
+      (= k :send-sync)    (step-send-sync cl (:other step))
+      (= k :crash)        (step-crash cl (:node step))
+      (= k :elect)        (step-elect cl (:node step) (:new-term step))
+      (= k :add-other)    (step-add-other cl (:other step))
+      (= k :reconfig)     (step-reconfig cl (:new-voters step))
+      :else cl)))
+(l/defschema learner-step [[cl LearnerCluster] [step LearnerStep]] LearnerCluster)
+
+(l/defprop step-valid?
+  "Admissible step of the learner cluster (messages come from `:net`, voter sets are
+  duplicate-free, `target` is not promoted into `:new-voters`, and `:ver-seq` stays
+  below `INT64_MAX`)."
+  [[target :i32] [cl LearnerCluster] [step LearnerStep]]
+  (and (l/implies (or (= (:kind step) :deliver-sync) (= (:kind step) :deliver-ack))
+         (l/in? (:msg step) (:net cl)))
+       (l/implies (= (:kind step) :reconfig)
+         (and (l/nodup? (:new-voters step))
+              (= (core/member? (:new-voters step) target) false)))
+       (l/forall [id :i32] (< (:ver-seq (:meta (node-ls cl id))) 9223372036854775807))))
+
+(l/defprop cluster-inv?
+  "Inductive safety invariant for an acknowledged learner `target` written at `(t0, s0)` (`t0 > 0`)."
+  [[target :i32] [t0 :nat] [s0 Int] [cl LearnerCluster]]
+  (and (< 0 target)
+       (< 0 t0)
+       (l/nodup? (:voters cl))
+       (= (core/member? (:voters cl) (:leader cl)) true)
+       (= (core/member? (:voters cl) target) false)
+       (l/forall [id :i32] (<= (:ver-term (:meta (node-ls cl id))) (:term cl)))
+       (l/forall [m :in (:net cl)]
+         (and (<= (:term m) (:term cl))
+              (<= (:last-log-term m) (:term cl))))
+       (l/forall [id :i32]
+         (l/implies (= (ops/learner-ver-ge? (:ver-term (:meta (node-ls cl id)))
+                                            (:ver-seq (:meta (node-ls cl id))) t0 s0) true)
+           (= (core/member? (:learners (node-ls cl id)) target) true)))
+       (l/forall [m :in (:net cl)]
+         (l/implies (= (ops/learner-ver-ge? (:last-log-term m) (:last-log-index m) t0 s0) true)
+           (= (core/member? (:snapshot-config m) target) true)))
+       (l/forall [m :in (:net cl)]
+         (l/implies (= (:type m) :sync-learners-ack)
+           (= (ops/learner-ver-ge? (:ver-term (:meta (node-ls cl (:from m))))
+                                   (:ver-seq (:meta (node-ls cl (:from m))))
+                                   (:last-log-term m) (:last-log-index m)) true)))
+       (l/exists [q [:vec :i32]]
+         (and (l/forall [x :in q] (l/in? x (:voters cl)))
+              (= (core/majority? (:voters cl) q) true)
+              (l/forall [x :in q]
+                (= (ops/learner-ver-ge? (:ver-term (:meta (node-ls cl x)))
+                                        (:ver-seq (:meta (node-ls cl x))) t0 s0) true))
+              (l/implies (= (:leader-alive cl) true)
+                (and (l/implies (= (ops/learner-synced? (node-raft-state cl (:leader cl))
+                                                        (:meta (node-ls cl (:leader cl)))) true)
+                       (and (= (ops/learner-ver-ge? (:ver-term (:meta (node-ls cl (:leader cl))))
+                                                    (:ver-seq (:meta (node-ls cl (:leader cl))))
+                                                    t0 s0) true)
+                            (l/forall [p :in (:write-acks (:meta (node-ls cl (:leader cl))))]
+                              (= (ops/learner-ver-ge? (:ver-term (:meta (node-ls cl p)))
+                                                      (:ver-seq (:meta (node-ls cl p)))
+                                                      (:ver-term (:meta (node-ls cl (:leader cl))))
+                                                      (:ver-seq (:meta (node-ls cl (:leader cl))))) true))))
+                     (l/implies (= (ops/learner-synced? (node-raft-state cl (:leader cl))
+                                                        (:meta (node-ls cl (:leader cl)))) false)
+                       (and (l/implies (= (:probe-term (:meta (node-ls cl (:leader cl)))) (:term cl))
+                              (and (l/forall [p :in (:probe-acks (:meta (node-ls cl (:leader cl))))]
+                                     (l/in? p (:voters cl)))
+                                   (l/forall [p :in (:probe-acks (:meta (node-ls cl (:leader cl))))]
+                                     (l/implies (l/in? p q)
+                                       (= (ops/learner-ver-ge? (:ver-term (:meta (node-ls cl (:leader cl))))
+                                                               (:ver-seq (:meta (node-ls cl (:leader cl))))
+                                                               t0 s0) true)))))
+                            (l/forall [m :in (:net cl)]
+                              (l/implies (= (:type m) :sync-learners-ack) (= (:term m) (:term cl))
+                                         (l/in? (:from m) q)
+                                (= (ops/learner-ver-ge? (:last-log-term m) (:last-log-index m) t0 s0) true)))))))))))
+
+;; Map & Option helpers
+(l/deflemma jank-get-assoc-same
+  [[m [:map :i32 NodeLearnerState]] [id :i32] [v NodeLearnerState] [d NodeLearnerState]]
+  (= (get (assoc m id v) id d) v)
+  {:proof [(l/induction m :ih ih
+             [] [(l/simp [assoc get])]
+             [p & ps] [(l/simp [assoc])
+                       (l/split)
+                       [(l/simp [get])]
+                       [(l/simp [get]) (l/split) [l/grind] [(l/exact ih)]]])]})
+
+(l/deflemma jank-get-assoc-other
+  [[m [:map :i32 NodeLearnerState]] [id :i32] [other :i32] [v NodeLearnerState] [d NodeLearnerState]]
+  (l/given [hne [(not= other id) "updating key id only leaves other keys unchanged when other differs from id"]]
+    (= (get (assoc m id v) other d) (get m other d)))
+  {:proof [(l/induction m :ih ih
+             [] [(l/simp [assoc get]) l/grind]
+             [p & ps] [(l/simp [assoc])
+                       (l/split)
+                       [(l/simp [get]) l/grind]
+                       [(l/simp [get]) (l/split) [l/rfl] [(l/exact ih)]]])]})
+
+(l/deflemma append-opt-msg-mem
+  [[net [:vec Message]] [rep [:maybe Message]] [fallback Message] [m Message]]
+  (l/given [hm [(l/in? m (append-opt-msg net rep fallback)) "membership witness required to classify m as old or newly emitted"]]
+    (or (l/in? m net) (= rep (l/some-val m))))
+  {:proof [(l/unfold append-opt-msg :at hm)
+           (l/cases rep)
+           [(l/simp :at hm) (l/exact (Or/left hm))]
+           [(l/simp :at hm)
+            (l/rcases hm [ho hn])
+            [(l/exact (Or/left ho))]
+            [(l/rw [hn]) (l/exact (Or/right rfl))]]]})
+
+(l/deflemma single-node-majority-unique
+  [[peers [:vec :i32]] [id :i32] [x :i32]]
+  (l/given [hsing [(= (core/majority? peers [id]) true) "forces |peers| <= 1 so the cluster has at most one voter"]
+            hid   [(l/in? id peers) "pinpoints id as that sole voter in peers"]
+            hx    [(l/in? x peers) "constrains x to belong to the same singleton voter set"]]
+    (= x id))
+  {:proof [(l/unfold core/majority? core/quorum :at hsing)
+           (l/simp [core/distinct-votes core/add-vote-acc core/add-vote core/member?] :at hsing)
+           (l/cases peers
+             [] [(l/simp :at hx)]
+             [v0 & vs]
+             [(l/cases vs
+                [] [(l/simp :at [hid hx]) (l/rw [hid hx])]
+                [v1 & vs2] [(l/simp :at hsing) l/omega])])]})
+
+(l/deflemma single-node-add-vote-majority
+  [[peers [:vec :i32]] [id :i32] [xs [:vec :i32]] [y :i32]]
+  (l/given [hsing [(= (core/majority? peers [id]) true) "caps quorum(peers) at 1 so any non-empty vote set is a majority"]]
+    (= (core/majority? peers (core/add-vote xs y)) true))
+  {:proof [(l/unfold core/majority? :at [hsing :goal])
+           (l/simp [core/distinct-votes core/add-vote-acc core/add-vote core/member?] :at hsing)
+           (l/have hlen := (distinct-votes-nonempty-len xs y))
+           (l/simp) l/omega]})
+
+;; ---------------------------------------------------------------------------
+;; 5. Modular per-step invariant preservation lemmas
+;; ---------------------------------------------------------------------------
+
+(l/deflemma deliver-sync-preserves-inv
+  [[target :i32] [t0 :nat] [s0 Int] [cl LearnerCluster] [id :i32] [msg Message]]
+  (l/given [hinv (cluster-inv? target t0 s0 cl)
+            hmin [(l/in? msg (:net cl)) "network only delivers messages previously sent by cluster nodes (no forged high-version messages)"]]
+    (cluster-inv? target t0 s0 (step-deliver-sync cl id msg)))
+  {:proof
+   [(l/obtain [htpos ht0 hnd hldr-v ht-not-v hnode-tm hnet-tm hnode-c hnet-c hack-lb q hq-sub hq-maj hq-ver hldr] := hinv)
+    (l/obtain [hm-tm hm-vt] := (hnet-tm msg hmin))
+    (l/have hstep-mono := (And/left (stale-write-never-overwrites-newer-learner
+                                     (node-raft-state cl id)
+                                     (:learners (node-ls cl id))
+                                     (:meta (node-ls cl id))
+                                     msg)))
+    (l/have hsync-props
+      (let [r (ops/apply-learner-sync-step (node-raft-state cl id) (:learners (node-ls cl id)) (:meta (node-ls cl id)) msg)]
+        (and (<= (:ver-term (:meta r)) (:term cl))
+             (l/implies (= (ops/learner-ver-ge? (:ver-term (:meta r)) (:ver-seq (:meta r)) t0 s0) true)
+               (= (core/member? (:learners r) target) true))
+             (l/implies (= id (:leader cl)) (= (:leader-alive cl) true)
+               (and (= (:learners r) (:learners (node-ls cl (:leader cl))))
+                    (= (:meta r) (:meta (node-ls cl (:leader cl))))))
+             (l/forall [rep Message]
+               (l/implies (= (:reply r) (l/some-val rep))
+                 (and (= (:type rep) :sync-learners-ack)
+                      (= (:from rep) id)
+                      (<= (:term rep) (:term cl))
+                      (= (:last-log-term rep) (:ver-term (:meta r)))
+                      (= (:last-log-index rep) (:ver-seq (:meta r)))
+                      (= (:snapshot-config rep) (:learners r)))))))
+      :by [(l/unfold ops/apply-learner-sync-step)
+           (l/if [hcond (and (= (:type msg) :sync-learners)
+                             (not= (:role (node-raft-state cl id)) :leader)
+                             (>= (:term msg) (:current-term (node-raft-state cl id))))]
+             [(l/obtain [hc1 hc2 hc3] := hcond)
+              (l/if [hupd (and (>= (:seq msg) 0)
+                               (= (ops/learner-ver-gt? (:last-log-term msg) (:last-log-index msg)
+                                                       (:ver-term (:meta (node-ls cl id)))
+                                                       (:ver-seq (:meta (node-ls cl id)))) true))]
+                [(l/obtain [hu1 hu2] := hupd)
+                 (l/simp [hc1 hc2 hc3 hu1 hu2])
+                 (l/refine [hm-vt
+                            (fn [hge]
+                              (by (l/have hmc := (hnet-c msg hmin hge))
+                                  (l/have hnp (= (core/member? (:peers (node-raft-state cl id)) target) false)
+                                    :by [(l/simp [node-raft-state core/new-state ht-not-v])])
+                                  (l/exact (clean-learners-preserves-member _ _ target htpos hnp hmc))))
+                            (fn [hnl hal] (by (l/simp [node-raft-state hnl hal] :at hc2)))
+                            (by (l/simp [ops/sync-learners-ack-msg node-raft-state core/new-state hm-tm]))])]
+                [(l/simp [hc1 hc2 hc3 hupd])
+                 (l/refine [(hnode-tm id)
+                            (fn [hge] (hnode-c id hge))
+                            (fn [hnl hal] (by (l/simp [node-raft-state hnl hal] :at hc2)))
+                            (by (l/simp [ops/sync-learners-ack-msg node-raft-state core/new-state hm-tm]))])])]
+             [(l/simp [hcond])
+              (l/refine [(hnode-tm id)
+                         (fn [hge] (hnode-c id hge))
+                         (fn [hnl _] (by (l/rw [hnl]) (l/simp)))])])])
+    (l/obtain [hr-tm hr-c hr-ldr hr-rep] := hsync-props)
+    (l/have hmono-all (l/forall [k :i32]
+                        (= (ops/learner-ver-ge? (:ver-term (:meta (node-ls (step-deliver-sync cl id msg) k)))
+                                                (:ver-seq (:meta (node-ls (step-deliver-sync cl id msg) k)))
+                                                (:ver-term (:meta (node-ls cl k)))
+                                                (:ver-seq (:meta (node-ls cl k)))) true))
+      :by [(l/intro k)
+           (l/unfold step-deliver-sync node-ls)
+           (l/if [heq (= k id)]
+             [(l/rw [heq]) (l/simp [jank-get-assoc-same]) (l/exact hstep-mono)]
+             [(l/simp [(jank-get-assoc-other (:nodes cl) id k _ _ heq) ver-ge-refl])])])
+    (l/refine [htpos ht0 hnd hldr-v ht-not-v ?_ ?_ ?_ ?_ ?_ [q hq-sub hq-maj ?_ ?_]])
+    ;; node-tm
+    [(l/intro k)
+     (l/unfold step-deliver-sync node-ls)
+     (l/if [heq (= k id)]
+       [(l/rw [heq]) (l/simp [jank-get-assoc-same]) (l/exact hr-tm)]
+       [(l/simp [(jank-get-assoc-other (:nodes cl) id k _ _ heq)]) (l/exact (hnode-tm k))])]
+    ;; net-tm
+    [(l/intro m hm)
+     (l/unfold step-deliver-sync :at hm) (l/simp :at hm)
+     (l/rcases (append-opt-msg-mem _ _ _ m hm) [ho hn])
+     [(l/exact (hnet-tm m ho))]
+     [(l/obtain [_ _ hrtm hrvt _ _] := (hr-rep m hn))
+      (l/exact [hrtm (by (l/rw [hrvt]) (l/exact hr-tm))])]]
+    ;; node-c
+    [(l/intro k hge)
+     (l/unfold step-deliver-sync node-ls :at [hge :goal])
+     (l/if [heq (= k id)]
+       [(l/rw [heq] :at [hge :goal]) (l/simp [jank-get-assoc-same] :at [hge :goal]) (l/exact (hr-c hge))]
+       [(l/simp [(jank-get-assoc-other (:nodes cl) id k _ _ heq)] :at [hge :goal]) (l/exact (hnode-c k hge))])]
+    ;; net-c
+    [(l/intro m hm hge)
+     (l/unfold step-deliver-sync :at hm) (l/simp :at hm)
+     (l/rcases (append-opt-msg-mem _ _ _ m hm) [ho hn])
+     [(l/exact (hnet-c m ho hge))]
+     [(l/obtain [_ _ _ hrvt hrvs hrls] := (hr-rep m hn))
+      (l/rw [hrvt hrvs] :at hge) (l/rw [hrls]) (l/exact (hr-c hge))]]
+    ;; ack-lb
+    [(l/intro m hm hty)
+     (l/unfold step-deliver-sync :at hm) (l/simp :at hm)
+     (l/rcases (append-opt-msg-mem _ _ _ m hm) [ho hn])
+     [(l/exact (ver-ge-trans _ _ _ _ _ _ (hmono-all (:from m)) (hack-lb m ho hty)))]
+     [(l/obtain [_ hfr _ hrvt hrvs _] := (hr-rep m hn))
+      (l/rw [hfr hrvt hrvs])
+      (l/unfold step-deliver-sync node-ls)
+      (l/simp [jank-get-assoc-same ver-ge-refl])]]
+    ;; q-ver
+    [(l/intro x hxq) (l/exact (ver-ge-trans _ _ _ _ _ _ (hmono-all x) (hq-ver x hxq)))]
+    ;; leader
+    [(l/intro hal)
+     (l/have hal0 (= (:leader-alive cl) true) :by [(l/simp [step-deliver-sync] :at hal) (l/exact hal)])
+     (l/have hld (= (:leader (step-deliver-sync cl id msg)) (:leader cl)) :by [(l/simp [step-deliver-sync])])
+     (l/have htm-eq (= (:term (step-deliver-sync cl id msg)) (:term cl)) :by [(l/simp [step-deliver-sync])])
+     (l/have hv-eq (= (:voters (step-deliver-sync cl id msg)) (:voters cl)) :by [(l/simp [step-deliver-sync])])
+     (l/have hldr-same (= (node-ls (step-deliver-sync cl id msg) (:leader cl)) (node-ls cl (:leader cl)))
+       :by [(l/unfold step-deliver-sync node-ls)
+            (l/if [heq (= id (:leader cl))]
+              [(l/obtain [hl1 hl2] := (hr-ldr heq hal0))
+               (l/simp [heq jank-get-assoc-same])
+               (l/simp [node-ls heq] :at [hl1 hl2])
+               (l/rw [hl1 hl2])]
+              [(l/have hne (not= (:leader cl) id) :by [(l/intro e) (l/exact (heq (Eq/symm e)))])
+               (l/simp [(jank-get-assoc-other (:nodes cl) id (:leader cl) _ _ hne)])])])
+     (l/have hrs-same (= (node-raft-state (step-deliver-sync cl id msg) (:leader cl)) (node-raft-state cl (:leader cl)))
+       :by [(l/simp [step-deliver-sync node-raft-state])])
+     (l/obtain [hsync hunsync] := (hldr hal0))
+     (l/refine [?_ ?_])
+     [(l/intro hs)
+      (l/rw [hld hrs-same hldr-same] :at hs)
+      (l/rw [hld hldr-same])
+      (l/obtain [hlv hwa] := (hsync hs))
+      (l/refine [hlv (fn [p hp] (ver-ge-trans _ _ _ _ _ _ (hmono-all p) (hwa p hp)))])]
+     [(l/intro hu)
+      (l/rw [hld hrs-same hldr-same] :at hu)
+      (l/rw [hld htm-eq hv-eq hldr-same])
+      (l/obtain [hpa hqack] := (hunsync hu))
+      (l/refine [hpa (fn [m hm hty htm hfq] ?_)])
+      (l/unfold step-deliver-sync :at hm) (l/simp :at hm)
+      (l/rcases (append-opt-msg-mem _ _ _ m hm) [ho hn])
+      [(l/exact (hqack m ho hty htm hfq))]
+      [(l/obtain [_ hfr _ hrvt hrvs _] := (hr-rep m hn))
+       (l/rw [hfr] :at hfq) (l/rw [hrvt hrvs])
+       (l/exact (ver-ge-trans _ _ _ _ _ _ hstep-mono (hq-ver id hfq)))]]]]})
+
+(l/deflemma ack-step-keeps-synced
+  "Once a leader is `learner-synced?` in its current term, `ops/apply-learner-ack-step`
+  never un-syncs it."
+  [[st RaftState] [ls [:vec :i32]] [m LearnerMeta] [msg Message]]
+  (l/given [hs [(= (ops/learner-synced? st m) true) "only already-synced leaders are preserved by this monotonicity lemma"]]
+    (= (ops/learner-synced? st (:meta (ops/apply-learner-ack-step st ls m msg))) true))
+  {:proof [(l/unfold ops/apply-learner-ack-step)
+           (l/simp [ops/learner-synced?] :at hs)
+           (l/obtain [hld hsor] := hs)
+           (l/rcases hsor [hst hsing])
+           [(l/if [hg (and (= (:type msg) :sync-learners-ack)
+                           (= (:role st) :leader)
+                           (= (:term msg) (:current-term st))
+                           (< 0 (:from msg)))]
+              [(l/obtain [hg1 _ hg3 hg4] := hg)
+               (l/simp [hg1 hld hg3 hg4 hst ops/learner-synced? ops/bump-learner-ver])]
+              [(l/simp [ops/learner-synced? hld hst])
+               (l/if [hg1 (= (:type msg) :sync-learners-ack)]
+                 [(l/if [hg3 (= (:term msg) (:current-term st))]
+                    [(l/if [hg4 (< 0 (:from msg))]
+                       [(l/exact (absurd [hg1 hld hg3 hg4] hg))]
+                       [(l/simp [hg1 hg3 hg4]) l/grind])]
+                    [(l/simp [hg1 hg3])])]
+                 [(l/simp [hg1])])])]
+           [(l/if [hg (and (= (:type msg) :sync-learners-ack)
+                           (= (:role st) :leader)
+                           (= (:term msg) (:current-term st))
+                           (< 0 (:from msg)))]
+              [(l/obtain [hg1 _ hg3 hg4] := hg)
+               (l/simp [hg1 hld hg3 hg4 ops/learner-synced? hsing])]
+              [(l/simp [ops/learner-synced? hld hsing])])]]})
+
+(l/deflemma ack-step-core
+  "Core step properties of real `ops/apply-learner-ack-step` on an alive leader."
+  [[target :i32] [t0 :nat] [s0 Int] [st RaftState] [ls [:vec :i32]] [m LearnerMeta] [msg Message]
+   [q [:vec :i32]] [node-vt [:fn :i32 :nat]] [node-vs [:fn :i32 Int]]]
+  (l/given [htpos [(< 0 target) "clean-learners filters out non-positive sentinel IDs"]
+            ht0   [(< 0 t0) "an acknowledged write in term >= 1 has positive term, ensuring non-zero version"]
+            hld   [(= (:role st) :leader) "apply-learner-ack-step only processes acks on leaders"]
+            hnd   [(l/nodup? (:peers st)) "pigeonhole quorum intersection requires duplicate-free voter sets"]
+            hself [(= (core/member? (:peers st) (:id st)) true) "probe-acks initializes with leader's own ID, which must be a voter"]
+            htnv  [(= (core/member? (:peers st) target) false) "clean-learners strips promoted voters; promise holds while target is a learner"]
+            hq-sub [(l/forall [x :in q] (l/in? x (:peers st))) "durable quorum q must be a subset of current voters for intersection"]
+            hq-maj [(= (core/majority? (:peers st) q) true) "durable quorum q must be a majority of current voters for intersection"]
+            hq-self [(l/implies (l/in? (:id st) q) (= (ops/learner-ver-ge? (:ver-term m) (:ver-seq m) t0 s0) true))
+                     "if the leader itself is in q, its local durable version is already >= (t0, s0)"]
+            hl-tm [(<= (:ver-term m) (:current-term st)) "leader's stored version cannot come from a future term"]
+            hm-vt [(<= (:last-log-term msg) (:current-term st)) "network messages cannot carry a version from a future term"]
+            hl-fit [(< (:ver-seq m) 9223372036854775807) "prevents signed 64-bit wraparound when bumping leader's own ver-seq"]
+            hm-fit [(l/implies (= (:type msg) :sync-learners-ack) (= (:last-log-term msg) (:current-term st)) (< (:last-log-index msg) 9223372036854775807))
+                    "prevents signed 64-bit wraparound when bumping an adopted current-term ack version"]
+            hl-c  [(l/implies (= (ops/learner-ver-ge? (:ver-term m) (:ver-seq m) t0 s0) true) (= (core/member? ls target) true))
+                   "leader's own learner list holds target whenever its version is >= (t0, s0)"]
+            hm-c  [(l/implies (= (ops/learner-ver-ge? (:last-log-term msg) (:last-log-index msg) t0 s0) true) (= (core/member? (:snapshot-config msg) target) true))
+                   "any network ack at version >= (t0, s0) carries target"]
+            hack-lb [(l/implies (= (:type msg) :sync-learners-ack)
+                       (= (ops/learner-ver-ge? (node-vt (:from msg)) (node-vs (:from msg)) (:last-log-term msg) (:last-log-index msg)) true))
+                     "any delivered ack is a durable lower bound on its sender's current version"]
+            hself-eq [(and (= (node-vt (:id st)) (:ver-term m)) (= (node-vs (:id st)) (:ver-seq m)))
+                      "connects leader's meta to the cluster version lookup at (:id st)"]
+            hsync [(l/implies (= (ops/learner-synced? st m) true)
+                     (and (= (ops/learner-ver-ge? (:ver-term m) (:ver-seq m) t0 s0) true)
+                          (l/forall [p :in (:write-acks m)]
+                            (= (ops/learner-ver-ge? (node-vt p) (node-vs p) (:ver-term m) (:ver-seq m)) true))))
+                   "induction hypothesis when leader was already synced before this ack"]
+            hunsync [(l/implies (= (ops/learner-synced? st m) false)
+                       (and (l/implies (= (:probe-term m) (:current-term st))
+                              (and (l/forall [p :in (:probe-acks m)] (l/in? p (:peers st)))
+                                   (l/forall [p :in (:probe-acks m)]
+                                     (l/implies (l/in? p q) (= (ops/learner-ver-ge? (:ver-term m) (:ver-seq m) t0 s0) true)))))
+                            (l/implies (= (:type msg) :sync-learners-ack) (= (:term msg) (:current-term st)) (l/in? (:from msg) q)
+                              (= (ops/learner-ver-ge? (:last-log-term msg) (:last-log-index msg) t0 s0) true))))
+                     "induction hypothesis when leader was still probing before this ack"]]
+    (let [r (ops/apply-learner-ack-step st ls m msg)]
+      (and (= (ops/learner-ver-ge? (:ver-term (:meta r)) (:ver-seq (:meta r)) (:ver-term m) (:ver-seq m)) true)
+           (<= (:ver-term (:meta r)) (:current-term st))
+           (l/implies (= (ops/learner-ver-ge? (:ver-term (:meta r)) (:ver-seq (:meta r)) t0 s0) true)
+             (= (core/member? (:learners r) target) true))
+           (l/implies (= (ops/learner-synced? st (:meta r)) true)
+             (and (= (ops/learner-ver-ge? (:ver-term (:meta r)) (:ver-seq (:meta r)) t0 s0) true)
+                  (l/forall [p :in (:write-acks (:meta r))]
+                    (or (= p (:id st))
+                        (= (ops/learner-ver-ge? (node-vt p) (node-vs p) (:ver-term (:meta r)) (:ver-seq (:meta r))) true)))))
+           (l/implies (= (ops/learner-synced? st (:meta r)) false)
+             (l/implies (= (:probe-term (:meta r)) (:current-term st))
+               (and (l/forall [p :in (:probe-acks (:meta r))] (l/in? p (:peers st)))
+                    (l/forall [p :in (:probe-acks (:meta r))]
+                      (l/implies (l/in? p q)
+                        (= (ops/learner-ver-ge? (:ver-term (:meta r)) (:ver-seq (:meta r)) t0 s0) true)))))))))
+  {:proof
+   [(l/unfold ops/apply-learner-ack-step)
+    (l/if [hguard (and (= (:type msg) :sync-learners-ack) (= (:role st) :leader) (= (:term msg) (:current-term st)) (< 0 (:from msg)))]
+      [(l/obtain [hg-ty _ hg-tm hg-pos] := hguard)
+       (l/simp [hg-ty hld hg-tm hg-pos])
+       (l/if [hnew (and (= (core/member? (:peers st) (:from msg)) true)
+                        (= (ops/learner-ver-gt? (:last-log-term msg) (:last-log-index msg) (:ver-term m) (:ver-seq m)) true))]
+         ;; Subcase A: newer? = true (voter sent strictly newer version!)
+         [(l/obtain [hvoter hgt] := hnew)
+          (l/have hm1-ge := (ver-ge-of-gt _ _ _ _ hgt))
+          (l/have hl1-c (l/implies (= (ops/learner-ver-ge? (:last-log-term msg) (:last-log-index msg) t0 s0) true)
+                          (= (core/member? (ops/clean-learners st (:snapshot-config msg)) target) true))
+            :by [(l/intro hge) (l/exact (clean-learners-preserves-member st (:snapshot-config msg) target htpos htnv (hm-c hge)))])
+          (l/obtain [hbge hbtm hbs hbw] := (bump-learner-ver-ge st (assoc m :ver-term (:last-log-term msg) :ver-seq (:last-log-index msg)) hm-vt (fn [hteq] (hm-fit hg-ty hteq))))
+          (l/simp :at [hbge hbtm hbs hbw])
+          (l/if [hpr (and (not= (:synced-term m) (:current-term st)) (= (:seq msg) -1))]
+            [(l/obtain [hnsync hseqm1] := hpr)
+             (l/if [hwas-s (= (ops/learner-synced? st m) true)]
+               [(l/obtain [hlv0 _] := (hsync hwas-s))
+                (l/have hm1-v0 := (ver-ge-trans _ _ _ _ _ _ hm1-ge hlv0))
+                (l/have hm1-pos := (ver-ge-pos-term _ _ _ _ hm1-v0 ht0))
+                (l/have hsing (= (core/majority? (:peers st) [(:id st)]) true)
+                  :by [(l/simp [ops/learner-synced? hld hnsync] :at hwas-s) (l/exact hwas-s)])
+                (l/have hmaj := (single-node-add-vote-majority (:peers st) (:id st)
+                                  (if (= (:probe-term m) (:current-term st)) (:probe-acks m) [(:id st)]) (:from msg) hsing))
+                (l/have hm1-nz (not= (:last-log-term msg) 0) :by [l/omega])
+                (l/simp [hvoter hgt hnsync hseqm1 hmaj hm1-nz])
+                (l/refine [(ver-ge-trans _ _ _ _ _ _ hbge hm1-ge)
+                           (by (l/rw [hbtm]) l/omega)
+                           (fn [_] (hl1-c hm1-v0))
+                           (fn [_] [(ver-ge-trans _ _ _ _ _ _ hbge hm1-v0)
+                                    (fn [p hp] (by (l/simp [hbw] :at hp) (l/exact (Or/left hp))))])
+                           (fn [hu] (by (l/simp [ops/learner-synced? hld hbs] :at hu)))])]
+               [(l/simp :at hwas-s)
+                (l/obtain [hpa-inv hqack-inv] := (hunsync hwas-s))
+                (l/have hacks-sub (l/forall [p :in (core/add-vote (if (= (:probe-term m) (:current-term st)) (:probe-acks m) [(:id st)]) (:from msg))]
+                                    (l/in? p (:peers st)))
+                  :by [(l/intro p hp)
+                       (l/rcases ((Iff/forward (add-vote-mem-iff _ _ p)) hp) [hbase hfr])
+                       [(l/if [hpt (= (:probe-term m) (:current-term st))]
+                          [(l/simp [hpt] :at hbase) (l/exact ((And/left (hpa-inv hpt)) p hbase))]
+                          [(l/simp [hpt] :at hbase) (l/rw [hbase]) (l/exact ((Iff/forward (member-iff-in _ _)) hself))])]
+                       [(l/rw [hfr]) (l/exact ((Iff/forward (member-iff-in _ _)) hvoter))]])
+                (l/have hacks-q (l/forall [p :in (core/add-vote (if (= (:probe-term m) (:current-term st)) (:probe-acks m) [(:id st)]) (:from msg))]
+                                  (l/implies (l/in? p q) (= (ops/learner-ver-ge? (:last-log-term msg) (:last-log-index msg) t0 s0) true)))
+                  :by [(l/intro p hp hpq)
+                       (l/rcases ((Iff/forward (add-vote-mem-iff _ _ p)) hp) [hbase hfr])
+                       [(l/if [hpt (= (:probe-term m) (:current-term st))]
+                          [(l/simp [hpt] :at hbase) (l/exact (ver-ge-trans _ _ _ _ _ _ hm1-ge ((And/right (hpa-inv hpt)) p hbase hpq)))]
+                          [(l/simp [hpt] :at hbase) (l/rw [hbase] :at hpq) (l/exact (ver-ge-trans _ _ _ _ _ _ hm1-ge (hq-self hpq)))])]
+                       [(l/rw [hfr] :at hpq) (l/exact (hqack-inv hg-ty hg-tm hpq))]])
+                (l/if [hmaj (= (core/majority? (:peers st) (core/add-vote (if (= (:probe-term m) (:current-term st)) (:probe-acks m) [(:id st)]) (:from msg))) true)]
+                  [(l/obtain [x hxa hxq] := (majorities-have-common-member (:peers st) _ q hnd hacks-sub hq-sub hmaj hq-maj))
+                   (l/have hm1-v0 := (hacks-q x hxa hxq))
+                   (l/have hm1-pos := (ver-ge-pos-term _ _ _ _ hm1-v0 ht0))
+                   (l/have hm1-nz (not= (:last-log-term msg) 0) :by [l/omega])
+                   (l/simp [hvoter hgt hnsync hseqm1 hmaj hm1-nz])
+                   (l/refine [(ver-ge-trans _ _ _ _ _ _ hbge hm1-ge)
+                              (by (l/rw [hbtm]) l/omega)
+                              (fn [_] (hl1-c hm1-v0))
+                              (fn [_] [(ver-ge-trans _ _ _ _ _ _ hbge hm1-v0)
+                                       (fn [p hp] (by (l/simp [hbw] :at hp) (l/exact (Or/left hp))))])
+                              (fn [hu] (by (l/simp [ops/learner-synced? hld hbs] :at hu)))])]
+                  [(l/simp [hvoter hgt hnsync hseqm1 hmaj])
+                   (l/refine [hm1-ge hm-vt hl1-c
+                              (fn [hs] (by (l/simp [ops/learner-synced? hld hnsync] :at [hwas-s hs]) (l/simp [hwas-s] :at hs)))
+                              (fn [_] [hacks-sub hacks-q])])])])]
+            [(l/simp [hvoter hgt hpr])
+             (l/if [hst (= (:synced-term m) (:current-term st))]
+               [(l/simp [hst])
+                (l/simp [hst] :at [hbge hbtm hbs hbw])
+                (l/have hwas-s (= (ops/learner-synced? st m) true) :by [(l/simp [ops/learner-synced? hld hst])])
+                (l/obtain [hlv0 _] := (hsync hwas-s))
+                (l/have hm1-v0 := (ver-ge-trans _ _ _ _ _ _ hm1-ge hlv0))
+                (l/refine [(ver-ge-trans _ _ _ _ _ _ hbge hm1-ge)
+                           (by (l/rw [hbtm]) l/omega)
+                           (fn [_] (hl1-c hm1-v0))
+                           (fn [_] [(ver-ge-trans _ _ _ _ _ _ hbge hm1-v0)
+                                    (fn [p hp] (by (l/simp [hbw] :at hp) (l/exact (Or/left hp))))])
+                           (fn [hu] (by (l/simp [ops/learner-synced? hld hbs] :at hu)))])]
+               [(l/have hne-seq (not= (:seq msg) -1) :by [(l/intro heq) (l/exact (hpr [hst heq]))])
+                (l/simp [hst hne-seq])
+                (l/refine [hm1-ge hm-vt hl1-c
+                           (fn [hs]
+                             (by (l/have hsing (= (core/majority? (:peers st) [(:id st)]) true)
+                                   :by [(l/simp [ops/learner-synced? hld hst] :at hs) (l/exact hs)])
+                                 (l/have hflb := (hack-lb hg-ty))
+                                 (l/have hfr-l := (single-node-majority-unique (:peers st) (:id st) (:from msg)
+                                                    hsing ((Iff/forward (member-iff-in _ _)) hself)
+                                                    ((Iff/forward (member-iff-in _ _)) hvoter)))
+                                 (l/rw [hfr-l (And/left hself-eq) (And/right hself-eq)] :at hflb)
+                                 (l/simp [ops/learner-ver-ge? ops/learner-ver-gt?] :at [hflb hgt])
+                                 l/omega))
+                           (fn [hu hpt]
+                             (by (l/have hwas-u (= (ops/learner-synced? st m) false)
+                                   :by [(l/simp [ops/learner-synced? hld hst] :at [hu :goal]) (l/exact hu)])
+                                 (l/obtain [hsub hqv] := ((And/left (hunsync hwas-u)) hpt))
+                                 (l/exact [hsub (fn [p hp hpq] (ver-ge-trans _ _ _ _ _ _ hm1-ge (hqv p hp hpq)))])))])])])]
+         ;; Subcase B: newer? = false
+         [(l/simp [hnew])
+          (l/obtain [hbge hbtm hbs hbw] := (bump-learner-ver-ge st m hl-tm (fn [_] hl-fit)))
+          (l/if [hpr (and (= (core/member? (:peers st) (:from msg)) true)
+                          (not= (:synced-term m) (:current-term st))
+                          (= (:seq msg) -1))]
+            [(l/obtain [hvoter hnsync hseqm1] := hpr)
+             (l/if [hwas-s (= (ops/learner-synced? st m) true)]
+               [(l/obtain [hlv0 _] := (hsync hwas-s))
+                (l/have hm1-pos := (ver-ge-pos-term _ _ _ _ hlv0 ht0))
+                (l/have hsing (= (core/majority? (:peers st) [(:id st)]) true)
+                  :by [(l/simp [ops/learner-synced? hld hnsync] :at hwas-s) (l/exact hwas-s)])
+                (l/have hmaj := (single-node-add-vote-majority (:peers st) (:id st)
+                                  (if (= (:probe-term m) (:current-term st)) (:probe-acks m) [(:id st)]) (:from msg) hsing))
+                (l/have hm1-nz (not= (:ver-term m) 0) :by [l/omega])
+                (l/simp [hvoter hnsync hseqm1 hmaj hm1-nz])
+                (l/refine [hbge (by (l/rw [hbtm]) l/omega) (fn [_] (hl-c hlv0))
+                           (fn [_] [(ver-ge-trans _ _ _ _ _ _ hbge hlv0)
+                                    (fn [p hp] (by (l/simp [hbw] :at hp) (l/exact (Or/left hp))))])
+                           (fn [hu] (by (l/simp [ops/learner-synced? hld hbs] :at hu)))])]
+               [(l/simp :at hwas-s)
+                (l/obtain [hpa-inv hqack-inv] := (hunsync hwas-s))
+                (l/have hacks-sub (l/forall [p :in (core/add-vote (if (= (:probe-term m) (:current-term st)) (:probe-acks m) [(:id st)]) (:from msg))]
+                                    (l/in? p (:peers st)))
+                  :by [(l/intro p hp)
+                       (l/rcases ((Iff/forward (add-vote-mem-iff _ _ p)) hp) [hbase hfr])
+                       [(l/if [hpt (= (:probe-term m) (:current-term st))]
+                          [(l/simp [hpt] :at hbase) (l/exact ((And/left (hpa-inv hpt)) p hbase))]
+                          [(l/simp [hpt] :at hbase) (l/rw [hbase]) (l/exact ((Iff/forward (member-iff-in _ _)) hself))])]
+                       [(l/rw [hfr]) (l/exact ((Iff/forward (member-iff-in _ _)) hvoter))]])
+                (l/have hacks-q (l/forall [p :in (core/add-vote (if (= (:probe-term m) (:current-term st)) (:probe-acks m) [(:id st)]) (:from msg))]
+                                  (l/implies (l/in? p q) (= (ops/learner-ver-ge? (:ver-term m) (:ver-seq m) t0 s0) true)))
+                  :by [(l/intro p hp hpq)
+                       (l/rcases ((Iff/forward (add-vote-mem-iff _ _ p)) hp) [hbase hfr])
+                       [(l/if [hpt (= (:probe-term m) (:current-term st))]
+                          [(l/simp [hpt] :at hbase) (l/exact ((And/right (hpa-inv hpt)) p hbase hpq))]
+                          [(l/simp [hpt] :at hbase) (l/rw [hbase] :at hpq) (l/exact (hq-self hpq))])]
+                       [(l/rw [hfr] :at hpq)
+                        (l/have hmv := (hqack-inv hg-ty hg-tm hpq))
+                        (l/obtain (or hge hgt) := (ver-ge-or-gt (:ver-term m) (:ver-seq m) (:last-log-term msg) (:last-log-index msg)))
+                        [(l/exact (ver-ge-trans _ _ _ _ _ _ hge hmv))]
+                        [(l/simp [hvoter hgt] :at hnew)]]])
+                (l/if [hmaj (= (core/majority? (:peers st) (core/add-vote (if (= (:probe-term m) (:current-term st)) (:probe-acks m) [(:id st)]) (:from msg))) true)]
+                  [(l/obtain [x hxa hxq] := (majorities-have-common-member (:peers st) _ q hnd hacks-sub hq-sub hmaj hq-maj))
+                   (l/have hm1-v0 := (hacks-q x hxa hxq))
+                   (l/have hm1-pos := (ver-ge-pos-term _ _ _ _ hm1-v0 ht0))
+                   (l/have hm1-nz (not= (:ver-term m) 0) :by [l/omega])
+                   (l/simp [hvoter hnsync hseqm1 hmaj hm1-nz])
+                   (l/refine [hbge (by (l/rw [hbtm]) l/omega) (fn [_] (hl-c hm1-v0))
+                              (fn [_] [(ver-ge-trans _ _ _ _ _ _ hbge hm1-v0)
+                                       (fn [p hp] (by (l/simp [hbw] :at hp) (l/exact (Or/left hp))))])
+                              (fn [hu] (by (l/simp [ops/learner-synced? hld hbs] :at hu)))])]
+                  [(l/simp [hvoter hnsync hseqm1 hmaj])
+                   (l/refine [(ver-ge-refl _ _) hl-tm hl-c
+                              (fn [hs] (by (l/simp [ops/learner-synced? hld hnsync] :at [hwas-s hs]) (l/simp [hwas-s] :at hs)))
+                              (fn [_] [hacks-sub hacks-q])])])])]
+            [(l/simp [hpr])
+             (l/if [hwa-add (and (= (:synced-term m) (:current-term st))
+                                 (= (ops/learner-ver-ge? (:last-log-term msg) (:last-log-index msg) (:ver-term m) (:ver-seq m)) true)
+                                 (= (core/member? (:write-acks m) (:from msg)) false))]
+               [(l/obtain [hst hge-m hnm] := hwa-add)
+                (l/simp [hst hge-m hnm])
+                (l/have hwas-s (= (ops/learner-synced? st m) true) :by [(l/simp [ops/learner-synced? hld hst])])
+                (l/obtain [hlv0 hwa0] := (hsync hwas-s))
+                (l/refine [(ver-ge-refl _ _) hl-tm hl-c
+                           (fn [_] [hlv0 (fn [p hp]
+                                           (by (l/rcases ((Iff/forward (add-vote-mem-iff _ _ p)) hp) [hold hfr])
+                                               [(l/exact (Or/right (hwa0 p hold)))]
+                                               [(l/rw [hfr]) (l/exact (Or/right (ver-ge-trans _ _ _ _ _ _ (hack-lb hg-ty) hge-m)))]))])
+                           (fn [hu] (by (l/simp [ops/learner-synced? hld hst] :at hu)))])]
+               [(l/if [hst (= (:synced-term m) (:current-term st))]
+                  [(l/if [hge-m (= (ops/learner-ver-ge? (:last-log-term msg) (:last-log-index msg) (:ver-term m) (:ver-seq m)) true)]
+                     [(l/have hmem (= (core/member? (:write-acks m) (:from msg)) true)
+                        :by [(l/if [hm (= (core/member? (:write-acks m) (:from msg)) true)] [(l/exact hm)] [(l/simp [hst hge-m hm] :at hwa-add)])])
+                      (l/simp [hst hge-m hmem])
+                      (l/refine [(ver-ge-refl _ _) hl-tm hl-c
+                                 (fn [hs] (by (l/obtain [hlv0 hwa0] := (hsync hs)) (l/exact [hlv0 (fn [p hp] (Or/right (hwa0 p hp)))])))
+                                 (fn [hu hpt] ((And/left (hunsync hu)) hpt))])]
+                     [(l/simp [hst hge-m])
+                      (l/refine [(ver-ge-refl _ _) hl-tm hl-c
+                                 (fn [hs] (by (l/obtain [hlv0 hwa0] := (hsync hs)) (l/exact [hlv0 (fn [p hp] (Or/right (hwa0 p hp)))])))
+                                 (fn [hu hpt] ((And/left (hunsync hu)) hpt))])])]
+                  [(l/simp [hst])
+                   (l/refine [(ver-ge-refl _ _) hl-tm hl-c
+                              (fn [hs] (by (l/obtain [hlv0 hwa0] := (hsync hs)) (l/exact [hlv0 (fn [p hp] (Or/right (hwa0 p hp)))])))
+                              (fn [hu hpt] ((And/left (hunsync hu)) (hpt (fn [hv hsq] (hpr [hv hst hsq])))))])])])])])]
+      [(l/simp [hguard])
+       (l/refine [(ver-ge-refl _ _) hl-tm hl-c
+                  (fn [hs] (by (l/obtain [hlv0 hwa0] := (hsync hs)) (l/exact [hlv0 (fn [p hp] (Or/right (hwa0 p hp)))])))
+                  (fn [hu hpt] ((And/left (hunsync hu)) hpt))])])]})
+
+(l/deflemma deliver-ack-preserves-inv
+  [[target :i32] [t0 :nat] [s0 Int] [cl LearnerCluster] [msg Message] [other :i32]]
+  (l/given [hinv (cluster-inv? target t0 s0 cl)
+            hmin [(l/in? msg (:net cl)) "network only delivers acks previously emitted by nodes (prevents forged acks)"]
+            hseq-fit [(l/forall [id :i32] (< (:ver-seq (:meta (node-ls cl id))) 9223372036854775807))
+                      "prevents signed 64-bit wraparound if bump-learner-ver increments ver-seq on probe completion"]]
+    (cluster-inv? target t0 s0 (step-deliver-ack cl msg other)))
+  {:proof
+   [(l/obtain [htpos ht0 hnd hldr-v ht-not-v hnode-tm hnet-tm hnode-c hnet-c hack-lb q hq-sub hq-maj hq-ver hldr] := hinv)
+    (l/unfold step-deliver-ack)
+    (l/if [hal (= (:leader-alive cl) true)]
+      [(l/simp [hal])
+       (l/obtain [hm-tm hm-vt] := (hnet-tm msg hmin))
+       (l/obtain [hsync hunsync] := (hldr hal))
+       (l/have hsync-res :=
+         (ack-step-core target t0 s0
+           (node-raft-state cl (:leader cl)) (:learners (node-ls cl (:leader cl))) (:meta (node-ls cl (:leader cl)))
+           msg q
+           (fn [p] (:ver-term (:meta (node-ls cl p))))
+           (fn [p] (:ver-seq (:meta (node-ls cl p))))
+           htpos ht0
+           (by (l/simp [node-raft-state core/new-state hal]))
+           (by (l/simp [node-raft-state core/new-state hnd]))
+           (by (l/simp [node-raft-state core/new-state hldr-v]))
+           (by (l/simp [node-raft-state core/new-state ht-not-v]))
+           (by (l/simp [node-raft-state core/new-state]) (l/exact hq-sub))
+           (by (l/simp [node-raft-state core/new-state hq-maj]))
+           (fn [hqself] (hq-ver (:leader cl) (by (l/simp [node-raft-state core/new-state] :at hqself) (l/exact hqself))))
+           (by (l/simp [node-raft-state core/new-state]) (l/exact (hnode-tm (:leader cl))))
+           (by (l/simp [node-raft-state core/new-state]) (l/exact hm-vt))
+           (hseq-fit (:leader cl))
+           (fn [hty hteq]
+             (by (l/simp [node-raft-state core/new-state] :at hteq)
+                 (l/have hflb := (hack-lb msg hmin hty))
+                 (l/have hstm := (hnode-tm (:from msg)))
+                 (l/have hffit := (hseq-fit (:from msg)))
+                 (l/simp [ops/learner-ver-ge? hteq] :at hflb)
+                 l/omega))
+           (fn [hge] (hnode-c (:leader cl) hge))
+           (fn [hge] (hnet-c msg hmin hge))
+           (fn [hty] (hack-lb msg hmin hty))
+           [rfl rfl]
+           hsync
+           (fn [hu]
+             (by (l/obtain [hpa hqack] := (hunsync hu))
+                 (l/simp [node-raft-state core/new-state])
+                 (l/exact [hpa (fn [hty htm hfq] (hqack msg hmin hty htm hfq))])))))
+       (l/obtain [hr-ge hr-tm hr-c hr-sync hr-unsync] := hsync-res)
+       (l/have hst-tm (= (:current-term (node-raft-state cl (:leader cl))) (:term cl)) :by [(l/simp [node-raft-state])])
+       (l/have hst-ps (= (:peers (node-raft-state cl (:leader cl))) (:voters cl)) :by [(l/simp [node-raft-state core/new-state])])
+       (l/rw [hst-tm] :at hr-tm)
+       (l/rw [hst-tm hst-ps] :at hr-unsync)
+       (l/have hmono-all (l/forall [k :i32]
+                           (= (ops/learner-ver-ge? (:ver-term (:meta (node-ls (step-deliver-ack cl msg other) k)))
+                                                   (:ver-seq (:meta (node-ls (step-deliver-ack cl msg other) k)))
+                                                   (:ver-term (:meta (node-ls cl k)))
+                                                   (:ver-seq (:meta (node-ls cl k)))) true))
+         :by [(l/intro k)
+              (l/unfold step-deliver-ack node-ls)
+              (l/simp [hal])
+              (l/if [heq (= k (:leader cl))]
+                [(l/rw [heq]) (l/simp [jank-get-assoc-same]) (l/exact hr-ge)]
+                [(l/simp [(jank-get-assoc-other (:nodes cl) (:leader cl) k _ _ heq) ver-ge-refl])])])
+       (l/refine [htpos ht0 hnd hldr-v ht-not-v ?_ ?_ ?_ ?_ ?_ [q hq-sub hq-maj ?_ ?_]])
+       [(l/intro k)
+        (l/unfold node-ls)
+        (l/if [heq (= k (:leader cl))]
+          [(l/rw [heq]) (l/simp [jank-get-assoc-same]) (l/unfold node-ls :at hr-tm) (l/exact hr-tm)]
+          [(l/simp [(jank-get-assoc-other (:nodes cl) (:leader cl) k _ _ heq)]) (l/exact (hnode-tm k))])]
+       [(l/intro m hm)
+        (l/split :at hm)
+        [(l/simp :at hm) (l/rcases hm [hold hnew])
+         [(l/exact (hnet-tm m hold))]
+         [(l/rw [hnew]) (l/simp [ops/sync-learners-msg hr-tm])]]
+        [(l/exact (hnet-tm m hm))]]
+       [(l/intro k hge)
+        (l/unfold node-ls :at [hge :goal])
+        (l/if [heq (= k (:leader cl))]
+          [(l/rw [heq] :at [hge :goal]) (l/simp [jank-get-assoc-same] :at [hge :goal]) (l/exact (hr-c hge))]
+          [(l/simp [(jank-get-assoc-other (:nodes cl) (:leader cl) k _ _ heq)] :at [hge :goal]) (l/exact (hnode-c k hge))])]
+       [(l/intro m hm hge)
+        (l/split :at hm)
+        [(l/simp :at hm) (l/rcases hm [hold hnew])
+         [(l/exact (hnet-c m hold hge))]
+         [(l/rw [hnew] :at [hge :goal]) (l/simp [ops/sync-learners-msg] :at [hge :goal]) (l/exact (hr-c hge))]]
+        [(l/exact (hnet-c m hm hge))]]
+       [(l/intro m hm hty)
+        (l/have hm-lb := (hmono-all (:from m)))
+        (l/unfold step-deliver-ack :at hm-lb) (l/simp [hal] :at hm-lb)
+        (l/split :at hm)
+        [(l/simp :at hm) (l/rcases hm [hold hnew])
+         [(l/exact (ver-ge-trans _ _ _ _ _ _ hm-lb (hack-lb m hold hty)))]
+         [(l/rw [hnew] :at hty) (l/simp [ops/sync-learners-msg] :at hty)]]
+        [(l/exact (ver-ge-trans _ _ _ _ _ _ hm-lb (hack-lb m hm hty)))]]
+       [(l/intro x hxq)
+        (l/have hx-lb := (hmono-all x))
+        (l/unfold step-deliver-ack :at hx-lb) (l/simp [hal] :at hx-lb)
+        (l/exact (ver-ge-trans _ _ _ _ _ _ hx-lb (hq-ver x hxq)))]
+       [(l/intro _)
+        (l/refine [?_ ?_])
+        [(l/intro hs)
+         (l/have hs' (= (ops/learner-synced? (node-raft-state cl (:leader cl))
+                                             (:meta (ops/apply-learner-ack-step (node-raft-state cl (:leader cl)) (:learners (node-ls cl (:leader cl))) (:meta (node-ls cl (:leader cl))) msg))) true)
+           :by [(l/simp [node-raft-state node-ls jank-get-assoc-same hal] :at [hs :goal]) (l/exact hs)])
+         (l/obtain [hlv hwa] := (hr-sync hs'))
+         (l/simp [node-ls jank-get-assoc-same])
+         (l/refine [hlv (fn [p hp] ?_)])
+         (l/rcases (hwa p hp) [hself hother])
+         [(l/simp [node-raft-state core/new-state] :at hself) (l/rw [hself]) (l/simp [jank-get-assoc-same ver-ge-refl])]
+         [(l/have hp-lb := (hmono-all p))
+          (l/unfold step-deliver-ack node-ls :at hp-lb) (l/simp [hal] :at hp-lb)
+          (l/exact (ver-ge-trans _ _ _ _ _ _ hp-lb hother))]]
+        [(l/intro hu)
+         (l/have hu' (= (ops/learner-synced? (node-raft-state cl (:leader cl))
+                                             (:meta (ops/apply-learner-ack-step (node-raft-state cl (:leader cl)) (:learners (node-ls cl (:leader cl))) (:meta (node-ls cl (:leader cl))) msg))) false)
+           :by [(l/simp [node-raft-state node-ls jank-get-assoc-same hal] :at [hu :goal]) (l/exact hu)])
+         (l/have hpa' := (hr-unsync hu'))
+         (l/have hwas-u (= (ops/learner-synced? (node-raft-state cl (:leader cl)) (:meta (node-ls cl (:leader cl)))) false)
+           :by [(l/if [hs0 (= (ops/learner-synced? (node-raft-state cl (:leader cl)) (:meta (node-ls cl (:leader cl)))) true)]
+                  [(l/have hs1 := (ack-step-keeps-synced (node-raft-state cl (:leader cl)) (:learners (node-ls cl (:leader cl))) (:meta (node-ls cl (:leader cl))) msg hs0))
+                   (l/simp [hs1] :at hu')]
+                  [(l/simp :at hs0) (l/exact hs0)])])
+         (l/simp [node-ls jank-get-assoc-same])
+         (l/unfold node-ls :at hpa')
+         (l/refine [hpa' (fn [m hm hty htm hfq] ?_)])
+         (l/if [hbr (= (:broadcast (ops/apply-learner-ack-step (node-raft-state cl (:leader cl)) (:learners (node-ls cl (:leader cl))) (:meta (node-ls cl (:leader cl))) msg)) true)]
+           [(l/unfold node-ls :at hbr) (l/simp [hbr] :at hm) (l/rcases hm [hold hnew])
+            [(l/exact ((And/right (hunsync hwas-u)) m hold hty htm hfq))]
+            [(l/rw [hnew] :at hty) (l/simp [ops/sync-learners-msg] :at hty)]]
+           [(l/unfold node-ls :at hbr) (l/simp [hbr] :at hm)
+            (l/exact ((And/right (hunsync hwas-u)) m hm hty htm hfq))])]]]
+      [(l/simp [hal]) (l/exact [htpos ht0 hnd hldr-v ht-not-v hnode-tm hnet-tm hnode-c hnet-c hack-lb [q hq-sub hq-maj hq-ver hldr]])])]})
+
+(l/deflemma send-sync-preserves-inv
+  [[target :i32] [t0 :nat] [s0 Int] [cl LearnerCluster] [other :i32]]
+  (l/given [hinv (cluster-inv? target t0 s0 cl)]
+    (cluster-inv? target t0 s0 (step-send-sync cl other)))
+  {:proof
+   [(l/obtain [htpos ht0 hnd hldr-v ht-not-v hnode-tm hnet-tm hnode-c hnet-c hack-lb q hq-sub hq-maj hq-ver hldr] := hinv)
+    (l/unfold step-send-sync)
+    (l/if [hal (= (:leader-alive cl) true)]
+      [(l/simp [hal])
+       (l/refine [htpos ht0 hnd hldr-v ht-not-v hnode-tm ?_ hnode-c ?_ ?_ [q hq-sub hq-maj hq-ver ?_]])
+       [(l/intro m hm) (l/simp :at hm) (l/rcases hm [hold hnew])
+        [(l/exact (hnet-tm m hold))]
+        [(l/rw [hnew]) (l/simp [ops/sync-learners-msg (hnode-tm (:leader cl))])]]
+       [(l/intro m hm hge) (l/simp :at hm) (l/rcases hm [hold hnew])
+        [(l/exact (hnet-c m hold hge))]
+        [(l/rw [hnew] :at [hge :goal]) (l/simp [ops/sync-learners-msg] :at [hge :goal]) (l/exact (hnode-c (:leader cl) hge))]]
+       [(l/intro m hm hty) (l/simp :at hm) (l/rcases hm [hold hnew])
+        [(l/exact (hack-lb m hold hty))]
+        [(l/rw [hnew] :at hty) (l/simp [ops/sync-learners-msg] :at hty)]]
+       [(l/intro _)
+        (l/obtain [hsync hunsync] := (hldr hal))
+        (l/refine [?_ ?_])
+        [(l/intro hs) (l/simp [node-raft-state node-ls hal] :at [hs :goal]) (l/exact (hsync (by (l/simp [node-raft-state node-ls hal]) (l/exact hs))))]
+        [(l/intro hu)
+         (l/obtain [hpa hqack] := (hunsync (by (l/simp [node-raft-state node-ls hal] :at [hu :goal]) (l/exact hu))))
+         (l/refine [hpa (fn [m hm hty htm hfq] ?_)])
+         (l/simp :at hm) (l/rcases hm [hold hnew])
+         [(l/exact (hqack m hold hty htm hfq))]
+         [(l/rw [hnew] :at hty) (l/simp [ops/sync-learners-msg] :at hty)]]]]
+      [(l/simp [hal]) (l/exact [htpos ht0 hnd hldr-v ht-not-v hnode-tm hnet-tm hnode-c hnet-c hack-lb [q hq-sub hq-maj hq-ver hldr]])])]})
+
+(l/deflemma crash-preserves-inv
+  [[target :i32] [t0 :nat] [s0 Int] [cl LearnerCluster] [id :i32]]
+  (l/given [hinv (cluster-inv? target t0 s0 cl)]
+    (cluster-inv? target t0 s0 (step-crash cl id)))
+  {:proof
+   [(l/obtain [htpos ht0 hnd hldr-v ht-not-v hnode-tm hnet-tm hnode-c hnet-c hack-lb q hq-sub hq-maj hq-ver hldr] := hinv)
+    (l/have hdur-same (l/forall [k :i32]
+                        (and (= (:ver-term (:meta (node-ls (step-crash cl id) k))) (:ver-term (:meta (node-ls cl k))))
+                             (= (:ver-seq (:meta (node-ls (step-crash cl id) k))) (:ver-seq (:meta (node-ls cl k))))
+                             (= (:learners (node-ls (step-crash cl id) k)) (:learners (node-ls cl k)))))
+      :by [(l/intro k)
+           (l/unfold step-crash node-ls)
+           (l/if [heq (= k id)]
+             [(l/rw [heq]) (l/simp [jank-get-assoc-same crash-meta])]
+             [(l/simp [(jank-get-assoc-other (:nodes cl) id k _ _ heq)])])])
+    (l/refine [htpos ht0 hnd hldr-v ht-not-v
+               (fn [k] (by (l/rw [(And/left (hdur-same k))]) (l/exact (hnode-tm k))))
+               hnet-tm
+               (fn [k hge] (by (l/rw [(And/left (hdur-same k)) (And/left (And/right (hdur-same k)))] :at hge)
+                               (l/rw [(And/right (And/right (hdur-same k)))])
+                               (l/exact (hnode-c k hge))))
+               hnet-c
+               (fn [m hm hty] (by (l/rw [(And/left (hdur-same (:from m))) (And/left (And/right (hdur-same (:from m))))])
+                                  (l/exact (hack-lb m hm hty))))
+               [q hq-sub hq-maj
+                (fn [x hxq] (by (l/rw [(And/left (hdur-same x)) (And/left (And/right (hdur-same x)))])
+                                (l/exact (hq-ver x hxq))))
+                (fn [hal'] ?_)]])
+    (l/if [hsl (= id (:leader cl))]
+      [(l/simp [step-crash hsl] :at hal')]
+      [(l/simp [step-crash hsl] :at hal')
+       (l/have hne (not= (:leader cl) id) :by [(l/intro e) (l/exact (hsl (Eq/symm e)))])
+       (l/have hld (= (:leader (step-crash cl id)) (:leader cl)) :by [(l/simp [step-crash])])
+       (l/have htm-eq (= (:term (step-crash cl id)) (:term cl)) :by [(l/simp [step-crash])])
+       (l/have hv-eq (= (:voters (step-crash cl id)) (:voters cl)) :by [(l/simp [step-crash])])
+       (l/have hnt-eq (= (:net (step-crash cl id)) (:net cl)) :by [(l/simp [step-crash])])
+       (l/have hl-same (= (node-ls (step-crash cl id) (:leader cl)) (node-ls cl (:leader cl)))
+         :by [(l/unfold step-crash node-ls) (l/simp [(jank-get-assoc-other (:nodes cl) id (:leader cl) _ _ hne)])])
+       (l/have hrs-same (= (node-raft-state (step-crash cl id) (:leader cl)) (node-raft-state cl (:leader cl)))
+         :by [(l/simp [step-crash node-raft-state hsl])])
+       (l/obtain [hsync hunsync] := (hldr hal'))
+       (l/refine [?_ ?_])
+       [(l/intro hs)
+        (l/rw [hld hrs-same hl-same] :at hs)
+        (l/rw [hld hl-same])
+        (l/obtain [hlv hwa] := (hsync hs))
+        (l/refine [hlv (fn [p hp] (by (l/rw [(And/left (hdur-same p)) (And/left (And/right (hdur-same p)))]) (l/exact (hwa p hp))))])]
+       [(l/intro hu)
+        (l/rw [hld hrs-same hl-same] :at hu)
+        (l/rw [hld htm-eq hv-eq hnt-eq hl-same])
+        (l/exact (hunsync hu))]])]})
+
+(l/deflemma elect-preserves-inv
+  [[target :i32] [t0 :nat] [s0 Int] [cl LearnerCluster] [nid :i32] [new-term :nat]]
+  (l/given [hinv (cluster-inv? target t0 s0 cl)]
+    (cluster-inv? target t0 s0 (step-elect cl nid new-term)))
+  {:proof
+   [(l/obtain [htpos ht0 hnd hldr-v ht-not-v hnode-tm hnet-tm hnode-c hnet-c hack-lb q hq-sub hq-maj hq-ver hldr] := hinv)
+    (l/if [hok (and (< (:term cl) new-term) (= (core/member? (:voters cl) nid) true))]
+      [(l/obtain [hnt hnm] := hok)
+       (l/have hdur-same (l/forall [k :i32]
+                           (and (= (:ver-term (:meta (node-ls (step-elect cl nid new-term) k))) (:ver-term (:meta (node-ls cl k))))
+                                (= (:ver-seq (:meta (node-ls (step-elect cl nid new-term) k))) (:ver-seq (:meta (node-ls cl k))))
+                                (= (:learners (node-ls (step-elect cl nid new-term) k)) (:learners (node-ls cl k)))))
+         :by [(l/intro k)
+              (l/unfold step-elect node-ls)
+              (l/simp [hnt hnm])
+              (l/if [heq (= k nid)]
+                [(l/rw [heq]) (l/simp [jank-get-assoc-same crash-meta])]
+                [(l/simp [(jank-get-assoc-other (:nodes cl) nid k _ _ heq)])])])
+       (l/refine [htpos ht0
+                  (by (l/simp [step-elect hnt hnm hnd]))
+                  (by (l/simp [step-elect hnt hnm hnm]))
+                  (by (l/simp [step-elect hnt hnm ht-not-v]))
+                  (fn [k] (by (l/rw [(And/left (hdur-same k))]) (l/simp [step-elect hnt hnm]) (l/have h := (hnode-tm k)) l/omega))
+                  (fn [m hm] (by (l/simp [step-elect hnt hnm] :at [hm :goal]) (l/obtain [a b] := (hnet-tm m hm)) (l/exact [(by l/omega) (by l/omega)])))
+                  (fn [k hge] (by (l/rw [(And/left (hdur-same k)) (And/left (And/right (hdur-same k)))] :at hge)
+                                  (l/rw [(And/right (And/right (hdur-same k)))])
+                                  (l/exact (hnode-c k hge))))
+                  (fn [m hm hge] (by (l/simp [step-elect hnt hnm] :at hm) (l/exact (hnet-c m hm hge))))
+                  (fn [m hm hty] (by (l/simp [step-elect hnt hnm] :at hm)
+                                     (l/rw [(And/left (hdur-same (:from m))) (And/left (And/right (hdur-same (:from m))))])
+                                     (l/exact (hack-lb m hm hty))))
+                  [q (fn [x hx] (by (l/simp [step-elect hnt hnm]) (l/exact (hq-sub x hx))))
+                   (by (l/simp [step-elect hnt hnm hq-maj]))
+                   (fn [x hxq] (by (l/rw [(And/left (hdur-same x)) (And/left (And/right (hdur-same x)))])
+                                   (l/exact (hq-ver x hxq))))
+                   (fn [_] ?_)]])
+       (l/refine [?_ ?_])
+       [(l/intro hs)
+        (l/simp [step-elect hnt hnm node-ls jank-get-assoc-same crash-meta ops/learner-synced? node-raft-state core/new-state] :at [hs :goal])
+        (l/rcases hs [hz hsing])
+        [l/omega]
+        [(l/have hsub1 (l/forall [x :in [nid]] (l/in? x (:voters cl)))
+           :by [(l/intro x hx) (l/simp :at hx) (l/rw [hx]) (l/exact ((Iff/forward (member-iff-in _ _)) hnm))])
+         (l/obtain [x hx1 hxq] := (majorities-have-common-member (:voters cl) [nid] q hnd hsub1 hq-sub hsing hq-maj))
+         (l/simp :at hx1) (l/rw [hx1] :at hxq)
+         (l/exact (hq-ver nid hxq))]]
+       [(l/intro _)
+        (l/refine [(fn [hpt] (by (l/simp [step-elect hnt hnm node-ls jank-get-assoc-same crash-meta] :at hpt) l/omega))
+                   (fn [m hm _ htm _] (by (l/simp [step-elect hnt hnm] :at [hm htm]) (l/obtain [a _] := (hnet-tm m hm)) l/omega))])]]
+      [(l/unfold step-elect) (l/simp [hok])
+       (l/exact [htpos ht0 hnd hldr-v ht-not-v hnode-tm hnet-tm hnode-c hnet-c hack-lb [q hq-sub hq-maj hq-ver hldr]])])]})
+
+(l/deflemma add-other-preserves-inv
+  [[target :i32] [t0 :nat] [s0 Int] [cl LearnerCluster] [other :i32]]
+  (l/given [hinv (cluster-inv? target t0 s0 cl)
+            hseq-fit [(l/forall [id :i32] (< (:ver-seq (:meta (node-ls cl id))) 9223372036854775807))
+                      "prevents signed 64-bit wraparound when bump-learner-ver increments ver-seq"]]
+    (cluster-inv? target t0 s0 (step-add-other cl other)))
+  {:proof
+   [(l/obtain [htpos ht0 hnd hldr-v ht-not-v hnode-tm hnet-tm hnode-c hnet-c hack-lb q hq-sub hq-maj hq-ver hldr] := hinv)
+    (l/if [hok (and (= (:leader-alive cl) true)
+                    (= (ops/learner-synced? (node-raft-state cl (:leader cl)) (:meta (node-ls cl (:leader cl)))) true))]
+      [(l/obtain [hal hs0] := hok)
+       (l/obtain [hlv0 _] := ((And/left (hldr hal)) hs0))
+       (l/have hst-tm (= (:current-term (node-raft-state cl (:leader cl))) (:term cl)) :by [(l/simp [node-raft-state])])
+       (l/obtain [hbge hbtm hbs hbw] := (bump-learner-ver-ge (node-raft-state cl (:leader cl)) (:meta (node-ls cl (:leader cl)))
+                                                             (by (l/rw [hst-tm]) (l/exact (hnode-tm (:leader cl))))
+                                                             (fn [_] (hseq-fit (:leader cl)))))
+       (l/simp [node-ls] :at [hbge hbtm hbs hbw])
+       (l/have hmono-all (l/forall [k :i32]
+                           (= (ops/learner-ver-ge? (:ver-term (:meta (node-ls (step-add-other cl other) k)))
+                                                   (:ver-seq (:meta (node-ls (step-add-other cl other) k)))
+                                                   (:ver-term (:meta (node-ls cl k)))
+                                                   (:ver-seq (:meta (node-ls cl k)))) true))
+         :by [(l/intro k)
+              (l/unfold step-add-other) (l/simp [hal hs0]) (l/unfold node-ls)
+              (l/if [heq (= k (:leader cl))]
+                [(l/rw [heq]) (l/simp [jank-get-assoc-same]) (l/exact hbge)]
+                [(l/simp [(jank-get-assoc-other (:nodes cl) (:leader cl) k _ _ heq) ver-ge-refl])])])
+       (l/refine [htpos ht0
+                  (by (l/simp [step-add-other hal hs0 hnd]))
+                  (by (l/simp [step-add-other hal hs0 hldr-v]))
+                  (by (l/simp [step-add-other hal hs0 ht-not-v]))
+                  ?_
+                  (fn [m hm] (by (l/simp [step-add-other hal hs0] :at [hm :goal]) (l/exact (hnet-tm m hm))))
+                  ?_
+                  (fn [m hm hge] (by (l/simp [step-add-other hal hs0] :at hm) (l/exact (hnet-c m hm hge))))
+                  (fn [m hm hty] (by (l/simp [step-add-other hal hs0] :at hm)
+                                     (l/exact (ver-ge-trans _ _ _ _ _ _ (hmono-all (:from m)) (hack-lb m hm hty)))))
+                  [q (fn [x hx] (by (l/simp [step-add-other hal hs0]) (l/exact (hq-sub x hx))))
+                   (by (l/simp [step-add-other hal hs0 hq-maj]))
+                   (fn [x hxq] (ver-ge-trans _ _ _ _ _ _ (hmono-all x) (hq-ver x hxq)))
+                   (fn [_] ?_)]])
+       [(l/intro k)
+        (l/unfold step-add-other) (l/simp [hal hs0]) (l/unfold node-ls)
+        (l/if [heq (= k (:leader cl))]
+          [(l/rw [heq]) (l/simp [jank-get-assoc-same hbtm hst-tm])]
+          [(l/simp [(jank-get-assoc-other (:nodes cl) (:leader cl) k _ _ heq)]) (l/exact (hnode-tm k))])]
+       [(l/intro k hge)
+        (l/unfold step-add-other :at [hge :goal]) (l/simp [hal hs0] :at [hge :goal]) (l/unfold node-ls :at [hge :goal])
+        (l/if [heq (= k (:leader cl))]
+          [(l/rw [heq] :at [hge :goal]) (l/simp [jank-get-assoc-same] :at [hge :goal])
+           (l/exact (add-learner-preserves-member _ _ _ target (hnode-c (:leader cl) hlv0)))]
+          [(l/simp [(jank-get-assoc-other (:nodes cl) (:leader cl) k _ _ heq)] :at [hge :goal]) (l/exact (hnode-c k hge))])]
+       [(l/refine [?_ ?_])
+        [(l/intro _)
+         (l/unfold step-add-other) (l/simp [hal hs0])
+         (l/simp [node-ls jank-get-assoc-same])
+         (l/refine [(by (l/simp [node-ls] :at hlv0) (l/exact (ver-ge-trans _ _ _ _ _ _ hbge hlv0)))
+                    (fn [p hp] (by (l/rw [hbw] :at hp)
+                                   (l/simp [node-raft-state core/new-state] :at hp)
+                                   (l/rw [hp]) (l/simp [jank-get-assoc-same ver-ge-refl])))])]
+        [(l/intro hu)
+         (l/unfold step-add-other :at hu) (l/simp [hal hs0] :at hu)
+         (l/simp [node-ls jank-get-assoc-same] :at hu)
+         (l/simp [ops/learner-synced? hal] :at hu)
+         (l/rw [hbs] :at hu)
+         (l/simp [node-raft-state core/new-state hal] :at hu)]]]
+      [(l/unfold step-add-other)
+       (l/if [hal (= (:leader-alive cl) true)]
+         [(l/simp [hal] :at hok) (l/simp [hal hok])
+          (l/exact [htpos ht0 hnd hldr-v ht-not-v hnode-tm hnet-tm hnode-c hnet-c hack-lb [q hq-sub hq-maj hq-ver hldr]])]
+         [(l/simp [hal])
+          (l/exact [htpos ht0 hnd hldr-v ht-not-v hnode-tm hnet-tm hnode-c hnet-c hack-lb [q hq-sub hq-maj hq-ver hldr]])])])]} )
+
+(l/deflemma reconfig-preserves-inv
+  [[target :i32] [t0 :nat] [s0 Int] [cl LearnerCluster] [nv [:vec :i32]]]
+  (l/given [hinv (cluster-inv? target t0 s0 cl)
+            hnd-nv [(l/nodup? nv) "Raft §4.1 forbids duplicate IDs in voter configurations so quorum intersection holds"]
+            ht-not-nv [(= (core/member? nv target) false) "promise only holds while target remains a non-voting learner (not yet promoted to voter)"]]
+    (cluster-inv? target t0 s0 (step-reconfig cl nv)))
+  {:proof
+   [(l/obtain [htpos ht0 hnd hldr-v ht-not-v hnode-tm hnet-tm hnode-c hnet-c hack-lb q hq-sub hq-maj hq-ver hldr] := hinv)
+    (l/unfold step-reconfig)
+    (l/if [hok (and (= (:leader-alive cl) true)
+                    (= (ops/learners-reconfig-safe? (node-raft-state cl (:leader cl)) (:meta (node-ls cl (:leader cl))) nv) true)
+                    (= (core/member? nv (:leader cl)) true))]
+      [(l/obtain [hal hsafe hlnv] := hok)
+       (l/simp [hal hsafe hlnv])
+       (l/unfold ops/learners-reconfig-safe? :at hsafe)
+       (l/simp :at hsafe)
+       (l/obtain [hsynced hgate] := hsafe)
+       (l/obtain [hlv0 hwa0] := ((And/left (hldr hal)) hsynced))
+       (l/have hlpos := (ver-ge-pos-term _ _ _ _ hlv0 ht0))
+       (l/obtain [hst-eq _ hnew-q] := (hgate (fn [hz] (by l/omega))))
+       (l/simp [node-raft-state] :at hst-eq)
+       (l/unfold ops/learner-quorum-in? :at hnew-q)
+       (l/refine [htpos ht0 hnd-nv hlnv ht-not-nv hnode-tm hnet-tm hnode-c hnet-c hack-lb
+                  [(filter (fn [p] (core/member? nv p)) (:write-acks (:meta (node-ls cl (:leader cl)))))
+                   (fn [x hx] (by (l/simp :at hx) (l/exact ((Iff/forward (member-iff-in _ x)) (And/right hx)))))
+                   hnew-q
+                   (fn [x hx] (by (l/simp :at hx) (l/exact (ver-ge-trans _ _ _ _ _ _ (hwa0 x (And/left hx)) hlv0))))
+                   (fn [_] ?_)]])
+       (l/refine [(fn [_] [hlv0 hwa0])
+                  (fn [hu] (by (l/simp [ops/learner-synced? node-raft-state node-ls core/new-state hal] :at [hst-eq hu])
+                               (l/simp [hst-eq] :at hu)))])]
+      [(l/if [hal (= (:leader-alive cl) true)]
+         [(l/simp [hal] :at hok) (l/simp [hal])
+          (l/if [hsf (= (ops/learners-reconfig-safe? (node-raft-state cl (:leader cl)) (:meta (node-ls cl (:leader cl))) nv) true)]
+            [(l/simp [hsf] :at hok) (l/simp [hsf hok])
+             (l/exact [htpos ht0 hnd hldr-v ht-not-v hnode-tm hnet-tm hnode-c hnet-c hack-lb [q hq-sub hq-maj hq-ver hldr]])]
+            [(l/simp [hsf])
+             (l/exact [htpos ht0 hnd hldr-v ht-not-v hnode-tm hnet-tm hnode-c hnet-c hack-lb [q hq-sub hq-maj hq-ver hldr]])])]
+         [(l/simp [hal])
+          (l/exact [htpos ht0 hnd hldr-v ht-not-v hnode-tm hnet-tm hnode-c hnet-c hack-lb [q hq-sub hq-maj hq-ver hldr]])])])]})
+
+(l/deflemma learner-step-preserves-inv
+  [[target :i32] [t0 :nat] [s0 Int] [cl LearnerCluster] [step LearnerStep]]
+  (l/given [hinv (cluster-inv? target t0 s0 cl)
+            hval (step-valid? target cl step)]
+    (cluster-inv? target t0 s0 (learner-step cl step)))
+  {:proof
+   [(l/obtain [hmsg-in hrec-ok hseq-fit] := hval)
+    (l/unfold learner-step)
+    (l/if [hds (= (:kind step) :deliver-sync)]
+      [(l/simp [hds]) (l/exact (deliver-sync-preserves-inv target t0 s0 cl (:node step) (:msg step) hinv (hmsg-in (Or/left hds))))]
+      [(l/if [hda (= (:kind step) :deliver-ack)]
+         [(l/simp [hds hda]) (l/exact (deliver-ack-preserves-inv target t0 s0 cl (:msg step) (:other step) hinv (hmsg-in (Or/right hda)) hseq-fit))]
+         [(l/if [hss (= (:kind step) :send-sync)]
+            [(l/simp [hds hda hss]) (l/exact (send-sync-preserves-inv target t0 s0 cl (:other step) hinv))]
+            [(l/if [hcr (= (:kind step) :crash)]
+               [(l/simp [hds hda hss hcr]) (l/exact (crash-preserves-inv target t0 s0 cl (:node step) hinv))]
+               [(l/if [hel (= (:kind step) :elect)]
+                  [(l/simp [hds hda hss hcr hel]) (l/exact (elect-preserves-inv target t0 s0 cl (:node step) (:new-term step) hinv))]
+                  [(l/if [hao (= (:kind step) :add-other)]
+                     [(l/simp [hds hda hss hcr hel hao]) (l/exact (add-other-preserves-inv target t0 s0 cl (:other step) hinv hseq-fit))]
+                     [(l/if [hrc (= (:kind step) :reconfig)]
+                        [(l/simp [hds hda hss hcr hel hao hrc])
+                         (l/obtain [hnd-nv ht-not-nv] := (hrec-ok hrc))
+                         (l/exact (reconfig-preserves-inv target t0 s0 cl (:new-voters step) hinv hnd-nv ht-not-nv))]
+                        [(l/simp [hds hda hss hcr hel hao hrc]) (l/exact hinv)])])])])])])])]})
+
+(l/defprop trace-valid?
+  "Every step in `steps` is admissible at the state it runs on."
+  [[target :i32] [cl LearnerCluster] [steps [:vec LearnerStep]]]
+  (if (empty? steps)
+    true
+    (and (step-valid? target cl (first steps))
+         (trace-valid? target (learner-step cl (first steps)) (rest steps)))))
+
+(l/deflemma trace-preserves-inv
+  [[target :i32] [t0 :nat] [s0 Int] [steps [:vec LearnerStep]] [cl LearnerCluster]]
+  (l/given [hinv (cluster-inv? target t0 s0 cl)
+            htr (trace-valid? target cl steps)]
+    (cluster-inv? target t0 s0 (reduce learner-step cl steps)))
+  {:proof [(l/induction steps :generalizing [cl] :ih ih
+             [] [(l/simp) (l/exact hinv)]
+             [s & more]
+             [(l/simp :only [List/foldl])
+              (l/simp [trace-valid?] :at htr)
+              (l/exact (ih (learner-step cl s) (learner-step-preserves-inv target t0 s0 cl s hinv (And/left htr)) (And/right htr)))])]})
+
+;; ---------------------------------------------------------------------------
+;; 5B. End-to-End Reachability from `fresh-cluster`:
+;;     `fresh-cluster` -> arbitrary `pre-steps` (`base-inv?`)
+;;     -> real `ops/add-learner` + `ops/bump-learner-ver` + `rpc/make-wait` (`half-inv?`)
+;;     -> arbitrary `ack-steps` via real `rpc/read-check-answer?` & `rpc/add-learner-ack`
+;;     -> real `rpc/wait-done?` => `cluster-inv?`!
+;; ---------------------------------------------------------------------------
+
+(defn fresh-cluster
+  "Initial cluster before any term or learner write: term 0, no alive leader,
+  duplicate-free initial voters, every node at empty learners with version (0, 0),
+  empty network."
+  [voters leader]
+  {:voters voters
+   :leader leader
+   :leader-alive false
+   :term 0
+   :nodes {}
+   :net []})
+(l/defschema fresh-cluster [[voters [:vec :i32]] [leader :i32]] LearnerCluster)
+
+(l/defprop base-step-valid?
+  "Admissible step of the learner cluster before `add-learner target`."
+  [[cl LearnerCluster] [step LearnerStep]]
+  (and (l/implies (or (= (:kind step) :deliver-sync) (= (:kind step) :deliver-ack))
+         (l/in? (:msg step) (:net cl)))
+       (l/implies (= (:kind step) :reconfig)
+         (l/nodup? (:new-voters step)))
+       (l/forall [id :i32] (< (:ver-seq (:meta (node-ls cl id))) 9223372036854775807))))
+
+(l/defprop base-trace-valid?
+  "Every step in `steps` is admissible at the state it runs on."
+  [[cl LearnerCluster] [steps [:vec LearnerStep]]]
+  (if (empty? steps)
+    true
+    (and (base-step-valid? cl (first steps))
+         (base-trace-valid? (learner-step cl (first steps)) (rest steps)))))
+
+(l/defprop base-inv?
+  "Structural and version-freshness invariant satisfied by `fresh-cluster` and
+  preserved by every `learner-step` transition."
+  [[cl LearnerCluster]]
+  (and (l/nodup? (:voters cl))
+       (= (core/member? (:voters cl) (:leader cl)) true)
+       (l/forall [id :i32] (<= (:ver-term (:meta (node-ls cl id))) (:term cl)))
+       (l/forall [m :in (:net cl)]
+         (and (<= (:term m) (:term cl))
+              (<= (:last-log-term m) (:term cl))))
+       (l/forall [m :in (:net cl)]
+         (l/implies (= (:type m) :sync-learners-ack)
+           (= (ops/learner-ver-ge? (:ver-term (:meta (node-ls cl (:from m))))
+                                   (:ver-seq (:meta (node-ls cl (:from m))))
+                                   (:last-log-term m) (:last-log-index m)) true)))
+       (l/implies (= (:leader-alive cl) true)
+         (and (l/implies (= (:ver-term (:meta (node-ls cl (:leader cl)))) (:term cl))
+                (and (l/forall [id :i32]
+                       (= (ops/learner-ver-ge? (:ver-term (:meta (node-ls cl (:leader cl))))
+                                               (:ver-seq (:meta (node-ls cl (:leader cl))))
+                                               (:ver-term (:meta (node-ls cl id)))
+                                               (:ver-seq (:meta (node-ls cl id)))) true))
+                     (l/forall [m :in (:net cl)]
+                       (= (ops/learner-ver-ge? (:ver-term (:meta (node-ls cl (:leader cl))))
+                                               (:ver-seq (:meta (node-ls cl (:leader cl))))
+                                               (:last-log-term m) (:last-log-index m)) true))))
+              (l/implies (< (:ver-term (:meta (node-ls cl (:leader cl)))) (:term cl))
+                (and (l/forall [id :i32] (< (:ver-term (:meta (node-ls cl id))) (:term cl)))
+                     (l/forall [m :in (:net cl)] (< (:last-log-term m) (:term cl)))))))))
+
+(l/deflemma fresh-cluster-satisfies-base-inv
+  [[voters [:vec :i32]] [leader :i32]]
+  (l/given [hnd [(l/nodup? voters) "Raft §4.1 forbids duplicate voter IDs so quorum intersection holds"]
+            hmem [(= (core/member? voters leader) true) "cluster leader must belong to the initial voter configuration"]]
+    (base-inv? (fresh-cluster voters leader)))
+  {:proof
+   [(l/refine [hnd hmem
+               (fn [id] (by (l/simp [fresh-cluster node-ls ops/empty-learner-meta get])))
+               (fn [m hm] (by (l/simp [fresh-cluster] :at hm)))
+               (fn [m hm _] (by (l/simp [fresh-cluster] :at hm)))
+               (fn [hal] (by (l/simp [fresh-cluster] :at hal)))])]})
+
+(l/deflemma deliver-sync-preserves-base-inv
+  [[cl LearnerCluster] [id :i32] [msg Message]]
+  (l/given [hinv (base-inv? cl)
+            hmin [(l/in? msg (:net cl)) "network only delivers messages previously emitted by cluster nodes"]]
+    (base-inv? (step-deliver-sync cl id msg)))
+  {:proof
+   [(l/obtain [hnd hldr-v hnode-tm hnet-tm hack-lb hmax] := hinv)
+    (l/obtain [hm-tm hm-vt] := (hnet-tm msg hmin))
+    (l/have hstep-mono := (And/left (stale-write-never-overwrites-newer-learner
+                                     (node-raft-state cl id)
+                                     (:learners (node-ls cl id))
+                                     (:meta (node-ls cl id))
+                                     msg)))
+    (l/have hsync-b
+      (let [r (ops/apply-learner-sync-step (node-raft-state cl id) (:learners (node-ls cl id)) (:meta (node-ls cl id)) msg)]
+        (and (<= (:ver-term (:meta r)) (:term cl))
+             (or (and (= (:ver-term (:meta r)) (:ver-term (:meta (node-ls cl id))))
+                      (= (:ver-seq (:meta r)) (:ver-seq (:meta (node-ls cl id)))))
+                 (and (= (:ver-term (:meta r)) (:last-log-term msg))
+                      (= (:ver-seq (:meta r)) (:last-log-index msg))))
+             (l/implies (= id (:leader cl)) (= (:leader-alive cl) true)
+               (= (:meta r) (:meta (node-ls cl (:leader cl)))))
+             (l/forall [rep Message]
+               (l/implies (= (:reply r) (l/some-val rep))
+                 (and (= (:type rep) :sync-learners-ack)
+                      (= (:from rep) id)
+                      (<= (:term rep) (:term cl))
+                      (= (:last-log-term rep) (:ver-term (:meta r)))
+                      (= (:last-log-index rep) (:ver-seq (:meta r))))))))
+      :by [(l/unfold ops/apply-learner-sync-step)
+           (l/if [hc (and (= (:type msg) :sync-learners)
+                          (not= (:role (node-raft-state cl id)) :leader)
+                          (>= (:term msg) (:current-term (node-raft-state cl id))))]
+             [(l/obtain [hc1 hc2 hc3] := hc)
+              (l/if [hu (and (>= (:seq msg) 0)
+                             (= (ops/learner-ver-gt? (:last-log-term msg) (:last-log-index msg)
+                                                     (:ver-term (:meta (node-ls cl id)))
+                                                     (:ver-seq (:meta (node-ls cl id)))) true))]
+                [(l/obtain [hu1 hu2] := hu)
+                 (l/simp [hc1 hc2 hc3 hu1 hu2])
+                 (l/refine [hm-vt
+                            (fn [hnl hal] (by (l/simp [node-raft-state hnl hal] :at hc2)))
+                            (by (l/simp [ops/sync-learners-ack-msg node-raft-state core/new-state hm-tm]))])]
+                [(l/simp [hc1 hc2 hc3 hu])
+                 (l/refine [(hnode-tm id)
+                            (fn [hnl hal] (by (l/simp [node-raft-state hnl hal] :at hc2)))
+                            (by (l/simp [ops/sync-learners-ack-msg node-raft-state core/new-state hm-tm]))])])]
+             [(l/simp [hc])
+              (l/refine [(hnode-tm id)
+                         (fn [hnl _] (by (l/rw [hnl])))])])])
+    (l/obtain [hr-tm hr-src hr-ldr hr-rep] := hsync-b)
+    (l/have hmono-all (l/forall [k :i32]
+                        (= (ops/learner-ver-ge? (:ver-term (:meta (node-ls (step-deliver-sync cl id msg) k)))
+                                                (:ver-seq (:meta (node-ls (step-deliver-sync cl id msg) k)))
+                                                (:ver-term (:meta (node-ls cl k)))
+                                                (:ver-seq (:meta (node-ls cl k)))) true))
+      :by [(l/intro k)
+           (l/unfold step-deliver-sync node-ls)
+           (l/if [heq (= k id)]
+             [(l/rw [heq]) (l/simp [jank-get-assoc-same]) (l/exact hstep-mono)]
+             [(l/simp [(jank-get-assoc-other (:nodes cl) id k _ _ heq) ver-ge-refl])])])
+    (l/refine [hnd hldr-v ?_ ?_ ?_ ?_])
+    ;; node-tm
+    [(l/intro k)
+     (l/unfold step-deliver-sync node-ls)
+     (l/if [heq (= k id)]
+       [(l/rw [heq]) (l/simp [jank-get-assoc-same]) (l/exact hr-tm)]
+       [(l/simp [(jank-get-assoc-other (:nodes cl) id k _ _ heq)]) (l/exact (hnode-tm k))])]
+    ;; net-tm
+    [(l/intro m hm)
+     (l/unfold step-deliver-sync :at hm) (l/simp :at hm)
+     (l/rcases (append-opt-msg-mem _ _ _ m hm) [ho hn])
+     [(l/exact (hnet-tm m ho))]
+     [(l/obtain [_ _ hrtm hrvt _] := (hr-rep m hn))
+      (l/exact [hrtm (by (l/rw [hrvt]) (l/exact hr-tm))])]]
+    ;; ack-lb
+    [(l/intro m hm hty)
+     (l/unfold step-deliver-sync :at hm) (l/simp :at hm)
+     (l/rcases (append-opt-msg-mem _ _ _ m hm) [ho hn])
+     [(l/exact (ver-ge-trans _ _ _ _ _ _ (hmono-all (:from m)) (hack-lb m ho hty)))]
+     [(l/obtain [_ hfr _ hrvt hrvs] := (hr-rep m hn))
+      (l/rw [hfr hrvt hrvs])
+      (l/unfold step-deliver-sync node-ls)
+      (l/simp [jank-get-assoc-same ver-ge-refl])]]
+    ;; leader-max
+    [(l/intro hal)
+     (l/have hal0 (= (:leader-alive cl) true) :by [(l/simp [step-deliver-sync] :at hal) (l/exact hal)])
+     (l/have hld (= (:leader (step-deliver-sync cl id msg)) (:leader cl)) :by [(l/simp [step-deliver-sync])])
+     (l/have htm (= (:term (step-deliver-sync cl id msg)) (:term cl)) :by [(l/simp [step-deliver-sync])])
+     (l/have hlm (= (:meta (node-ls (step-deliver-sync cl id msg) (:leader cl))) (:meta (node-ls cl (:leader cl))))
+       :by [(l/unfold step-deliver-sync node-ls)
+            (l/if [heq (= id (:leader cl))]
+              [(l/have h' := (hr-ldr heq hal0))
+               (l/simp [heq jank-get-assoc-same])
+               (l/simp [node-ls heq] :at h')
+               (l/exact h')]
+              [(l/have hne (not= (:leader cl) id) :by [(l/intro e) (l/exact (heq (Eq/symm e)))])
+               (l/simp [(jank-get-assoc-other (:nodes cl) id (:leader cl) _ _ hne)])])])
+     (l/obtain [heq-dom hlt-dom] := (hmax hal0))
+     (l/rw [hld htm hlm])
+     (l/refine [?_ ?_])
+     ;; ldr.ver-term = term
+     [(l/intro hteq)
+      (l/obtain [hnd-dom hnt-dom] := (heq-dom hteq))
+      (l/have hr-dom (= (ops/learner-ver-ge? (:ver-term (:meta (node-ls cl (:leader cl))))
+                                             (:ver-seq (:meta (node-ls cl (:leader cl))))
+                                             (:ver-term (:meta (ops/apply-learner-sync-step (node-raft-state cl id) (:learners (node-ls cl id)) (:meta (node-ls cl id)) msg)))
+                                             (:ver-seq (:meta (ops/apply-learner-sync-step (node-raft-state cl id) (:learners (node-ls cl id)) (:meta (node-ls cl id)) msg)))) true)
+        :by [(l/rcases hr-src [hs1 hs2])
+             [(l/rw [(And/left hs1) (And/right hs1)]) (l/exact (hnd-dom id))]
+             [(l/rw [(And/left hs2) (And/right hs2)]) (l/exact (hnt-dom msg hmin))]])
+      (l/refine [?_ ?_])
+      [(l/intro k)
+       (l/unfold step-deliver-sync node-ls)
+       (l/if [heq (= k id)]
+         [(l/rw [heq]) (l/simp [jank-get-assoc-same]) (l/unfold node-ls :at hr-dom) (l/exact hr-dom)]
+         [(l/simp [(jank-get-assoc-other (:nodes cl) id k _ _ heq)]) (l/exact (hnd-dom k))])]
+      [(l/intro m hm)
+       (l/unfold step-deliver-sync :at hm) (l/simp :at hm)
+       (l/rcases (append-opt-msg-mem _ _ _ m hm) [ho hn])
+       [(l/exact (hnt-dom m ho))]
+       [(l/obtain [_ _ _ hrvt hrvs] := (hr-rep m hn))
+        (l/rw [hrvt hrvs]) (l/exact hr-dom)]]]
+     ;; ldr.ver-term < term
+     [(l/intro htlt)
+      (l/obtain [hnd-lt hnt-lt] := (hlt-dom htlt))
+      (l/have hr-lt (< (:ver-term (:meta (ops/apply-learner-sync-step (node-raft-state cl id) (:learners (node-ls cl id)) (:meta (node-ls cl id)) msg))) (:term cl))
+        :by [(l/rcases hr-src [hs1 hs2])
+             [(l/rw [(And/left hs1)]) (l/exact (hnd-lt id))]
+             [(l/rw [(And/left hs2)]) (l/exact (hnt-lt msg hmin))]])
+      (l/refine [?_ ?_])
+      [(l/intro k)
+       (l/unfold step-deliver-sync node-ls)
+       (l/if [heq (= k id)]
+         [(l/rw [heq]) (l/simp [jank-get-assoc-same]) (l/unfold node-ls :at hr-lt) (l/exact hr-lt)]
+         [(l/simp [(jank-get-assoc-other (:nodes cl) id k _ _ heq)]) (l/exact (hnd-lt k))])]
+      [(l/intro m hm)
+       (l/unfold step-deliver-sync :at hm) (l/simp :at hm)
+       (l/rcases (append-opt-msg-mem _ _ _ m hm) [ho hn])
+       [(l/exact (hnt-lt m ho))]
+       [(l/obtain [_ _ _ hrvt _] := (hr-rep m hn))
+        (l/rw [hrvt]) (l/exact hr-lt)]]]]]})
+
+(l/deflemma deliver-ack-preserves-base-inv
+  [[cl LearnerCluster] [msg Message] [other :i32]]
+  (l/given [hinv (base-inv? cl)
+            hmin [(l/in? msg (:net cl)) "network only delivers acks previously emitted by nodes"]
+            hseq-fit [(l/forall [id :i32] (< (:ver-seq (:meta (node-ls cl id))) 9223372036854775807))
+                      "prevents signed 64-bit wraparound if bump-learner-ver increments ver-seq"]]
+    (base-inv? (step-deliver-ack cl msg other)))
+  {:proof
+   [(l/obtain [hnd hldr-v hnode-tm hnet-tm hack-lb hmax] := hinv)
+    (l/unfold step-deliver-ack)
+    (l/if [hal (= (:leader-alive cl) true)]
+      [(l/simp [hal])
+       (l/obtain [hm-tm hm-vt] := (hnet-tm msg hmin))
+       (l/obtain [heq-dom hlt-dom] := (hmax hal))
+       (l/have hst-tm (= (:current-term (node-raft-state cl (:leader cl))) (:term cl)) :by [(l/simp [node-raft-state])])
+       (l/have hldr-tm := (hnode-tm (:leader cl)))
+       (l/have hcore
+         (let [st (node-raft-state cl (:leader cl))
+               ls (:learners (node-ls cl (:leader cl)))
+               m (:meta (node-ls cl (:leader cl)))
+               r (ops/apply-learner-ack-step st ls m msg)]
+           (and (= (ops/learner-ver-ge? (:ver-term (:meta r)) (:ver-seq (:meta r)) (:ver-term m) (:ver-seq m)) true)
+                (<= (:ver-term (:meta r)) (:term cl))
+                (l/implies (= (:ver-term (:meta r)) (:term cl))
+                  (and (l/forall [id :i32]
+                         (= (ops/learner-ver-ge? (:ver-term (:meta r)) (:ver-seq (:meta r))
+                                                 (:ver-term (:meta (node-ls cl id))) (:ver-seq (:meta (node-ls cl id)))) true))
+                       (l/forall [m0 :in (:net cl)]
+                         (= (ops/learner-ver-ge? (:ver-term (:meta r)) (:ver-seq (:meta r))
+                                                 (:last-log-term m0) (:last-log-index m0)) true))))
+                (l/implies (< (:ver-term (:meta r)) (:term cl))
+                  (and (l/forall [id :i32] (< (:ver-term (:meta (node-ls cl id))) (:term cl)))
+                       (l/forall [m0 :in (:net cl)] (< (:last-log-term m0) (:term cl)))))))
+         :by [(l/if [hl-eq (= (:ver-term (:meta (node-ls cl (:leader cl)))) (:term cl))]
+                ;; Leader already at ver-term = term: dominates every msg, so newer? = false!
+                [(l/obtain [hnd-d hnt-d] := (heq-dom hl-eq))
+                 (l/have hmsg-le := (hnt-d msg hmin))
+                 (l/have hnot-gt (= (ops/learner-ver-gt? (:last-log-term msg) (:last-log-index msg)
+                                                         (:ver-term (:meta (node-ls cl (:leader cl))))
+                                                         (:ver-seq (:meta (node-ls cl (:leader cl))))) false)
+                   :by [(l/simp [ops/learner-ver-ge? ops/learner-ver-gt?] :at [hmsg-le :goal]) l/omega])
+                 (l/obtain [hbge hbtm _ _] := (bump-learner-ver-ge (node-raft-state cl (:leader cl)) (:meta (node-ls cl (:leader cl)))
+                                                                   (by (l/rw [hst-tm]) (l/exact hldr-tm))
+                                                                   (fn [_] (hseq-fit (:leader cl)))))
+                 (l/rw [hst-tm] :at hbtm)
+                 (l/have hres-ge
+                   (and (= (ops/learner-ver-ge? (:ver-term (:meta (ops/apply-learner-ack-step (node-raft-state cl (:leader cl)) (:learners (node-ls cl (:leader cl))) (:meta (node-ls cl (:leader cl))) msg)))
+                                                (:ver-seq (:meta (ops/apply-learner-ack-step (node-raft-state cl (:leader cl)) (:learners (node-ls cl (:leader cl))) (:meta (node-ls cl (:leader cl))) msg)))
+                                                (:ver-term (:meta (node-ls cl (:leader cl))))
+                                                (:ver-seq (:meta (node-ls cl (:leader cl))))) true)
+                        (= (:ver-term (:meta (ops/apply-learner-ack-step (node-raft-state cl (:leader cl)) (:learners (node-ls cl (:leader cl))) (:meta (node-ls cl (:leader cl))) msg)))
+                           (:term cl)))
+                   :by [(l/unfold ops/apply-learner-ack-step)
+                        (l/simp [hnot-gt])
+                        (l/if [hg (and (= (:type msg) :sync-learners-ack)
+                                       (= (:role (node-raft-state cl (:leader cl))) :leader)
+                                       (= (:term msg) (:current-term (node-raft-state cl (:leader cl))))
+                                       (< 0 (:from msg)))]
+                          [(l/obtain [hg1 hg2 hg3 hg4] := hg)
+                           (l/simp [hg1 hg2 hg3 hg4])
+                           (l/if [hpr (and (= (core/member? (:peers (node-raft-state cl (:leader cl))) (:from msg)) true)
+                                           (not= (:synced-term (:meta (node-ls cl (:leader cl)))) (:current-term (node-raft-state cl (:leader cl))))
+                                           (= (:seq msg) -1))]
+                             [(l/obtain [hp1 hp2 hp3] := hpr)
+                              (l/simp [hp1 hp2 hp3])
+                              (l/if [hmaj (= (core/majority? (:peers (node-raft-state cl (:leader cl))) (core/add-vote (if (= (:probe-term (:meta (node-ls cl (:leader cl)))) (:current-term (node-raft-state cl (:leader cl)))) (:probe-acks (:meta (node-ls cl (:leader cl)))) [(:id (node-raft-state cl (:leader cl)))]) (:from msg))) true)]
+                                [(l/simp [hmaj])
+                                 (l/refine [(by (l/split) [(l/simp [ver-ge-refl])] [(l/simp [hbge])])
+                                            (by (l/split) [(l/simp [hl-eq])] [(l/simp [hbtm])])])]
+                                [(l/simp [hmaj ver-ge-refl hl-eq])])]
+                             [(l/simp [hpr])
+                              (l/if [hwa (and (= (:synced-term (:meta (node-ls cl (:leader cl)))) (:current-term (node-raft-state cl (:leader cl))))
+                                              (= (ops/learner-ver-ge? (:last-log-term msg) (:last-log-index msg) (:ver-term (:meta (node-ls cl (:leader cl)))) (:ver-seq (:meta (node-ls cl (:leader cl))))) true)
+                                              (= (core/member? (:write-acks (:meta (node-ls cl (:leader cl)))) (:from msg)) false))]
+                                [(l/simp [hwa ver-ge-refl hl-eq])]
+                                [(l/simp [hwa ver-ge-refl hl-eq])])])]
+                          [(l/simp [hg ver-ge-refl hl-eq])])])
+                 (l/obtain [hrge hrtm] := hres-ge)
+                 (l/refine [hrge (by l/omega)
+                            (fn [_] [(fn [id] (ver-ge-trans _ _ _ _ _ _ hrge (hnd-d id)))
+                                     (fn [m0 hm0] (ver-ge-trans _ _ _ _ _ _ hrge (hnt-d m0 hm0)))])
+                            (fn [hlt] (by l/omega))])]
+                ;; Leader had ver-term < term: ALL nodes and msgs have ver-term < term!
+                [(l/have hl-lt (< (:ver-term (:meta (node-ls cl (:leader cl)))) (:term cl)) :by [l/omega])
+                 (l/obtain [hnd-lt hnt-lt] := (hlt-dom hl-lt))
+                 (l/have hmsg-lt := (hnt-lt msg hmin))
+                 (l/unfold ops/apply-learner-ack-step)
+                 (l/if [hg (and (= (:type msg) :sync-learners-ack)
+                                (= (:role (node-raft-state cl (:leader cl))) :leader)
+                                (= (:term msg) (:current-term (node-raft-state cl (:leader cl))))
+                                (< 0 (:from msg)))]
+                   [(l/obtain [hg1 hg2 hg3 hg4] := hg)
+                    (l/simp [hg1 hg2 hg3 hg4])
+                    (l/if [hnew (and (= (core/member? (:peers (node-raft-state cl (:leader cl))) (:from msg)) true)
+                                     (= (ops/learner-ver-gt? (:last-log-term msg) (:last-log-index msg)
+                                                             (:ver-term (:meta (node-ls cl (:leader cl))))
+                                                             (:ver-seq (:meta (node-ls cl (:leader cl))))) true))]
+                      [(l/obtain [hv hgt] := hnew)
+                       (l/have hm1-ge := (ver-ge-of-gt _ _ _ _ hgt))
+                       (l/simp [hv hgt])
+                       (l/if [hpr (and (not= (:synced-term (:meta (node-ls cl (:leader cl)))) (:current-term (node-raft-state cl (:leader cl))))
+                                       (= (:seq msg) -1))]
+                         [(l/obtain [hp2 hp3] := hpr)
+                          (l/simp [hp2 hp3])
+                          (l/if [hmaj (= (core/majority? (:peers (node-raft-state cl (:leader cl))) (core/add-vote (if (= (:probe-term (:meta (node-ls cl (:leader cl)))) (:current-term (node-raft-state cl (:leader cl)))) (:probe-acks (:meta (node-ls cl (:leader cl)))) [(:id (node-raft-state cl (:leader cl)))]) (:from msg))) true)]
+                            [(l/simp [hmaj])
+                             (l/if [hzero (and (= (:last-log-term msg) 0) (= (:last-log-index msg) 0) (= (ops/clean-learners (node-raft-state cl (:leader cl)) (:snapshot-config msg)) []))]
+                               [(l/obtain [hz1 hz2 hz3] := hzero)
+                                (l/simp [hz1 hz2 hz3] :at [hm1-ge :goal])
+                                (l/refine [hm1-ge (fn [heq] (by l/omega)) (fn [_] [hnd-lt hnt-lt])])]
+                               [(l/have hne-t (not= (:last-log-term msg) (:term cl)) :by [l/omega])
+                                (l/simp [hzero ops/bump-learner-ver hst-tm hne-t])
+                                (l/refine [(by (l/simp [ops/learner-ver-ge?]) l/omega)
+                                           (fn [id] (by (l/have h := (hnd-lt id)) (l/simp [ops/learner-ver-ge?]) l/omega))
+                                           (fn [m0 hm0] (by (l/have h := (hnt-lt m0 hm0)) (l/simp [ops/learner-ver-ge?]) l/omega))])])]
+                            [(l/simp [hmaj]) (l/refine [hm1-ge (by l/omega) (fn [heq] (by l/omega)) (fn [_] [hnd-lt hnt-lt])])])]
+                         [(l/simp [hpr])
+                          (l/if [hst (= (:synced-term (:meta (node-ls cl (:leader cl)))) (:current-term (node-raft-state cl (:leader cl))))]
+                            [(l/have hne-t (not= (:last-log-term msg) (:term cl)) :by [l/omega])
+                             (l/simp [hst ops/bump-learner-ver hst-tm hne-t])
+                             (l/refine [(by (l/simp [ops/learner-ver-ge?]) l/omega)
+                                        (fn [id] (by (l/have h := (hnd-lt id)) (l/simp [ops/learner-ver-ge?]) l/omega))
+                                        (fn [m0 hm0] (by (l/have h := (hnt-lt m0 hm0)) (l/simp [ops/learner-ver-ge?]) l/omega))])]
+                            [(l/simp [hst]) (l/refine [hm1-ge (by l/omega) (fn [heq] (by l/omega)) (fn [_] [hnd-lt hnt-lt])])])])]
+                      [(l/simp [hnew])
+                       (l/if [hpr (and (= (core/member? (:peers (node-raft-state cl (:leader cl))) (:from msg)) true)
+                                       (not= (:synced-term (:meta (node-ls cl (:leader cl)))) (:current-term (node-raft-state cl (:leader cl))))
+                                       (= (:seq msg) -1))]
+                         [(l/obtain [hp1 hp2 hp3] := hpr)
+                          (l/simp [hp1 hp2 hp3])
+                          (l/if [hmaj (= (core/majority? (:peers (node-raft-state cl (:leader cl))) (core/add-vote (if (= (:probe-term (:meta (node-ls cl (:leader cl)))) (:current-term (node-raft-state cl (:leader cl)))) (:probe-acks (:meta (node-ls cl (:leader cl)))) [(:id (node-raft-state cl (:leader cl)))]) (:from msg))) true)]
+                            [(l/simp [hmaj])
+                             (l/if [hzero (and (= (:ver-term (:meta (node-ls cl (:leader cl)))) 0) (= (:ver-seq (:meta (node-ls cl (:leader cl)))) 0) (= (:learners (node-ls cl (:leader cl))) []))]
+                               [(l/obtain [hz1 hz2 hz3] := hzero)
+                                (l/simp [hz1 hz2 hz3 ver-ge-refl])
+                                (l/refine [(fn [heq] (by l/omega)) (fn [_] [hnd-lt hnt-lt])])]
+                               [(l/have hne-t (not= (:ver-term (:meta (node-ls cl (:leader cl)))) (:term cl)) :by [l/omega])
+                                (l/simp [hzero ops/bump-learner-ver hst-tm hne-t])
+                                (l/refine [(by (l/simp [ops/learner-ver-ge?]) l/omega)
+                                           (fn [id] (by (l/have h := (hnd-lt id)) (l/simp [ops/learner-ver-ge?]) l/omega))
+                                           (fn [m0 hm0] (by (l/have h := (hnt-lt m0 hm0)) (l/simp [ops/learner-ver-ge?]) l/omega))])])]
+                            [(l/simp [hmaj ver-ge-refl]) (l/refine [(by l/omega) (fn [heq] (by l/omega)) (fn [_] [hnd-lt hnt-lt])])])]
+                         [(l/simp [hpr])
+                          (l/if [hwa (and (= (:synced-term (:meta (node-ls cl (:leader cl)))) (:current-term (node-raft-state cl (:leader cl))))
+                                          (= (ops/learner-ver-ge? (:last-log-term msg) (:last-log-index msg) (:ver-term (:meta (node-ls cl (:leader cl)))) (:ver-seq (:meta (node-ls cl (:leader cl))))) true)
+                                          (= (core/member? (:write-acks (:meta (node-ls cl (:leader cl)))) (:from msg)) false))]
+                            [(l/simp [hwa ver-ge-refl]) (l/refine [(by l/omega) (fn [heq] (by l/omega)) (fn [_] [hnd-lt hnt-lt])])]
+                            [(l/simp [hwa ver-ge-refl]) (l/refine [(by l/omega) (fn [heq] (by l/omega)) (fn [_] [hnd-lt hnt-lt])])])])])]
+                   [(l/simp [hg ver-ge-refl]) (l/refine [(by l/omega) (fn [heq] (by l/omega)) (fn [_] [hnd-lt hnt-lt])])])])])
+       (l/obtain [hr-ge hr-tm hr-dom hr-lt] := hcore)
+       (l/have hmono-all (l/forall [k :i32]
+                           (= (ops/learner-ver-ge? (:ver-term (:meta (node-ls (step-deliver-ack cl msg other) k)))
+                                                   (:ver-seq (:meta (node-ls (step-deliver-ack cl msg other) k)))
+                                                   (:ver-term (:meta (node-ls cl k)))
+                                                   (:ver-seq (:meta (node-ls cl k)))) true))
+         :by [(l/intro k)
+              (l/unfold step-deliver-ack node-ls) (l/simp [hal])
+              (l/if [heq (= k (:leader cl))]
+                [(l/rw [heq]) (l/simp [jank-get-assoc-same]) (l/exact hr-ge)]
+                [(l/simp [(jank-get-assoc-other (:nodes cl) (:leader cl) k _ _ heq) ver-ge-refl])])])
+       (l/refine [hnd hldr-v ?_ ?_ ?_ ?_])
+       [(l/intro k)
+        (l/unfold node-ls)
+        (l/if [heq (= k (:leader cl))]
+          [(l/rw [heq]) (l/simp [jank-get-assoc-same]) (l/unfold node-ls :at hr-tm) (l/exact hr-tm)]
+          [(l/simp [(jank-get-assoc-other (:nodes cl) (:leader cl) k _ _ heq)]) (l/exact (hnode-tm k))])]
+       [(l/intro m hm)
+        (l/if [hbr (= (:broadcast (ops/apply-learner-ack-step (node-raft-state cl (:leader cl)) (:learners (node-ls cl (:leader cl))) (:meta (node-ls cl (:leader cl))) msg)) true)]
+          [(l/simp [hbr] :at hm) (l/rcases hm [hold hnew])
+           [(l/exact (hnet-tm m hold))]
+           [(l/rw [hnew]) (l/simp [ops/sync-learners-msg hr-tm])]]
+          [(l/simp [hbr] :at hm) (l/exact (hnet-tm m hm))])]
+       [(l/intro m hm hty)
+        (l/have hm-lb := (hmono-all (:from m)))
+        (l/unfold step-deliver-ack :at hm-lb) (l/simp [hal] :at hm-lb)
+        (l/if [hbr (= (:broadcast (ops/apply-learner-ack-step (node-raft-state cl (:leader cl)) (:learners (node-ls cl (:leader cl))) (:meta (node-ls cl (:leader cl))) msg)) true)]
+          [(l/simp [hbr] :at hm) (l/rcases hm [hold hnew])
+           [(l/exact (ver-ge-trans _ _ _ _ _ _ hm-lb (hack-lb m hold hty)))]
+           [(l/rw [hnew] :at hty) (l/simp [ops/sync-learners-msg] :at hty)]]
+          [(l/simp [hbr] :at hm)
+           (l/exact (ver-ge-trans _ _ _ _ _ _ hm-lb (hack-lb m hm hty)))])]
+       [(l/intro _)
+        (l/simp [node-ls jank-get-assoc-same])
+        (l/refine [?_ ?_])
+        [(l/intro hteq)
+         (l/obtain [hnd-d hnt-d] := (hr-dom hteq))
+         (l/refine [?_ ?_])
+         [(l/intro k)
+          (l/if [heq (= k (:leader cl))]
+            [(l/rw [heq]) (l/simp [jank-get-assoc-same ver-ge-refl])]
+            [(l/simp [(jank-get-assoc-other (:nodes cl) (:leader cl) k _ _ heq)]) (l/exact (hnd-d k))])]
+         [(l/intro m hm)
+          (l/if [hbr (= (:broadcast (ops/apply-learner-ack-step (node-raft-state cl (:leader cl)) (:learners (node-ls cl (:leader cl))) (:meta (node-ls cl (:leader cl))) msg)) true)]
+            [(l/unfold node-ls :at hbr) (l/simp [hbr] :at hm) (l/rcases hm [hold hnew])
+             [(l/exact (hnt-d m hold))]
+             [(l/rw [hnew]) (l/simp [ops/sync-learners-msg ver-ge-refl])]]
+            [(l/unfold node-ls :at hbr) (l/simp [hbr] :at hm) (l/exact (hnt-d m hm))])]]
+        [(l/intro htlt)
+         (l/obtain [hnd-l hnt-l] := (hr-lt htlt))
+         (l/refine [?_ ?_])
+         [(l/intro k)
+          (l/if [heq (= k (:leader cl))]
+            [(l/rw [heq]) (l/simp [jank-get-assoc-same]) (l/exact htlt)]
+            [(l/simp [(jank-get-assoc-other (:nodes cl) (:leader cl) k _ _ heq)]) (l/exact (hnd-l k))])]
+         [(l/intro m hm)
+          (l/if [hbr (= (:broadcast (ops/apply-learner-ack-step (node-raft-state cl (:leader cl)) (:learners (node-ls cl (:leader cl))) (:meta (node-ls cl (:leader cl))) msg)) true)]
+            [(l/unfold node-ls :at hbr) (l/simp [hbr] :at hm) (l/rcases hm [hold hnew])
+             [(l/exact (hnt-l m hold))]
+             [(l/rw [hnew]) (l/simp [ops/sync-learners-msg]) (l/exact htlt)]]
+            [(l/unfold node-ls :at hbr) (l/simp [hbr] :at hm) (l/exact (hnt-l m hm))])]]]]
+      [(l/simp [hal]) (l/exact [hnd hldr-v hnode-tm hnet-tm hack-lb hmax])])]} )
+
+(l/deflemma send-sync-preserves-base-inv
+  [[cl LearnerCluster] [other :i32]]
+  (l/given [hinv (base-inv? cl)]
+    (base-inv? (step-send-sync cl other)))
+  {:proof
+   [(l/obtain [hnd hldr-v hnode-tm hnet-tm hack-lb hmax] := hinv)
+    (l/unfold step-send-sync)
+    (l/if [hal (= (:leader-alive cl) true)]
+      [(l/simp [hal])
+       (l/obtain [heq-dom hlt-dom] := (hmax hal))
+       (l/refine [hnd hldr-v hnode-tm ?_ ?_ ?_])
+       [(l/intro m hm) (l/simp :at hm) (l/rcases hm [hold hnew])
+        [(l/exact (hnet-tm m hold))]
+        [(l/rw [hnew]) (l/simp [ops/sync-learners-msg (hnode-tm (:leader cl))])]]
+       [(l/intro m hm hty) (l/simp :at hm) (l/rcases hm [hold hnew])
+        [(l/exact (hack-lb m hold hty))]
+        [(l/rw [hnew] :at hty) (l/simp [ops/sync-learners-msg] :at hty)]]
+       [(l/intro _)
+        (l/refine [?_ ?_])
+        [(l/intro hteq)
+         (l/obtain [hnd-d hnt-d] := (heq-dom hteq))
+         (l/refine [hnd-d (fn [m hm] ?_)])
+         (l/simp :at hm) (l/rcases hm [hold hnew])
+         [(l/exact (hnt-d m hold))]
+         [(l/rw [hnew]) (l/simp [ops/sync-learners-msg node-ls ver-ge-refl])]]
+        [(l/intro htlt)
+         (l/obtain [hnd-l hnt-l] := (hlt-dom htlt))
+         (l/refine [hnd-l (fn [m hm] ?_)])
+         (l/simp :at hm) (l/rcases hm [hold hnew])
+         [(l/exact (hnt-l m hold))]
+         [(l/rw [hnew]) (l/simp [ops/sync-learners-msg node-ls]) (l/exact htlt)]]]]
+      [(l/simp [hal]) (l/exact [hnd hldr-v hnode-tm hnet-tm hack-lb hmax])])]})
+
+(l/deflemma crash-preserves-base-inv
+  [[cl LearnerCluster] [id :i32]]
+  (l/given [hinv (base-inv? cl)]
+    (base-inv? (step-crash cl id)))
+  {:proof
+   [(l/obtain [hnd hldr-v hnode-tm hnet-tm hack-lb hmax] := hinv)
+    (l/have hdur-same (l/forall [k :i32]
+                        (and (= (:ver-term (:meta (node-ls (step-crash cl id) k))) (:ver-term (:meta (node-ls cl k))))
+                             (= (:ver-seq (:meta (node-ls (step-crash cl id) k))) (:ver-seq (:meta (node-ls cl k))))))
+      :by [(l/intro k)
+           (l/unfold step-crash node-ls)
+           (l/if [heq (= k id)]
+             [(l/rw [heq]) (l/simp [jank-get-assoc-same crash-meta])]
+             [(l/simp [(jank-get-assoc-other (:nodes cl) id k _ _ heq)])])])
+    (l/refine [hnd hldr-v
+               (fn [k] (by (l/rw [(And/left (hdur-same k))]) (l/exact (hnode-tm k))))
+               hnet-tm
+               (fn [m hm hty] (by (l/rw [(And/left (hdur-same (:from m))) (And/right (hdur-same (:from m)))])
+                                  (l/exact (hack-lb m hm hty))))
+               (fn [hal'] ?_)])
+    (l/if [hsl (= id (:leader cl))]
+      [(l/simp [step-crash hsl] :at hal')]
+      [(l/simp [step-crash hsl] :at hal')
+       (l/have hld (= (:leader (step-crash cl id)) (:leader cl)) :by [(l/simp [step-crash])])
+       (l/have htm (= (:term (step-crash cl id)) (:term cl)) :by [(l/simp [step-crash])])
+       (l/have hnt (= (:net (step-crash cl id)) (:net cl)) :by [(l/simp [step-crash])])
+       (l/obtain [heq-dom hlt-dom] := (hmax hal'))
+       (l/rw [hld htm hnt (And/left (hdur-same (:leader cl))) (And/right (hdur-same (:leader cl)))])
+       (l/refine [(fn [hteq]
+                    (by (l/obtain [hnd-d hnt-d] := (heq-dom hteq))
+                        (l/exact [(fn [k] (by (l/rw [(And/left (hdur-same k)) (And/right (hdur-same k))]) (l/exact (hnd-d k))))
+                                  hnt-d])))
+                  (fn [htlt]
+                    (by (l/obtain [hnd-l hnt-l] := (hlt-dom htlt))
+                        (l/exact [(fn [k] (by (l/rw [(And/left (hdur-same k))]) (l/exact (hnd-l k))))
+                                  hnt-l])))])])]})
+
+(l/deflemma elect-preserves-base-inv
+  [[cl LearnerCluster] [nid :i32] [new-term :nat]]
+  (l/given [hinv (base-inv? cl)]
+    (base-inv? (step-elect cl nid new-term)))
+  {:proof
+   [(l/obtain [hnd hldr-v hnode-tm hnet-tm hack-lb hmax] := hinv)
+    (l/if [hok (and (< (:term cl) new-term) (= (core/member? (:voters cl) nid) true))]
+      [(l/obtain [hnt hnm] := hok)
+       (l/have hdur-same (l/forall [k :i32]
+                           (and (= (:ver-term (:meta (node-ls (step-elect cl nid new-term) k))) (:ver-term (:meta (node-ls cl k))))
+                                (= (:ver-seq (:meta (node-ls (step-elect cl nid new-term) k))) (:ver-seq (:meta (node-ls cl k))))))
+         :by [(l/intro k)
+              (l/unfold step-elect node-ls) (l/simp [hnt hnm])
+              (l/if [heq (= k nid)]
+                [(l/rw [heq]) (l/simp [jank-get-assoc-same crash-meta])]
+                [(l/simp [(jank-get-assoc-other (:nodes cl) nid k _ _ heq)])])])
+       (l/refine [(by (l/simp [step-elect hnt hnm hnd]))
+                  (by (l/simp [step-elect hnt hnm hnm]))
+                  (fn [k] (by (l/rw [(And/left (hdur-same k))]) (l/simp [step-elect hnt hnm]) (l/have h := (hnode-tm k)) l/omega))
+                  (fn [m hm] (by (l/simp [step-elect hnt hnm] :at [hm :goal]) (l/obtain [a b] := (hnet-tm m hm)) (l/exact [(by l/omega) (by l/omega)])))
+                  (fn [m hm hty] (by (l/simp [step-elect hnt hnm] :at hm)
+                                     (l/rw [(And/left (hdur-same (:from m))) (And/right (hdur-same (:from m)))])
+                                     (l/exact (hack-lb m hm hty))))
+                  (fn [_] ?_)])
+       (l/have hld (= (:leader (step-elect cl nid new-term)) nid) :by [(l/simp [step-elect hnt hnm])])
+       (l/have htm (= (:term (step-elect cl nid new-term)) new-term) :by [(l/simp [step-elect hnt hnm])])
+       (l/have hnt-eq (= (:net (step-elect cl nid new-term)) (:net cl)) :by [(l/simp [step-elect hnt hnm])])
+       (l/rw [hld htm hnt-eq (And/left (hdur-same nid))])
+       (l/refine [(fn [heq] (by (l/have h := (hnode-tm nid)) l/omega))
+                  (fn [_] [(fn [k] (by (l/rw [(And/left (hdur-same k))]) (l/have h := (hnode-tm k)) l/omega))
+                           (fn [m hm] (by (l/obtain [_ b] := (hnet-tm m hm)) l/omega))])])]
+      [(l/unfold step-elect) (l/simp [hok]) (l/exact [hnd hldr-v hnode-tm hnet-tm hack-lb hmax])])]})
+
+(l/deflemma add-other-preserves-base-inv
+  [[cl LearnerCluster] [other :i32]]
+  (l/given [hinv (base-inv? cl)
+            hseq-fit [(l/forall [id :i32] (< (:ver-seq (:meta (node-ls cl id))) 9223372036854775807))
+                      "prevents signed 64-bit wraparound when bump-learner-ver increments ver-seq"]]
+    (base-inv? (step-add-other cl other)))
+  {:proof
+   [(l/obtain [hnd hldr-v hnode-tm hnet-tm hack-lb hmax] := hinv)
+    (l/if [hok (and (= (:leader-alive cl) true)
+                    (= (ops/learner-synced? (node-raft-state cl (:leader cl)) (:meta (node-ls cl (:leader cl)))) true))]
+      [(l/obtain [hal hs0] := hok)
+       (l/obtain [heq-dom hlt-dom] := (hmax hal))
+       (l/have hst-tm (= (:current-term (node-raft-state cl (:leader cl))) (:term cl)) :by [(l/simp [node-raft-state])])
+       (l/obtain [hbge hbtm _ _] := (bump-learner-ver-ge (node-raft-state cl (:leader cl)) (:meta (node-ls cl (:leader cl)))
+                                                         (by (l/rw [hst-tm]) (l/exact (hnode-tm (:leader cl))))
+                                                         (fn [_] (hseq-fit (:leader cl)))))
+       (l/rw [hst-tm] :at hbtm)
+       (l/have hmono-all (l/forall [k :i32]
+                           (= (ops/learner-ver-ge? (:ver-term (:meta (node-ls (step-add-other cl other) k)))
+                                                   (:ver-seq (:meta (node-ls (step-add-other cl other) k)))
+                                                   (:ver-term (:meta (node-ls cl k)))
+                                                   (:ver-seq (:meta (node-ls cl k)))) true))
+         :by [(l/intro k)
+              (l/unfold step-add-other) (l/simp [hal hs0]) (l/unfold node-ls)
+              (l/if [heq (= k (:leader cl))]
+                [(l/rw [heq]) (l/simp [jank-get-assoc-same]) (l/exact hbge)]
+                [(l/simp [(jank-get-assoc-other (:nodes cl) (:leader cl) k _ _ heq) ver-ge-refl])])])
+       (l/refine [(by (l/simp [step-add-other hal hs0 hnd]))
+                  (by (l/simp [step-add-other hal hs0 hldr-v]))
+                  ?_
+                  (fn [m hm] (by (l/simp [step-add-other hal hs0] :at [hm :goal]) (l/exact (hnet-tm m hm))))
+                  (fn [m hm hty] (by (l/simp [step-add-other hal hs0] :at hm)
+                                     (l/exact (ver-ge-trans _ _ _ _ _ _ (hmono-all (:from m)) (hack-lb m hm hty)))))
+                  (fn [_] ?_)])
+       [(l/intro k)
+        (l/unfold step-add-other) (l/simp [hal hs0]) (l/unfold node-ls)
+        (l/if [heq (= k (:leader cl))]
+          [(l/rw [heq]) (l/simp [jank-get-assoc-same]) (l/unfold node-ls :at hbtm) (l/rw [hbtm]) l/omega]
+          [(l/simp [(jank-get-assoc-other (:nodes cl) (:leader cl) k _ _ heq)]) (l/exact (hnode-tm k))])]
+       [(l/unfold step-add-other) (l/simp [hal hs0]) (l/unfold node-ls) (l/simp [jank-get-assoc-same])
+        (l/unfold node-ls :at [hbge hbtm])
+        (l/refine [?_ (fn [hlt] (by (l/rw [hbtm] :at hlt) l/omega))])
+        (l/intro _)
+        (l/if [hl-eq (= (:ver-term (:meta (node-ls cl (:leader cl)))) (:term cl))]
+          [(l/obtain [hnd-d hnt-d] := (heq-dom hl-eq))
+           (l/refine [(fn [k]
+                        (by (l/if [heq (= k (:leader cl))]
+                              [(l/rw [heq]) (l/simp [jank-get-assoc-same ver-ge-refl])]
+                              [(l/simp [(jank-get-assoc-other (:nodes cl) (:leader cl) k _ _ heq)])
+                               (l/exact (ver-ge-trans _ _ _ _ _ _ hbge (hnd-d k)))])))
+                      (fn [m hm] (ver-ge-trans _ _ _ _ _ _ hbge (hnt-d m hm)))])]
+          [(l/have hl-lt (< (:ver-term (:meta (node-ls cl (:leader cl)))) (:term cl)) :by [(l/have h := (hnode-tm (:leader cl))) l/omega])
+           (l/obtain [hnd-l hnt-l] := (hlt-dom hl-lt))
+           (l/refine [(fn [k]
+                        (by (l/if [heq (= k (:leader cl))]
+                              [(l/rw [heq]) (l/simp [jank-get-assoc-same ver-ge-refl])]
+                              [(l/simp [(jank-get-assoc-other (:nodes cl) (:leader cl) k _ _ heq)])
+                               (l/have hk := (hnd-l k)) (l/unfold node-ls :at hk)
+                               (l/rw [hbtm]) (l/simp [ops/learner-ver-ge?]) l/omega])))
+                      (fn [m hm] (by (l/have hm' := (hnt-l m hm)) (l/rw [hbtm]) (l/simp [ops/learner-ver-ge?]) l/omega))])])]]
+      [(l/unfold step-add-other)
+       (l/if [hal (= (:leader-alive cl) true)]
+         [(l/simp [hal] :at hok) (l/simp [hal hok]) (l/exact [hnd hldr-v hnode-tm hnet-tm hack-lb hmax])]
+         [(l/simp [hal]) (l/exact [hnd hldr-v hnode-tm hnet-tm hack-lb hmax])])])]})
+
+(l/deflemma reconfig-preserves-base-inv
+  [[cl LearnerCluster] [nv [:vec :i32]]]
+  (l/given [hinv (base-inv? cl)
+            hnd-nv [(l/nodup? nv) "Raft §4.1 forbids duplicate IDs in voter configurations"]]
+    (base-inv? (step-reconfig cl nv)))
+  {:proof
+   [(l/obtain [hnd hldr-v hnode-tm hnet-tm hack-lb hmax] := hinv)
+    (l/unfold step-reconfig)
+    (l/if [hok (and (= (:leader-alive cl) true)
+                    (= (ops/learners-reconfig-safe? (node-raft-state cl (:leader cl)) (:meta (node-ls cl (:leader cl))) nv) true)
+                    (= (core/member? nv (:leader cl)) true))]
+      [(l/obtain [hal hsf hlnv] := hok)
+       (l/simp [hal hsf hlnv])
+       (l/refine [hnd-nv hlnv
+                  (fn [k] (by (l/simp [node-ls]) (l/exact (hnode-tm k))))
+                  hnet-tm
+                  (fn [m hm hty] (by (l/simp [node-ls]) (l/exact (hack-lb m hm hty))))
+                  (fn [_] (by (l/simp [node-ls]) (l/exact (hmax hal))))])]
+      [(l/if [hal (= (:leader-alive cl) true)]
+         [(l/simp [hal] :at hok) (l/simp [hal])
+          (l/if [hsf (= (ops/learners-reconfig-safe? (node-raft-state cl (:leader cl)) (:meta (node-ls cl (:leader cl))) nv) true)]
+            [(l/simp [hsf] :at hok) (l/simp [hsf hok]) (l/exact [hnd hldr-v hnode-tm hnet-tm hack-lb hmax])]
+            [(l/simp [hsf]) (l/exact [hnd hldr-v hnode-tm hnet-tm hack-lb hmax])])]
+         [(l/simp [hal]) (l/exact [hnd hldr-v hnode-tm hnet-tm hack-lb hmax])])])]})
+
+(l/deflemma learner-step-preserves-base-inv
+  [[cl LearnerCluster] [step LearnerStep]]
+  (l/given [hinv (base-inv? cl)
+            hval (base-step-valid? cl step)]
+    (base-inv? (learner-step cl step)))
+  {:proof
+   [(l/obtain [hmsg-in hrec-ok hseq-fit] := hval)
+    (l/unfold learner-step)
+    (l/if [hds (= (:kind step) :deliver-sync)]
+      [(l/simp [hds]) (l/exact (deliver-sync-preserves-base-inv cl (:node step) (:msg step) hinv (hmsg-in (Or/left hds))))]
+      [(l/if [hda (= (:kind step) :deliver-ack)]
+         [(l/simp [hds hda]) (l/exact (deliver-ack-preserves-base-inv cl (:msg step) (:other step) hinv (hmsg-in (Or/right hda)) hseq-fit))]
+         [(l/if [hss (= (:kind step) :send-sync)]
+            [(l/simp [hds hda hss]) (l/exact (send-sync-preserves-base-inv cl (:other step) hinv))]
+            [(l/if [hcr (= (:kind step) :crash)]
+               [(l/simp [hds hda hss hcr]) (l/exact (crash-preserves-base-inv cl (:node step) hinv))]
+               [(l/if [hel (= (:kind step) :elect)]
+                  [(l/simp [hds hda hss hcr hel]) (l/exact (elect-preserves-base-inv cl (:node step) (:new-term step) hinv))]
+                  [(l/if [hao (= (:kind step) :add-other)]
+                     [(l/simp [hds hda hss hcr hel hao]) (l/exact (add-other-preserves-base-inv cl (:other step) hinv hseq-fit))]
+                     [(l/if [hrc (= (:kind step) :reconfig)]
+                        [(l/simp [hds hda hss hcr hel hao hrc])
+                         (l/exact (reconfig-preserves-base-inv cl (:new-voters step) hinv (hrec-ok hrc)))]
+                        [(l/simp [hds hda hss hcr hel hao hrc]) (l/exact hinv)])])])])])])])]})
+
+(l/deflemma base-trace-preserves-base-inv
+  [[steps [:vec LearnerStep]] [cl LearnerCluster]]
+  (l/given [hinv (base-inv? cl)
+            htr (base-trace-valid? cl steps)]
+    (base-inv? (reduce learner-step cl steps)))
+  {:proof [(l/induction steps :generalizing [cl] :ih ih
+             [] [(l/simp) (l/exact hinv)]
+             [s & more]
+             [(l/simp :only [List/foldl])
+              (l/simp [base-trace-valid?] :at htr)
+              (l/exact (ih (learner-step cl s) (learner-step-preserves-base-inv cl s hinv (And/left htr)) (And/right htr)))])]})
+
+;; Ack-collection phase: real `rpc/make-wait` + real `rpc/read-check-answer?` +
+;; real `rpc/add-learner-ack` + real `rpc/wait-done?`!
+
+(l/defstruct-model AckPhaseState
+  [[:cl LearnerCluster]
+   [:wait LearnerWait]])
+
+(defn start-add-learner-wait
+  "Construct the live `:add-learner` wait exactly as `raft.rpc/start-add-learner!` does
+  after running `ops/add-learner` + `ops/bump-learner-ver`."
+  [cl1 fd target seq deadline]
+  (let [lid (:leader cl1)
+        t0 (:term cl1)
+        s0 (:ver-seq (:meta (node-ls cl1 lid)))]
+    (assoc (rpc/make-wait fd :add-learner t0 s0 target 0 seq deadline)
+           :acks [lid])))
+(l/defschema start-add-learner-wait
+  [[cl1 LearnerCluster] [fd :i32] [target :i32] [seq Int] [deadline :i64]] LearnerWait)
+
+(defn ack-phase-step
+  "One cluster step during the `:add-learner` majority-ack wait: delivers cluster
+  transitions via `learner-step`, and on `:deliver-ack` of a `:sync-learners-ack`
+  to the alive leader feeds the ack through real `rpc/read-check-answer?` and
+  `rpc/add-learner-ack` (matching `raft.rpc/handle-read-msg!`)."
+  [ap step]
+  (let [cl (:cl ap)
+        w (:wait ap)
+        cl' (learner-step cl step)
+        w' (if (and (= (:kind step) :deliver-ack)
+                    (= (:type (:msg step)) :sync-learners-ack)
+                    (= (:leader-alive cl) true)
+                    (rpc/read-check-answer? (node-raft-state cl (:leader cl)) (:msg step)))
+             (rpc/add-learner-ack w (:msg step))
+             w)]
+    {:cl cl' :wait w'}))
+(l/defschema ack-phase-step [[ap AckPhaseState] [step LearnerStep]] AckPhaseState)
+
+(l/defprop ack-step-valid?
+  "Admissible step while the leader in `t0` is still alive collecting majority acks
+  for its `:add-learner` RPC (a leader crash, election, or voter change aborts or
+  defers the wait in `raft.rpc/wait-outcome`)."
+  [[cl LearnerCluster] [step LearnerStep]]
+  (and (l/implies (or (= (:kind step) :deliver-sync) (= (:kind step) :deliver-ack))
+         (l/in? (:msg step) (:net cl)))
+       (not= (:kind step) :elect)
+       (not= (:kind step) :reconfig)
+       (l/implies (= (:kind step) :crash) (not= (:node step) (:leader cl)))
+       (l/forall [id :i32] (< (:ver-seq (:meta (node-ls cl id))) 9223372036854775807))))
+
+(l/defprop ack-trace-valid?
+  "Every step in `steps` is admissible during the `:add-learner` majority-ack collection phase."
+  [[ap AckPhaseState] [steps [:vec LearnerStep]]]
+  (if (empty? steps)
+    true
+    (and (ack-step-valid? (:cl ap) (first steps))
+         (ack-trace-valid? (ack-phase-step ap (first steps)) (rest steps)))))
+
+(l/defprop half-inv?
+  "Pre-quorum invariant established immediately by running real `ops/add-learner` +
+  `ops/bump-learner-ver` + `rpc/make-wait` on a synced alive leader in term `t0 > 0`,
+  and preserved throughout ack collection via real `rpc/read-check-answer?` and
+  `rpc/add-learner-ack`."
+  [[target :i32] [t0 :nat] [s0 Int] [ap AckPhaseState]]
+  (let [cl (:cl ap)
+        w (:wait ap)]
+    (and (< 0 target)
+         (< 0 t0)
+         (l/nodup? (:voters cl))
+         (= (core/member? (:voters cl) (:leader cl)) true)
+         (= (core/member? (:voters cl) target) false)
+         (= (:leader-alive cl) true)
+         (= (:term cl) t0)
+         (= (:synced-term (:meta (node-ls cl (:leader cl)))) t0)
+         (l/forall [id :i32] (<= (:ver-term (:meta (node-ls cl id))) t0))
+         (l/forall [m :in (:net cl)]
+           (and (<= (:term m) t0)
+                (<= (:last-log-term m) t0)))
+         (l/forall [id :i32]
+           (l/implies (= (ops/learner-ver-ge? (:ver-term (:meta (node-ls cl id)))
+                                              (:ver-seq (:meta (node-ls cl id))) t0 s0) true)
+             (= (core/member? (:learners (node-ls cl id)) target) true)))
+         (l/forall [m :in (:net cl)]
+           (l/implies (= (ops/learner-ver-ge? (:last-log-term m) (:last-log-index m) t0 s0) true)
+             (= (core/member? (:snapshot-config m) target) true)))
+         (l/forall [m :in (:net cl)]
+           (l/implies (= (:type m) :sync-learners-ack)
+             (= (ops/learner-ver-ge? (:ver-term (:meta (node-ls cl (:from m))))
+                                     (:ver-seq (:meta (node-ls cl (:from m))))
+                                     (:last-log-term m) (:last-log-index m)) true)))
+         (= (ops/learner-ver-ge? (:ver-term (:meta (node-ls cl (:leader cl))))
+                                 (:ver-seq (:meta (node-ls cl (:leader cl)))) t0 s0) true)
+         (l/forall [p :in (:write-acks (:meta (node-ls cl (:leader cl))))]
+           (= (ops/learner-ver-ge? (:ver-term (:meta (node-ls cl p)))
+                                   (:ver-seq (:meta (node-ls cl p)))
+                                   (:ver-term (:meta (node-ls cl (:leader cl))))
+                                   (:ver-seq (:meta (node-ls cl (:leader cl))))) true))
+         (= (:op w) :add-learner)
+         (= (:term w) t0)
+         (= (:index w) s0)
+         (l/forall [p :in (:acks w)] (l/in? p (:voters cl)))
+         (l/forall [p :in (:acks w)]
+           (= (ops/learner-ver-ge? (:ver-term (:meta (node-ls cl p)))
+                                   (:ver-seq (:meta (node-ls cl p))) t0 s0) true)))))
+
+(l/deflemma add-learner-from-base-establishes-half-inv
+  "Running real `ops/add-learner` + `ops/bump-learner-ver` (`step-add-other`) and
+  constructing the live wait via real `rpc/make-wait` (`start-add-learner-wait`) on
+  any state satisfying `base-inv?` transitions directly into `half-inv?`."
+  [[cl0 LearnerCluster] [target :i32] [fd :i32] [seq Int] [deadline :i64]]
+  (l/given [hinv (base-inv? cl0)
+            htpos [(< 0 target) "ops/add-learner rejects non-positive sentinel node IDs"]
+            ht0   [(< 0 (:term cl0)) "only an elected leader in term >= 1 can accept client add-learner RPCs"]
+            htnv  [(= (core/member? (:voters cl0) target) false) "ops/add-learner is a no-op for IDs already in voting :peers"]
+            hal   [(= (:leader-alive cl0) true) "only an alive leader can execute add-learner"]
+            hsync [(= (ops/learner-synced? (node-raft-state cl0 (:leader cl0)) (:meta (node-ls cl0 (:leader cl0)))) true)
+                   "raft.rpc/start-add-learner! queues until ops/learner-synced? holds so writes never overwrite a newer follower"]
+            hfit  [(< (:ver-seq (:meta (node-ls cl0 (:leader cl0)))) 9223372036854775807)
+                   "prevents signed 64-bit wraparound when bump-learner-ver increments ver-seq"]]
+    (let [cl1 (step-add-other cl0 target)
+          s0 (:ver-seq (:meta (node-ls cl1 (:leader cl1))))
+          w0 (start-add-learner-wait cl1 fd target seq deadline)]
+      (half-inv? target (:term cl0) s0 {:cl cl1 :wait w0})))
+  {:proof
+   [(l/obtain [hnd hldr-v hnode-tm hnet-tm hack-lb hmax] := hinv)
+    (l/obtain [heq-dom hlt-dom] := (hmax hal))
+    (l/have hst-tm (= (:current-term (node-raft-state cl0 (:leader cl0))) (:term cl0)) :by [(l/simp [node-raft-state])])
+    (l/obtain [hbge hbtm hbs hbw] := (bump-learner-ver-ge (node-raft-state cl0 (:leader cl0)) (:meta (node-ls cl0 (:leader cl0)))
+                                                          (by (l/rw [hst-tm]) (l/exact (hnode-tm (:leader cl0))))
+                                                          (fn [_] hfit)))
+    (l/rw [hst-tm] :at [hbtm hbs])
+    (l/have hstrict-other
+      (and (l/forall [k :i32]
+             (= (ops/learner-ver-ge? (:ver-term (:meta (node-ls cl0 k)))
+                                     (:ver-seq (:meta (node-ls cl0 k)))
+                                     (:term cl0)
+                                     (:ver-seq (ops/bump-learner-ver (node-raft-state cl0 (:leader cl0)) (:meta (node-ls cl0 (:leader cl0)))))) false))
+           (l/forall [m :in (:net cl0)]
+             (= (ops/learner-ver-ge? (:last-log-term m) (:last-log-index m)
+                                     (:term cl0)
+                                     (:ver-seq (ops/bump-learner-ver (node-raft-state cl0 (:leader cl0)) (:meta (node-ls cl0 (:leader cl0)))))) false)))
+      :by [(l/unfold ops/bump-learner-ver) (l/simp [hst-tm])
+           (l/if [hl-eq (= (:ver-term (:meta (node-ls cl0 (:leader cl0)))) (:term cl0))]
+             [(l/obtain [hnd-d hnt-d] := (heq-dom hl-eq))
+              (l/simp [hl-eq])
+              (l/refine [(fn [k] (by (l/have hk := (hnd-d k)) (l/simp [ops/learner-ver-ge? hl-eq] :at [hk :goal]) l/omega))
+                         (fn [m hm] (by (l/have h := (hnt-d m hm)) (l/simp [ops/learner-ver-ge? hl-eq] :at [h :goal]) l/omega))])]
+             [(l/have hl-lt (< (:ver-term (:meta (node-ls cl0 (:leader cl0)))) (:term cl0)) :by [(l/have h := (hnode-tm (:leader cl0))) l/omega])
+              (l/obtain [hnd-l hnt-l] := (hlt-dom hl-lt))
+              (l/simp [hl-eq])
+              (l/refine [(fn [k] (by (l/have hk := (hnd-l k)) (l/simp [ops/learner-ver-ge?]) l/omega))
+                         (fn [m hm] (by (l/have h := (hnt-l m hm)) (l/simp [ops/learner-ver-ge?]) l/omega))])])])
+    (l/obtain [hno-node hno-net] := hstrict-other)
+    (l/have hadd-mem (= (core/member? (ops/add-learner (node-raft-state cl0 (:leader cl0)) (:learners (node-ls cl0 (:leader cl0))) target) target) true)
+      :by [(l/unfold ops/add-learner)
+           (l/if [ha (= (core/member? (:learners (node-ls cl0 (:leader cl0))) target) true)]
+             [(l/simp [ha])]
+             [(l/simp [htpos node-raft-state core/new-state htnv ha])
+              (l/apply (Iff/backward (member-iff-in _ target))) (l/simp)])])
+    (l/unfold half-inv? step-add-other start-add-learner-wait rpc/make-wait)
+    (l/simp [hal hsync])
+    (l/unfold node-ls :at [hbge hbtm hbs hbw hno-node hno-net hadd-mem :goal])
+    (l/simp [jank-get-assoc-same hbtm hbs])
+    (l/refine [htpos ht0 hnd hldr-v htnv ?_ hnet-tm ?_ ?_ ?_ (ver-ge-refl _ _) ?_ ?_ ?_])
+    ;; node-tm
+    [(l/intro k)
+     (l/if [heq (= k (:leader cl0))]
+       [(l/rw [heq]) (l/simp [jank-get-assoc-same hbtm])]
+       [(l/simp [(jank-get-assoc-other (:nodes cl0) (:leader cl0) k _ _ heq)]) (l/exact (hnode-tm k))])]
+    ;; node-c
+    [(l/intro k hge)
+     (l/if [heq (= k (:leader cl0))]
+       [(l/rw [heq]) (l/simp [jank-get-assoc-same hadd-mem])]
+       [(l/simp [(jank-get-assoc-other (:nodes cl0) (:leader cl0) k _ _ heq)] :at hge)
+        (l/have hf := (hno-node k)) (l/simp [hf] :at hge)])]
+    ;; net-c
+    [(l/intro m hm hge) (l/have hf := (hno-net m hm)) (l/simp [hf] :at hge)]
+    ;; ack-lb
+    [(l/intro m hm hty)
+     (l/have hlb := (hack-lb m hm hty)) (l/unfold node-ls :at hlb)
+     (l/if [heq (= (:from m) (:leader cl0))]
+       [(l/rw [heq] :at [hlb :goal]) (l/simp [jank-get-assoc-same]) (l/exact (ver-ge-trans _ _ _ _ _ _ hbge hlb))]
+       [(l/simp [(jank-get-assoc-other (:nodes cl0) (:leader cl0) (:from m) _ _ heq)]) (l/exact hlb)])]
+    ;; write-acks
+    [(l/intro p hp)
+     (l/rw [hbw] :at hp) (l/simp [node-raft-state core/new-state] :at hp)
+     (l/rw [hp]) (l/simp [jank-get-assoc-same hbtm ver-ge-refl])]
+    ;; wait acks ⊆ voters
+    [(l/exact ((Iff/forward (member-iff-in _ _)) hldr-v))]
+    ;; wait acks >= (t0, s0)
+    [(l/simp [jank-get-assoc-same hbtm ver-ge-refl])]]})
+
+(l/deflemma ack-phase-step-preserves-half-inv
+  [[target :i32] [t0 :nat] [s0 Int] [ap AckPhaseState] [step LearnerStep]]
+  (l/given [hinv (half-inv? target t0 s0 ap)
+            hval (ack-step-valid? (:cl ap) step)]
+    (half-inv? target t0 s0 (ack-phase-step ap step)))
+  {:proof
+   [(l/obtain [hmsg-in hne-el hne-rc hcr-fol hseq-fit] := hval)
+    (l/obtain [htpos ht0 hnd hldr-v htnv hal htm hst-eq hnode-tm hnet-tm hnode-c hnet-c hack-lb hlv hwa hw-op hw-tm hw-idx hw-sub hw-ver] := hinv)
+    (l/unfold ack-phase-step learner-step)
+    (l/if [hds (= (:kind step) :deliver-sync)]
+      ;; :deliver-sync
+      [(l/simp [hds])
+       (l/have hmin := (hmsg-in (Or/left hds)))
+       (l/obtain [hm-tm hm-vt] := (hnet-tm (:msg step) hmin))
+       (l/have hstep-mono := (And/left (stale-write-never-overwrites-newer-learner
+                                        (node-raft-state (:cl ap) (:node step))
+                                        (:learners (node-ls (:cl ap) (:node step)))
+                                        (:meta (node-ls (:cl ap) (:node step)))
+                                        (:msg step))))
+       (l/have hsync-p
+         (let [id (:node step)
+               msg (:msg step)
+               r (ops/apply-learner-sync-step (node-raft-state (:cl ap) id) (:learners (node-ls (:cl ap) id)) (:meta (node-ls (:cl ap) id)) msg)]
+           (and (<= (:ver-term (:meta r)) t0)
+                (l/implies (= (ops/learner-ver-ge? (:ver-term (:meta r)) (:ver-seq (:meta r)) t0 s0) true)
+                  (= (core/member? (:learners r) target) true))
+                (l/implies (= id (:leader (:cl ap)))
+                  (and (= (:learners r) (:learners (node-ls (:cl ap) (:leader (:cl ap)))))
+                       (= (:meta r) (:meta (node-ls (:cl ap) (:leader (:cl ap)))))))
+                (l/forall [rep Message]
+                  (l/implies (= (:reply r) (l/some-val rep))
+                    (and (= (:type rep) :sync-learners-ack)
+                         (= (:from rep) id)
+                         (<= (:term rep) t0)
+                         (= (:last-log-term rep) (:ver-term (:meta r)))
+                         (= (:last-log-index rep) (:ver-seq (:meta r)))
+                         (= (:snapshot-config rep) (:learners r)))))))
+         :by [(l/unfold ops/apply-learner-sync-step)
+              (l/if [hc (and (= (:type (:msg step)) :sync-learners)
+                             (not= (:role (node-raft-state (:cl ap) (:node step))) :leader)
+                             (>= (:term (:msg step)) (:current-term (node-raft-state (:cl ap) (:node step)))))]
+                [(l/obtain [hc1 hc2 hc3] := hc)
+                 (l/if [hu (and (>= (:seq (:msg step)) 0)
+                                (= (ops/learner-ver-gt? (:last-log-term (:msg step)) (:last-log-index (:msg step))
+                                                        (:ver-term (:meta (node-ls (:cl ap) (:node step))))
+                                                        (:ver-seq (:meta (node-ls (:cl ap) (:node step))))) true))]
+                   [(l/obtain [hu1 hu2] := hu)
+                    (l/simp [hc1 hc2 hc3 hu1 hu2])
+                    (l/refine [hm-vt
+                               (fn [hge]
+                                 (by (l/have hmc := (hnet-c (:msg step) hmin hge))
+                                     (l/have hnp (= (core/member? (:peers (node-raft-state (:cl ap) (:node step))) target) false)
+                                       :by [(l/simp [node-raft-state core/new-state htnv])])
+                                     (l/exact (clean-learners-preserves-member _ _ target htpos hnp hmc))))
+                               (fn [hnl] (by (l/simp [node-raft-state hnl hal] :at hc2)))
+                               (by (l/simp [ops/sync-learners-ack-msg node-raft-state core/new-state hm-tm]))])]
+                   [(l/simp [hc1 hc2 hc3 hu])
+                    (l/refine [(hnode-tm (:node step))
+                               (fn [hge] (hnode-c (:node step) hge))
+                               (fn [hnl] (by (l/simp [node-raft-state hnl hal] :at hc2)))
+                               (by (l/simp [ops/sync-learners-ack-msg node-raft-state core/new-state hm-tm]))])])]
+                [(l/simp [hc])
+                 (l/refine [(hnode-tm (:node step))
+                            (fn [hge] (hnode-c (:node step) hge))
+                            (fn [hnl] (by (l/rw [hnl]) (l/simp)))])])])
+       (l/obtain [hr-tm hr-c hr-ldr hr-rep] := hsync-p)
+       (l/have hmono-all (l/forall [k :i32]
+                           (= (ops/learner-ver-ge? (:ver-term (:meta (node-ls (step-deliver-sync (:cl ap) (:node step) (:msg step)) k)))
+                                                   (:ver-seq (:meta (node-ls (step-deliver-sync (:cl ap) (:node step) (:msg step)) k)))
+                                                   (:ver-term (:meta (node-ls (:cl ap) k)))
+                                                   (:ver-seq (:meta (node-ls (:cl ap) k)))) true))
+         :by [(l/intro k)
+              (l/unfold step-deliver-sync node-ls)
+              (l/if [heq (= k (:node step))]
+                [(l/rw [heq]) (l/simp [jank-get-assoc-same]) (l/exact hstep-mono)]
+                [(l/simp [(jank-get-assoc-other (:nodes (:cl ap)) (:node step) k _ _ heq) ver-ge-refl])])])
+       (l/have hldr-same (= (node-ls (step-deliver-sync (:cl ap) (:node step) (:msg step)) (:leader (:cl ap))) (node-ls (:cl ap) (:leader (:cl ap))))
+         :by [(l/unfold step-deliver-sync node-ls)
+              (l/if [heq (= (:node step) (:leader (:cl ap)))]
+                [(l/obtain [hl1 hl2] := (hr-ldr heq))
+                 (l/simp [heq jank-get-assoc-same]) (l/simp [node-ls heq] :at [hl1 hl2]) (l/rw [hl1 hl2])]
+                [(l/have hne (not= (:leader (:cl ap)) (:node step)) :by [(l/intro e) (l/exact (heq (Eq/symm e)))])
+                 (l/simp [(jank-get-assoc-other (:nodes (:cl ap)) (:node step) (:leader (:cl ap)) _ _ hne)])])])
+       (l/unfold half-inv?) (l/simp [step-deliver-sync])
+       (l/refine [htpos ht0 hnd hldr-v htnv hal htm (by (l/unfold step-deliver-sync :at hldr-same) (l/simp :at hldr-same) (l/rw [hldr-same]) (l/exact hst-eq))
+                  ?_ ?_ ?_ ?_ ?_
+                  (by (l/unfold step-deliver-sync :at hldr-same) (l/simp :at hldr-same) (l/rw [hldr-same]) (l/exact hlv))
+                  (fn [p hp] (by (l/unfold step-deliver-sync :at hldr-same) (l/simp :at hldr-same) (l/rw [hldr-same] :at [hp :goal])
+                                 (l/have hm := (hmono-all p)) (l/unfold step-deliver-sync :at hm) (l/simp :at hm)
+                                 (l/exact (ver-ge-trans _ _ _ _ _ _ hm (hwa p hp)))))
+                  hw-op hw-tm hw-idx hw-sub
+                  (fn [p hp] (by (l/have hm := (hmono-all p)) (l/unfold step-deliver-sync :at hm) (l/simp :at hm)
+                                 (l/exact (ver-ge-trans _ _ _ _ _ _ hm (hw-ver p hp)))))])
+       [(l/intro k) (l/unfold node-ls)
+        (l/if [heq (= k (:node step))]
+          [(l/rw [heq]) (l/simp [jank-get-assoc-same]) (l/exact hr-tm)]
+          [(l/simp [(jank-get-assoc-other (:nodes (:cl ap)) (:node step) k _ _ heq)]) (l/exact (hnode-tm k))])]
+       [(l/intro m hm) (l/rcases (append-opt-msg-mem _ _ _ m hm) [ho hn])
+        [(l/exact (hnet-tm m ho))]
+        [(l/obtain [_ _ hrtm hrvt _ _] := (hr-rep m hn)) (l/exact [hrtm (by (l/rw [hrvt]) (l/exact hr-tm))])]]
+       [(l/intro k hge) (l/unfold node-ls :at [hge :goal])
+        (l/if [heq (= k (:node step))]
+          [(l/rw [heq] :at [hge :goal]) (l/simp [jank-get-assoc-same] :at [hge :goal]) (l/exact (hr-c hge))]
+          [(l/simp [(jank-get-assoc-other (:nodes (:cl ap)) (:node step) k _ _ heq)] :at [hge :goal]) (l/exact (hnode-c k hge))])]
+       [(l/intro m hm hge) (l/rcases (append-opt-msg-mem _ _ _ m hm) [ho hn])
+        [(l/exact (hnet-c m ho hge))]
+        [(l/obtain [_ _ _ hrvt hrvs hrls] := (hr-rep m hn)) (l/rw [hrvt hrvs] :at hge) (l/rw [hrls]) (l/exact (hr-c hge))]]
+       [(l/intro m hm hty) (l/rcases (append-opt-msg-mem _ _ _ m hm) [ho hn])
+        [(l/have hm' := (hmono-all (:from m))) (l/unfold step-deliver-sync :at hm') (l/simp :at hm')
+         (l/exact (ver-ge-trans _ _ _ _ _ _ hm' (hack-lb m ho hty)))]
+        [(l/obtain [_ hfr _ hrvt hrvs _] := (hr-rep m hn)) (l/rw [hfr hrvt hrvs]) (l/unfold node-ls) (l/simp [jank-get-assoc-same ver-ge-refl])]]]
+      [(l/if [hda (= (:kind step) :deliver-ack)]
+         ;; :deliver-ack — also feeds real `rpc/read-check-answer?` + `rpc/add-learner-ack`!
+         [(l/simp [hds hda hal])
+          (l/have hmin := (hmsg-in (Or/right hda)))
+          (l/obtain [hm-tm hm-vt] := (hnet-tm (:msg step) hmin))
+          (l/have hst-tm (= (:current-term (node-raft-state (:cl ap) (:leader (:cl ap)))) t0) :by [(l/simp [node-raft-state htm])])
+          (l/have hack-synced
+            (let [st (node-raft-state (:cl ap) (:leader (:cl ap)))
+                  ls (:learners (node-ls (:cl ap) (:leader (:cl ap))))
+                  m (:meta (node-ls (:cl ap) (:leader (:cl ap))))
+                  r (ops/apply-learner-ack-step st ls m (:msg step))]
+              (and (= (ops/learner-ver-ge? (:ver-term (:meta r)) (:ver-seq (:meta r)) (:ver-term m) (:ver-seq m)) true)
+                   (<= (:ver-term (:meta r)) t0)
+                   (= (:synced-term (:meta r)) t0)
+                   (l/implies (= (ops/learner-ver-ge? (:ver-term (:meta r)) (:ver-seq (:meta r)) t0 s0) true)
+                     (= (core/member? (:learners r) target) true))
+                   (l/forall [p :in (:write-acks (:meta r))]
+                     (or (= p (:leader (:cl ap)))
+                         (= (ops/learner-ver-ge? (:ver-term (:meta (node-ls (:cl ap) p)))
+                                                 (:ver-seq (:meta (node-ls (:cl ap) p)))
+                                                 (:ver-term (:meta r)) (:ver-seq (:meta r))) true)))))
+            :by [(l/unfold ops/apply-learner-ack-step)
+                 (l/if [hg (and (= (:type (:msg step)) :sync-learners-ack)
+                                (= (:role (node-raft-state (:cl ap) (:leader (:cl ap)))) :leader)
+                                (= (:term (:msg step)) (:current-term (node-raft-state (:cl ap) (:leader (:cl ap)))))
+                                (< 0 (:from (:msg step))))]
+                   [(l/obtain [hg1 hg2 hg3 hg4] := hg)
+                    (l/simp [hg1 hg2 hg3 hg4])
+                    (l/if [hnew (and (= (core/member? (:peers (node-raft-state (:cl ap) (:leader (:cl ap)))) (:from (:msg step))) true)
+                                     (= (ops/learner-ver-gt? (:last-log-term (:msg step)) (:last-log-index (:msg step))
+                                                             (:ver-term (:meta (node-ls (:cl ap) (:leader (:cl ap)))))
+                                                             (:ver-seq (:meta (node-ls (:cl ap) (:leader (:cl ap)))))) true))]
+                      [(l/obtain [hv hgt] := hnew)
+                       (l/have hm1-ge := (ver-ge-of-gt _ _ _ _ hgt))
+                       (l/have hm1-v0 := (ver-ge-trans _ _ _ _ _ _ hm1-ge hlv))
+                       (l/have hnp (= (core/member? (:peers (node-raft-state (:cl ap) (:leader (:cl ap)))) target) false)
+                         :by [(l/simp [node-raft-state core/new-state htnv])])
+                       (l/have hmsg-fit (l/implies (= (:last-log-term (:msg step)) t0) (< (:last-log-index (:msg step)) 9223372036854775807))
+                         :by [(l/intro hte)
+                              (l/have hflb := (hack-lb (:msg step) hmin hg1))
+                              (l/have hstm := (hnode-tm (:from (:msg step))))
+                              (l/have hff := (hseq-fit (:from (:msg step))))
+                              (l/simp [ops/learner-ver-ge? hte] :at hflb) l/omega])
+                       (l/obtain [hbge hbtm hbs hbw] :=
+                         (bump-learner-ver-ge (node-raft-state (:cl ap) (:leader (:cl ap)))
+                                              (assoc (:meta (node-ls (:cl ap) (:leader (:cl ap)))) :ver-term (:last-log-term (:msg step)) :ver-seq (:last-log-index (:msg step)))
+                                              (by (l/simp [hst-tm]) (l/exact hm-vt))
+                                              (by (l/simp [hst-tm]) (l/exact hmsg-fit))))
+                       (l/simp [hst-tm hst-eq] :at [hbge hbtm hbs hbw])
+                       (l/simp [hv hgt hst-tm hst-eq])
+                       (l/refine [(ver-ge-trans _ _ _ _ _ _ hbge hm1-ge)
+                                  (by (l/rw [hbtm]) l/omega)
+                                  hbs
+                                  (fn [_] (clean-learners-preserves-member _ _ target htpos hnp (hnet-c (:msg step) hmin hm1-v0)))
+                                  (fn [p hp] (by (l/rw [hbw] :at hp) (l/simp [node-raft-state core/new-state] :at hp) (l/exact (Or/left hp))))])]
+                      [(l/simp [hnew hst-tm hst-eq])
+                       (l/if [hwadd (and (= (ops/learner-ver-ge? (:last-log-term (:msg step)) (:last-log-index (:msg step))
+                                                                 (:ver-term (:meta (node-ls (:cl ap) (:leader (:cl ap)))))
+                                                                 (:ver-seq (:meta (node-ls (:cl ap) (:leader (:cl ap)))))) true)
+                                         (= (core/member? (:write-acks (:meta (node-ls (:cl ap) (:leader (:cl ap))))) (:from (:msg step))) false))]
+                         [(l/obtain [hge-m hnm] := hwadd)
+                          (l/simp [hge-m hnm])
+                          (l/refine [(ver-ge-refl _ _) (hnode-tm (:leader (:cl ap)))
+                                     (fn [hge] (hnode-c (:leader (:cl ap)) hge))
+                                     (fn [p hp]
+                                       (by (l/rcases ((Iff/forward (add-vote-mem-iff _ _ p)) hp) [ho hfr])
+                                           [(l/exact (Or/right (hwa p ho)))]
+                                           [(l/rw [hfr]) (l/exact (Or/right (ver-ge-trans _ _ _ _ _ _ (hack-lb (:msg step) hmin hg1) hge-m)))]))]) ]
+                         [(l/if [hge-m (= (ops/learner-ver-ge? (:last-log-term (:msg step)) (:last-log-index (:msg step))
+                                                               (:ver-term (:meta (node-ls (:cl ap) (:leader (:cl ap)))))
+                                                               (:ver-seq (:meta (node-ls (:cl ap) (:leader (:cl ap)))))) true)]
+                            [(l/have hmem (= (core/member? (:write-acks (:meta (node-ls (:cl ap) (:leader (:cl ap))))) (:from (:msg step))) true)
+                               :by [(l/if [hm (= (core/member? (:write-acks (:meta (node-ls (:cl ap) (:leader (:cl ap))))) (:from (:msg step))) true)]
+                                      [(l/exact hm)] [(l/simp [hge-m hm] :at hwadd)])])
+                             (l/simp [hge-m hmem])
+                             (l/refine [(ver-ge-refl _ _) (hnode-tm (:leader (:cl ap)))
+                                        (fn [hge] (hnode-c (:leader (:cl ap)) hge))
+                                        (fn [p hp] (Or/right (hwa p hp)))])]
+                            [(l/simp [hge-m])
+                             (l/refine [(ver-ge-refl _ _) (hnode-tm (:leader (:cl ap)))
+                                        (fn [hge] (hnode-c (:leader (:cl ap)) hge))
+                                        (fn [p hp] (Or/right (hwa p hp)))])])])])]
+                   [(l/simp [hg])
+                    (l/refine [(ver-ge-refl _ _) (hnode-tm (:leader (:cl ap))) hst-eq
+                               (fn [hge] (hnode-c (:leader (:cl ap)) hge))
+                               (fn [p hp] (Or/right (hwa p hp)))])])])
+          (l/obtain [hr-ge hr-tm hr-st hr-c hr-wa] := hack-synced)
+          (l/have hmono-all (l/forall [k :i32]
+                              (= (ops/learner-ver-ge? (:ver-term (:meta (node-ls (step-deliver-ack (:cl ap) (:msg step) (:other step)) k)))
+                                                      (:ver-seq (:meta (node-ls (step-deliver-ack (:cl ap) (:msg step) (:other step)) k)))
+                                                      (:ver-term (:meta (node-ls (:cl ap) k)))
+                                                      (:ver-seq (:meta (node-ls (:cl ap) k)))) true))
+            :by [(l/intro k) (l/unfold step-deliver-ack node-ls) (l/simp [hal])
+                 (l/if [heq (= k (:leader (:cl ap)))]
+                   [(l/rw [heq]) (l/simp [jank-get-assoc-same]) (l/exact hr-ge)]
+                   [(l/simp [(jank-get-assoc-other (:nodes (:cl ap)) (:leader (:cl ap)) k _ _ heq) ver-ge-refl])])])
+          (l/have hw-next
+            (let [w' (if (and (= (:type (:msg step)) :sync-learners-ack)
+                              (= (rpc/read-check-answer? (node-raft-state (:cl ap) (:leader (:cl ap))) (:msg step)) true))
+                       (rpc/add-learner-ack (:wait ap) (:msg step))
+                       (:wait ap))]
+              (and (= (:op w') :add-learner)
+                   (= (:term w') t0)
+                   (= (:index w') s0)
+                   (l/forall [p :in (:acks w')] (l/in? p (:voters (:cl ap))))
+                   (l/forall [p :in (:acks w')]
+                     (= (ops/learner-ver-ge? (:ver-term (:meta (node-ls (:cl ap) p)))
+                                             (:ver-seq (:meta (node-ls (:cl ap) p))) t0 s0) true))))
+            :by [(l/if [hr (and (= (:type (:msg step)) :sync-learners-ack)
+                                (= (rpc/read-check-answer? (node-raft-state (:cl ap) (:leader (:cl ap))) (:msg step)) true))]
+                   [(l/obtain [hr-ty hr-rca] := hr)
+                    (l/simp [hr-ty hr-rca])
+                    (l/unfold rpc/read-check-answer? :at hr-rca)
+                    (l/simp [node-raft-state core/new-state] :at hr-rca)
+                    (l/unfold rpc/add-learner-ack)
+                    (l/if [hadd (and (= (:op (:wait ap)) :add-learner)
+                                     (< 0 (:seq (:wait ap)))
+                                     (= (:term (:wait ap)) (:term (:msg step)))
+                                     (= (:seq (:wait ap)) (:seq (:msg step)))
+                                     (= (ops/learner-ver-ge? (:last-log-term (:msg step)) (:last-log-index (:msg step))
+                                                             (:term (:wait ap)) (:index (:wait ap))) true))]
+                      [(l/obtain [ha1 ha2 ha3 ha4 hge-w] := hadd)
+                       (l/rw [ha4] :at ha2)
+                       (l/rw [hw-tm] :at ha3)
+                       (l/rw [hw-tm hw-idx] :at hge-w)
+                       (l/simp [ha1 ha2 ha4 hge-w hw-op hw-tm hw-idx])
+                       (l/simp [(Eq/symm ha3)])
+                       (l/refine [(fn [p hp]
+                                    (by (l/rcases ((Iff/forward (add-vote-mem-iff _ _ p)) hp) [ho hfr])
+                                        [(l/exact (hw-sub p ho))]
+                                        [(l/rw [hfr]) (l/exact ((Iff/forward (member-iff-in _ _)) (And/right hr-rca)))]))
+                                  (fn [p hp]
+                                    (by (l/rcases ((Iff/forward (add-vote-mem-iff _ _ p)) hp) [ho hfr])
+                                        [(l/exact (hw-ver p ho))]
+                                        [(l/rw [hfr]) (l/exact (ver-ge-trans _ _ _ _ _ _ (hack-lb (:msg step) hmin hr-ty) hge-w))]))])]
+                      [(l/simp [hadd]) (l/exact [hw-op hw-tm hw-idx hw-sub hw-ver])])]
+                   [(l/simp [hr]) (l/exact [hw-op hw-tm hw-idx hw-sub hw-ver])])])
+          (l/obtain [hw'op hw'tm hw'idx hw'sub hw'ver] := hw-next)
+          (l/simp :at [hw'op hw'tm hw'idx hw'sub hw'ver])
+          (l/unfold half-inv? step-deliver-ack) (l/simp [hal])
+          (l/refine [htpos ht0 hnd hldr-v htnv htm (by (l/unfold node-ls) (l/simp [jank-get-assoc-same]) (l/unfold node-ls :at hr-st) (l/exact hr-st))
+                     ?_ ?_ ?_ ?_ ?_
+                     (by (l/unfold node-ls) (l/simp [jank-get-assoc-same]) (l/unfold node-ls :at [hr-ge hlv]) (l/exact (ver-ge-trans _ _ _ _ _ _ hr-ge hlv)))
+                     ?_ hw'op hw'tm hw'idx hw'sub
+                     (fn [p hp] (by (l/have hm' := (hmono-all p)) (l/unfold step-deliver-ack :at hm') (l/simp [hal] :at hm')
+                                    (l/exact (ver-ge-trans _ _ _ _ _ _ hm' (hw'ver p hp)))))])
+          [(l/intro k) (l/unfold node-ls)
+           (l/if [heq (= k (:leader (:cl ap)))]
+             [(l/rw [heq]) (l/simp [jank-get-assoc-same]) (l/unfold node-ls :at hr-tm) (l/exact hr-tm)]
+             [(l/simp [(jank-get-assoc-other (:nodes (:cl ap)) (:leader (:cl ap)) k _ _ heq)]) (l/exact (hnode-tm k))])]
+          [(l/intro m hm) (l/split :at hm)
+           [(l/simp :at hm) (l/rcases hm [ho hn]) [(l/exact (hnet-tm m ho))] [(l/rw [hn]) (l/simp [ops/sync-learners-msg htm hr-tm])]]
+           [(l/exact (hnet-tm m hm))]]
+          [(l/intro k hge) (l/unfold node-ls :at [hge :goal])
+           (l/if [heq (= k (:leader (:cl ap)))]
+             [(l/rw [heq] :at [hge :goal]) (l/simp [jank-get-assoc-same] :at [hge :goal]) (l/exact (hr-c hge))]
+             [(l/simp [(jank-get-assoc-other (:nodes (:cl ap)) (:leader (:cl ap)) k _ _ heq)] :at [hge :goal]) (l/exact (hnode-c k hge))])]
+          [(l/intro m hm hge) (l/split :at hm)
+           [(l/simp :at hm) (l/rcases hm [ho hn]) [(l/exact (hnet-c m ho hge))] [(l/rw [hn] :at [hge :goal]) (l/simp [ops/sync-learners-msg] :at [hge :goal]) (l/exact (hr-c hge))]]
+           [(l/exact (hnet-c m hm hge))]]
+          [(l/intro m hm hty)
+           (l/have hm' := (hmono-all (:from m))) (l/unfold step-deliver-ack :at hm') (l/simp [hal] :at hm')
+           (l/split :at hm)
+           [(l/simp :at hm) (l/rcases hm [ho hn])
+            [(l/exact (ver-ge-trans _ _ _ _ _ _ hm' (hack-lb m ho hty)))]
+            [(l/rw [hn] :at hty) (l/simp [ops/sync-learners-msg] :at hty)]]
+           [(l/exact (ver-ge-trans _ _ _ _ _ _ hm' (hack-lb m hm hty)))]]
+          [(l/intro p hp) (l/unfold node-ls :at [hp :goal]) (l/simp [jank-get-assoc-same] :at [hp :goal])
+           (l/rcases (hr-wa p hp) [hself hother])
+           [(l/rw [hself]) (l/simp [jank-get-assoc-same ver-ge-refl])]
+           [(l/have hm' := (hmono-all p)) (l/unfold step-deliver-ack node-ls :at hm') (l/simp [hal] :at hm')
+            (l/exact (ver-ge-trans _ _ _ _ _ _ hm' hother))]]]
+         [(l/if [hss (= (:kind step) :send-sync)]
+            ;; :send-sync
+            [(l/simp [hds hda hss])
+             (l/unfold half-inv? step-send-sync) (l/simp [hal])
+             (l/refine [htpos ht0 hnd hldr-v htnv htm hst-eq hnode-tm ?_ hnode-c ?_ ?_ hlv hwa hw-op hw-tm hw-idx hw-sub hw-ver])
+             [(l/intro m hm) (l/rcases hm [ho hn])
+              [(l/exact (hnet-tm m ho))]
+              [(l/rw [hn]) (l/simp [ops/sync-learners-msg htm (hnode-tm (:leader (:cl ap)))])]]
+             [(l/intro m hm hge) (l/rcases hm [ho hn])
+              [(l/exact (hnet-c m ho hge))]
+              [(l/rw [hn] :at [hge :goal]) (l/simp [ops/sync-learners-msg] :at [hge :goal]) (l/exact (hnode-c (:leader (:cl ap)) hge))]]
+             [(l/intro m hm hty) (l/rcases hm [ho hn])
+              [(l/exact (hack-lb m ho hty))]
+              [(l/rw [hn] :at hty) (l/simp [ops/sync-learners-msg] :at hty)]]]
+            [(l/if [hcr (= (:kind step) :crash)]
+               ;; follower :crash (leader stays alive!)
+               [(l/have hne-l := (hcr-fol hcr))
+                (l/have hne-sym (not= (:leader (:cl ap)) (:node step)) :by [(l/intro e) (l/exact (hne-l (Eq/symm e)))])
+                (l/simp [hds hda hss hcr])
+                (l/have hdur-same (l/forall [k :i32]
+                                    (and (= (:ver-term (:meta (node-ls (step-crash (:cl ap) (:node step)) k))) (:ver-term (:meta (node-ls (:cl ap) k))))
+                                         (= (:ver-seq (:meta (node-ls (step-crash (:cl ap) (:node step)) k))) (:ver-seq (:meta (node-ls (:cl ap) k))))
+                                         (= (:learners (node-ls (step-crash (:cl ap) (:node step)) k)) (:learners (node-ls (:cl ap) k)))))
+                  :by [(l/intro k) (l/unfold step-crash node-ls)
+                       (l/if [heq (= k (:node step))]
+                         [(l/rw [heq]) (l/simp [jank-get-assoc-same crash-meta])]
+                         [(l/simp [(jank-get-assoc-other (:nodes (:cl ap)) (:node step) k _ _ heq)])])])
+                (l/have hl-same (= (node-ls (step-crash (:cl ap) (:node step)) (:leader (:cl ap))) (node-ls (:cl ap) (:leader (:cl ap))))
+                  :by [(l/unfold step-crash node-ls) (l/simp [(jank-get-assoc-other (:nodes (:cl ap)) (:node step) (:leader (:cl ap)) _ _ hne-sym)])])
+                (l/unfold half-inv?) (l/simp [step-crash hne-l])
+                (l/unfold step-crash :at [hl-same hdur-same]) (l/simp [hne-l] :at [hl-same hdur-same])
+                (l/refine [htpos ht0 hnd hldr-v htnv hal htm (by (l/rw [hl-same]) (l/exact hst-eq))
+                           (fn [k] (by (l/rw [(And/left (hdur-same k))]) (l/exact (hnode-tm k))))
+                           hnet-tm
+                           (fn [k hge] (by (l/rw [(And/left (hdur-same k)) (And/left (And/right (hdur-same k)))] :at hge)
+                                           (l/rw [(And/right (And/right (hdur-same k)))]) (l/exact (hnode-c k hge))))
+                           hnet-c
+                           (fn [m hm hty] (by (l/rw [(And/left (hdur-same (:from m))) (And/left (And/right (hdur-same (:from m))))])
+                                              (l/exact (hack-lb m hm hty))))
+                           (by (l/rw [hl-same]) (l/exact hlv))
+                           (fn [p hp] (by (l/rw [hl-same] :at [hp :goal])
+                                          (l/rw [(And/left (hdur-same p)) (And/left (And/right (hdur-same p)))]) (l/exact (hwa p hp))))
+                           hw-op hw-tm hw-idx hw-sub
+                           (fn [p hp] (by (l/rw [(And/left (hdur-same p)) (And/left (And/right (hdur-same p)))]) (l/exact (hw-ver p hp))))])]
+               [(l/if [hao (= (:kind step) :add-other)]
+                  ;; :add-other
+                  [(l/simp [hds hda hss hcr hne-el hao])
+                   (l/have hst-tm (= (:current-term (node-raft-state (:cl ap) (:leader (:cl ap)))) t0) :by [(l/simp [node-raft-state htm])])
+                   (l/have hsyn (= (ops/learner-synced? (node-raft-state (:cl ap) (:leader (:cl ap))) (:meta (node-ls (:cl ap) (:leader (:cl ap))))) true)
+                     :by [(l/simp [ops/learner-synced? node-raft-state core/new-state hal htm hst-eq])])
+                   (l/obtain [hbge hbtm hbs hbw] :=
+                     (bump-learner-ver-ge (node-raft-state (:cl ap) (:leader (:cl ap))) (:meta (node-ls (:cl ap) (:leader (:cl ap))))
+                                          (by (l/rw [hst-tm]) (l/exact (hnode-tm (:leader (:cl ap)))))
+                                          (fn [_] (hseq-fit (:leader (:cl ap))))))
+                   (l/rw [hst-tm] :at [hbtm hbs])
+                   (l/have hmono-all (l/forall [k :i32]
+                                       (= (ops/learner-ver-ge? (:ver-term (:meta (node-ls (step-add-other (:cl ap) (:other step)) k)))
+                                                               (:ver-seq (:meta (node-ls (step-add-other (:cl ap) (:other step)) k)))
+                                                               (:ver-term (:meta (node-ls (:cl ap) k)))
+                                                               (:ver-seq (:meta (node-ls (:cl ap) k)))) true))
+                     :by [(l/intro k) (l/unfold step-add-other) (l/simp [hal hsyn]) (l/unfold node-ls)
+                          (l/if [heq (= k (:leader (:cl ap)))]
+                            [(l/rw [heq]) (l/simp [jank-get-assoc-same]) (l/exact hbge)]
+                            [(l/simp [(jank-get-assoc-other (:nodes (:cl ap)) (:leader (:cl ap)) k _ _ heq) ver-ge-refl])])])
+                   (l/unfold half-inv? step-add-other) (l/simp [hal hsyn])
+                   (l/unfold node-ls :at [hbge hbtm hbs hbw])
+                   (l/refine [htpos ht0 hnd hldr-v htnv htm (by (l/unfold node-ls) (l/simp [jank-get-assoc-same hbs]))
+                              ?_ hnet-tm ?_ hnet-c
+                              (fn [m hm hty] (by (l/have hm' := (hmono-all (:from m))) (l/unfold step-add-other :at hm') (l/simp [hal hsyn] :at hm')
+                                                 (l/exact (ver-ge-trans _ _ _ _ _ _ hm' (hack-lb m hm hty)))))
+                              (by (l/unfold node-ls) (l/simp [jank-get-assoc-same]) (l/unfold node-ls :at hlv) (l/exact (ver-ge-trans _ _ _ _ _ _ hbge hlv)))
+                              (fn [p hp] (by (l/unfold node-ls :at [hp :goal]) (l/simp [jank-get-assoc-same] :at [hp :goal])
+                                             (l/rw [hbw] :at hp) (l/simp [node-raft-state core/new-state] :at hp) (l/rw [hp]) (l/simp [jank-get-assoc-same ver-ge-refl])))
+                              hw-op hw-tm hw-idx hw-sub
+                              (fn [p hp] (by (l/have hm' := (hmono-all p)) (l/unfold step-add-other :at hm') (l/simp [hal hsyn] :at hm')
+                                             (l/exact (ver-ge-trans _ _ _ _ _ _ hm' (hw-ver p hp)))))])
+                   [(l/intro k) (l/unfold node-ls)
+                    (l/if [heq (= k (:leader (:cl ap)))]
+                      [(l/rw [heq]) (l/simp [jank-get-assoc-same hbtm])]
+                      [(l/simp [(jank-get-assoc-other (:nodes (:cl ap)) (:leader (:cl ap)) k _ _ heq)]) (l/exact (hnode-tm k))])]
+                   [(l/intro k hge) (l/unfold node-ls :at [hge :goal])
+                    (l/if [heq (= k (:leader (:cl ap)))]
+                      [(l/rw [heq] :at [hge :goal]) (l/simp [jank-get-assoc-same] :at [hge :goal])
+                       (l/exact (add-learner-preserves-member _ _ _ target (hnode-c (:leader (:cl ap)) hlv)))]
+                      [(l/simp [(jank-get-assoc-other (:nodes (:cl ap)) (:leader (:cl ap)) k _ _ heq)] :at [hge :goal]) (l/exact (hnode-c k hge))])]]
+                  ;; unknown no-op kind
+                  [(l/simp [hds hda hss hcr hne-el hao hne-rc])
+                   (l/exact [htpos ht0 hnd hldr-v htnv hal htm hst-eq hnode-tm hnet-tm hnode-c hnet-c hack-lb hlv hwa hw-op hw-tm hw-idx hw-sub hw-ver])])])])])])]})
+
+(l/deflemma ack-trace-preserves-half-inv
+  [[target :i32] [t0 :nat] [s0 Int] [steps [:vec LearnerStep]] [ap AckPhaseState]]
+  (l/given [hinv (half-inv? target t0 s0 ap)
+            htr (ack-trace-valid? ap steps)]
+    (half-inv? target t0 s0 (reduce ack-phase-step ap steps)))
+  {:proof [(l/induction steps :generalizing [ap] :ih ih
+             [] [(l/simp) (l/exact hinv)]
+             [s & more]
+             [(l/simp :only [List/foldl])
+              (l/simp [ack-trace-valid?] :at htr)
+              (l/exact (ih (ack-phase-step ap s) (ack-phase-step-preserves-half-inv target t0 s0 ap s hinv (And/left htr)) (And/right htr)))])]})
+
+(l/deflemma half-inv-wait-done-establishes-cluster-inv
+  "When real `raft.rpc/wait-done?` returns `true` on the `:add-learner` wait,
+  `(:acks w)` witnesses the durable majority quorum `q`, establishing `cluster-inv?`."
+  [[target :i32] [t0 :nat] [s0 Int] [ap AckPhaseState]]
+  (l/given [hinv (half-inv? target t0 s0 ap)
+            hdone [(= (rpc/wait-done? (node-raft-state (:cl ap) (:leader (:cl ap))) (:wait ap)) true)
+                   "add-learner only replies :ok to the client once raft.rpc/wait-done? confirms a durable majority"]]
+    (cluster-inv? target t0 s0 (:cl ap)))
+  {:proof
+   [(l/obtain [htpos ht0 hnd hldr-v htnv hal htm hst-eq hnode-tm hnet-tm hnode-c hnet-c hack-lb hlv hwa hw-op hw-tm hw-idx hw-sub hw-ver] := hinv)
+    (l/unfold rpc/wait-done? :at hdone)
+    (l/simp [hw-op node-raft-state core/new-state] :at hdone)
+    (l/refine [htpos ht0 hnd hldr-v htnv
+               (fn [k] (by (l/rw [htm]) (l/exact (hnode-tm k))))
+               (fn [m hm] (by (l/rw [htm]) (l/exact (hnet-tm m hm))))
+               hnode-c hnet-c hack-lb
+               [(:acks (:wait ap)) hw-sub hdone hw-ver
+                (fn [_] [(fn [_] [hlv hwa])
+                         (fn [hu] (by (l/simp [ops/learner-synced? node-raft-state hal htm hst-eq] :at hu)))])]])]})
+
+;; ---------------------------------------------------------------------------
+;; 6. MAIN THEOREM: End-to-End from `fresh-cluster` through real `ops/add-learner`
+;;    + real `raft.rpc` majority acks -> arbitrary crashes, failovers, & reconfigs!
+;; ---------------------------------------------------------------------------
+
+(l/deflemma cluster-inv-survives-failover-and-reconfig
+  "Post-ack preservation half: once `cluster-inv? target t0 s0 init` holds, every
+  later alive synced leader still contains `target`."
+  [[target :i32] [t0 :nat] [s0 Int] [init LearnerCluster] [steps [:vec LearnerStep]]]
+  (l/given [hinit (cluster-inv? target t0 s0 init)
+            htr   (trace-valid? target init steps)
+            hal   [(= (:leader-alive (reduce learner-step init steps)) true) "only an alive leader serves reads/writes; a crashed node must elect in a new term"]
+            hsync [(= (ops/learner-synced? (node-raft-state (reduce learner-step init steps) (:leader (reduce learner-step init steps)))
+                                           (:meta (node-ls (reduce learner-step init steps) (:leader (reduce learner-step init steps))))) true)
+                   "a newly elected leader must finish its majority probe before its learner list is guaranteed up to date"]]
+    (= (core/member? (:learners (node-ls (reduce learner-step init steps) (:leader (reduce learner-step init steps)))) target) true))
+  {:proof [(l/have hend := (trace-preserves-inv target t0 s0 steps init hinit htr))
+           (l/obtain [_ _ _ _ _ _ _ hnode-c _ _ q _ _ _ hldr] := hend)
+           (l/obtain [hlv _] := ((And/left (hldr hal)) hsync))
+           (l/exact (hnode-c (:leader (reduce learner-step init steps)) hlv))]})
+
+(defn run-pre-steps [init-voters init-leader pre-steps]
+  (reduce learner-step (fresh-cluster init-voters init-leader) pre-steps))
+(l/defschema run-pre-steps
+  [[init-voters [:vec :i32]] [init-leader :i32] [pre-steps [:vec LearnerStep]]] LearnerCluster)
+
+(defn run-ack-phase [cl0 target fd seq deadline ack-steps]
+  (let [cl1 (step-add-other cl0 target)
+        w0 (start-add-learner-wait cl1 fd target seq deadline)]
+    (reduce ack-phase-step {:cl cl1 :wait w0} ack-steps)))
+(l/defschema run-ack-phase
+  [[cl0 LearnerCluster] [target :i32] [fd :i32] [seq Int] [deadline :i64] [ack-steps [:vec LearnerStep]]]
+  AckPhaseState)
+
+(l/defthm acknowledged-learner-survives-failover-and-reconfig
+  "End-to-end safety promise for non-voting learners starting directly from
+  `fresh-cluster` (ZERO assumed initial `cluster-inv?`, ZERO fixed voter set assumption):
+  1. Start from `(fresh-cluster init-voters init-leader)` (term 0, empty learner maps,
+     empty network) and run ANY finite `pre-steps` of elections, crashes, lost/reordered
+     messages, prior writes, and dynamic voter reconfigurations.
+  2. On a synced alive leader in term `t0 > 0`, execute real `ops/add-learner` +
+     `ops/bump-learner-ver` (`step-add-other`) and create the live RPC wait via real
+     `raft.rpc/make-wait` (`start-add-learner-wait`).
+  3. Collect `:sync-learners-ack` replies across ANY finite `ack-steps` through real
+     `raft.rpc/read-check-answer?` + `raft.rpc/add-learner-ack` until real
+     `raft.rpc/wait-done?` returns `true` (`add-learner` answers `:ok`).
+  4. Run ANY finite `post-steps` of follower & leader crashes, lost/reordered/duplicated
+     messages, leader failovers (even to leaders holding non-empty stale learner lists),
+     subsequent `add-learner` ops, and arbitrary dynamic voter reconfigurations gated by
+     real `raft.ops/learners-reconfig-safe?` (while `target` is not promoted into voters).
+  5. EVERY later alive leader that has completed its majority read (`raft.ops/learner-synced?`)
+     STILL has `target` in its learner list.
+
+  Modeling scope: `step-reconfig` models committed voter-set transitions cluster-wide;
+  per-node log-driven uncommitted config rollbacks are outside this theorem's model
+  (one-at-a-time reconfig and `core/can-remove-peer?` refusing leader self-removal are
+  proved separately in `raft.proof.membership-safety` and `raft.proof.prod-features-safety`)."
+  [[init-voters [:vec :i32]] [init-leader :i32]
+   [pre-steps [:vec LearnerStep]]
+   [target :i32] [fd :i32] [seq Int] [deadline :i64]
+   [ack-steps [:vec LearnerStep]]
+   [post-steps [:vec LearnerStep]]]
+  (l/given [hnd [(l/nodup? init-voters) "Raft §4.1 forbids duplicate voter IDs in initial configuration"]
+            hmem [(= (core/member? init-voters init-leader) true) "initial leader must belong to initial voters"]
+            hpre (base-trace-valid? (fresh-cluster init-voters init-leader) pre-steps)
+            htpos [(< 0 target) "ops/add-learner rejects non-positive sentinel node IDs"]
+            ht0 [(< 0 (:term (run-pre-steps init-voters init-leader pre-steps)))
+                 "only an elected leader in term >= 1 can serve add-learner RPCs"]
+            htnv [(= (core/member? (:voters (run-pre-steps init-voters init-leader pre-steps)) target) false)
+                  "ops/add-learner is a no-op for IDs already in voting :peers"]
+            hal0 [(= (:leader-alive (run-pre-steps init-voters init-leader pre-steps)) true)
+                  "only an alive leader can execute add-learner"]
+            hsyn0 [(= (ops/learner-synced?
+                        (node-raft-state (run-pre-steps init-voters init-leader pre-steps)
+                                         (:leader (run-pre-steps init-voters init-leader pre-steps)))
+                        (:meta (node-ls (run-pre-steps init-voters init-leader pre-steps)
+                                        (:leader (run-pre-steps init-voters init-leader pre-steps))))) true)
+                   "raft.rpc/start-add-learner! defers writes until ops/learner-synced? holds"]
+            hfit0 [(< (:ver-seq (:meta (node-ls (run-pre-steps init-voters init-leader pre-steps)
+                                                (:leader (run-pre-steps init-voters init-leader pre-steps)))))
+                      9223372036854775807)
+                   "prevents signed 64-bit wraparound when bump-learner-ver increments ver-seq"]
+            hack (ack-trace-valid?
+                   {:cl (step-add-other (run-pre-steps init-voters init-leader pre-steps) target)
+                    :wait (start-add-learner-wait
+                            (step-add-other (run-pre-steps init-voters init-leader pre-steps) target)
+                            fd target seq deadline)}
+                   ack-steps)
+            hdone [(= (rpc/wait-done?
+                        (node-raft-state (:cl (run-ack-phase (run-pre-steps init-voters init-leader pre-steps) target fd seq deadline ack-steps))
+                                         (:leader (:cl (run-ack-phase (run-pre-steps init-voters init-leader pre-steps) target fd seq deadline ack-steps))))
+                        (:wait (run-ack-phase (run-pre-steps init-voters init-leader pre-steps) target fd seq deadline ack-steps)))
+                      true)
+                   "add-learner only replies :ok once raft.rpc/wait-done? confirms durable majority acks"]
+            hpost (trace-valid? target
+                    (:cl (run-ack-phase (run-pre-steps init-voters init-leader pre-steps) target fd seq deadline ack-steps))
+                    post-steps)
+            hal-end [(= (:leader-alive
+                          (reduce learner-step
+                            (:cl (run-ack-phase (run-pre-steps init-voters init-leader pre-steps) target fd seq deadline ack-steps))
+                            post-steps))
+                        true)
+                     "only an alive leader serves reads/writes; a crashed node must elect in a new term"]
+            hsync-end [(= (ops/learner-synced?
+                            (node-raft-state
+                              (reduce learner-step
+                                (:cl (run-ack-phase (run-pre-steps init-voters init-leader pre-steps) target fd seq deadline ack-steps))
+                                post-steps)
+                              (:leader (reduce learner-step
+                                         (:cl (run-ack-phase (run-pre-steps init-voters init-leader pre-steps) target fd seq deadline ack-steps))
+                                         post-steps)))
+                            (:meta (node-ls
+                                     (reduce learner-step
+                                       (:cl (run-ack-phase (run-pre-steps init-voters init-leader pre-steps) target fd seq deadline ack-steps))
+                                       post-steps)
+                                     (:leader (reduce learner-step
+                                                (:cl (run-ack-phase (run-pre-steps init-voters init-leader pre-steps) target fd seq deadline ack-steps))
+                                                post-steps)))))
+                          true)
+                       "a newly elected leader must finish its majority probe before its learner list is guaranteed up to date"]]
+    (= (core/member?
+         (:learners (node-ls
+                      (reduce learner-step
+                        (:cl (run-ack-phase (run-pre-steps init-voters init-leader pre-steps) target fd seq deadline ack-steps))
+                        post-steps)
+                      (:leader (reduce learner-step
+                                 (:cl (run-ack-phase (run-pre-steps init-voters init-leader pre-steps) target fd seq deadline ack-steps))
+                                 post-steps))))
+         target)
+       true))
+  {:proof
+   [(l/have hbase0 := (fresh-cluster-satisfies-base-inv init-voters init-leader hnd hmem))
+    (l/have hbase (base-inv? (run-pre-steps init-voters init-leader pre-steps))
+      :by [(l/unfold run-pre-steps) (l/exact (base-trace-preserves-base-inv pre-steps (fresh-cluster init-voters init-leader) hbase0 hpre))])
+    (l/have hhalf0 := (add-learner-from-base-establishes-half-inv
+                        (run-pre-steps init-voters init-leader pre-steps)
+                        target fd seq deadline (by l/omega) hbase htpos ht0 htnv hal0 hsyn0 hfit0))
+    (l/have hhalf (half-inv? target
+                    (:term (run-pre-steps init-voters init-leader pre-steps))
+                    (:ver-seq (:meta (node-ls (step-add-other (run-pre-steps init-voters init-leader pre-steps) target)
+                                              (:leader (step-add-other (run-pre-steps init-voters init-leader pre-steps) target)))))
+                    (run-ack-phase (run-pre-steps init-voters init-leader pre-steps) target fd seq deadline ack-steps))
+      :by [(l/unfold run-ack-phase)
+           (l/exact (ack-trace-preserves-half-inv
+                      target
+                      (:term (run-pre-steps init-voters init-leader pre-steps))
+                      (:ver-seq (:meta (node-ls (step-add-other (run-pre-steps init-voters init-leader pre-steps) target)
+                                                (:leader (step-add-other (run-pre-steps init-voters init-leader pre-steps) target)))))
+                      ack-steps
+                      {:cl (step-add-other (run-pre-steps init-voters init-leader pre-steps) target)
+                       :wait (start-add-learner-wait (step-add-other (run-pre-steps init-voters init-leader pre-steps) target) fd target seq deadline)}
+                      hhalf0 hack))])
+    (l/have hclinv := (half-inv-wait-done-establishes-cluster-inv
+                        target
+                        (:term (run-pre-steps init-voters init-leader pre-steps))
+                        (:ver-seq (:meta (node-ls (step-add-other (run-pre-steps init-voters init-leader pre-steps) target)
+                                                  (:leader (step-add-other (run-pre-steps init-voters init-leader pre-steps) target)))))
+                        (run-ack-phase (run-pre-steps init-voters init-leader pre-steps) target fd seq deadline ack-steps)
+                        hhalf hdone))
+    (l/exact (cluster-inv-survives-failover-and-reconfig
+               target
+               (:term (run-pre-steps init-voters init-leader pre-steps))
+               (:ver-seq (:meta (node-ls (step-add-other (run-pre-steps init-voters init-leader pre-steps) target)
+                                         (:leader (step-add-other (run-pre-steps init-voters init-leader pre-steps) target)))))
+               (:cl (run-ack-phase (run-pre-steps init-voters init-leader pre-steps) target fd seq deadline ack-steps))
+               post-steps
+               hclinv hpost hal-end hsync-end))]})
+
+;; ---------------------------------------------------------------------------
+;; 7. Five real production mutants directly on `raft.ops` & `raft.rpc` (all MUST be caught)
+;; ---------------------------------------------------------------------------
+
+(l/defmutant add-learner-ack-skips-version-check-mutant
+  "Dropping the `(ops/learner-ver-ge? ...)` version check in `rpc/add-learner-ack` lets
+  stale-version follower acks satisfy majority wait before `(t0, s0)` is durably stored."
+  rpc/add-learner-ack
+  {(ops/learner-ver-ge? (get msg :last-log-term 0) (get msg :last-log-index 0)
+                        (:term w) (:index w))
+   true}
+  {:noticed-by [acknowledged-learner-survives-failover-and-reconfig]})
+
+(l/defmutant learner-reconfig-skips-new-quorum-mutant
+  "Removing the new-voters majority check in `ops/learners-reconfig-safe?` allows a voter
+  reconfiguration to form a new majority that never saw an acknowledged learner."
+  ops/learners-reconfig-safe?
+  {(learner-quorum-in? new-peers (:write-acks meta)) true}
+  {:noticed-by [acknowledged-learner-survives-failover-and-reconfig]})
+
+(l/defmutant learner-ack-only-adopts-when-empty-mutant
+  "Only adopting a newer learner list when local `learners` is empty (Bug #1) lets a
+  new leader with a non-empty stale list lose an acknowledged second learner on failover."
+  ops/apply-learner-ack-step
+  {(and voter? (learner-ver-gt? vt vs (:ver-term meta) (:ver-seq meta)))
+   (and voter? (empty? learners) (learner-ver-gt? vt vs (:ver-term meta) (:ver-seq meta)))}
+  {:noticed-by [acknowledged-learner-survives-failover-and-reconfig]})
+
+(l/defmutant learner-sync-treats-empty-as-probe-mutant
+  "Refusing to apply an empty `:snapshot-config` write in `ops/apply-learner-sync-step`
+  (Bug #2) leaves stale learners on followers after promotion and removal."
+  ops/apply-learner-sync-step
+  {(and (>= seq-num 0) (learner-ver-gt? vt vs cur-vt cur-vs))
+   (and (>= seq-num 0) (not (empty? (:snapshot-config msg))) (learner-ver-gt? vt vs cur-vt cur-vs))}
+  {:noticed-by [removed-peer-empty-write-overwrites-stale-learner]})
+
+(l/defthm learner-durable-write-discipline
+  "General durable-persistence discipline for learner RPC handlers (`ops/apply-learner-sync-step`
+  and `ops/apply-learner-ack-step`):
+  1. `apply-learner-sync-step` marks `:changed` (triggering disk persistence) iff durable
+     learner state `(learners, ver-term, ver-seq)` actually changes.
+  2. `apply-learner-ack-step` marks `:persist` (triggering disk persistence) whenever durable
+     learner state `(learners, ver-term, ver-seq)` changes (including adopting a newer version
+     before a majority probe completes), and sets `:persist = false` whenever durable learner
+     state is unchanged (e.g. pure `:probe-acks` / `:write-acks` bookkeeping)."
+  [[st RaftState] [ls [:vec :i32]] [m LearnerMeta] [msg Message]]
+  (l/given [hvt [(<= (:ver-term m) (:current-term st)) "local learner version term never exceeds the node's own Raft term"]
+            hmvt [(<= (:last-log-term msg) (:current-term st)) "a same-term ack carries a version term no higher than the current term"]]
+    (let [rs (ops/apply-learner-sync-step st ls m msg)
+          ra (ops/apply-learner-ack-step st ls m msg)
+          s-changed (or (not= (:learners rs) ls)
+                        (not= (:ver-term (:meta rs)) (:ver-term m))
+                        (not= (:ver-seq (:meta rs)) (:ver-seq m)))
+          a-changed (or (not= (:learners ra) ls)
+                        (not= (:ver-term (:meta ra)) (:ver-term m))
+                        (not= (:ver-seq (:meta ra)) (:ver-seq m)))]
+      (and (l/implies s-changed (= (:changed rs) true))
+           (l/implies (= (:changed rs) true)
+                      (or (not= (:ver-term (:meta rs)) (:ver-term m))
+                          (not= (:ver-seq (:meta rs)) (:ver-seq m))))
+           (l/iff (= (:persist ra) true) a-changed))))
+  {:proof
+   [(l/refine [?_ ?_ ?_])
+    [(l/unfold ops/apply-learner-sync-step)
+     (l/simp [ops/learner-ver-gt?])
+     l/grind]
+    [(l/unfold ops/apply-learner-sync-step)
+     (l/simp [ops/learner-ver-gt?])
+     l/grind]
+    [(l/unfold ops/apply-learner-ack-step)
+     (l/simp [ops/bump-learner-ver ops/learner-ver-gt?])
+     l/grind]]})
+
+(l/defmutant apply-learner-ack-skips-persist-on-probe-adopt-mutant
+  "Omitting `:persist` when adopting a newer learner version before a majority probe
+  completes breaks `learner-durable-write-discipline` (disk falls behind memory) and MUST be caught."
+  ops/apply-learner-ack-step
+  {{:changed true :persist newer? :broadcast false :learners learners1
+    :meta (assoc meta1 :probe-term t :probe-acks acks)}
+   {:changed true :persist false :broadcast false :learners learners1
+    :meta (assoc meta1 :probe-term t :probe-acks acks)}}
+  {:noticed-by [learner-durable-write-discipline]})
+
+(l/defmutant learner-sync-ignores-version-mutant
+  "Ignoring `(ver-term, ver-seq)` ordering in `ops/apply-learner-sync-step` lets stale
+  writes overwrite a follower's newer durable learner list."
+  ops/apply-learner-sync-step
+  {(learner-ver-gt? vt vs cur-vt cur-vs) true}
+  {:noticed-by [stale-write-never-overwrites-newer-learner]})

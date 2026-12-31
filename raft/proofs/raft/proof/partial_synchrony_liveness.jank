@@ -515,6 +515,7 @@
 
 (l/defschema raft.protocol/pre-election-retry-ms [[election-timeout :i64] [id :i32]] :i64)
 (l/defschema raft.protocol/id-digit64 [[id :i64] [slot :i64]] :i64)
+(l/defschema raft.protocol/saturating-add-i64 [[a :i64] [b :i64]] :i64)
 (l/defschema raft.protocol/next-election-deadline-for-term [[now :i64] [election-timeout :i64] [id :i32] [term :nat]] :i64)
 (l/defschema raft.protocol/next-election-deadline [[now :i64] [election-timeout :i64] [id :i32]] :i64)
 
@@ -548,22 +549,35 @@
            l/omega]})
 
 (defn term-slot-nat [term]
-  (mod (max 0 (-' term 1)) 6))
+  (if (> term 0) (mod (+' (mod term 6) 5) 6) 0))
 (l/defschema term-slot-nat [[term :nat]] :nat)
+
+(l/deflemma term-slot-nat-of-pos
+  "For positive `term >= 1`, `term-slot-nat` equals `(term + 5) mod 6`."
+  [[term :nat]]
+  (l/given [hp [(<= 1 term) "positive Raft term >= 1"]]
+    (= (term-slot-nat term) (mod (+ term 5) 6)))
+  {:proof [(l/simp [term-slot-nat mod])
+           l/omega]})
 
 (l/deflemma radix64-jitter-injective
   "Because `gcd(29, 64) = 1`, distinct base-64 digits `a ≠ b` always map to distinct
-  jitter offsets `(now + 29 * digit) mod 64`."
+  jitter offsets `((now mod 64) + 29 * digit) mod 64`."
   [[now Int] [a Int] [b Int]]
-  (l/given [ha0 [(<= 0 a) "a is non-negative"] ha1 [(< a 64) "a is strictly less than 64"] hb0 [(<= 0 b) "b is non-negative"] hb1 [(< b 64) "b is strictly less than 64"] hne [(not= a b) "a is distinct from b"]]
-    (not= (mod (+' now (*' 29 a)) 64) (mod (+' now (*' 29 b)) 64)))
+  (l/given [ha0 [(<= 0 a) "base-64 digit is non-negative so injectivity mod 64 holds"]
+            ha1 [(< a 64) "base-64 digit is strictly below 64 so no two digits wrap to the same residue"]
+            hb0 [(<= 0 b) "base-64 digit is non-negative so injectivity mod 64 holds"]
+            hb1 [(< b 64) "base-64 digit is strictly below 64 so no two digits wrap to the same residue"]
+            hne [(not= a b) "injectivity only distinguishes strictly different base-64 digits"]]
+    (not= (mod (+' (mod now 64) (*' 29 a)) 64) (mod (+' (mod now 64) (*' 29 b)) 64)))
   {:proof [(l/simp [mod Int/fmod-eq-emod]) l/omega]})
 
 (l/defthm gst-split-vote-symmetry-breaking
-  "Concurrent Split-Vote Anti-Livelock (Raft §5.2, Specular Raft D-2 — UNIVERSAL over ALL
-  non-negative `Int32` IDs `0 <= id1, id2 <= 2^31 - 1`, ZERO `<= 70` cap!):
-  For ANY clock instant `now :i64`, ANY shared base election timeout `timeout :i64`,
-  ANY starting term `term >= 1`, and ANY two distinct non-negative 32-bit node IDs `id1 ≠ id2`:
+  "Concurrent Split-Vote Anti-Livelock (Raft §5.2 — UNIVERSAL over ALL non-negative
+  `Int32` IDs `0 <= id1, id2 <= 2^31 - 1`, ZERO `<= 70` cap!):
+  For ANY non-negative monotonic clock `now`, ANY non-negative base election timeout
+  `timeout` with `now + timeout + 64 <= INT64_MAX`, ANY starting term `term >= 1`,
+  and ANY two distinct non-negative 32-bit node IDs `id1 ≠ id2`:
   1. Across the 6 consecutive terms `term..term+5`, at least one term assigns STRICTLY
      DISTINCT deadlines `d1 ≠ d2` (breaking lockstep split votes for ALL 32-bit IDs).
   2. Every deadline stays within `[now + timeout, now + timeout + 64)` (bounded jitter).
@@ -571,7 +585,11 @@
   4. `proto/pre-election-retry-ms` stays strictly within `[43, 80)` ms."
   [[now :i64] [timeout :i64] [term :nat] [id1 :i32] [id2 :i32]]
   (l/given [hids (distinct-nonneg-ids? id1 id2)
-            hterm [(<= 1 term) "real Raft elections start at term >= 1"]]
+            hterm [(<= 1 term) "real Raft elections start at term >= 1"]
+            hnow [(<= 0 now) "monotonic millisecond clock is non-negative; saturating-add-i64 clamps negative values to 0"]
+            hto [(<= 0 timeout) "election timeout duration is non-negative; saturating-add-i64 clamps negative values to 0"]
+            hroom [(<= (+' now (+' timeout 64)) 9223372036854775807)
+                   "below INT64_MAX (~292M years in ms) saturating-add-i64 does not clamp distinct jittered deadlines to the same ceiling"]]
     (l/let [d (fn [[id :i32] [k :nat]] (proto/next-election-deadline-for-term now timeout id (+ term k)))
             r1 (proto/pre-election-retry-ms timeout id1)]
       (and (or (not= (d id1 0) (d id2 0))
@@ -635,14 +653,21 @@
                                   (= (l/int (term-slot-nat (+ term 3))) s)
                                   (= (l/int (term-slot-nat (+ term 4))) s)
                                   (= (l/int (term-slot-nat (+ term 5))) s))
-                     :by [(l/simp [term-slot-nat]) l/omega])
+                     :by [(l/rw [(term-slot-nat-of-pos (+ term 0) (by l/omega))
+                                 (term-slot-nat-of-pos (+ term 1) (by l/omega))
+                                 (term-slot-nat-of-pos (+ term 2) (by l/omega))
+                                 (term-slot-nat-of-pos (+ term 3) (by l/omega))
+                                 (term-slot-nat-of-pos (+ term 4) (by l/omega))
+                                 (term-slot-nat-of-pos (+ term 5) (by l/omega))])
+                          (l/simp [mod])
+                          l/omega])
                    (l/rcases hk [k0 k1 k2 k3 k4 k5])
-                   [(l/left) (l/simp :only [term-slot-nat Int/nat-as-int] :at k0) (l/simp :only [d proto/next-election-deadline-for-term Int/nat-as-int]) (l/rw [k0]) l/omega]
-                   [(l/right) (l/left) (l/simp :only [term-slot-nat Int/nat-as-int] :at k1) (l/simp :only [d proto/next-election-deadline-for-term Int/nat-as-int]) (l/rw [k1]) l/omega]
-                   [(l/right) (l/right) (l/left) (l/simp :only [term-slot-nat Int/nat-as-int] :at k2) (l/simp :only [d proto/next-election-deadline-for-term Int/nat-as-int]) (l/rw [k2]) l/omega]
-                   [(l/right) (l/right) (l/right) (l/left) (l/simp :only [term-slot-nat Int/nat-as-int] :at k3) (l/simp :only [d proto/next-election-deadline-for-term Int/nat-as-int]) (l/rw [k3]) l/omega]
-                   [(l/right) (l/right) (l/right) (l/right) (l/left) (l/simp :only [term-slot-nat Int/nat-as-int] :at k4) (l/simp :only [d proto/next-election-deadline-for-term Int/nat-as-int]) (l/rw [k4]) l/omega]
-                   [(l/right) (l/right) (l/right) (l/right) (l/right) (l/simp :only [term-slot-nat Int/nat-as-int] :at k5) (l/simp :only [d proto/next-election-deadline-for-term Int/nat-as-int]) (l/rw [k5]) l/omega]])
+                   [(l/left) (l/have hpos (< 0 (+ term 0)) :by [l/omega]) (l/simp [term-slot-nat mod hpos] :at k0) (l/simp [d proto/next-election-deadline-for-term proto/saturating-add-i64 mod Int/fmod-eq-emod hpos k0] :at [hjne :goal]) l/omega]
+                   [(l/right) (l/left) (l/have hpos (< 0 (+ term 1)) :by [l/omega]) (l/simp [term-slot-nat mod hpos] :at k1) (l/simp [d proto/next-election-deadline-for-term proto/saturating-add-i64 mod Int/fmod-eq-emod hpos k1] :at [hjne :goal]) l/omega]
+                   [(l/right) (l/right) (l/left) (l/have hpos (< 0 (+ term 2)) :by [l/omega]) (l/simp [term-slot-nat mod hpos] :at k2) (l/simp [d proto/next-election-deadline-for-term proto/saturating-add-i64 mod Int/fmod-eq-emod hpos k2] :at [hjne :goal]) l/omega]
+                   [(l/right) (l/right) (l/right) (l/left) (l/have hpos (< 0 (+ term 3)) :by [l/omega]) (l/simp [term-slot-nat mod hpos] :at k3) (l/simp [d proto/next-election-deadline-for-term proto/saturating-add-i64 mod Int/fmod-eq-emod hpos k3] :at [hjne :goal]) l/omega]
+                   [(l/right) (l/right) (l/right) (l/right) (l/left) (l/have hpos (< 0 (+ term 4)) :by [l/omega]) (l/simp [term-slot-nat mod hpos] :at k4) (l/simp [d proto/next-election-deadline-for-term proto/saturating-add-i64 mod Int/fmod-eq-emod hpos k4] :at [hjne :goal]) l/omega]
+                   [(l/right) (l/right) (l/right) (l/right) (l/right) (l/have hpos (< 0 (+ term 5)) :by [l/omega]) (l/simp [term-slot-nat mod hpos] :at k5) (l/simp [d proto/next-election-deadline-for-term proto/saturating-add-i64 mod Int/fmod-eq-emod hpos k5] :at [hjne :goal]) l/omega]])
             (l/rcases hdiff-digit [d0 d1 d2 d3 d4 d5])
             [(l/exact (hmod 0 (by l/omega) (by l/omega) d0))]
             [(l/exact (hmod 1 (by l/omega) (by l/omega) d1))]
@@ -650,9 +675,9 @@
             [(l/exact (hmod 3 (by l/omega) (by l/omega) d3))]
             [(l/exact (hmod 4 (by l/omega) (by l/omega) d4))]
             [(l/exact (hmod 5 (by l/omega) (by l/omega) d5))]]
-           [(l/simp [d proto/next-election-deadline-for-term mod Int/fmod-eq-emod]) l/omega]
-           [(l/simp [d proto/next-election-deadline-for-term mod Int/fmod-eq-emod]) l/omega]
-           [(l/simp [proto/next-election-deadline-for-term proto/id-digit64 mod Int/fmod-eq-emod]) l/omega]
+           [(l/simp [d proto/next-election-deadline-for-term proto/saturating-add-i64 mod Int/fmod-eq-emod]) l/omega]
+           [(l/simp [d proto/next-election-deadline-for-term proto/saturating-add-i64 mod Int/fmod-eq-emod]) l/omega]
+           [(l/simp [proto/next-election-deadline-for-term proto/saturating-add-i64 proto/id-digit64 mod Int/fmod-eq-emod]) l/omega]
            [(l/simp [proto/next-election-deadline])]
            [(l/simp [r1 proto/pre-election-retry-ms mod Int/fmod-eq-emod]) l/omega]
            [(l/simp [r1 proto/pre-election-retry-ms mod Int/fmod-eq-emod]) l/omega]]})
@@ -682,7 +707,7 @@
   []
   (and (= (prevote-retry-collides? 450 1 600) false)
        (= (prevote-retry-collides? 800 1 1100) false))
-  {:proof [(l/simp [prevote-retry-collides? proto/pre-election-retry-ms mod])]})
+  {:proof [(l/simp [prevote-retry-collides? proto/pre-election-retry-ms mod]) l/decide]})
 
 ;; ---------------------------------------------------------------------------
 ;; Non-vacuity mutants (each MUST be caught by the theorems above!)
@@ -722,15 +747,16 @@
   {:noticed-by [gst-leader-commit-progress]})
 
 (l/defmutant gst-unjittered-election-deadline
-  "Specular Raft D-2 mutant: reverting `next-election-deadline-for-term` to unjittered
-  `(+' now election-timeout)` re-introduces split-vote lockstep across terms."
+  "Reverting `next-election-deadline-for-term` to unjittered `(saturating-add-i64 now election-timeout)`
+  re-introduces split-vote lockstep across terms."
   proto/next-election-deadline-for-term
-  {(+' now (+' election-timeout (mod (+' now (*' 29 digit)) 64))) (+' now election-timeout)}
+  {(saturating-add-i64 (saturating-add-i64 now election-timeout) jitter)
+   (saturating-add-i64 now election-timeout)}
   {:noticed-by [gst-split-vote-symmetry-breaking]})
 
 (l/defmutant gst-fixed-50ms-prevote-retry
   "Reverting `pre-election-retry-ms` to a fixed 50 ms grid re-introduces
   PreVote phase-locking for 50 ms-multiple staggered election timeouts."
   proto/pre-election-retry-ms
-  {(+' 43 (mod (+' election-timeout (*' 17 id)) 37)) 50}
+  {(+' 43 (mod (+' (mod election-timeout 37) (*' 17 (mod id 37))) 37)) 50}
   {:noticed-by [gst-staggered-50ms-grid-breaks-prevote-collision]})

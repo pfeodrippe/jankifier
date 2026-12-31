@@ -17,7 +17,7 @@
             [raft.proof.membership :as m :refer [DynAction]]
             [raft.proof.membership-safety :as ms]
             [raft.proof.compaction :refer [what-compacting-does]]
-            [raft.proof.model :refer [Entry Message RaftState Room]]
+            [raft.proof.model :refer [Entry LearnerMeta Message RaftState Room]]
             [raft.proof.node :as n]
             [raft.proof.node-safety :as ns]
             [raft.proof.servers :as s]
@@ -176,6 +176,13 @@
     (tells-only? commands top msg)
     {:proof [(l/exact [(fn [is] (absurd is no-append)) (fn [is] (absurd is no-snapshot))])]}))
 
+(l/deflemma tells-only-assoc-round
+  "Tagging a message's `:round` does not change its entries or snapshot."
+  [[commands [:vec :any]] [top :nat] [msg Message] [r :nat]]
+  (l/given [h (tells-only? commands top msg)]
+    (tells-only? commands top (assoc msg :round r))
+    {:proof [(l/unfold tells-only? :at [h :goal]) (l/simp) (l/exact h)]}))
+
 (l/deflemma a-step-tells
   "What a step of raft.proof.crash sends."
   [[commands [:vec :any]] [top :nat] [st RaftState] [step Step] [msg Message]]
@@ -186,7 +193,8 @@
      [(l/obtain (or [_ [room same]] [_ _ same] [_ _ same] [_ _ same] [_ _ same] [_ _ same])
         := (cm/out-cases st step msg out))
       [(l/rw [same]) (l/exact (And/left (a-leader-tells commands top _ _ room knows)))]
-      [(l/rw [same]) (l/exact (And/right (a-leader-tells commands top _ _ 0 knows)))]
+      [(l/rw [same])
+       (l/exact (tells-only-assoc-round commands top _ _ (And/right (a-leader-tells commands top _ (:to msg) 0 knows))))]
       [(l/rw [same])
        (l/apply others-tell-nothing)
        [(l/simp [cluster/request-vote-msg core/vote-request])]
@@ -196,12 +204,12 @@
        [(l/simp [core/handle-request-vote core/reply-vote])]
        [(l/simp [core/handle-request-vote core/reply-vote])]]
       [(l/have answer := (And/left (cs/append-entries-reply-shape st (:msg step))))
-       (l/rw [(<- same)] :at answer)
+       (l/rw [same])
        (l/apply others-tell-nothing)
        [(l/simp [answer])]
        [(l/simp [answer])]]
       [(l/have answer := (And/left (cs/install-snapshot-reply-shape st (:msg step))))
-       (l/rw [(<- same)] :at answer)
+       (l/rw [same])
        (l/apply others-tell-nothing)
        [(l/simp [answer])]
        [(l/simp [answer])]]]}))
@@ -275,6 +283,43 @@
 ;; The program's steps
 ;; ---------------------------------------------------------------------------
 
+
+(l/deflemma sync-learners-known
+  "`:sync-learners` events are pure `:send`s carrying no log entries or snapshots."
+  [[commands [:vec :any]] [top :nat] [st RaftState] [ls [:vec :i32]] [m LearnerMeta] [seq :i64]]
+  (events-known? commands top (cs/sync-learners-events st ls m seq))
+  {:proof
+   [(l/intro e e-in)
+    (l/obtain [sd sm] := (ns/sync-learners-events-side-sends st ls m seq (by l/omega) e e-in))
+    (l/refine [(fn [pers] (by (l/simp [sd] :at pers))) (fn [_ msg msg-in] ?_)])
+    (l/apply others-tell-nothing)
+    [(l/obtain (or is is is is is [is _]) := (sm msg msg-in))
+     [(l/simp [is])] [(l/simp [is])] [(l/simp [is])] [(l/simp [is])] [(l/simp [is])] [(l/simp [is])]]
+    [(l/obtain (or is is is is is [is _]) := (sm msg msg-in))
+     [(l/simp [is])] [(l/simp [is])] [(l/simp [is])] [(l/simp [is])] [(l/simp [is])] [(l/simp [is])]]]})
+
+(l/deflemma leader-events-r-known
+  "A write of the state `st`, and the messages with `:round r` that replicate its log."
+  [[commands [:vec :any]] [top :nat] [srv Server] [id :i32] [st RaftState] [learners [:vec :i32]] [asked [:map :i32 w/Asked]] [r :nat]]
+  (l/given [knows (knows-only? commands top st)]
+    (events-known? commands top (cons {:kind :persist :node id :msgs [] :state st}
+                                      (cs/append-sends-r srv st learners asked r)))
+    {:proof
+     [(l/intro e e-in)
+      (l/obtain (or first later) := (Iff/forward List/mem-cons e-in))
+      [(l/subst first)
+       (l/refine [(fn [_] knows) (fn [send] ?_)])
+       (l/simp :at send)]
+      [(l/obtain [peer room _ sent] := (cs/append-sends-r-from srv st learners asked r e later))
+       (l/rw [sent])
+       (l/refine [(fn [persist] ?_) (fn [_ msg msg-in] ?_)])
+       [(l/simp [cs/send-event] :at persist)]
+       [(l/simp [cs/send-event] :at msg-in)
+        (l/rw [msg-in])
+        (l/unfold cluster/replicate-msg)
+        l/split
+        [(l/exact (tells-only-assoc-round commands top _ r (And/right (a-leader-tells commands top st peer 0 knows))))]
+        [(l/exact (tells-only-assoc-round commands top _ r (And/left (a-leader-tells commands top st peer room knows))))]]]]}))
 
 (l/deflemma leader-events-known
   "A write of the state `st`, and the messages that replicate its log."
@@ -396,7 +441,11 @@
                [(l/rw [(if-holds promote) (if-holds promote)])
                 (l/if [can (= (ops/can-promote-learner? (:mem node) (:learners step) (:peer step)) true)]
                   [(l/rw [(if-holds can) (if-holds can)])
-                   (l/exact (ordinary (ns/promotion step) its (by (l/simp [cs/delivered? ns/promotion]))))]
+                   (l/obtain [ev-b k-b] := (ordinary (ns/promotion step) its (by (l/simp [cs/delivered? ns/promotion]))))
+                   (l/refine [(fn [e e-in] ?_) k-b])
+                   (l/obtain (or in-b in-sl) := (Iff/forward List/mem-append e-in))
+                   [(l/exact (ev-b e in-b))]
+                   [(l/exact (sync-learners-known commands top _ _ _ 0 (by l/omega) e in-sl))]]
                   [(l/rw [(if-fails can) (if-fails can)]) (l/exact [nothing knew])])])
              (l/rw [(if-fails promote) (if-fails promote)])
              (l/when [batch (= (:kind step) :submit-batch)]
@@ -409,7 +458,58 @@
              (l/rw [(if-fails batch) (if-fails batch)])
              (l/if [starts (= (ns/starts-election? (:mem node) step) true)]
                [(l/rw [(if-holds starts) (if-holds starts)])
-                (l/exact (ordinary (ns/timer (:crash step) (:cut step) (:asked step)) (by (l/simp [ns/timer])) (by (l/simp [cs/delivered? ns/timer]))))]
+                (l/if [tn (and (= (:kind step) :deliver) (= (:type (:msg step)) :timeout-now))]
+                  [(l/rw [(if-holds tn)])
+                   (l/have h-ord := (ordinary (ns/timer (:crash step) (:cut step) (:asked step)) (by (l/simp [ns/timer])) (by (l/simp [cs/delivered? ns/timer]))))
+                   (l/obtain [_ knew2] := h-ord)
+                   (l/refine [(fn [e e-in] ?_) knew2])
+                   (l/have chk (= (ops/timeout-now-accepted? (:mem node) (:msg step)) true)
+                     :by [(l/simp [ns/starts-election? (And/left tn) (And/right tn)] :at starts) (l/exact starts)])
+                   (l/have c2 := chk)
+                   (l/unfold ops/timeout-now-accepted? :at c2)
+                   (l/simp :at c2)
+                   (l/obtain [_ _ fol mem _] := c2)
+                   (l/have hst (= (ops/handle-timeout-now (:mem node) (:msg step))
+                                  (es/handled-state (:mem node) (ns/timer (:crash step) (:cut step) (:asked step))))
+                     :by [(l/simp [ops/handle-timeout-now es/handled-state ns/timer chk fol mem])])
+                   (l/if [ld (= (:role (es/handled-state (:mem node) (ns/timer (:crash step) (:cut step) (:asked step)))) :leader)]
+                     [(l/simp [ns/transfer-election-events hst ld] :at e-in)
+                      (l/exact (leader-events-r-known commands top (w/model-server (:mem node)) (:id (:mem node)) _ [] (:asked step) 1 knew2 e (Iff/backward List/mem-cons e-in)))]
+                     [(l/simp [ns/transfer-election-events hst ld] :at e-in)
+                      (l/obtain (or first [a a-in sent]) := e-in)
+                      [(l/subst first) (l/exact [(fn [_] knew2) (fn [send] (by (l/simp :at send)))])]
+                      [(l/simp [ns/transfer-vote-msgs] :at a-in)
+                       (l/obtain [p _ eq-a] := a-in)
+                       (l/rw [(<- sent) (<- eq-a)])
+                       (l/refine [(fn [pers] (by (l/simp [cs/send-event] :at pers))) (fn [_ msg msg-in] ?_)])
+                       (l/simp [cs/send-event] :at msg-in)
+                       (l/rw [msg-in])
+                       (l/apply others-tell-nothing)
+                       [(l/simp [cluster/request-vote-msg core/vote-request])]
+                       [(l/simp [cluster/request-vote-msg core/vote-request])]]])]
+                  [(l/rw [(if-fails tn)])
+                   (l/if [tk (= (:kind step) :tick)]
+                     [(l/rw [(if-holds tk)])
+                      (l/have h-ord := (ordinary (ns/timer (:crash step) (:cut step) (:asked step)) (by (l/simp [ns/timer])) (by (l/simp [cs/delivered? ns/timer]))))
+                      (l/obtain [ev-ord knew2] := h-ord)
+                      (l/have fol (not= (:role (:mem node)) :leader)
+                        :by [(l/simp [ns/starts-election? tk] :at starts) (l/exact (And/left starts))])
+                      (l/have mem (= (core/member? (:peers (:mem node)) (:id (:mem node))) true)
+                        :by [(l/if [hm (= (core/member? (:peers (:mem node)) (:id (:mem node))) true)]
+                               [(l/exact hm)]
+                               [(l/simp :at hm) (l/simp [ns/starts-election? tk fol protocol/pre-vote-won? protocol/start-pre-vote protocol/start-pre-vote-round hm] :at starts)])])
+                      (l/have hst (= (core/start-election (:mem node))
+                                     (es/handled-state (:mem node) (ns/timer (:crash step) (:cut step) (:asked step))))
+                        :by [(l/simp [es/handled-state ns/timer fol mem])])
+                      (l/refine [(fn [e e-in] ?_) knew2])
+                      (l/if [ld (= (:role (core/start-election (:mem node))) :leader)]
+                        [(l/simp [ns/tick-election-events ld] :at e-in)
+                         (l/rw [hst] :at e-in)
+                         (l/exact (leader-events-r-known commands top (w/model-server (:mem node)) (:id (:mem node)) _ [] (:asked step) _ knew2 e (Iff/backward List/mem-cons e-in)))]
+                        [(l/simp [ns/tick-election-events ld] :at e-in)
+                         (l/exact (ev-ord e e-in))])]
+                     [(l/rw [(if-fails tk)])
+                      (l/exact (ordinary (ns/timer (:crash step) (:cut step) (:asked step)) (by (l/simp [ns/timer])) (by (l/simp [cs/delivered? ns/timer]))))])])]
                [(l/rw [(if-fails starts) (if-fails starts)])
                 (l/if [up (= (ns/steps-up? (:mem node) step) true)]
                   [(l/rw [(if-holds up) (if-holds up)])
@@ -422,14 +522,15 @@
                    (l/if [beside (= (ns/aside? (:mem node) step) true)]
                      [(l/rw [(if-holds beside) (if-holds beside)])
                       (l/refine [(fn [e e-in] ?_) knew])
-                      (l/obtain [send side] := (ns/beside-is-quiet _ _ e e-in))
-                      (l/refine [(fn [persist] ?_) (fn [_ msg msg-in] ?_)])
-                      [(l/simp [send] :at persist)]
-                      [(l/apply others-tell-nothing)
-                       [(l/rcases (side msg msg-in) [is is is])
-                        [(l/simp [is])] [(l/simp [is])] [(l/simp [is])]]
-                       [(l/rcases (side msg msg-in) [is is is])
-                        [(l/simp [is])] [(l/simp [is])] [(l/simp [is])]]]]
+                      (l/obtain (or [send side] [pers st-eq]) := (ns/beside-is-quiet _ _ e e-in))
+                      [(l/refine [(fn [persist] ?_) (fn [_ msg msg-in] ?_)])
+                       [(l/simp [send] :at persist)]
+                       [(l/apply others-tell-nothing)
+                        [(l/obtain (or is is is is is [is _]) := (side msg msg-in))
+                         [(l/simp [is])] [(l/simp [is])] [(l/simp [is])] [(l/simp [is])] [(l/simp [is])] [(l/simp [is])]]
+                        [(l/obtain (or is is is is is [is _]) := (side msg msg-in))
+                         [(l/simp [is])] [(l/simp [is])] [(l/simp [is])] [(l/simp [is])] [(l/simp [is])] [(l/simp [is])]]]]
+                      [(l/refine [(fn [_] (by (l/rw [st-eq]) (l/exact knew))) (fn [send] (by (l/rw [pers] :at send) (l/simp :at send)))])]]
                      [(l/rw [(if-fails beside) (if-fails beside)])
                       (l/if [ends (= (ns/gives-up? (:mem node) step) true)]
                         [(l/rw [(if-holds ends) (if-holds ends)])
@@ -440,14 +541,26 @@
                          (l/if [rem (= (protocol/should-step-down-removed? (:mem node)) true)]
                            [(l/rw [(if-holds rem)] :at e-in)
                             (l/obtain (or in-s in-p) := (Iff/forward List/mem-append e-in))
-                            [(l/exact (leader-events-known commands top (w/model-server (:mem node)) (:id (:mem node)) (:mem node) [] (:asked step) knew e (List/in-rest _ in-s)))]
+                            [(l/exact (leader-events-r-known commands top (w/model-server (:mem node)) (:id (:mem node)) (:mem node) [] (:asked step) _ knew e (List/in-rest _ in-s)))]
                             [(l/rw [(Iff/forward List/mem-singleton in-p)])
                              (l/exact [(fn [_] knew-live) (fn [send] (by (l/simp :at send)))])]]
                            [(l/rw [(if-fails rem)] :at e-in)
                             (l/rw [(Iff/forward List/mem-singleton e-in)])
                             (l/exact [(fn [_] knew-live) (fn [send] (by (l/simp :at send)))])])]
                         [(l/rw [(if-fails ends) (if-fails ends)])
-                         (l/exact (ordinary step its (fn [_] told)))])])])])])
+                         (l/if [tick (= (:kind step) :tick)]
+                           [(l/rw [(if-holds tick)])
+                            (l/have hst (= (es/handled-state (:mem node) step) (:mem node))
+                              :by [(l/have ld (= (:role (:mem node)) :leader)
+                                     :by [(l/simp [ns/aside? tick] :at beside) (l/exact beside)])
+                                   (l/simp [es/handled-state tick ld])])
+                            (l/rw [hst])
+                            (l/refine [(fn [e e-in] ?_) knew])
+                            (l/obtain (or in-a in-sl) := (Iff/forward List/mem-append e-in))
+                            [(l/exact (leader-events-r-known commands top (w/model-server (:mem node)) (:id (:mem node)) (:mem node) (:learners step) (:asked step) _ knew e (List/in-rest _ in-a)))]
+                            [(l/exact (sync-learners-known commands top _ _ _ 0 (by l/omega) e in-sl))]]
+                           [(l/rw [(if-fails tick)])
+                            (l/exact (ordinary step its (fn [_] told)))])])])])])])
       (l/exact (settled-known commands top node step _ _ before (And/left both) (And/right both)))]}))
 
 ;; ---------------------------------------------------------------------------

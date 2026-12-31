@@ -15,13 +15,15 @@
   layout, semantic lowering), AND LLVM's mid-end optimization passes from the
   TCB across ARM64, x86-64, and WASM targets."
   (:require [clojure.string :as str]
+            [jankifier.math :as math]
             [jank2lean :as l]
             [jank2lean.host :as host]
             [jank2lean.runtime :as rt]
             [jank2lean.schema :as schema]
             [jank2lean.zig :as zig]
             [lean.bool :as Bool]
-            [lean.core :as lean :refer [Int decide-eq-true-eq if-fails if-holds]]))
+            [lean.core :as lean :refer [Int decide-eq-true-eq if-fails if-holds]]
+            [lean.int :as Int]))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Exact Two's-Complement 64-bit & 32-bit Helpers (Live Jank + Lean 4)
@@ -77,15 +79,15 @@
 (l/defschema s32-max [[a :i32] [b :i32]] :i32)
 
 (defn u32-wrap [x]
-  (mod x 4294967296))
+  (mod x math/u32-mod))
 (l/defschema u32-wrap [[x :i64]] :u32)
 
 (defn u32-lt [a b]
-  (< (mod a 4294967296) (mod b 4294967296)))
+  (< (mod a math/u32-mod) (mod b math/u32-mod)))
 (l/defschema u32-lt [[a :u32] [b :u32]] :bool)
 
 (defn u32-le [a b]
-  (<= (mod a 4294967296) (mod b 4294967296)))
+  (<= (mod a math/u32-mod) (mod b math/u32-mod)))
 (l/defschema u32-le [[a :u32] [b :u32]] :bool)
 
 (defn bool-to-i64 [b]
@@ -99,11 +101,181 @@
 (defn wrap-i64
   "Exact signed 64-bit two's-complement wrapping for LLVM i64 `add`/`sub`/`mul` (P5-06 fix)."
   [x]
-  (let [w (*' 4294967296 4294967296)
-        h (*' 2147483648 4294967296)
+  (let [w (*' math/u32-mod math/u32-mod)
+        h (*' math/u31-mod math/u32-mod)
         m (mod x w)]
     (if (>= m h) (-' m w) m)))
 (l/defschema wrap-i64 [[x :i64]] :i64)
+
+(l/deflemma wrap-i64-eq-self
+  "Signed 64-bit wrapping is the identity on any value already within `[-2^63, 2^63 - 1]`."
+  [[x Int]]
+  (l/given [hx [(math/i64? x) "value fits in signed 64-bit range so wrap-i64 is the identity"]]
+    (= (wrap-i64 x) x))
+  {:proof
+   [(l/unfold wrap-i64)
+    (l/simp [l/mod-eq-emod-of-pos])
+    (l/split)
+    [l/omega]
+    [l/omega]]})
+
+(l/deflemma wrap-i64-emod-64
+  "Because `64` divides `2^64`, signed 64-bit wrapping preserves residues modulo `64`."
+  [[x Int]]
+  (= (Int/emod (wrap-i64 x) 64) (Int/emod x 64))
+  {:proof
+   [(l/unfold wrap-i64)
+    (l/simp [l/mod-eq-emod-of-pos])
+    (l/split)
+    [l/omega]
+    [l/omega]]})
+
+(defn nat-to-i64
+  "Explicit `:nat` -> `:i64` coercion for LLVM `i64` instructions combining a `:nat` SSA value with signed constants."
+  [x]
+  x)
+(l/defschema nat-to-i64 [[x :nat]] :i64)
+
+(defn u64-modulus []
+  (*' math/u32-mod math/u32-mod))
+(l/defschema u64-modulus [] :nat)
+
+(defn wrap-u64
+  "Exact unsigned 64-bit wrapping for LLVM i64 `add`/`sub`/`mul` on `:nat` (`u64`) values."
+  [x]
+  (mod x (u64-modulus)))
+(l/defschema wrap-u64 [[x :nat]] :nat)
+
+(defn u64-sub-sat-nat
+  "Unsigned 64-bit saturating subtraction on `:nat` (`@llvm.usub.sat.i64`)."
+  [a b]
+  (if (<= a b) 0 (-' a b)))
+(l/defschema u64-sub-sat-nat [[a :nat] [b :nat]] :nat)
+
+(defn u64-sub-sat
+  "Unsigned 64-bit saturating subtraction on `:i64` bit patterns (`@llvm.usub.sat.i64`)."
+  [a b]
+  (if (u64-lt a b) 0 (wrap-i64 (-' a b))))
+(l/defschema u64-sub-sat [[a :i64] [b :i64]] :i64)
+
+(defn s64-add-sat
+  "Signed 64-bit saturating addition (`@llvm.sadd.sat.i64`)."
+  [a b]
+  (let [s (+' a b)]
+    (cond (> s math/i64-max) math/i64-max
+          (< s math/i64-min) math/i64-min
+          :else s)))
+(l/defschema s64-add-sat [[a :i64] [b :i64]] :i64)
+
+(defn s64-sub-sat
+  "Signed 64-bit saturating subtraction (`@llvm.ssub.sat.i64`)."
+  [a b]
+  (let [s (-' a b)]
+    (cond (> s math/i64-max) math/i64-max
+          (< s math/i64-min) math/i64-min
+          :else s)))
+(l/defschema s64-sub-sat [[a :i64] [b :i64]] :i64)
+
+(l/deflemma wrap-u64-eq-self
+  "Unsigned 64-bit wrapping is the identity on any natural number strictly below `2^64`."
+  [[x :nat]]
+  (l/given [hhi [(< x (*' math/u32-mod math/u32-mod)) "natural number fits in unsigned 64-bit range"]]
+    (= (wrap-u64 x) x))
+  {:proof
+   [(l/unfold wrap-u64 u64-modulus)
+    (l/simp [l/mod-eq-emod-of-pos])
+    l/omega]})
+
+(l/deflemma s64-max-zero-eq-max
+  "LLVM `@llvm.smax.i64(x, 0)` equals `max 0 x`."
+  [[x Int]]
+  (= (s64-max x 0) (max 0 x))
+  {:proof [(l/unfold s64-max) l/omega]})
+
+(l/deflemma s64-max-eq-max
+  "LLVM `@llvm.smax.i64(a, b)` equals `max a b`."
+  [[a Int] [b Int]]
+  (= (s64-max a b) (max a b))
+  {:proof [(l/unfold s64-max) l/omega]})
+
+(l/deflemma max-zero-of-nonneg
+  "`max 0 x = x` for any non-negative integer `x`."
+  [[x Int]]
+  (l/given [hx [(<= 0 x) "x is non-negative"]]
+    (= (max 0 x) x))
+  {:proof [l/omega]})
+
+(l/deflemma lt-max-zero-iff
+  "For non-negative `a`, `a < max 0 b ↔ a < b`."
+  [[a Int] [b Int]]
+  (l/given [ha [(<= 0 a) "a is non-negative"]]
+    (l/iff (< a (max 0 b)) (< a b)))
+  {:proof [l/omega]})
+
+(l/deflemma sat-add-wrap-eq
+  "Congruence for wrapped saturating addition when summands are equal and in `[0, INT64_MAX]`."
+  [[s Int] [a Int] [b Int]]
+  (l/given [hs [(math/u63? s) "base s fits in non-negative i64 so saturation guard is exact"]
+            ha [(math/u63? a) "addend a fits in non-negative i64 so saturation guard is exact"]
+            heq [(= a b) "summands are equal"]]
+    (= (if (< (-' math/i64-max s) a)
+         math/i64-max
+         (wrap-i64 (+' s a)))
+       (if (< (-' math/i64-max s) b)
+         math/i64-max
+         (+' s b))))
+  {:proof [(l/rw [heq])
+           (l/split)
+           [l/rfl]
+           [(l/rw [(wrap-i64-eq-self (+' s b) (l/by l/omega))])]]})
+
+(l/deflemma mod-pred-eq
+  "For any positive modulus `m` and `k = m - 1`, LLVM's modular-predecessor lowering
+  `if x % m = 0 then k else -1 + x % m` equals `(x + k) % m`."
+  [[x Int] [m Int] [k Int]]
+  (l/given [hm [(< 0 m) "modulus m is positive so Int/emod stays in [0, m)"]
+            hk [(= k (-' m 1)) "k is m - 1, the predecessor of 0 modulo m"]]
+    (= (if (= (Int/emod x m) 0) k (+' -1 (Int/emod x m)))
+       (Int/emod (+' x k) m)))
+  {:proof
+   [(l/subst hk)
+    (l/have hne (not= m 0) := (Int/ne-of-gt hm))
+    (l/have hge (<= 0 (Int/emod x m)) := (Int/emod-nonneg x hne))
+    (l/have hlt (< (Int/emod x m) m) := (Int/emod-lt-of-pos x hm))
+    (l/have hdiv (= (+' (*' m (Int/ediv x m)) (Int/emod x m)) x) := (Int/mul-ediv-add-emod x m))
+    (l/split)
+    [(l/have hx (= (+' x (-' m 1)) (+' (-' m 1) (*' m (Int/ediv x m)))) :by [l/omega])
+     (l/rw [hx (Int/add-mul-emod-self-left (-' m 1) m (Int/ediv x m))])
+     (l/rw [(Int/emod-eq-of-lt (l/by l/omega) (l/by l/omega))])]
+    [(l/have hx (= (+' x (-' m 1)) (+' (+' -1 (Int/emod x m)) (*' m (+' (Int/ediv x m) 1))))
+       :by [(l/rw [Int/mul-add]) l/omega])
+     (l/rw [hx (Int/add-mul-emod-self-left (+' -1 (Int/emod x m)) m (+' (Int/ediv x m) 1))])
+     (l/have hmod (= (Int/emod (+' -1 (Int/emod x m)) m) (+' -1 (Int/emod x m)))
+       := (Int/emod-eq-of-lt (l/by l/omega) (l/by l/omega)))
+     (l/rw [hmod])]]})
+
+(l/deflemma mod-pred-eq-r
+  "Commuted operand form of `mod-pred-eq`: `if x % m = 0 then k else x % m + (-1)` equals `(x + k) % m`."
+  [[x Int] [m Int] [k Int]]
+  (l/given [hm [(< 0 m) "modulus m is positive so Int/emod stays in [0, m)"]
+            hk [(= k (-' m 1)) "k is m - 1, the predecessor of 0 modulo m"]]
+    (= (if (= (Int/emod x m) 0) k (+' (Int/emod x m) -1))
+       (Int/emod (+' x k) m)))
+  {:proof
+   [(l/have hcomm (= (+' (Int/emod x m) -1) (+' -1 (Int/emod x m))) :by [l/omega])
+    (l/rw [hcomm])
+    (l/exact (mod-pred-eq x m k hm hk))]})
+
+(l/deflemma nat-slot-eq
+  "Coercion bridge for `(if 0 < t then (t + k) % m else 0)` from `Nat` to `Int` for any `t, k, m : Nat`."
+  [[t :nat] [k :nat] [m :nat]]
+  (= (nat-to-i64 (if (< 0 t) (mod (+ t k) m) 0))
+     (if (= t 0) (nat-to-i64 0) (Int/emod (+' (nat-to-i64 t) (nat-to-i64 k)) (nat-to-i64 m))))
+  {:proof
+   [(l/simp [nat-to-i64])
+    (l/split)
+    [(l/split) [l/omega] [(l/simp [Int/natCast-emod Int/natCast-add])]]
+    [(l/split) [l/rfl] [l/omega]]]})
 
 (l/deflemma u64-lt-of-nonneg
   "For non-negative `a` and `b`, unsigned 64-bit `<` is signed `<`."
@@ -118,30 +290,29 @@
     (l/simp [hna hnb])]})
 
 (l/deflemma u64-lt-wrap-i64-of-small
-  "Unsigned 64-bit `<` on a wrapped `i64` against a non-negative `i64` bound `c < 2^63`
+  "Unsigned 64-bit `<` on a wrapped `i64` against a non-negative `i64` bound `c <= INT64_MAX`
   simplifies directly to `(mod x 2^64) < c` (used by LLVM's unsigned range-check optimization)."
   [[x Int] [c Int]]
-  (l/given [hlo [(<= 0 c) "upper bound c is non-negative"]
-            hhi [(< c (*' 2147483648 4294967296)) "upper bound c fits in signed i64"]]
+  (l/given [hc [(math/u63? c) "upper bound c fits in non-negative signed i64"]]
     (= (u64-lt (wrap-i64 x) c)
-       (< (mod x (*' 4294967296 4294967296)) c)))
+       (< (mod x (*' math/u32-mod math/u32-mod)) c)))
   {:proof
-   [(l/have hm0 (<= 0 (mod x (*' 4294967296 4294967296))) :by [(l/simp [l/mod-eq-emod-of-pos]) l/omega])
-    (l/have hm1 (< (mod x (*' 4294967296 4294967296)) (*' 4294967296 4294967296)) :by [(l/simp [l/mod-eq-emod-of-pos]) l/omega])
+   [(l/have hm0 (<= 0 (mod x (*' math/u32-mod math/u32-mod))) :by [(l/simp [l/mod-eq-emod-of-pos]) l/omega])
+    (l/have hm1 (< (mod x (*' math/u32-mod math/u32-mod)) (*' math/u32-mod math/u32-mod)) :by [(l/simp [l/mod-eq-emod-of-pos]) l/omega])
     (l/have hcn (not (< c 0)) :by [l/omega])
-    (l/if [hge (<= (*' 2147483648 4294967296) (mod x (*' 4294967296 4294967296)))]
-      [(l/have hwrap (= (wrap-i64 x) (-' (mod x (*' 4294967296 4294967296)) (*' 4294967296 4294967296)))
+    (l/if [hge (<= (*' math/u31-mod math/u32-mod) (mod x (*' math/u32-mod math/u32-mod)))]
+      [(l/have hwrap (= (wrap-i64 x) (-' (mod x (*' math/u32-mod math/u32-mod)) (*' math/u32-mod math/u32-mod)))
          :by [(l/unfold wrap-i64) (l/exact (if-holds hge))])
        (l/rw [hwrap])
-       (l/have hneg (< (-' (mod x (*' 4294967296 4294967296)) (*' 4294967296 4294967296)) 0) :by [l/omega])
+       (l/have hneg (< (-' (mod x (*' math/u32-mod math/u32-mod)) (*' math/u32-mod math/u32-mod)) 0) :by [l/omega])
        (l/simp :only [u64-lt decide-eq-true-eq])
        (l/simp [hneg hcn])
-       (l/simp :at [hhi hm1 hge])
+       (l/simp :at [hm1 hge])
        l/omega]
-      [(l/have hwrap (= (wrap-i64 x) (mod x (*' 4294967296 4294967296)))
+      [(l/have hwrap (= (wrap-i64 x) (mod x (*' math/u32-mod math/u32-mod)))
          :by [(l/unfold wrap-i64) (l/exact (if-fails hge))])
        (l/rw [hwrap])
-       (l/exact (u64-lt-of-nonneg (mod x (*' 4294967296 4294967296)) c hm0 hlo))])]})
+       (l/exact (u64-lt-of-nonneg (mod x (*' math/u32-mod math/u32-mod)) c hm0 (l/by l/omega)))])]})
 
 ;; ---------------------------------------------------------------------------
 ;; 2. Independent LLVM `.ll` Textual IR Parser
@@ -323,6 +494,13 @@
                 to-ty (last after-op)]
             {:op :cast :dst dst :cop (keyword op)
              :from-ty from-ty :val (parse-ll-operand val-s) :to-ty to-ty})
+
+          ;; `freeze <ty> <val>` — identity on defined values
+          (= op "freeze")
+          (let [after-op (strip-op-flags (subvec toks 1))
+                ty (first after-op)
+                val-s (second after-op)]
+            {:op :freeze :dst dst :type ty :val (parse-ll-operand val-s)})
 
           ;; `phi <ty> [ <val>, %<lbl> ], ...`
           (= op "phi")
@@ -541,6 +719,7 @@
 
 (defn- ll-binop->jank [bop ty lhs rhs]
   (let [u32? (= ty "u32")
+        nat? (= ty "nat")
         i1?  (= ty "i1")
         i32? (= ty "i32")]
     (cond
@@ -553,17 +732,29 @@
 
       u32?
       (case bop
-        :add  (list 'mod (list '+' lhs rhs) 4294967296)
-        :sub  (list 'mod (list '-' (list '+' 4294967296 lhs) rhs) 4294967296)
-        :mul  (list 'mod (list '*' lhs rhs) 4294967296)
+        :add  (list 'mod (list '+' lhs rhs) math/u32-mod)
+        :sub  (list 'mod (list '-' (list '+' math/u32-mod lhs) rhs) math/u32-mod)
+        :mul  (list 'mod (list '*' lhs rhs) math/u32-mod)
         :udiv (list 'quot lhs rhs)
         :urem (list 'mod lhs rhs)
         :and  (list 'bit-and lhs rhs)
         :or   (list 'bit-or lhs rhs)
         :xor  (list 'bit-xor lhs rhs)
-        :shl  (list 'bit-and (list 'bit-shift-left lhs rhs) 4294967295)
+        :shl  (list 'bit-and (list 'bit-shift-left lhs rhs) math/u32-max)
         :lshr (list 'unsigned-bit-shift-right lhs rhs)
         (throw (ex-info (str "llvm-verify: unsupported u32 binop " bop) {:bop bop})))
+
+      nat?
+      (case bop
+        :add  (list 'jank2lean.llvm-verify/wrap-u64 (list '+' lhs rhs))
+        :sub  (list 'jank2lean.llvm-verify/wrap-u64 (list '-' (list '+' (list 'jank2lean.llvm-verify/u64-modulus) lhs) rhs))
+        :mul  (list 'jank2lean.llvm-verify/wrap-u64 (list '*' lhs rhs))
+        :udiv (list 'quot lhs rhs)
+        :urem (list 'mod lhs rhs)
+        :and  (list 'bit-and lhs rhs)
+        :or   (list 'bit-or lhs rhs)
+        :xor  (list 'bit-xor lhs rhs)
+        (throw (ex-info (str "llvm-verify: unsupported nat binop " bop) {:bop bop})))
 
       :else
       (case bop
@@ -607,14 +798,26 @@
                  :else (list 'jank2lean.llvm-verify/u64-ge lhs rhs))
       (throw (ex-info (str "llvm-verify: unsupported icmp pred " pred) {:pred pred})))))
 
-(defn- ll-call->jank [callee ret-ty args env mirror-by-ll]
-  (let [a-j (mapv (fn [{:keys [type val]}] (ll-operand->jank val env type)) args)]
+(defn- ll-call->jank [callee ret-ty args env mirror-by-ll cur-nat]
+  (let [nat-call? (and (= ret-ty "i64")
+                       (some (fn [{:keys [val]}]
+                               (and (= (:kind val) :ssa) (contains? cur-nat (:name val))))
+                             args))
+        a-j (mapv (fn [{:keys [type val]}]
+                    (ll-operand->jank val env (if (and nat-call? (= type "i64")) "nat" type)))
+                  args)]
     (cond
       (str/starts-with? callee "llvm.smin.i64") (list 'jank2lean.llvm-verify/s64-min (first a-j) (second a-j))
       (str/starts-with? callee "llvm.smax.i64") (list 'jank2lean.llvm-verify/s64-max (first a-j) (second a-j))
       (str/starts-with? callee "llvm.umin.i64") (list 'jank2lean.llvm-verify/u64-min (first a-j) (second a-j))
       (str/starts-with? callee "llvm.umax.i64") (list 'jank2lean.llvm-verify/u64-max (first a-j) (second a-j))
       (str/starts-with? callee "llvm.abs.i64")  (list 'jank2lean.llvm-verify/s64-abs (first a-j))
+      (str/starts-with? callee "llvm.usub.sat.i64")
+        (if nat-call?
+          (list 'jank2lean.llvm-verify/u64-sub-sat-nat (first a-j) (second a-j))
+          (list 'jank2lean.llvm-verify/u64-sub-sat (first a-j) (second a-j)))
+      (str/starts-with? callee "llvm.sadd.sat.i64") (list 'jank2lean.llvm-verify/s64-add-sat (first a-j) (second a-j))
+      (str/starts-with? callee "llvm.ssub.sat.i64") (list 'jank2lean.llvm-verify/s64-sub-sat (first a-j) (second a-j))
       (str/starts-with? callee "llvm.smin.i32") (list 'jank2lean.llvm-verify/s32-min (first a-j) (second a-j))
       (str/starts-with? callee "llvm.smax.i32") (list 'jank2lean.llvm-verify/s32-max (first a-j) (second a-j))
       (get mirror-by-ll callee)
@@ -622,38 +825,91 @@
       :else
       (throw (ex-info (str "llvm-verify: unsupported call @" callee) {:callee callee :args args})))))
 
+(defn- ll-instr-used-ssas [ins]
+  (let [collect-op (fn [op] (when (and (map? op) (= (:kind op) :ssa)) [(:name op)]))]
+    (concat
+      (collect-op (:lhs ins))
+      (collect-op (:rhs ins))
+      (collect-op (:cond ins))
+      (collect-op (:then ins))
+      (collect-op (:else ins))
+      (collect-op (:val ins))
+      (mapcat (fn [{:keys [val]}] (collect-op val)) (:args ins)))))
+
+(defn- ll-term-used-ssas [t]
+  (let [collect-op (fn [op] (when (and (map? op) (= (:kind op) :ssa)) [(:name op)]))]
+    (concat (collect-op (:val t)) (collect-op (:cond t)))))
+
+(defn- find-postdom-single-phi-join
+  "Find a single-phi `:ret` join block that post-dominates all other blocks and
+  only uses function params, its phi result, and its own local instructions.
+  Hoisting it avoids N-way code duplication across switch/diamond arms."
+  [blocks entry-lbl ll-params]
+  (let [param-names (set (map :name ll-params))]
+    (some (fn [b]
+            (let [lbl (:label b)
+                  phis (filterv #(= (:op %) :phi) (:instrs b))
+                  non-phis (filterv #(not= (:op %) :phi) (:instrs b))]
+              (when (and (not= lbl entry-lbl)
+                         (= (:term (:term b)) :ret)
+                         (= 1 (count phis))
+                         (> (count non-phis) 3)
+                         (every? (fn [ob] (or (= (:label ob) lbl)
+                                              (not= (:term (:term ob)) :ret)))
+                                 blocks))
+                (let [phi (first phis)
+                      avail (into (conj param-names (:dst phi))
+                                  (keep :dst non-phis))
+                      used (concat (mapcat ll-instr-used-ssas non-phis)
+                                   (ll-term-used-ssas (:term b)))]
+                  (when (every? #(contains? avail %) used)
+                    {:lbl lbl :blk b :phi phi :non-phis non-phis})))))
+          blocks)))
+
 (defn- lift-ll-block
-  [blk-map lbl pred-lbl env visited ret-schema mirror-by-ll u32-ssa]
+  ([blk-map lbl pred-lbl env visited ret-schema mirror-by-ll u32-ssa nat-ssa]
+   (lift-ll-block blk-map lbl pred-lbl env visited ret-schema mirror-by-ll u32-ssa nat-ssa nil))
+  ([blk-map lbl pred-lbl env visited ret-schema mirror-by-ll u32-ssa nat-ssa stop-at]
+  (if (and stop-at (= lbl (:lbl stop-at)))
+    (let [phi (:phi stop-at)
+          chosen (some (fn [[op pl]] (when (= pl pred-lbl) op)) (:incoming phi))]
+      (when-not chosen
+        (throw (ex-info (str "llvm-verify: hoisted phi " (:dst phi) " missing pred %" pred-lbl)
+                        {:phi phi :pred pred-lbl})))
+      (ll-operand->jank chosen env (:type phi)))
+  (do
   (when (contains? visited lbl)
     (throw (ex-info (str "llvm-verify: cyclic CFG loop at block %" lbl " (loop lifting pending)") {:label lbl})))
   (let [blk (get blk-map lbl)
         _ (when-not blk (throw (ex-info (str "llvm-verify: missing block %" lbl) {:label lbl})))
         visited' (conj visited lbl)]
-    (letfn [(step-instrs [instrs cur-env cur-u32]
+    (letfn [(step-instrs [instrs cur-env cur-u32 cur-nat]
               (if (empty? instrs)
                 (let [t (:term blk)]
                   (case (:term t)
                     :ret
                     (if (:void? t)
                       nil
-                      (let [v-ty (if (= ret-schema :u32) "u32" (:type t))]
+                      (let [v-ty (cond (= ret-schema :u32) "u32"
+                                       (= ret-schema :nat) "nat"
+                                       :else (:type t))]
                         (ll-operand->jank (:val t) cur-env v-ty)))
 
                     :br
-                    (lift-ll-block blk-map (:target t) lbl cur-env visited' ret-schema mirror-by-ll cur-u32)
+                    (lift-ll-block blk-map (:target t) lbl cur-env visited' ret-schema mirror-by-ll cur-u32 cur-nat stop-at)
 
                     :br-cond
                     (list 'if
                           (ll-operand->jank (:cond t) cur-env "i1")
-                          (lift-ll-block blk-map (:then t) lbl cur-env visited' ret-schema mirror-by-ll cur-u32)
-                          (lift-ll-block blk-map (:else t) lbl cur-env visited' ret-schema mirror-by-ll cur-u32))
+                          (lift-ll-block blk-map (:then t) lbl cur-env visited' ret-schema mirror-by-ll cur-u32 cur-nat stop-at)
+                          (lift-ll-block blk-map (:else t) lbl cur-env visited' ret-schema mirror-by-ll cur-u32 cur-nat stop-at))
 
                     :switch
                     (let [sv (ll-operand->jank (:val t) cur-env (:type t))
-                          def-e (lift-ll-block blk-map (:default t) lbl cur-env visited' ret-schema mirror-by-ll cur-u32)]
+                          def-e (lift-ll-block blk-map (:default t) lbl cur-env visited' ret-schema mirror-by-ll cur-u32 cur-nat stop-at)]
                       (reduce (fn [acc [k target-lbl]]
                                 (list 'if (list '= sv k)
-                                      (lift-ll-block blk-map target-lbl lbl cur-env visited' ret-schema mirror-by-ll cur-u32)
+                                      (lift-ll-block blk-map target-lbl lbl cur-env visited' ret-schema mirror-by-ll cur-u32 cur-nat stop-at)
                                       acc))
                               def-e
                               (reverse (:cases t))))
@@ -678,34 +934,54 @@
                                    (list '+' v-expr0 0)
                                    v-expr0)]
                       (list 'let [dsym v-expr]
-                            (step-instrs more (assoc cur-env dst dsym) cur-u32)))
+                            (step-instrs more (assoc cur-env dst dsym) cur-u32 cur-nat)))
 
                     :binop
-                    (let [eff-ty (if (and (= (:type ins) "i32")
-                                          (or (= ret-schema :u32)
-                                              (contains? cur-u32 (:name (:lhs ins)))
-                                              (contains? cur-u32 (:name (:rhs ins)))))
+                    (let [eff-ty (cond
+                                   (and (= (:type ins) "i32")
+                                        (or (= ret-schema :u32)
+                                            (contains? cur-u32 (:name (:lhs ins)))
+                                            (contains? cur-u32 (:name (:rhs ins)))))
                                    "u32"
-                                   (:type ins))
-                          l-e (ll-operand->jank (:lhs ins) cur-env eff-ty)
-                          r-e (ll-operand->jank (:rhs ins) cur-env eff-ty)
+                                   (and (= (:type ins) "i64")
+                                        (= ret-schema :nat)
+                                        (or (contains? cur-nat (:name (:lhs ins)))
+                                            (contains? cur-nat (:name (:rhs ins)))))
+                                   "nat"
+                                   :else (:type ins))
+                          l-raw (ll-operand->jank (:lhs ins) cur-env eff-ty)
+                          r-raw (ll-operand->jank (:rhs ins) cur-env eff-ty)
+                          l-e (if (and (= eff-ty "i64") (= (:kind (:lhs ins)) :ssa) (contains? cur-nat (:name (:lhs ins))))
+                                (list 'jank2lean.llvm-verify/nat-to-i64 l-raw)
+                                l-raw)
+                          r-e (if (and (= eff-ty "i64") (= (:kind (:rhs ins)) :ssa) (contains? cur-nat (:name (:rhs ins))))
+                                (list 'jank2lean.llvm-verify/nat-to-i64 r-raw)
+                                r-raw)
                           e (ll-binop->jank (:bop ins) eff-ty l-e r-e)
-                          u32' (if (= eff-ty "u32") (conj cur-u32 dst) cur-u32)]
+                          u32' (if (= eff-ty "u32") (conj cur-u32 dst) cur-u32)
+                          nat' (if (= eff-ty "nat") (conj cur-nat dst) cur-nat)]
                       (list 'let [dsym e]
-                            (step-instrs more (assoc cur-env dst dsym) u32')))
+                            (step-instrs more (assoc cur-env dst dsym) u32' nat')))
 
                     :icmp
-                    (let [eff-ty (if (and (= (:type ins) "i32")
-                                          (or (= ret-schema :u32)
-                                              (contains? cur-u32 (:name (:lhs ins)))
-                                              (contains? cur-u32 (:name (:rhs ins)))))
+                    (let [eff-ty (cond
+                                   (and (= (:type ins) "i32")
+                                        (or (= ret-schema :u32)
+                                            (contains? cur-u32 (:name (:lhs ins)))
+                                            (contains? cur-u32 (:name (:rhs ins)))))
                                    "u32"
-                                   (:type ins))
+                                   (and (= (:type ins) "i64")
+                                        (not (and (= (:kind (:lhs ins)) :const) (< (:val (:lhs ins)) 0)))
+                                        (not (and (= (:kind (:rhs ins)) :const) (< (:val (:rhs ins)) 0)))
+                                        (or (contains? cur-nat (:name (:lhs ins)))
+                                            (contains? cur-nat (:name (:rhs ins)))))
+                                   "nat"
+                                   :else (:type ins))
                           l-e (ll-operand->jank (:lhs ins) cur-env eff-ty)
                           r-e (ll-operand->jank (:rhs ins) cur-env eff-ty)
                           e (ll-icmp->jank (:pred ins) eff-ty l-e r-e)]
                       (list 'let [dsym e]
-                            (step-instrs more (assoc cur-env dst dsym) cur-u32)))
+                            (step-instrs more (assoc cur-env dst dsym) cur-u32 cur-nat)))
 
                     :select
                     (let [c-e (ll-operand->jank (:cond ins) cur-env "i1")
@@ -715,7 +991,7 @@
                           t-e (if (and (= (:type ins) "i64") (integer? t-e)) (list '+' t-e 0) t-e)
                           f-e (if (and (= (:type ins) "i64") (integer? f-e)) (list '+' f-e 0) f-e)]
                       (list 'let [dsym (list 'if c-e t-e f-e)]
-                            (step-instrs more (assoc cur-env dst dsym) cur-u32)))
+                            (step-instrs more (assoc cur-env dst dsym) cur-u32 cur-nat)))
 
                     :cast
                     (let [v-e (ll-operand->jank (:val ins) cur-env (:from-ty ins))
@@ -726,15 +1002,34 @@
                                 (list 'jank2lean.llvm-verify/i64-to-bool-trunc v-e)
                               :else v-e)]
                       (list 'let [dsym e]
-                            (step-instrs more (assoc cur-env dst dsym) cur-u32)))
+                            (step-instrs more (assoc cur-env dst dsym) cur-u32 cur-nat)))
+
+                    :freeze
+                    (let [is-nat? (and (= (:type ins) "i64")
+                                       (= (:kind (:val ins)) :ssa)
+                                       (contains? cur-nat (:name (:val ins))))
+                          is-u32? (and (= (:type ins) "i32")
+                                       (= (:kind (:val ins)) :ssa)
+                                       (contains? cur-u32 (:name (:val ins))))
+                          v-e (ll-operand->jank (:val ins) cur-env (cond is-nat? "nat" is-u32? "u32" :else (:type ins)))
+                          u32' (if is-u32? (conj cur-u32 dst) cur-u32)
+                          nat' (if is-nat? (conj cur-nat dst) cur-nat)]
+                      (list 'let [dsym v-e]
+                            (step-instrs more (assoc cur-env dst dsym) u32' nat')))
 
                     :call
-                    (let [e (ll-call->jank (:callee ins) (:ret-ty ins) (:args ins) cur-env mirror-by-ll)]
+                    (let [nat-call? (and (= (:ret-ty ins) "i64")
+                                         (str/starts-with? (:callee ins) "llvm.usub.sat.i64")
+                                         (some (fn [{:keys [val]}]
+                                                 (and (= (:kind val) :ssa) (contains? cur-nat (:name val))))
+                                               (:args ins)))
+                          e (ll-call->jank (:callee ins) (:ret-ty ins) (:args ins) cur-env mirror-by-ll cur-nat)
+                          nat' (if nat-call? (conj cur-nat dst) cur-nat)]
                       (list 'let [dsym e]
-                            (step-instrs more (assoc cur-env dst dsym) cur-u32)))
+                            (step-instrs more (assoc cur-env dst dsym) cur-u32 nat')))
 
                     (throw (ex-info (str "llvm-verify: unsupported instruction " (pr-str ins)) {:instr ins}))))))]
-      (step-instrs (:instrs blk) env u32-ssa))))
+      (step-instrs (:instrs blk) env u32-ssa nat-ssa)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 4. Public Verification API (Single Function & Whole-Program Batch)
@@ -805,9 +1100,22 @@
         init-env (into {} (map (fn [lp pn] [(:name lp) pn]) ll-params pnames))
         init-u32 (set (keep (fn [[lp [_ t]]] (when (= t :u32) (:name lp)))
                             (map vector ll-params params)))
+        init-nat (set (keep (fn [[lp [_ t]]] (when (= t :nat) (:name lp)))
+                            (map vector ll-params params)))
         blk-map (into {} (map (fn [b] [(:label b) b]) (:blocks ll-fn)))
         entry-lbl (:label (first (:blocks ll-fn)))
-        body-form (lift-ll-block blk-map entry-lbl nil init-env #{} ret mirror-by-ll init-u32)
+        join (find-postdom-single-phi-join (:blocks ll-fn) entry-lbl ll-params)
+        body-form (if join
+                    (let [phi (:phi join)
+                          phi-sym (ssa-sym (:dst phi))
+                          phi-ret (if (= (:type phi) "i32") :i32 :i64)
+                          pre-e (lift-ll-block blk-map entry-lbl nil init-env #{} phi-ret mirror-by-ll init-u32 init-nat join)
+                          join-blk (assoc (:blk join) :instrs (:non-phis join))
+                          join-env (assoc init-env (:dst phi) phi-sym)
+                          join-e (lift-ll-block (assoc blk-map (:lbl join) join-blk)
+                                                (:lbl join) nil join-env #{} ret mirror-by-ll init-u32 init-nat nil)]
+                      (list 'let [phi-sym pre-e] join-e))
+                    (lift-ll-block blk-map entry-lbl nil init-env #{} ret mirror-by-ll init-u32 init-nat nil))
         h (abs (hash (str base-k (pr-str body-form))))
         msym (symbol (str "__auto_ll_" zident "_" h))
         mkey (str target-ns "/" msym)
@@ -820,17 +1128,19 @@
                                             (when-not (contains? #{:global-atom :def-const} (:kind sf))
                                               (symbol (or (:base-key sf) (:key sf)))))
                                           f-sub-order)))
-        helper-syms ['jank2lean.llvm-verify/wrap-i64
-                     'jank2lean.llvm-verify/u64-lt 'jank2lean.llvm-verify/u64-le
+        helper-syms ['jank2lean.llvm-verify/u64-lt 'jank2lean.llvm-verify/u64-le
                      'jank2lean.llvm-verify/u64-gt 'jank2lean.llvm-verify/u64-ge
                      'jank2lean.llvm-verify/s64-min 'jank2lean.llvm-verify/s64-max
                      'jank2lean.llvm-verify/u64-min 'jank2lean.llvm-verify/u64-max
                      'jank2lean.llvm-verify/s64-abs 'jank2lean.llvm-verify/s32-min
                      'jank2lean.llvm-verify/s32-max 'jank2lean.llvm-verify/u32-wrap
                      'jank2lean.llvm-verify/u32-lt 'jank2lean.llvm-verify/u32-le
+                     'jank2lean.llvm-verify/u64-sub-sat-nat 'jank2lean.llvm-verify/u64-sub-sat
+                     'jank2lean.llvm-verify/s64-add-sat 'jank2lean.llvm-verify/s64-sub-sat
+                     'jank2lean.llvm-verify/nat-to-i64
                      'jank2lean.llvm-verify/bool-to-i64 'jank2lean.llvm-verify/i64-to-bool-trunc
                      'jank2lean/ushr-63 'jank2lean/shr-1 'jank2lean/sdiv2-shifts
-                     'jank2lean/rem-eq-mod-sub 'jank2lean/mod-eq-emod-of-pos
+                     'jank2lean/rem-eq-mod-sub 'jank2lean/mod-eq-emod-of-pos 'jank2lean/fmod-i32-pos
                      'jank2lean/band-63-eq-mod 'jank2lean/band-i63-dec 'jank2lean/band-i63-dec-max1
                      'jank2lean/big-lit-nat 'jank2lean/jank-quot 'jank2lean/bmod32-emod64
                      'jank2lean/add-bmod32-emod64 'jank2lean/add-mul-emod-cancel
@@ -845,26 +1155,86 @@
                                   (when (= t :nat)
                                     (let [ps (symbol (name p))]
                                       [(symbol (str "__hnat_" (name p)))
-                                       [(list '<= ps 9223372036854775807)
+                                       [(list '<= ps math/i64-max)
                                         "64-bit machine integer parameter fits in signed 64-bit range"]])))
                                 params))
         prop (if (seq nat-givens)
                (list 'jank2lean/given nat-givens eq-prop)
                eq-prop)
-        pre-simp-syms (vec (distinct (concat [mqsym 'jank2lean.llvm-verify/u64-lt-wrap-i64-of-small]
+        pre-simp-syms (vec (distinct (concat [mqsym
+                                              'jank2lean.llvm-verify/u64-gt
+                                              'jank2lean.llvm-verify/s64-max-zero-eq-max
+                                              'jank2lean.llvm-verify/s64-max-eq-max
+                                              'jank2lean.llvm-verify/s64-min
+                                              'jank2lean.llvm-verify/nat-to-i64
+                                              'jank2lean.llvm-verify/wrap-i64-emod-64
+                                              'jank2lean.llvm-verify/u64-lt-wrap-i64-of-small
+                                              'jank2lean/i32-ite-toInt
+                                              'jank2lean/band-63-eq-mod
+                                              'jank2lean/rem-eq-mod-sub
+                                              'jank2lean/mod-eq-emod-of-pos
+                                              'jank2lean/bmod32-emod64
+                                              'jank2lean/add-bmod32-emod64
+                                              'jank2lean/add-mul-emod-cancel
+                                              'jank2lean/jank-quot
+                                              'jank2lean/fmod-i32-pos]
                                              (when (= ret :bool)
                                                ['lean.bool/and-is-true 'lean.bool/or-is-true])
                                              orig-callees nat-hyps)))
+        wrap-elim-core (list 'jank2lean/try-step
+                             (list 'jank2lean/simp-omega :only ['jank2lean.llvm-verify/wrap-i64-eq-self
+                                                                'jank2lean.llvm-verify/wrap-i64-emod-64
+                                                                'jank2lean.llvm-verify/wrap-u64-eq-self
+                                                                'jank2lean.llvm-verify/mod-pred-eq
+                                                                'jank2lean.llvm-verify/mod-pred-eq-r
+                                                                'jank2lean/bxor-i64-max
+                                                                'jank2lean/i64-max-bxor]))
+        wrap-elim-cmp (list 'jank2lean/try-step
+                            (list 'jank2lean/simp-omega :only ['jank2lean.llvm-verify/u64-lt-of-nonneg
+                                                               'jank2lean.llvm-verify/max-zero-of-nonneg
+                                                               'jank2lean.llvm-verify/lt-max-zero-iff]))
+        split-step [(list 'jank2lean/all-goals (list 'jank2lean/try-step (list 'jank2lean/split)))
+                    (list 'jank2lean/all-goals (list 'jank2lean/try-step (list 'jank2lean/simp*)))
+                    (list 'jank2lean/all-goals (list 'jank2lean/try-step 'jank2lean/omega))]
         proof-steps (vec (concat
                           (when (seq nat-hyps)
                             [(list 'jank2lean/try-step (list 'jank2lean/simp ['jank2lean/big-lit-nat] :at nat-hyps))])
                           (when (= ret :bool)
                             [(list 'jank2lean/try-step (list 'jank2lean/rw ['lean.bool/eq-iff-iff]))])
                           [(list 'jank2lean/try-step (list 'jank2lean/simp pre-simp-syms))
-                           (list 'jank2lean/try-step (list 'jank2lean/simp simp-syms))
+                           wrap-elim-core
+                           wrap-elim-cmp
+                           wrap-elim-core
+                           (list 'jank2lean/try-step (list 'jank2lean/simp ['jank2lean/i32-ite-toInt
+                                                                           'jank2lean/mod-eq-emod-of-pos
+                                                                           'jank2lean/bmod32-emod64
+                                                                           'jank2lean/add-bmod32-emod64
+                                                                           'jank2lean/add-mul-emod-cancel
+                                                                           'jank2lean/int-add-comm]))
                            (list 'jank2lean/try-step 'jank2lean/rfl)
-                           (list 'jank2lean/try-step 'jank2lean/omega)
-                           (list 'jank2lean/try-step 'jank2lean/grind)]))]
+                           (list 'jank2lean/try-step (list 'jank2lean/simp ['jank2lean.llvm-verify/nat-to-i64]
+                                                           :at ['jank2lean.llvm-verify/nat-slot-eq]))
+                           (list 'jank2lean/try-step (list 'jank2lean/simp :at ['jank2lean.llvm-verify/sat-add-wrap-eq]))
+                           (list 'jank2lean/try-step (list 'jank2lean/apply 'jank2lean.llvm-verify/sat-add-wrap-eq))
+                           (list 'jank2lean/all-goals (list 'jank2lean/try-step 'jank2lean/omega))
+                           (list 'jank2lean/all-goals (list 'jank2lean/try-step (list 'jank2lean/simp ['jank2lean/bmod32-eq
+                                                                                                       'jank2lean.llvm-verify/nat-slot-eq])))
+                           (list 'jank2lean/all-goals wrap-elim-core)
+                           (list 'jank2lean/all-goals (list 'jank2lean/try-step 'jank2lean/rfl))
+                           (list 'jank2lean/all-goals (list 'jank2lean/try-step 'jank2lean/omega))]
+                          split-step split-step split-step split-step split-step split-step
+                          [(list 'jank2lean/all-goals (list 'jank2lean/try-step (list 'jank2lean/simp simp-syms)))
+                           (list 'jank2lean/all-goals wrap-elim-core)
+                           (list 'jank2lean/all-goals wrap-elim-cmp)
+                           (list 'jank2lean/all-goals (list 'jank2lean/try-step (list 'jank2lean/simp ['jank2lean/mod-eq-emod-of-pos
+                                                                                                       'jank2lean/bmod32-emod64
+                                                                                                       'jank2lean/add-bmod32-emod64
+                                                                                                       'jank2lean/add-mul-emod-cancel
+                                                                                                       'jank2lean/int-add-comm])))
+                           (list 'jank2lean/all-goals wrap-elim-core)
+                           (list 'jank2lean/all-goals (list 'jank2lean/try-step 'jank2lean/rfl))
+                           (list 'jank2lean/all-goals (list 'jank2lean/try-step 'jank2lean/omega))
+                           (list 'jank2lean/all-goals (list 'jank2lean/try-step 'jank2lean/grind))]))]
     (binding [*ns* (find-ns (symbol target-ns))]
       (eval mdefn))
     (rt/register-macro-def! mkey (pr-str mdefn))
@@ -875,7 +1245,19 @@
                                 sig
                                 prop
                                 {:proof proof-steps
-                                 :uses ['jank2lean.llvm-verify/u64-lt-wrap-i64-of-small]}))
+                                 :uses ['jank2lean.llvm-verify/u64-lt-wrap-i64-of-small
+                                        'jank2lean.llvm-verify/u64-lt-of-nonneg
+                                        'jank2lean.llvm-verify/s64-max-zero-eq-max
+                                        'jank2lean.llvm-verify/s64-max-eq-max
+                                        'jank2lean.llvm-verify/max-zero-of-nonneg
+                                        'jank2lean.llvm-verify/lt-max-zero-iff
+                                        'jank2lean.llvm-verify/sat-add-wrap-eq
+                                        'jank2lean.llvm-verify/mod-pred-eq
+                                        'jank2lean.llvm-verify/mod-pred-eq-r
+                                        'jank2lean.llvm-verify/nat-slot-eq
+                                        'jank2lean.llvm-verify/wrap-i64-eq-self
+                                        'jank2lean.llvm-verify/wrap-i64-emod-64
+                                        'jank2lean.llvm-verify/wrap-u64-eq-self]}))
                     (deref (resolve thm-sym)))
           res (rt/check-named! thm-val)]
       {:status (:status res)

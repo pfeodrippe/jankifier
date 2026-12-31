@@ -33,16 +33,16 @@
 
 ;; Constants ----------------------------------------------------------------------------------
 
-(def ^:const peer-port 9701)
-(def ^:const client-port 9711)
-(def ^:const http-port 8080)
-(def ^:const nrepl-port 7888)
-(def ^:const max-frame-bytes (* 64 1024))
-(def ^:const status-path "/data/status")
-(def ^:const node-count 3)
-(def ^:const key-count 6)
-(def ^:const value-max 998) ;; 999 reserved as poison sentinel for duplicate-retry dedup checks
-(def ^:const keys-last-ns (* 10 1000000000))
+(def peer-port 9701)
+(def client-port 9711)
+(def http-port 8080)
+(def nrepl-port 7888)
+(def max-frame-bytes (* 64 1024))
+(def status-path "/data/status")
+(def node-count 3)
+(def key-count 6)
+(def value-max 998) ;; 999 reserved as poison sentinel for duplicate-retry dedup checks
+(def keys-last-ns (* 10 1000000000))
 
 (def node-kws [:raft-1 :raft-2 :raft-3])
 
@@ -500,7 +500,7 @@
 
 ;; Host Check: Exact Gibbons-Korach unique-value linearizability checker ----------------------
 
-(def ^:const never Long/MAX_VALUE)
+(def never Long/MAX_VALUE)
 
 (defn- check-linearizability [recs]
   (let [writes (volatile! {}) ;; [k v] -> {:key k :value v :start t :end never}

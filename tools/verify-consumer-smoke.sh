@@ -178,7 +178,12 @@ echo "$PROD_OUT"
 echo "$PROD_OUT" | grep -Fq 'my-app.core OK: {:decoded [users 42], :value alice, :noop-req -1, :client-fn? true, :next 42}'
 
 echo "=== [2/3] CLI Lean 4 proofs over src/ AND db JAR (+ negative mutant) ==="
-PROVE_OUT="$(cd "$APP" && lein run ${SANDBOX_FLAGS[@]+"${SANDBOX_FLAGS[@]}"} -m jank2lean.main -- proofs/my_app/proof/core_proof.jank '@check my-app.proof.core-proof')"
+mkdir -p "$APP/tools"
+cat > "$APP/tools/manifest.txt" <<'EOF'
+proofs/my_app/proof/core_proof.jank
+@check my-app.proof.core-proof
+EOF
+PROVE_OUT="$(cd "$APP" && lein run ${SANDBOX_FLAGS[@]+"${SANDBOX_FLAGS[@]}"} -m jank2lean.main -- --manifest tools/manifest.txt)"
 echo "$PROVE_OUT"
 echo "$PROVE_OUT" | grep -Fq '[check] my-app.proof.core-proof/next-counter-gt :ok as expected'
 echo "$PROVE_OUT" | grep -Fq '[check] my-app.proof.core-proof/mono-ns-nondecreasing :ok as expected'

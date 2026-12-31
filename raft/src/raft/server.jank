@@ -11,10 +11,26 @@
             [raft.transport :as transport]
             [raft.storage :as storage]))
 
+(defn sync-learners-msg
+  "Construct a leader-to-peer learner-list sync message (`seq = -1` probe; `seq >= 0`
+  versioned write at `(ver-term, ver-seq)`)."
+  ([from to term learners] (ops/sync-learners-msg from to term 0 0 0 learners))
+  ([from to term seq learners] (ops/sync-learners-msg from to term seq 0 0 learners))
+  ([from to term seq ver-term ver-seq learners]
+   (ops/sync-learners-msg from to term seq ver-term ver-seq learners)))
+
+(defn sync-learners-ack-msg
+  "Acknowledge durable storage of a `:sync-learners` probe or write."
+  ([from to term seq learners] (ops/sync-learners-ack-msg from to term seq 0 0 learners))
+  ([from to term seq ver-term ver-seq learners]
+   (ops/sync-learners-ack-msg from to term seq ver-term ver-seq learners)))
+
 (defcprotocol ServerIO
   "Server durability and peer-RPC I/O boundary."
-  (io-send!    :void [[this ServerIO] [id :i32] [state :any] [net :any] [metrics :any] [to :i32] [msg :any]])
-  (io-persist! :void [[this ServerIO] [id :i32] [state :any] [store :any] [metrics :any]]))
+  (io-send!          :void [[this ServerIO] [id :i32] [state :any] [net :any] [metrics :any] [to :i32] [msg :any]])
+  (io-persist!       :void [[this ServerIO] [id :i32] [state :any] [store :any] [metrics :any]])
+  (io-save-learners! :void [[this ServerIO] [state :any] [store :any] [learners :any] [learner-meta :any]])
+  (io-sync-learners! :void [[this ServerIO] [state :any] [net :any] [targets :any] [learners :any] [learner-meta :any] [seq :i64]]))
 
 (defcstruct LiveServerIO
   "Production `ServerIO` backed by real `raft.storage/save!` and `raft.transport/send!`."
@@ -28,6 +44,24 @@
     (when store
       (when (storage/save! store (core/restarted (deref state)))
         (metrics/inc-counter! metrics :wal-fsyncs)))
+    nil)
+  (io-save-learners! :void [[this LiveServerIO] [state :any] [store :any] [learners :any] [learner-meta :any]]
+    (when (and store learners)
+      (let [ls (deref learners)
+            m (if learner-meta (deref learner-meta) (ops/empty-learner-meta))]
+        (storage/save-learners! store ls m)))
+    nil)
+  (io-sync-learners! :void [[this LiveServerIO] [state :any] [net :any] [targets :any] [learners :any] [learner-meta :any] [seq :i64]]
+    (let [s (deref state)
+          id (:id s)]
+      (when (and learners (= (:role s) :leader) net)
+        (let [ls (deref learners)
+              m (if learner-meta (deref learner-meta) (ops/empty-learner-meta))
+              vt (:ver-term m)
+              vs (:ver-seq m)]
+          (doseq [p targets]
+            (transport/send! net id p
+                             (ops/sync-learners-msg id p (:current-term s) seq vt vs ls))))))
     nil))
 
 (def live-server-io
@@ -53,7 +87,15 @@
   commands do is :apply (raft.sm), the small key-value store if there is none."
   [id peers net opts]
   (let [clock (or (:clock opts) default-clock)
-        timeout (or (:election-timeout opts) (+ 150 (mod (+ (* 37 id) (clock)) 100)))]
+        timeout (or (:election-timeout opts) (+ 150 (mod (+ (* 37 id) (clock)) 100)))
+        loaded-lr (when (:store opts) (storage/load-learners-record (:store opts)))
+        init-learners (vec (or (:learners opts)
+                               (if loaded-lr (:learners loaded-lr) [])))
+        init-meta (if loaded-lr
+                    (assoc (ops/empty-learner-meta)
+                           :ver-term (:ver-term loaded-lr)
+                           :ver-seq (:ver-seq loaded-lr))
+                    (ops/empty-learner-meta))]
     {:id id
      :peers (vec peers)
      :net net
@@ -63,7 +105,8 @@
      :alive (atom true)
      :state (atom (first-state id peers opts))
      :pre-vote (atom (protocol/empty-pre-vote))
-     :learners (atom (vec (or (:learners opts) [])))
+     :learners (atom init-learners)
+     :learner-meta (atom init-meta)
      :asked (atom {})
      :heard (atom (protocol/nobody-heard))
      :metrics (metrics/new-metrics id)
@@ -136,6 +179,15 @@
         msgs (map (fn [p] (cluster/request-vote-msg s p)) peers)]
     (doseq [msg msgs] (send! server (:to msg) msg))))
 
+(defn broadcast-transfer-vote!
+  "Broadcast `RequestVote` tagged with `:round 1` for an authorized `TimeoutNow`
+  leadership transfer so peers hearing the outgoing leader grant the vote (Ongaro §3.10/§4.2.3)."
+  [server]
+  (let [s (deref (:state server))
+        peers (remove (fn [p] (= p (:id server))) (:peers s))
+        msgs (map (fn [p] (assoc (cluster/request-vote-msg s p) :round 1)) peers)]
+    (doseq [msg msgs] (send! server (:to msg) msg))))
+
 (defn broadcast-pre-vote! [server]
   (let [s (deref (:state server))
         round (:round (deref (:pre-vote server)))
@@ -144,28 +196,127 @@
     (doseq [msg msgs] (send! server (:to msg) msg))))
 
 (defn should-reset-deadline?
-  "Raft §5.2 (Bug #22 fix): only a current-or-newer-term leader's AppendEntries
-  or InstallSnapshot may reset our election timer; stale-term messages never
+  "Raft §5.2: only a current-or-newer-term leader's AppendEntries or
+  InstallSnapshot may reset our election timer; stale-term messages never
   starve elections."
   [old-term msg-term]
   (>= msg-term old-term))
 
 (defn became-leader?
-  "Bug #23 fix: true iff a RequestVoteResponse transitioned the node from a
-  non-leader role into :leader (preventing duplicate vote re-broadcasts)."
+  "True iff a RequestVoteResponse transitioned the node from a non-leader role
+  into :leader (preventing duplicate vote re-broadcasts)."
   [old-role new-role]
   (and (not= old-role :leader)
        (= new-role :leader)))
+
+(defn persist-learners!
+  "Durably save the server's current versioned learner list to its sidecar file.
+  Called only when the learner list or its `(ver-term, ver-seq)` actually changes."
+  [server]
+  (io-save-learners! (:raft.io/io server) (:state server) (:store server)
+                     (:learners server) (:learner-meta server)))
+
+(defn sync-learners-to-peers!
+  "Replicate the leader's current versioned learner list to voting peers that still
+  need a probe or have not yet acknowledged `(ver-term, ver-seq)`. Never writes to
+  disk; an idle synced leader whose peers have all acknowledged sends zero messages
+  and performs zero disk writes. If a leader has not yet completed a majority probe
+  in its current term, any non-negative `seq` is downgraded to a read-only probe (`-1`)."
+  ([server] (sync-learners-to-peers! server 0))
+  ([server seq]
+   (let [s (deref (:state server))
+         ma (:learner-meta server)
+         m (if ma (deref ma) (ops/empty-learner-meta))
+         targets (ops/learner-sync-peers s m)
+         eff-seq (if (or (not= (:role s) :leader)
+                         (< seq 0)
+                         (ops/learner-synced? s m))
+                   seq
+                   -1)]
+     (io-sync-learners! (:raft.io/io server) (:state server) (:net server)
+                        targets (:learners server) ma eff-seq))))
+
+(defn sync-learners-to-peer!
+  "Send the leader's current versioned learner list directly to a single peer (e.g. a
+  joining voter before reconfiguration) when the leader is synced."
+  [server peer]
+  (let [s (deref (:state server))
+        ma (:learner-meta server)]
+    (when (and (= (:role s) :leader)
+               (:learners server)
+               ma
+               (not= peer (:id s))
+               (ops/learner-synced? s (deref ma)))
+      (let [m (deref ma)
+            ls (deref (:learners server))]
+        (send! server peer
+               (ops/sync-learners-msg (:id s) peer (:current-term s) 0
+                                      (:ver-term m) (:ver-seq m) ls)))))
+  nil)
+
+(defn learners-reconfig-safe?
+  "True iff this server satisfies the joint-quorum learner barrier for changing
+  voters to `new-peers`."
+  [server new-peers]
+  (let [s (deref (:state server))
+        ma (:learner-meta server)]
+    (if ma
+      (ops/learners-reconfig-safe? s (deref ma) new-peers)
+      true)))
+
+(defn clean-learners
+  "Filter `learners` to distinct positive IDs that are not already voting members of `state`."
+  [state learners]
+  (ops/clean-learners state learners))
+
+(defn apply-learner-sync!
+  "Apply a leader's `:sync-learners` probe (`seq < 0`) or versioned write (`seq >= 0`)
+  on a non-leader node via pure `ops/apply-learner-sync-step`, durably persisting any
+  strictly newer version before replying `:sync-learners-ack`."
+  [server msg]
+  (when (and (:learners server)
+             (:learner-meta server)
+             (= (:type msg) :sync-learners))
+    (let [s (deref (:state server))
+          r (ops/apply-learner-sync-step s (deref (:learners server)) (deref (:learner-meta server)) msg)]
+      (when (:changed r)
+        (reset! (:learners server) (:learners r))
+        (reset! (:learner-meta server) (:meta r))
+        (persist-learners! server))
+      (when (:reply r)
+        (send! server (:from msg) (:reply r)))))
+  nil)
+
+(defn apply-learner-ack!
+  "Apply a voting peer's `:sync-learners-ack` on a leader via pure
+  `ops/apply-learner-ack-step`: adopts and immediately persists any strictly newer
+  version (even before a majority probe completes), and broadcasts once a majority
+  probe recovers non-empty learner state."
+  [server msg]
+  (when (and (:learners server)
+             (:learner-meta server)
+             (= (:type msg) :sync-learners-ack))
+    (let [s (deref (:state server))
+          r (ops/apply-learner-ack-step s (deref (:learners server)) (deref (:learner-meta server)) msg)]
+      (when (:changed r)
+        (reset! (:learners server) (:learners r))
+        (reset! (:learner-meta server) (:meta r)))
+      (when (:persist r)
+        (persist-learners! server))
+      (when (:broadcast r)
+        (sync-learners-to-peers! server 0))))
+  nil)
 
 (defn broadcast-learners!
   "Replicate log/snapshot entries to all non-voting learners of a leader."
   [server]
   (let [s (deref (:state server))]
     (when (and (= (:role s) :leader) (:learners server))
-      (doseq [l (deref (:learners server))]
-        (when (and (not= l (:id server))
-                   (not (core/member? (:peers s) l)))
-          (send-entries! server s l)))))
+      (let [ls (deref (:learners server))]
+        (doseq [l ls]
+          (when (and (not= l (:id server))
+                     (not (core/member? (:peers s) l)))
+            (send-entries! server s l))))))
   nil)
 
 (defn broadcast-append! [server]
@@ -321,7 +472,7 @@
 
 (defn step-aside!
   "Lead no longer: step down to follower preserving live `:commit-index`, term,
-  and log (Specular D-3 & D-7 fix)."
+  and log."
   [server]
   (swap! (:state server) protocol/step-down-live)
   (reset-deadline! server)
@@ -351,9 +502,13 @@
         (when (protocol/should-step-down-removed? state)
           (broadcast-append! server))
         (step-aside! server))
-      (do
+      (let [was-due (and (alive? server)
+                         (= (:role state) :leader)
+                         (>= now (deref (:next-heartbeat server))))]
         (swap! (:heard server) (fn [heard] (protocol/listen state heard now (:election-timeout server))))
-        (heartbeat-or-election! server)))))
+        (heartbeat-or-election! server)
+        (when (and was-due (:learners server))
+          (sync-learners-to-peers! server 0))))))
 
 (defn answer-pre-vote!
   "Tell whether this node would vote for the one that asks. Not while it hears a leader."
@@ -366,6 +521,15 @@
 
 (defn handle-ext! [server msg]
   (case (:type msg)
+    :request-vote
+    ;; Ongaro PhD §4.2.3: refuse disruptive non-transfer RequestVotes while
+    ;; hearing a healthy leader, without bumping our term.
+    (if (and (hears-leader? server) (= (get msg :round 0) 0))
+      (let [s (deref (:state server))]
+        (send! server (:from msg)
+               (core/reply-vote (:id s) (:from msg) (:current-term s) false)))
+      (handle! server msg))
+
     :pre-vote
     (answer-pre-vote! server msg)
 
@@ -386,6 +550,12 @@
             (swap! (:pre-vote server) protocol/clear-pre-vote)
             (start-election! server ((:clock server)))))))
 
+    :sync-learners
+    (apply-learner-sync! server msg)
+
+    :sync-learners-ack
+    (apply-learner-ack! server msg)
+
     :timeout-now
     (let [old (deref (:state server))]
       (when (ops/timeout-now-accepted? old msg)
@@ -397,14 +567,14 @@
             (do
               (swap! (:heard server) (fn [h] (protocol/listen s2 h ((:clock server)) (:election-timeout server))))
               (broadcast-append! server))
-            (broadcast-vote! server)))))
+            (broadcast-transfer-vote! server)))))
 
     (handle! server msg))
   nil)
 
 (defn sender-allowed?
-  "Specular Raft D-7 fix: verify an incoming message is addressed to `state`'s node id,
-  has a valid positive integer sender id, and comes from a known member, learner, or
+  "Verify an incoming message is addressed to `state`'s node id, has a valid
+  positive integer sender id, and comes from a known member, learner, or
   registered peer address (unless this node is bootstrapping with empty `:peers`)."
   [state learners has-addr? msg]
   (let [from (:from msg)
@@ -491,10 +661,16 @@
 (defn add-peer! [server peer]
   (let [s (deref (:state server))]
     (if (core/can-add-peer? s peer)
-      (do
-        (reset! (:state server) (core/append-add-peer s peer))
-        (when (:learners server)
-          (swap! (:learners server) ops/remove-learner peer))
+      (let [s2 (core/append-add-peer s peer)
+            had-learner? (if (:learners server)
+                           (core/member? (deref (:learners server)) peer)
+                           false)]
+        (reset! (:state server) s2)
+        (when had-learner?
+          (swap! (:learners server) ops/remove-learner peer)
+          (when (and (:learner-meta server) (ops/learner-synced? s2 (deref (:learner-meta server))))
+            (swap! (:learner-meta server) (fn [m] (ops/bump-learner-ver s2 m))))
+          (persist-learners! server))
         (persist! server)
         (broadcast-append! server)
         true)
@@ -503,10 +679,16 @@
 (defn remove-peer! [server peer]
   (let [s (deref (:state server))]
     (if (core/can-remove-peer? s peer)
-      (do
-        (reset! (:state server) (core/append-remove-peer s peer))
-        (when (:learners server)
-          (swap! (:learners server) ops/remove-learner peer))
+      (let [s2 (core/append-remove-peer s peer)
+            had-learner? (if (:learners server)
+                           (core/member? (deref (:learners server)) peer)
+                           false)]
+        (reset! (:state server) s2)
+        (when had-learner?
+          (swap! (:learners server) ops/remove-learner peer)
+          (when (and (:learner-meta server) (ops/learner-synced? s2 (deref (:learner-meta server))))
+            (swap! (:learner-meta server) (fn [m] (ops/bump-learner-ver s2 m))))
+          (persist-learners! server))
         (persist! server)
         (broadcast-append! server)
         true)
@@ -531,13 +713,19 @@
         true)
       false)))
 
-(defn add-learner! [server peer]
-  (if (alive? server)
-    (let [s (deref (:state server))
-          ls (ops/add-learner s (deref (:learners server)) peer)]
-      (reset! (:learners server) ls)
-      ls)
-    (deref (:learners server))))
+(defn add-learner!
+  ([server peer] (add-learner! server peer 0))
+  ([server peer seq]
+   (if (alive? server)
+     (let [s (deref (:state server))
+           ls (ops/add-learner s (deref (:learners server)) peer)]
+       (reset! (:learners server) ls)
+       (when (and (:learner-meta server) (ops/learner-synced? s (deref (:learner-meta server))))
+         (swap! (:learner-meta server) (fn [m] (ops/bump-learner-ver s m))))
+       (persist-learners! server)
+       (sync-learners-to-peers! server seq)
+       ls)
+     (deref (:learners server)))))
 
 (defn promote-learner! [server peer]
   (if (alive? server)
@@ -545,9 +733,13 @@
       (when (:promoted r)
         (reset! (:state server) (:state r))
         (reset! (:learners server) (:learners r))
+        (when (and (:learner-meta server) (ops/learner-synced? (:state r) (deref (:learner-meta server))))
+          (swap! (:learner-meta server) (fn [m] (ops/bump-learner-ver (:state r) m))))
         (persist! server)
         (broadcast-append! server)
-        (broadcast-learners! server))
+        (broadcast-learners! server)
+        (persist-learners! server)
+        (sync-learners-to-peers! server 0))
       (:promoted r))
     false))
 

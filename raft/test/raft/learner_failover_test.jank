@@ -1,0 +1,447 @@
+(ns raft.learner-failover-test
+  "Phase P.1 D-4 regression tests:
+   1. Learner failover loss reproducer (from `.specular-lite/phase-p-1-raft-core/repro/test_learner_failover_loss.jank`):
+      an acknowledged learner survives leader failover, keeps receiving replication,
+      and can be promoted by the new leader.
+   2. `:add-learner` RPC does NOT reply `:ok` before a majority of voting peers
+      durably store and acknowledge `:sync-learners-ack` (crashing before majority
+      acks yields `:unknown-outcome`, never a false `:ok`).
+   3. Partitioned-peer quorum failover: if follower 2 acks `:add-learner` (quorum {1, 2})
+      while follower 3 is partitioned, and leader 1 crashes and 3 becomes leader with 2's
+      vote, leader 3 recovers learner 4 from 2 via `:sync-learners` / `:sync-learners-ack`
+      and promotes 4.
+   4. Disk durability: `raft.storage/save-learners!` / `load-learners` persists learners
+      atomically in `raft.learners` across server restart."
+  (:require [clojure.test :refer [deftest is testing]]
+            [raft.core :as core]
+            [raft.durable :as durable]
+            [raft.ops :as ops]
+            [raft.rpc :as rpc]
+            [raft.server :as server]
+            [raft.sm :as sm]
+            [raft.storage :as storage]
+            [raft.transport :as transport]))
+
+(defn- step-all!
+  "Deliver messages through BOTH `rpc/handle-read-msg!` (if an rpc-state is given
+  for that server) and `server/handle-ext!`, mirroring `raft.cli/handle-messages!`."
+  [servers rpc-by-id]
+  (doseq [srv servers]
+    (when (server/alive? srv)
+      (let [rs (get rpc-by-id (:id srv))]
+        (doseq [msg (transport/take! (:net srv) (:id srv))]
+          (when rs
+            (rpc/handle-read-msg! srv rs msg))
+          (server/handle-ext! srv msg))))))
+
+(defn- elect-leader-1! [now s1 s2 s3 rpc-by-id]
+  (reset! now 200)
+  (server/tick! s1)
+  (dotimes [_ 6]
+    (step-all! [s1 s2 s3] rpc-by-id))
+  (is (server/leader? s1) "server 1 elected leader"))
+
+(deftest learner-survives-leader-failover-and-can-be-promoted
+  (testing "acknowledged learner survives leader crash, keeps replicating, and promotes on new leader"
+    (let [now (atom 0)
+          clock (fn [] (deref now))
+          net (transport/memory-network)
+          mk (fn [id peers] (server/new-server id peers net {:clock clock :election-timeout 200}))
+          s1 (mk 1 [1 2 3])
+          s2 (mk 2 [1 2 3])
+          s3 (mk 3 [1 2 3])
+          learner (mk 4 [])
+          rs1 (rpc/new-rpc-state {:wait-ms 5000})
+          rpc-by-id {1 rs1}]
+      (elect-leader-1! now s1 s2 s3 rpc-by-id)
+      (server/submit! s1 (sm/encode-put 1 10))
+      (dotimes [_ 6] (step-all! [s1 s2 s3] rpc-by-id))
+      ;; Issue RPC :add-learner -> MUST wait for majority :sync-learners-ack before :ok.
+      (let [init-reply (rpc/handle-rpc-request! s1 rs1 7 {:op :add-learner :peer 4})]
+        (is (= :waiting (:error init-reply)) "must not reply :ok before majority ack"))
+      ;; Deliver sync & acks, and let learner catch up.
+      (dotimes [_ 30]
+        (swap! now +' 50)
+        (doseq [s [s1 s2 s3 learner]] (server/tick! s))
+        (step-all! [s1 s2 s3 learner] rpc-by-id))
+      ;; Majority ack received -> wait outcome is :ok.
+      (let [w (first (deref (:waits rs1)))]
+        (is (some? w))
+        (is (= :ok (rpc/wait-outcome (deref (:state s1)) w (deref now)))
+            "majority-acked :add-learner wait must succeed"))
+      ;; Leader 1 crashes; s2/s3 elect a new leader.
+      (server/stop! s1)
+      (swap! now +' 2000)
+      (dotimes [_ 80]
+        (doseq [s [s2 s3]] (server/tick! s))
+        (step-all! [s2 s3] {})
+        (swap! now +' 20))
+      (let [new-leader (first (filter server/leader? [s2 s3]))]
+        (is (some? new-leader) "a new leader is elected among {2, 3}")
+        (is (core/member? (deref (:learners new-leader)) 4)
+            "new leader preserved learner 4 across failover")
+        (let [before-idx (core/last-index (:log (deref (:state learner))))]
+          ;; Submit a new-term entry (Raft §4.1 requires committing in the new term before
+          ;; membership change) and verify learner 4 still receives replication post-failover.
+          (server/submit! new-leader (sm/encode-put 1 99))
+          (dotimes [_ 20]
+            (doseq [s [s2 s3 learner]] (server/tick! s))
+            (step-all! [s2 s3 learner] {})
+            (swap! now +' 60))
+          (is (> (core/last-index (:log (deref (:state learner)))) before-idx)
+              "learner continues receiving new entries after failover before promotion")
+          (let [promoted (server/promote-learner! new-leader 4)]
+            (is (true? promoted) "new leader can promote learner 4")))))))
+
+(deftest add-learner-refuses-ok-if-leader-crashes-before-majority-ack
+  (testing "crashing leader before any peer acks :sync-learners never yields :ok"
+    (let [now (atom 0)
+          clock (fn [] (deref now))
+          net (transport/memory-network)
+          mk (fn [id peers] (server/new-server id peers net {:clock clock :election-timeout 200}))
+          s1 (mk 1 [1 2 3])
+          s2 (mk 2 [1 2 3])
+          s3 (mk 3 [1 2 3])
+          rs1 (rpc/new-rpc-state {:wait-ms 5000})
+          rpc-by-id {1 rs1}]
+      (elect-leader-1! now s1 s2 s3 rpc-by-id)
+      (let [reply (rpc/handle-rpc-request! s1 rs1 9 {:op :add-learner :peer 4})
+            w (first (deref (:waits rs1)))]
+        (is (= :waiting (:error reply)))
+        ;; Before any follower processes :sync-learners, outcome MUST still be :wait (not :ok).
+        (is (= :wait (rpc/wait-outcome (deref (:state s1)) w (deref now))))
+        ;; Leader loses leadership / steps down before majority ack -> :unknown-outcome.
+        (swap! (:state s1) core/step-down (inc (:current-term (deref (:state s1)))))
+        (is (= :unknown-outcome (rpc/wait-outcome (deref (:state s1)) w (deref now))))))))
+
+(deftest partitioned-new-leader-recovers-majority-acked-learner-from-quorum
+  (testing "leader 3 (partitioned during :add-learner) recovers learner 4 from follower 2 on failover"
+    (let [now (atom 0)
+          clock (fn [] (deref now))
+          net (transport/memory-network)
+          mk (fn [id peers] (server/new-server id peers net {:clock clock :election-timeout 200}))
+          s1 (mk 1 [1 2 3])
+          s2 (mk 2 [1 2 3])
+          s3 (mk 3 [1 2 3])
+          learner (mk 4 [])
+          rs1 (rpc/new-rpc-state {:wait-ms 5000})
+          rpc-by-id {1 rs1}]
+      (elect-leader-1! now s1 s2 s3 rpc-by-id)
+      ;; Partition s3 from s1 before :add-learner so ONLY s2 receives :sync-learners.
+      (swap! (:partition net) conj [1 3] [3 1])
+      (let [reply (rpc/handle-rpc-request! s1 rs1 11 {:op :add-learner :peer 4})]
+        (is (= :waiting (:error reply))))
+      ;; Exchange messages between s1 and s2 (quorum {1, 2}); s3 never gets :sync-learners.
+      (dotimes [_ 8]
+        (swap! now +' 50)
+        (doseq [s [s1 s2 learner]] (server/tick! s))
+        (step-all! [s1 s2 learner] rpc-by-id))
+      (let [w (first (deref (:waits rs1)))]
+        (is (= :ok (rpc/wait-outcome (deref (:state s1)) w (deref now)))
+            "quorum {1, 2} acknowledged :add-learner"))
+      (is (= [] (deref (:learners s3))) "s3 missed :sync-learners while partitioned")
+      ;; Leader 1 crashes; heal partition and let s3 win election with s2's vote!
+      (server/stop! s1)
+      (reset! (:partition net) #{})
+      (swap! now +' 2000)
+      ;; Trigger s3's election first so s3 specifically becomes leader.
+      (server/tick! s3)
+      (dotimes [_ 20]
+        (step-all! [s2 s3] {})
+        (swap! now +' 60)
+        (doseq [s [s2 s3]] (server/tick! s))
+        (step-all! [s2 s3] {}))
+      (is (server/leader? s3) "s3 became the new leader")
+      (is (core/member? (deref (:learners s3)) 4)
+          "s3 recovered durable learner 4 from follower s2 via :sync-learners-ack"))))
+
+(deftest learners-persist-durably-across-server-restart
+  (testing "raft.learners sidecar survives process restart via storage/open!"
+    (let [dir (str "/tmp/raft-learner-persist-" (long (rand-int 1000000000)))
+          store1 (storage/open! dir (core/new-state 1 [1 2 3]))
+          net (transport/memory-network)
+          s1 (server/new-server 1 [1 2 3] net {:store store1 :clock (fn [] 0) :election-timeout 200})]
+      (server/add-learner! s1 4 1)
+      (is (= [4] (deref (:learners s1))))
+      ;; Simulate process restart: reopen store from disk and create fresh server without :learners opt.
+      (let [store2 (storage/open! dir (core/new-state 1 [1 2 3]))
+            s1-restarted (server/new-server 1 [1 2 3] net {:store store2 :clock (fn [] 0) :election-timeout 200})]
+        (is (= [4] (deref (:learners s1-restarted)))
+            "restarted server reloaded learner 4 from durable raft.learners")))))
+
+(defn- rounds! [n now dt servers rpc-by-id]
+  (dotimes [_ n]
+    (swap! now +' dt)
+    (doseq [s servers] (server/tick! s))
+    (step-all! servers rpc-by-id)))
+
+(defn- last-outcome [srv rs now]
+  (rpc/wait-outcome (deref (:state srv)) (last (deref (:waits rs))) (deref now)))
+
+(defn- deliver! [n servers]
+  (loop [i 0] (when (< i n) (step-all! servers {}) (recur (inc i)))))
+
+(defn- elect-3! [n now s2 s3]
+  (loop [i 0]
+    (when (and (< i n) (not (server/leader? s3)))
+      (swap! now +' 250)
+      (server/tick! s3)
+      (deliver! 6 [s2 s3])
+      (recur (inc i)))))
+
+(defn- probe-world []
+  (let [now (atom 0)
+        clock (fn [] (deref now))
+        net (transport/memory-network)
+        mk (fn [id peers] (server/new-server id peers net {:clock clock :election-timeout 200}))
+        s1 (mk 1 [1 2 3]) s2 (mk 2 [1 2 3]) s3 (mk 3 [1 2 3])
+        rs1 (rpc/new-rpc-state {:wait-ms 50000})]
+    (reset! now 200)
+    (server/tick! s1)
+    (dotimes [_ 6] (step-all! [s1 s2 s3] {1 rs1}))
+    (server/submit! s1 (sm/encode-put 1 10))
+    (dotimes [_ 6] (step-all! [s1 s2 s3] {1 rs1}))
+    {:now now :net net :s1 s1 :s2 s2 :s3 s3 :rs1 rs1 :mk mk}))
+
+(deftest a-second-acknowledged-learner-survives-failover
+  (testing "new leader with non-empty stale learner list [4] probes majority first and adopts [4 5] instead of overwriting follower 2"
+    (let [{:keys [now net s1 s2 s3 rs1 mk]} (probe-world)
+          l4 (mk 4 []) l5 (mk 5 [])]
+      (is (server/leader? s1))
+      (rpc/handle-rpc-request! s1 rs1 11 {:op :add-learner :peer 4})
+      (rounds! 8 now 50 [s1 s2 s3 l4 l5] {1 rs1})
+      (is (= :ok (last-outcome s1 rs1 now)) "add-learner 4 answered ok")
+      (swap! (:partition net) conj [1 3] [3 1])
+      (rpc/handle-rpc-request! s1 rs1 12 {:op :add-learner :peer 5})
+      (rounds! 2 now 50 [s1 s2 l4 l5] {1 rs1})
+      (is (= :ok (last-outcome s1 rs1 now)) "add-learner 5 answered ok")
+      (server/stop! s1)
+      (reset! (:partition net) #{})
+      (swap! now +' 2000)
+      (elect-3! 10 now s2 s3)
+      (rounds! 20 now 60 [s2 s3] {})
+      (is (server/leader? s3))
+      (is (core/member? (deref (:learners s3)) 5) "new leader still has learner 5")
+      (is (core/member? (deref (:learners s2)) 5) "follower 2 still has learner 5"))))
+
+(deftest a-removed-peer-does-not-come-back-as-a-learner
+  (testing "add-learner 4 -> promote-learner 4 -> remove-peer 4 leaves learners [] everywhere"
+    (let [{:keys [now s1 s2 s3 rs1 mk]} (probe-world)
+          l4 (mk 4 [])]
+      (rpc/handle-rpc-request! s1 rs1 11 {:op :add-learner :peer 4})
+      (rounds! 20 now 50 [s1 s2 s3 l4] {1 rs1})
+      (is (= :waiting (:error (rpc/handle-rpc-request! s1 rs1 12 {:op :promote-learner :peer 4}))))
+      (rounds! 20 now 50 [s1 s2 s3 l4] {1 rs1})
+      (is (= :ok (last-outcome s1 rs1 now)) "promote answered ok")
+      (is (= :waiting (:error (rpc/handle-rpc-request! s1 rs1 13 {:op :remove-peer :peer 4}))))
+      (rounds! 20 now 50 [s1 s2 s3] {1 rs1})
+      (is (= :ok (last-outcome s1 rs1 now)) "remove answered ok")
+      (is (= [] (deref (:learners s1))) "removed peer 4 is not a learner")
+      (is (= [] (deref (:learners s2))) "follower 2 also cleared learner 4")
+      (is (= [] (deref (:learners s3))) "follower 3 also cleared learner 4"))))
+
+;; ---------------------------------------------------------------------------
+;; Voter reconfiguration tests (joint-quorum learner barrier)
+;; ---------------------------------------------------------------------------
+
+(defn- lost-sync? [msg cut]
+  (and (= (:type msg) :sync-learners) (core/member? cut (:to msg))))
+
+(defn- step-one-cut! [srv rs cut]
+  (doseq [msg (transport/take! (:net srv) (:id srv))]
+    (when-not (lost-sync? msg cut)
+      (when rs (rpc/handle-read-msg! srv rs msg))
+      (server/handle-ext! srv msg))))
+
+(defn- deliver-cut! [n servers rs1 cut]
+  (loop [i 0]
+    (when (< i n)
+      (doseq [srv servers]
+        (when (server/alive? srv)
+          (step-one-cut! srv (if (= (:id srv) 1) rs1 nil) cut)))
+      (recur (inc i)))))
+
+(defn- beat-cut! [n now servers rs1 cut]
+  (loop [i 0]
+    (when (< i n)
+      (swap! now +' 50)
+      (doseq [s servers] (server/tick! s))
+      (deliver-cut! 4 servers rs1 cut)
+      (recur (inc i)))))
+
+(defn- elect-3-cut! [n now s3 servers]
+  (loop [i 0]
+    (when (and (< i n) (not (server/leader? s3)))
+      (swap! now +' 250)
+      (server/tick! s3)
+      (deliver-cut! 6 servers nil [])
+      (recur (inc i)))))
+
+(defn- reconfig-scenario! [cut]
+  (let [now (atom 0)
+        clock (fn [] (deref now))
+        net (transport/memory-network)
+        mk (fn [id peers] (server/new-server id peers net {:clock clock :election-timeout 200}))
+        s1 (mk 1 [1 2 3]) s2 (mk 2 [1 2 3]) s3 (mk 3 [1 2 3]) s5 (mk 5 [])
+        rs1 (rpc/new-rpc-state {:wait-ms 50000})
+        all [s1 s2 s3 s5]]
+    (reset! now 200)
+    (server/tick! s1)
+    (deliver-cut! 6 all rs1 cut)
+    (server/submit! s1 (sm/encode-put 1 10))
+    (beat-cut! 4 now all rs1 cut)
+    (rpc/handle-rpc-request! s1 rs1 11 {:op :add-learner :peer 4})
+    (beat-cut! 2 now all rs1 cut)
+    (let [a (last-outcome s1 rs1 now)]
+      (rpc/handle-rpc-request! s1 rs1 12 {:op :add-peer :peer 5})
+      (beat-cut! 4 now all rs1 cut)
+      (let [b (last-outcome s1 rs1 now)]
+        (rpc/handle-rpc-request! s1 rs1 13 {:op :remove-peer :peer 2})
+        (beat-cut! 4 now all rs1 cut)
+        (let [c (last-outcome s1 rs1 now)]
+          (server/stop! s1)
+          (server/stop! s2)
+          (swap! now +' 2000)
+          (elect-3-cut! 10 now s3 [s3 s5])
+          (beat-cut! 10 now [s3 s5] nil [])
+          [a b c (server/leader? s3) (core/member? (deref (:learners s3)) 4)])))))
+
+(deftest learner-reconfig-control-nothing-lost
+  (testing "with no dropped :sync-learners, add-learner 4 + add-peer 5 + remove-peer 2 succeeds and s3 keeps learner 4"
+    (is (= [:ok :ok :ok true true] (reconfig-scenario! [])))))
+
+(deftest learner-reconfig-blocked-when-new-quorum-lacks-learner
+  (testing "when :sync-learners to BOTH 3 and 5 are dropped, joint-quorum barrier refuses to commit add-peer 5 / remove-peer 2 so learner 4 can never be lost"
+    (let [[a b c s3-leads _] (reconfig-scenario! [3 5])]
+      (is (= :ok a) "add-learner 4 acked by majority {1, 2}")
+      (is (not= :ok b) "add-peer 5 MUST NOT answer :ok before a majority of {1, 2, 3, 5} holds learner 4")
+      (is (not= :ok c) "remove-peer 2 MUST NOT answer :ok while {3, 5} lack learner 4")
+      (is (false? s3-leads) "unsafe {1, 3, 5} voter set was never formed"))))
+
+(deftest learner-survives-voter-reconfig-even-if-new-leader-missed-all-syncs
+  (testing "when :sync-learners to 3 are ALL dropped but joining peer 5 receives learner 4, add-peer 5 and remove-peer 2 succeed and leader 3 recovers learner 4 from 5"
+    (is (= [:ok :ok :ok true true] (reconfig-scenario! [3])))))
+
+;; ---------------------------------------------------------------------------
+;; Idle heartbeat efficiency & immediate probe-adoption persistence tests
+;; ---------------------------------------------------------------------------
+
+(deftest idle-leader-heartbeats-send-no-learner-messages
+  (testing "an idle 3-node cluster with no learners sends 0 :sync-learners and 0 :sync-learners-ack across 20 heartbeats once initial probe finishes"
+    (let [now (atom 0)
+          clock (fn [] (deref now))
+          net (transport/memory-network)
+          counts (atom {})
+          mk (fn [id] (server/new-server id [1 2 3] net {:clock clock :election-timeout 200}))
+          all [(mk 1) (mk 2) (mk 3)]
+          deliver-count! (fn [n]
+                           (dotimes [_ n]
+                             (doseq [srv all]
+                               (doseq [msg (transport/take! (:net srv) (:id srv))]
+                                 (swap! counts (fn [c] (assoc c (:type msg) (inc (get c (:type msg) 0)))))
+                                 (server/handle-ext! srv msg)))))]
+      (reset! now 200)
+      (server/tick! (first all))
+      (deliver-count! 8)
+      (dotimes [_ 10]
+        (swap! now +' 50)
+        (doseq [s all] (server/tick! s))
+        (deliver-count! 4))
+      (is (server/leader? (first all)))
+      (reset! counts {})
+      (dotimes [_ 20]
+        (swap! now +' 50)
+        (doseq [s all] (server/tick! s))
+        (deliver-count! 4))
+      (is (= 0 (get (deref counts) :sync-learners 0))
+          "idle leader must send zero :sync-learners on heartbeats")
+      (is (= 0 (get (deref counts) :sync-learners-ack 0))
+          "idle followers must send zero :sync-learners-ack on heartbeats")
+      (is (= 40 (get (deref counts) :append-entries 0))
+          "20 heartbeats still send normal 40 AppendEntries"))))
+
+(deftest idle-leader-heartbeats-do-not-write-learners-file
+  (testing "idle heartbeats with real durable stores never create or rewrite raft.learners"
+    (let [dir (str "/tmp/raft-learner-idle-disk-" (long (rand-int 1000000000)))
+          now (atom 0)
+          clock (fn [] (deref now))
+          net (transport/memory-network)
+          mk (fn [id]
+               (server/new-server id [1 2 3] net
+                                  {:clock clock
+                                   :election-timeout 200
+                                   :store (storage/open! (str dir "/n" id) (core/new-state id [1 2 3]))}))
+          all [(mk 1) (mk 2) (mk 3)]
+          s1 (first all)]
+      (reset! now 200)
+      (server/tick! s1)
+      (deliver! 8 all)
+      (dotimes [_ 6]
+        (swap! now +' 50)
+        (doseq [s all] (server/tick! s))
+        (deliver! 4 all))
+      (is (server/leader? s1))
+      (let [p (storage/learners-path (:store s1))
+            disk (:store/disk (:store s1))
+            exists-before (durable/file-exists? disk p)]
+        (dotimes [_ 20]
+          (swap! now +' 50)
+          (server/tick! s1)
+          (deliver! 4 all))
+        (is (false? exists-before) "no learners were ever written before idle heartbeats")
+        (is (false? (durable/file-exists? disk p))
+            "idle leader heartbeats must never write raft.learners to disk")))))
+
+(deftest five-voter-probe-adoption-persists-immediately-before-majority
+  (testing "in a 5-voter cluster, adopting a newer learner list on the 1st probe ack (:changed true, :broadcast false) persists to disk immediately before majority probe finishes"
+    (let [dir (str "/tmp/raft-learner-5v-adopt-" (long (rand-int 1000000000)))
+          now (atom 0)
+          clock (fn [] (deref now))
+          net (transport/memory-network)
+          peers [1 2 3 4 5]
+          st1 (assoc (core/new-state 1 peers) :role :leader :current-term 2)
+          store1 (storage/open! (str dir "/n1") st1)
+          s1 (server/new-server 1 peers net {:clock clock :election-timeout 200 :store store1 :state st1})]
+      ;; 1st probe reply from peer 2 carries a newer learner [6] at version (1, 1).
+      ;; With 5 voters, acks={1, 2} is NOT yet a majority, so :broadcast is false,
+      ;; yet :persist MUST be true and raft.learners MUST be saved on disk immediately!
+      (server/apply-learner-ack! s1 (server/sync-learners-ack-msg 2 1 2 -1 1 1 [6]))
+      (is (= [6] (deref (:learners s1))) "leader 1 adopted learner 6 in memory")
+      (is (not (raft.ops/learner-synced? (deref (:state s1)) (deref (:learner-meta s1))))
+          "majority probe of 5 voters is not yet complete after 1 reply")
+      ;; Crash & restart leader 1 immediately before any other peer answers:
+      (let [store1b (storage/open! (str dir "/n1") (core/new-state 1 peers))
+            restarted (server/new-server 1 peers net {:clock clock :election-timeout 200 :store store1b})]
+        (is (= [6] (deref (:learners restarted)))
+            "adopted learner 6 was persisted durably before majority probe completed")
+        (is (= 1 (:ver-term (deref (:learner-meta restarted)))))
+        (is (= 1 (:ver-seq (deref (:learner-meta restarted)))))))))
+
+(deftest followers-persist-acked-learner-across-restart
+  (testing "when leader 1 adds learner 4, followers 2 and 3 ack it, all three stop, and leader 1 never returns, restarted followers 2 and 3 still have learner 4 from disk"
+    (let [dir (str "/tmp/raft-learner-follower-disk-" (long (rand-int 1000000000)))
+          now (atom 0)
+          clock (fn [] (deref now))
+          net (transport/memory-network)
+          mk (fn [id n]
+               (server/new-server id [1 2 3] n
+                                  {:clock clock :election-timeout 200
+                                   :store (storage/open! (str dir "/n" id) (core/new-state id [1 2 3]))}))
+          s1 (mk 1 net) s2 (mk 2 net) s3 (mk 3 net)
+          all [s1 s2 s3]]
+      (reset! now 200)
+      (server/tick! s1)
+      (deliver! 8 all)
+      (dotimes [_ 4]
+        (swap! now +' 50)
+        (doseq [s all] (server/tick! s))
+        (deliver! 4 all))
+      (is (server/leader? s1))
+      (server/add-learner! s1 4 1)
+      (deliver! 4 all)
+      (is (= [[4] [4] [4]] (mapv (fn [s] (deref (:learners s))) all)))
+      (let [net2 (transport/memory-network)
+            r2 (mk 2 net2)
+            r3 (mk 3 net2)]
+        (is (= [[4] [4]] (mapv (fn [s] (deref (:learners s))) [r2 r3]))
+            "both followers persisted learner 4 to disk before acknowledging")))))

@@ -1295,9 +1295,10 @@ Replace a var with a model in proofs (the live code is unchanged):
 ## Build and run
 
 ```sh
-# a file; `@check ns`, every theorem and search of a namespace; or `@eval form`
+# a standalone proof script, or the project's full manifest under tools/
 lein prove test/repl_run.jank
-(cd ../raft && lein prove proofs/raft/proof/crash_safety.jank '@check raft.proof.crash-safety')
+(cd ../raft && lein prove --manifest tools/manifest.txt)
+# for single-suite or single-theorem iteration, use `lein repl` with `(l/check! ns/thm)` / `(l/check-ns! 'ns)`
 
 # everything in the project's tools/manifest.txt, compared with its tools/expected-status.txt
 # (in ../raft and ../hitchhikers-guide: ../jank2lean/tools/prove-all.sh)

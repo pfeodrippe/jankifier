@@ -449,6 +449,20 @@
       (and (cs/delivered? step) (= (:to m) (:from (:msg step)))))
     {:proof
    [(l/obtain [e e-in [_ m-in]] := out)
+    (l/have of-app-r
+      (l/forall [r :nat]
+        (l/implies (l/in? e (cs/append-sends-r (w/model-server st) (es/handled-state st step) [] (:asked step) r))
+          (l/in? (:to m) (:peers (es/handled-state st step)))))
+      := (fn [r ea]
+           (by (l/simp [cs/append-sends-r cs/not-members] :at ea)
+               (l/obtain [p room p-in _ sent] := (cs/sends-to-r-from-in _ _ _ r _ e ea))
+               (l/rw [sent] :at m-in)
+               (l/simp [cs/send-event] :at m-in)
+               (l/rw [m-in])
+               (l/unfold cluster/replicate-msg)
+               l/split
+               [(l/simp [cluster/install-snapshot-msg core/install-snapshot-request]) (l/exact p-in)]
+               [(l/simp [cluster/append-msg core/append-request]) (l/exact p-in)])))
     (l/have of-app
       (l/implies (l/in? e (cs/append-sends (w/model-server st) (es/handled-state st step) [] (:asked step)))
         (l/in? (:to m) (:peers (es/handled-state st step))))
@@ -486,7 +500,7 @@
              (l/obtain (or hd tl) := e-in)
              [(l/rw [hd] :at m-in) (l/simp :at m-in)]
              [(l/if [ld2 (= (:role (es/handled-state st step)) :leader)]
-                [(l/simp [ld2] :at tl) (l/exact (Or/left (of-app tl)))]
+                [(l/simp [ld2] :at tl) (l/exact (Or/left (of-app-r 1 tl)))]
                 [(l/simp [ld2] :at tl) (l/exact (Or/left (of-vote (Iff/backward List/mem-map tl))))])]]
             (l/simp [mem] :at e-in))])])
     (l/when [k2 (= (:kind step) :submit)]
@@ -543,7 +557,7 @@
       [(l/simp [rv vr] :at e-in)
        (l/obtain (or hd tl) := e-in)
        [(l/rw [hd] :at m-in) (l/simp :at m-in)]
-       [(l/exact (Or/left (of-app (And/right tl))))]])
+       [(l/exact (Or/left (of-app-r 1 (And/right tl))))]])
     (l/when [ae (= (:type (:msg step)) :append-entries)]
       [(l/simp [rv vr ae] :at e-in)
        (l/obtain (or hd tl) := e-in)
@@ -1066,8 +1080,10 @@
            (l/have ty (= (:type (ae2-acked-msg id0 p cfg)) :append-entries)
              :by [(l/simp [ae2-acked-msg core/append-request
              cluster/entries-for cluster/take-entry cluster/max-room])])
-           (l/simp [lv/deliver-step ty reply-eq c/sent-step cs/send-event
-                    lv/two-msgs three-msgs lv/empty-msgs])])
+           (l/have rd (= (:round (ae2-acked-msg id0 p cfg)) 0)
+             :by [(l/simp [ae2-acked-msg core/append-request])])
+           (l/simp [lv/deliver-step ty rd reply-eq c/sent-step cs/send-event
+                    lv/two-msgs three-msgs lv/empty-msgs ar2-msg core/reply-append])])
     (l/rw [hs sent-eq])]})
 
 (l/deflemma append-msg-ae2-acked
@@ -1873,10 +1889,12 @@
     (l/exact ha)]}))
 
 (l/deflemma can-remove-peer-of
-  "A term-1 leader with log = log1 0, commit-index = 1, peers = (cons id0 (conj mid rem-id))
-  satisfies can-remove-peer? for positive rem-id."
+  "A term-1 leader with id = id0, log = log1 0, commit-index = 1, peers = (cons id0 (conj mid rem-id))
+  (with no duplicates, so rem-id != id0) satisfies can-remove-peer? for positive rem-id."
   [[st RaftState] [id0 :i32] [mid [:vec :i32]] [rem-id :i32]]
   (l/given [
+    nd [(l/nodup? (cons id0 (conj mid rem-id))) "duplicate-free peer list ensures rem-id != id0 so can-remove-peer? does not reject as self-removal"]
+    h-id (has-id? st id0)
     h-role (cs/leader-role? st)
     h-term (term-one? st)
     h-log (has-log? st (lv/log1 0))
@@ -1890,7 +1908,14 @@
       :by [(l/rw [h-peers]) (l/exact (Iff/backward (lv/member-iff _ rem-id) (by (l/simp))))])
     (l/have gt1 (< 1 (l/len (:peers st)))
       :by [(l/rw [h-peers]) (l/simp [List/length-append])])
-    (l/simp [h-role h-term h-log h-ci mem gt1 h-pos core/config-entry? core/entry-at
+    (l/have ne-self (not= rem-id (:id st))
+      :by [(l/rw [h-id])
+           (l/intro heq)
+           (l/rw [List/nodup-cons] :at nd)
+           (l/apply (And/left nd))
+           (l/rw [(<- heq)])
+           (l/simp)])
+    (l/simp [h-role h-term h-log h-ci mem gt1 h-pos ne-self core/config-entry? core/entry-at
              core/initial-log core/entry lv/log1 lv/e1-entry])]}))
 
 (l/defspec rem-pre-state
@@ -1906,7 +1931,7 @@
   "append-remove-peer st rem-id equals advance-commit (rem-pre-state st id0 mid rem-id)."
   [[st RaftState] [id0 :i32] [mid [:vec :i32]] [rem-id :i32]]
   (l/given [
-    nd [(l/nodup? (cons id0 (conj mid rem-id))) "(id0 :: (conj mid rem-id)) has no duplicate elements"]
+    nd [(l/nodup? (cons id0 (conj mid rem-id))) "duplicate-free peer list ensures rem-id != id0 so can-remove-peer? does not reject as self-removal"]
     h-id (has-id? st id0)
     h-role (cs/leader-role? st)
     h-term (term-one? st)
@@ -1917,7 +1942,7 @@
     (= (core/append-remove-peer st rem-id)
      (core/advance-commit (rem-pre-state st id0 mid rem-id)))
     {:proof
-   [(l/have cr := (can-remove-peer-of st id0 mid rem-id h-role h-term h-log h-ci h-peers h-pos))
+   [(l/have cr := (can-remove-peer-of st id0 mid rem-id nd h-id h-role h-term h-log h-ci h-peers h-pos))
     (l/have rem-notin (not (l/in? rem-id (cons id0 mid)))
       :by [(l/intro hm)
            (l/obtain (or h1 h2) := (Iff/forward List/mem-cons hm))
@@ -2019,7 +2044,7 @@
   appends append-msg for each p in mid."
   [[id0 :i32] [mid [:vec :i32]] [rem-id :i32] [st RaftState] [ms [:vec Message]] [tail [:vec Node]]]
   (l/given [
-    nd [(l/nodup? (cons id0 (conj mid rem-id))) "(id0 :: (conj mid rem-id)) has no duplicate elements"]
+    nd [(l/nodup? (cons id0 (conj mid rem-id))) "duplicate-free peer list ensures rem-id != id0 so can-remove-peer? does not reject as self-removal"]
     h-id (has-id? st id0)
     h-role (cs/leader-role? st)
     h-term (term-one? st)
@@ -2036,7 +2061,7 @@
        (cons (lv/mk-node s2 (concat ms (map (fn [p] (cluster/append-msg s2 p (cluster/max-room))) mid))) tail)))
     {:proof
    [l/dsimp
-    (l/have cr := (can-remove-peer-of st id0 mid rem-id h-role h-term h-log h-ci h-peers h-pos))
+    (l/have cr := (can-remove-peer-of st id0 mid rem-id nd h-id h-role h-term h-log h-ci h-peers h-pos))
     (l/obtain [_ s2-peers _ _ _ s2-snap _]
       := (append-remove-peer-props st id0 mid rem-id nd h-id h-role h-term h-log h-ci h-snap h-peers h-m01 h-nnd h-pos))
     (l/have id0-notin-mid (not (l/in? id0 mid))
@@ -3084,7 +3109,8 @@
       :by [(l/unfold cm/step-events)
            (l/have ty (= (:type (ae2-new-msg id0 new-id cfg)) :append-entries) :by [(l/simp [ae2-new-msg core/append-request
              cluster/entries-for cluster/take-entry cluster/max-room])])
-           (l/simp [lv/deliver-step ty hr c/sent-step cs/send-event])])
+           (l/have rd (= (:round (ae2-new-msg id0 new-id cfg)) 0) :by [(l/simp [ae2-new-msg core/append-request])])
+           (l/simp [lv/deliver-step ty rd hr c/sent-step cs/send-event ar2-msg core/reply-append])])
     (l/rw [hs sent-eq])]})
 
 (l/defspec done-joined-state
@@ -4077,3 +4103,17 @@
 (l/defsearch search-remove-5
   (dyn-remove-peer-reaches)
   {:in {base-ids [[1 2 3 4]] rem-id [5] actions [(remove-peer-sched [1 2 3 4] 5)]}})
+
+(l/defmutant membership-liveness-mutant-blocks-add-peer
+  "Production mutant (Phase P.6 M-7): breaking `core/can-add-peer?` so no peer can
+  ever be added breaks dynamic membership add-peer liveness and MUST be caught."
+  core/can-add-peer?
+  {(not (member? (:peers state) peer)) false}
+  {:noticed-by [search-add-3]})
+
+(l/defmutant membership-liveness-mutant-blocks-remove-peer
+  "Production mutant (Phase P.6 M-7): breaking `core/can-remove-peer?` so no peer can
+  ever be removed breaks dynamic membership remove-peer liveness and MUST be caught."
+  core/can-remove-peer?
+  {(> (count (:peers state)) 1) false}
+  {:noticed-by [search-remove-4]})

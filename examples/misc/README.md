@@ -21,7 +21,7 @@ cd examples/misc
 lein with-profile -dev run
 
 # 2. Run all 22 Lean 4 proofs (positive invariants + negative bug-catchers)
-lein prove proofs/misc/proof/core.jank '@check misc.proof.core'
+lein prove --manifest tools/manifest.txt
 
 # 3. Interactive REPL (or CIDER / Calva jack-in with Leiningen)
 lein repl

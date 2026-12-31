@@ -341,6 +341,32 @@
        (l/rw [ih])
        (l/simp [List/append-assoc])])]})
 
+(l/deflemma sent-of-append-sends-r
+  "When snapshot-index = 0 and peers are distinct, appending sends-to-r with `:round r`
+  appends `(assoc (append-msg s p) :round r)` for each peer p != (:id srv)."
+  [[srv Server] [s RaftState] [r :nat] [peers [:vec :i32]] [acc [:vec Message]]]
+  (l/given [snap0 [(= (:snapshot-index s) 0) "when snapshot-index > 0 replicate-msg may emit InstallSnapshot instead of AppendEntries"]
+            nd (cs/distinct-ids? peers)]
+    (= (reduce c/sent-step acc (cs/sends-to-r srv s {} r peers))
+       (concat acc (map (fn [p] (assoc (cluster/append-msg s p (cluster/max-room)) :round r))
+                        (filter (fn [p] (not= p (:id srv))) peers))))
+    {:proof
+     [(l/rw [(cs/sends-to-r-fresh-nodup srv s {} r peers nd (fn [_ _] (by (l/simp [get]))))])
+      (l/induction peers :generalizing [acc] :ih ih
+        [] (l/simp)
+        [p & ps]
+        [(l/obtain [_ nd-ps] := (Iff/forward List/nodup-cons nd))
+         (l/have rm (= (cluster/replicate-msg s p (cluster/max-room)) (cluster/append-msg s p (cluster/max-room)))
+           :by [(l/simp [cluster/replicate-msg snap0])])
+         (l/if [diff (not= p (:id srv))]
+           [(l/have h := (ih (concat acc [(assoc (cluster/append-msg s p (cluster/max-room)) :round r)]) nd-ps))
+            (l/simp [diff rm c/sent-step cs/send-event] :at [h :goal])
+            (l/exact h)]
+           [(l/have eq-p (= p (:id srv)) :by [(l/simp :at diff) (l/exact diff)])
+            (l/have h := (ih acc nd-ps))
+            (l/simp [eq-p] :at [h :goal])
+            (l/exact h)])])]}))
+
 (l/deflemma sent-of-append-sends
   "When snapshot-index = 0 and peers are distinct, appending append-sends
   appends (append-msg s p) for each peer p != (:id srv)."
@@ -679,9 +705,9 @@
   (mk-node (voted-state p id0 ids) (one-msg (vr-msg p id0))))
 
 (l/defspec hb0-msgs
-  "id0's initial term-1 heartbeats upon becoming leader."
+  "id0's initial term-1 heartbeats upon becoming leader (carrying real CheckQuorum `:round 1`)."
   [[id0 :i32] [ids [:vec :i32]] [vs [:vec :i32]] [rest [:vec :i32]]] [:vec Message]
-  (map (fn [p] (cluster/append-msg (leader-state0 id0 ids vs) p (cluster/max-room))) rest))
+  (map (fn [p] (assoc (cluster/append-msg (leader-state0 id0 ids vs) p (cluster/max-room)) :round 1)) rest))
 
 (l/deflemma remove-eq-not-in
   "Removing x from a list not containing x leaves it unchanged."
@@ -827,7 +853,7 @@
     (l/simp [es/handled-state cm/step-events core/start-election core/become-candidate
              core/become-leader core/new-state core/majority? core/distinct-votes
              core/add-vote-acc core/add-vote core/member? core/quorum
-             leader-state0 cand-state empty-msgs cs/append-sends cs/sends-to cs/sends-to-acc cs/sends-step cs/mk-sends-acc cs/not-members c/sent-step w/model-server])]})
+             leader-state0 cand-state empty-msgs cs/append-sends-r cs/sends-to-r cs/sends-to-acc-r cs/sends-step-r cs/append-sends cs/sends-to cs/sends-to-acc cs/sends-step cs/mk-sends-acc cs/not-members c/sent-step w/model-server])]})
 
 (l/deflemma rv-msgs-eq
   "Mapping request-vote-msg from cand-state id0 ids [id0] over ps equals rv-msgs."
@@ -1187,8 +1213,8 @@
     (l/have ev-eq
       (= (cm/step-events (cand-state id0 (cons id0 rest) vs) (deliver-step (vr-msg p id0) 0 {}))
          (cons (persist-event id0 (leader-state0 id0 (cons id0 rest) (concat vs [p])))
-               (cs/append-sends (w/model-server (cand-state id0 (cons id0 rest) vs))
-                                (leader-state0 id0 (cons id0 rest) (concat vs [p])) [] {})))
+               (cs/append-sends-r (w/model-server (cand-state id0 (cons id0 rest) vs))
+                                  (leader-state0 id0 (cons id0 rest) (concat vs [p])) [] {} 1)))
       :by [(l/unfold cm/step-events)
            (l/rw [st-eq])
            (l/unfold deliver-step)
@@ -1196,10 +1222,10 @@
                     core/become-leader core/become-candidate core/new-state server/became-leader?])])
     (l/rw [st-eq ev-eq])
     (l/simp :only [List/foldl persist-event c/sent-step ite-false])
-    (l/rw [cs/append-sends-none])
+    (l/simp [cs/append-sends-r cs/not-members])
     (l/have snap0 (= (:snapshot-index (leader-state0 id0 (cons id0 rest) (concat vs [p]))) 0)
       :by [(l/simp [leader-state0 core/become-leader cand-state core/become-candidate core/new-state])])
-    (l/rw [(sent-of-append-sends _ _ _ _ snap0 (by (l/simp [leader-state0 core/become-leader cand-state core/become-candidate core/new-state] :using nd)))])
+    (l/rw [(sent-of-append-sends-r _ _ 1 _ _ snap0 (by (l/simp [leader-state0 core/become-leader cand-state core/become-candidate core/new-state] :using nd)))])
     (l/have peers-eq
       (= (filter (fn [q] (not= q (:id (w/model-server (cand-state id0 (cons id0 rest) vs)))))
                  (:peers (leader-state0 id0 (cons id0 rest) (concat vs [p]))))
@@ -2245,7 +2271,7 @@
            (l/rw [st-eq])
            (l/unfold deliver-step)
            (l/simp [ae1-msg core/append-request] :at [rep-eq :goal])
-           (l/simp [rep-eq persist-event vid])])
+           (l/simp [rep-eq persist-event vid ar1-msg core/reply-append])])
     (l/rw [st-eq ev-eq])
     (l/simp [one-msg two-msgs persist-event c/sent-step cs/send-event])]})
 

@@ -13,7 +13,7 @@
             [raft.ops :as ops]
             [raft.protocol :as protocol]
             [raft.server :as server]
-            [raft.proof.model :refer [Heard Message PreVoteState RaftState VoteResult]]
+            [raft.proof.model :refer [Heard LearnerMeta LearnerSyncResult LearnerAckResult Message PreVoteState RaftState VoteResult]]
             [raft.proof.common-schema :refer [ObserverHandle]]))
 
 (l/defschema raft.metrics/stdout-observer [] ObserverHandle)
@@ -33,24 +33,75 @@
 (def events (atom []))
 (l/defschema events [] [:vec WorldEvent])
 
-(defn default-round []
-  (:round (core/append-request 0 0 0 0 0 0 [] 0)))
-(l/defschema default-round [] :nat)
+(l/defstruct-model LearnerWrite
+  [[:node :i32]
+   [:learners [:vec :i32]]
+   [:meta LearnerMeta]
+   [:event-pos :nat]])
+
+(def learner-writes (atom []))
+(l/defschema learner-writes [] [:vec LearnerWrite])
+
+(l/defschema raft.ops/empty-learner-meta [] LearnerMeta)
+(l/defschema raft.ops/learner-ver-gt? [[t1 :nat] [s1 :i64] [t2 :nat] [s2 :i64]] :bool)
+(l/defschema raft.ops/learner-ver-ge? [[t1 :nat] [s1 :i64] [t2 :nat] [s2 :i64]] :bool)
+(l/defschema raft.ops/learner-synced? [[state RaftState] [meta LearnerMeta]] :bool)
+(l/defschema raft.ops/learner-sync-peers [[state RaftState] [meta LearnerMeta]] [:vec :i32])
+(l/defschema raft.ops/learner-quorum-in? [[peers [:vec :i32]] [acks [:vec :i32]]] :bool)
+(l/defschema raft.ops/learners-reconfig-safe? [[state RaftState] [meta LearnerMeta] [new-peers [:vec :i32]]] :bool)
+(l/defschema raft.ops/bump-learner-ver [[state RaftState] [meta LearnerMeta]] LearnerMeta)
+(l/defschema raft.ops/clean-learners [[state RaftState] [learners [:vec :i32]]] [:vec :i32])
+(l/defschema raft.ops/sync-learners-msg
+  ([[from :i32] [to :i32] [term :nat] [learners [:vec :i32]]] Message)
+  ([[from :i32] [to :i32] [term :nat] [seq :i64] [learners [:vec :i32]]] Message)
+  ([[from :i32] [to :i32] [term :nat] [seq :i64] [ver-term :nat] [ver-seq :i64] [learners [:vec :i32]]] Message))
+(l/defschema raft.ops/sync-learners-ack-msg
+  ([[from :i32] [to :i32] [term :nat] [seq :i64] [learners [:vec :i32]]] Message)
+  ([[from :i32] [to :i32] [term :nat] [seq :i64] [ver-term :nat] [ver-seq :i64] [learners [:vec :i32]]] Message))
+(l/defschema raft.ops/apply-learner-sync-step
+  [[state RaftState] [learners [:vec :i32]] [meta LearnerMeta] [msg Message]] LearnerSyncResult)
+(l/defschema raft.ops/apply-learner-ack-step
+  [[state RaftState] [learners [:vec :i32]] [meta LearnerMeta] [msg Message]] LearnerAckResult)
+
+(l/defschema raft.server/sync-learners-msg
+  ([[from :i32] [to :i32] [term :nat] [learners [:vec :i32]]] Message)
+  ([[from :i32] [to :i32] [term :nat] [seq :i64] [learners [:vec :i32]]] Message)
+  ([[from :i32] [to :i32] [term :nat] [seq :i64] [ver-term :nat] [ver-seq :i64] [learners [:vec :i32]]] Message))
+(l/defschema raft.server/sync-learners-ack-msg
+  ([[from :i32] [to :i32] [term :nat] [seq :i64] [learners [:vec :i32]]] Message)
+  ([[from :i32] [to :i32] [term :nat] [seq :i64] [ver-term :nat] [ver-seq :i64] [learners [:vec :i32]]] Message))
+(l/defschema raft.server/clean-learners [[state RaftState] [learners [:vec :i32]]] [:vec :i32])
 
 (defcstruct WorldServerIO
   "Event-trace `ServerIO` for `raft.proof.world` (formally refined against
-  `raft.server/LiveServerIO` in `raft.proof.world-refinement`)."
+  `raft.server/LiveServerIO` in `raft.proof.world-refinement`). Emits every
+  outgoing message verbatim with its real `:round` tag AND models real
+  `:sync-learners` peer broadcasts."
   []
   server/ServerIO
   (io-send! :void [[this WorldServerIO] [id :i32] [state :any] [net :any] [metrics :any] [to :i32] [msg :any]]
-    ;; Consensus safety proofs in raft.proof.world are independent of CheckQuorum
-    ;; `:round` tags (which core/cluster never read); round tagging, echoing, and
-    ;; stale-round rejection are proved directly in raft.proof.cut-off and
-    ;; raft.proof.limited-sends.
-    (swap! events conj {:kind :send :node id :msgs [(assoc msg :round (default-round))] :state (deref state)})
+    (swap! events conj {:kind :send :node id :msgs [msg] :state (deref state)})
     nil)
   (io-persist! :void [[this WorldServerIO] [id :i32] [state :any] [store :any] [metrics :any]]
     (swap! events conj {:kind :persist :node id :msgs [] :state (deref state)})
+    nil)
+  (io-save-learners! :void [[this WorldServerIO] [state :any] [store :any] [learners :any] [learner-meta :any]]
+    (swap! learner-writes conj {:node (:id (deref state))
+                                :learners (deref learners)
+                                :meta (deref learner-meta)
+                                :event-pos (count (deref events))})
+    nil)
+  (io-sync-learners! :void [[this WorldServerIO] [state :any] [net :any] [targets :any] [learners :any] [learner-meta :any] [seq :i64]]
+    (let [s (deref state)
+          id (:id s)]
+      (when (= (:role s) :leader)
+        (let [ls (deref learners)
+              m (deref learner-meta)]
+          (doseq [p targets]
+            (swap! events conj {:kind :send
+                                :node id
+                                :msgs [(ops/sync-learners-msg id p (:current-term s) seq (:ver-term m) (:ver-seq m) ls)]
+                                :state s})))))
     nil))
 
 (def world-server-io (WorldServerIO))
@@ -62,7 +113,14 @@
               :metrics [:maybe [:atom [:map :keyword :i32]]]
               :msg Message}
    :io-persist! {:state [:atom RaftState]
-                 :metrics [:maybe [:atom [:map :keyword :i32]]]}})
+                 :metrics [:maybe [:atom [:map :keyword :i32]]]}
+   :io-save-learners! {:state [:atom RaftState]
+                       :learners [:atom [:vec :i32]]
+                       :learner-meta [:atom LearnerMeta]}
+   :io-sync-learners! {:state [:atom RaftState]
+                       :targets [:vec :i32]
+                       :learners [:atom [:vec :i32]]
+                       :learner-meta [:atom LearnerMeta]}})
 
 (l/defschema world-server-io [] WorldIO)
 
@@ -80,6 +138,7 @@
    [:election-timeout :i64]
    [:next-heartbeat [:atom :i64]]
    [:learners [:atom [:vec :i32]]]
+   [:learner-meta [:atom LearnerMeta]]
    [:asked [:atom [:map :i32 Asked]]]
    [:heard [:atom Heard]]
    [:alive [:atom :bool]]
@@ -103,6 +162,7 @@
 (l/defschema raft.server/note-asked! [[server Server] [peer :i32] [msg Message]] :nil)
 (l/defschema raft.server/note-answer! [[server Server] [msg Message]] :nil)
 
+(l/defschema raft.ops/add-learner [[state RaftState] [learners [:vec :i32]] [peer :i32]] [:vec :i32])
 (l/defschema raft.ops/remove-learner [[learners [:vec :i32]] [peer :i32]] [:vec :i32])
 (l/defschema raft.protocol/empty-pre-vote [] PreVoteState)
 (l/defschema raft.protocol/clear-pre-vote [[pv PreVoteState]] PreVoteState)
@@ -155,6 +215,7 @@
    :election-timeout 150
    :next-heartbeat (atom 0)
    :learners (atom [])
+   :learner-meta (atom (ops/empty-learner-meta))
    :asked (atom {})
    :heard (atom (protocol/nobody-heard))
    :alive (atom true)
@@ -169,6 +230,13 @@
 (l/defschema raft.server/sends-more? [[old RaftState] [s RaftState] [msg Message] [room :i64]] :bool)
 (l/defschema raft.server/handle! [[server Server] [msg Message]] :nil)
 (l/defschema raft.server/broadcast-vote! [[server Server]] :nil)
+(l/defschema raft.server/broadcast-transfer-vote! [[server Server]] :nil)
+(l/defschema raft.server/persist-learners! [[server Server]] :nil)
+(l/defschema raft.server/sync-learners-to-peers!
+  ([[server Server]] :nil)
+  ([[server Server] [seq :i64]] :nil))
+(l/defschema raft.server/apply-learner-sync! [[server Server] [msg Message]] :nil)
+(l/defschema raft.server/apply-learner-ack! [[server Server] [msg Message]] :nil)
 (l/defschema raft.server/broadcast-append! [[server Server]] :nil)
 (l/defschema raft.server/start-election! [[server Server] [now :i64]] :nil)
 (l/defschema raft.server/alive? [[server Server]] :bool)
@@ -184,6 +252,7 @@
 (l/defschema raft.protocol/pre-vote-won? [[state RaftState] [pv PreVoteState]] :bool)
 (l/defschema raft.protocol/pre-election-retry-ms [[election-timeout :i64] [id :i32]] :i64)
 (l/defschema raft.protocol/id-digit64 [[id :i64] [slot :i64]] :i64)
+(l/defschema raft.protocol/saturating-add-i64 [[a :i64] [b :i64]] :i64)
 (l/defschema raft.protocol/next-election-deadline-for-term [[now :i64] [election-timeout :i64] [id :i32] [term :nat]] :i64)
 (l/defschema raft.protocol/next-election-deadline [[now :i64] [election-timeout :i64] [id :i32]] :i64)
 (l/defschema raft.server/hears-leader? [[server Server]] :bool)
@@ -201,6 +270,10 @@
 (l/defschema raft.server/compact! [[server Server] [index :i64]] :nil)
 (l/defschema raft.server/add-peer! [[server Server] [peer :i32]] :bool)
 (l/defschema raft.server/remove-peer! [[server Server] [peer :i32]] :bool)
+(l/defschema raft.server/add-learner!
+  ([[server Server] [peer :i32]] [:vec :i32])
+  ([[server Server] [peer :i32] [seq :i64]] [:vec :i32]))
+(l/defschema raft.server/promote-learner! [[server Server] [peer :i32]] :bool)
 
 (defn handle-events
   "The I/O events of one handle! call on a node in state st."

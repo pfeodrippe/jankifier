@@ -77,16 +77,26 @@ def jank_command():
     sys.exit("prove-parallel: lein run didn't start jank:\n" + out.stdout)
 
 
-def run_shard(command, name, prefix, owned, vars_prefix, env):
+def run_shard(command, name, prefix, owned, vars_prefix, env, shard_timeout=600):
     t0 = time.time()
     files = list(prefix) + list(owned) + [
         f'@eval (println "[proved-vars]" (pr-str (jank2lean/proved-vars "{vars_prefix}")))',
         '@eval (println "[audit-json]" (jank2lean/audit-export-json))',
     ]
-    proc = subprocess.run(command + files, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    dt = time.time() - t0
-    owned_out = extract_owned_output(proc.stdout, owned[0]) if owned else proc.stdout
-    return name, proc.returncode, dt, proc.stdout, owned_out
+    try:
+        proc = subprocess.run(command + files, cwd=ROOT, env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True, timeout=shard_timeout)
+        dt = time.time() - t0
+        owned_out = extract_owned_output(proc.stdout, owned[0]) if owned else proc.stdout
+        return name, proc.returncode, dt, proc.stdout, owned_out
+    except subprocess.TimeoutExpired as exc:
+        dt = time.time() - t0
+        partial = exc.stdout or ""
+        if isinstance(partial, bytes):
+            partial = partial.decode("utf-8", errors="replace")
+        msg = f"{partial}\njank error in shard {name}: TIMEOUT after {dt:.1f}s (limit={shard_timeout}s)\n"
+        return name, 124, dt, msg, msg
 
 
 def count_defs(folder):
@@ -138,6 +148,8 @@ def main():
     ap.add_argument("--jobs", type=int, default=6)
     ap.add_argument("--no-cache", action="store_true")
     ap.add_argument("--min-coverage", type=float, default=100.0)
+    ap.add_argument("--shard-timeout", type=int, default=600,
+                    help="Per-shard timeout in seconds (default 600s; kills hung shards cleanly).")
     args = ap.parse_args()
 
     manifest = parse_manifest()
@@ -167,6 +179,7 @@ def main():
         shards.append(("program", [], [f"@eval (println \"[program]\" (pr-str (jank2lean/reached-from '{program})))"]))
 
     env = os.environ.copy()
+    env["JANK2LEAN_ALLOW_CLI_CHECK"] = "1"
     if args.no_cache:
         env["JANK2LEAN_NO_DISK_CACHE"] = "1"
 
@@ -175,7 +188,7 @@ def main():
     t0 = time.time()
     results = {}
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        futs = {pool.submit(run_shard, command, name, pre, ow, coverage["prefix"] if coverage else "", env): name for name, pre, ow in shards}
+        futs = {pool.submit(run_shard, command, name, pre, ow, coverage["prefix"] if coverage else "", env, args.shard_timeout): name for name, pre, ow in shards}
         for fut in as_completed(futs):
             name, rc, dt, full_out, owned_out = fut.result()
             results[name] = (rc, dt, full_out, owned_out)
@@ -185,11 +198,19 @@ def main():
                 fail_blocks = []
                 i = 0
                 while i < len(lines):
-                    if lines[i].startswith("FAIL in ") or lines[i].startswith("ERROR in "):
+                    if (lines[i].startswith("FAIL in ")
+                        or lines[i].startswith("ERROR in ")
+                        or "JIT session error" in lines[i]
+                        or lines[i].startswith("jank error ")
+                        or ":error but expected" in lines[i]):
                         j = i + 1
                         while j < len(lines) and (j - i) < 120:
                             if lines[j].lstrip().startswith("actual:"):
                                 j += 1
+                                break
+                            if (lines[j].startswith("[check] ")
+                                or lines[j].startswith("[file] ")
+                                or lines[j].startswith("[jank-time] ")):
                                 break
                             j += 1
                         fail_blocks.extend(lines[i:j])

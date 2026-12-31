@@ -26,6 +26,12 @@ namespace jank2lean::main_ns
       .count();
   }
 
+  inline bool allow_cli_check()
+  {
+    char const *v = std::getenv(\"JANK2LEAN_ALLOW_CLI_CHECK\");
+    return v != nullptr && v[0] == '1' && v[1] == '\\0';
+  }
+
   /* Ends the process without jank's own teardown, which crashes when an exception's
    * stack trace was made (UPSTREAM.md). */
   inline void finish(long long const status)
@@ -112,19 +118,54 @@ namespace jank2lean::main_ns
        (map str/trim)
        (remove (fn [line] (or (empty? line) (str/starts-with? line "#"))))))
 
+(defn manifest-in-tools?
+  "True only when `path` is a relative path strictly inside the project's `tools/` directory."
+  [path]
+  (let [p (str path)]
+    (and (or (str/starts-with? p "tools/")
+             (str/starts-with? p "./tools/"))
+         (not (str/includes? p ".."))
+         (not (str/starts-with? p "/")))))
+
 (defn -main
   "Run the entries given as arguments, or with `--manifest FILE` the file's, one
   a line, in order. Each entry's time is printed after it. The process ends with 1 when an
-  entry threw something."
+  entry threw something. Direct CLI `@check` outside `--manifest tools/...` is rejected by
+  default to enforce nREPL-driven iteration (opt in with JANK2LEAN_ALLOW_CLI_CHECK=1)."
   [& args]
-  (reset! rt/print-check-times? true)
-  (doseq [entry (if (= "--manifest" (first args))
-                  (manifest-entries (second args))
-                  args)]
-    (let [start (cpp/jank2lean.main_ns.now_ms)]
-      (run-entry-safely entry)
-      (println "[jank-time]" entry (- (cpp/jank2lean.main_ns.now_ms) start))))
-  (println "[disk-cache]" (host/cache-stats))
-  ;; Marker for prove-parallel.py that the shard got to its end.
-  (println "jank result: done")
-  (cpp/jank2lean.main_ns.finish (if (zero? (deref failed-entries)) 0 1)))
+  (let [from-manifest? (= "--manifest" (first args))
+        manifest-path (when from-manifest? (second args))
+        allow-cli? (cpp/jank2lean.main_ns.allow_cli_check)]
+    (when (and from-manifest?
+               (not allow-cli?)
+               (or (nil? manifest-path)
+                   (not (manifest-in-tools? manifest-path))))
+      (println "error: `--manifest` only accepts project manifests under `tools/` (got:" (pr-str manifest-path) ").")
+      (println "Do not create temporary manifests (e.g. under `/tmp`) to run individual suites.")
+      (println "Use a persistent nREPL session instead:")
+      (println "  1. Start a headless daemon: `lein repl :headless`")
+      (println "  2. Iterate with hot-reload: `python3 jank2lean/tools/nrepl-eval.py --port <PORT> <<'EOF'`")
+      (println "     `(require 'your.ns :reload) (jank2lean/check! your.ns/your-thm)`")
+      (cpp/jank2lean.main_ns.finish 1))
+    (when (and (not from-manifest?)
+               (not allow-cli?)
+               (some (fn [a] (str/starts-with? (str a) "@check")) args))
+      (println "error: direct CLI `@check` is disabled for iterative development.")
+      (println "Use a persistent nREPL session instead:")
+      (println "  1. Start a headless daemon: `lein repl :headless`")
+      (println "  2. Iterate with hot-reload: `python3 jank2lean/tools/nrepl-eval.py --port <PORT> <<'EOF'`")
+      (println "     `(require 'your.ns :reload) (jank2lean/check! your.ns/your-thm)`")
+      (println "Reserve `--manifest tools/manifest.txt` / `prove-parallel.py` for whole-suite verification")
+      (println "(or set `JANK2LEAN_ALLOW_CLI_CHECK=1` if you explicitly need a one-shot CLI check).")
+      (cpp/jank2lean.main_ns.finish 1))
+    (reset! rt/print-check-times? true)
+    (doseq [entry (if from-manifest?
+                    (manifest-entries (second args))
+                    args)]
+      (let [start (cpp/jank2lean.main_ns.now_ms)]
+        (run-entry-safely entry)
+        (println "[jank-time]" entry (- (cpp/jank2lean.main_ns.now_ms) start))))
+    (println "[disk-cache]" (host/cache-stats))
+    ;; Marker for prove-parallel.py that the shard got to its end.
+    (println "jank result: done")
+    (cpp/jank2lean.main_ns.finish (if (zero? (deref failed-entries)) 0 1))))

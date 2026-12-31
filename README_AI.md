@@ -236,10 +236,10 @@ Then run:
 # Production run (no jank2lean / Lean on classpath)
 lein with-profile -dev run
 
-# Run Lean 4 proofs from the CLI
-lein prove proofs/my_app/proof/core.jank '@check my-app.proof.core'
+# Run the project's Lean 4 manifest from the CLI
+lein prove --manifest tools/manifest.txt
 
-# Start REPL / CIDER jack-in with jank2lean + jankifier.nrepl loaded
+# Start REPL / CIDER jack-in with jank2lean + jankifier.nrepl loaded (use for iterative checks)
 lein repl
 ```
 

@@ -23,13 +23,15 @@
   sends one, and a leader voted for itself."
   (:require [jank2lean :as l :refer [by <- ?_]]
             [raft.core :as core]
+            [raft.ops :as ops]
             [raft.protocol :as protocol]
             [raft.sm :as sm]
             [raft.cluster :as cluster]
             [raft.metrics :as metrics]
             [raft.server :as server]
-            [raft.proof.model :refer [Entry Heard Message RaftState Room Taken]]
-            [raft.proof.world :as w :refer [Asked Server WorldEvent]]
+            [raft.proof.model :refer [Entry Heard LearnerMeta Message RaftState Room Taken]]
+            [raft.proof.ops-safety :refer [PromoteResult]]
+            [raft.proof.world :as w :refer [Asked LearnerWrite Server WorldEvent]]
             [raft.proof.crash :as c :refer [CastVote Node Step]]
             [lean.and :as And]
             [lean.bool :as Bool]
@@ -285,9 +287,10 @@
       (= (:type m) :request-vote)))
 
 (l/defprop from-the-log?
-  "An AppendEntries of the leader d, with as many entries as it had room for."
+  "An AppendEntries of the leader d, with as many entries as it had room for
+  and carrying its real CheckQuorum `:round`."
   [[d RaftState] [m Message]]
-  (l/exists [room Room] (= m (cluster/append-msg d (:to m) room))))
+  (l/exists [room Room] (= m (assoc (cluster/append-msg d (:to m) room) :round (:round m)))))
 
 (l/defprop send-ok?
   "A message m sent in a step with the disk at d: it carries only a vote d
@@ -320,7 +323,7 @@
                 (or (<= (l/int (:snapshot-index d)) 0)
                     (< (l/int (:snapshot-index d)) (l/int (core/next-index d (:to m)))))))
        (l/implies (= (:type m) :install-snapshot)
-         (and (= m (cluster/install-snapshot-msg d (:to m)))
+         (and (= m (assoc (cluster/install-snapshot-msg d (:to m)) :round (:round m)))
               (< 0 (l/int (:snapshot-index d)))))
        (l/implies (= (:type m) :append-entries)
          (and (from-the-log? d m)
@@ -564,7 +567,7 @@
 (l/deflemma append-steps-ps
   "append-step over ps logs sends-to and updates (:asked srv) to asked-after-sends."
   [[srv Server] [s RaftState] [ps [:vec :i32]] [v :world]]
-  (l/given [asked-in [(l/in-world? v (:asked srv)) "atom srv.asked is allocated in world v"]]
+  (l/given [asked-in [(l/in-world? v (:asked srv)) "reset! updates :asked in-place only when the atom address is allocated in world v"]]
     (= (reduce (fn [x p] (append-step srv s x p)) v ps)
        (l/reset-in
          (l/reset-in v (:asked srv) (asked-after-sends srv s (l/deref-in v (:asked srv)) ps))
@@ -593,7 +596,7 @@
 (l/deflemma append-steps
   "append-step over the peers logs append-sends and updates (:asked srv)."
   [[srv Server] [s RaftState] [v :world]]
-  (l/given [asked-in [(l/in-world? v (:asked srv)) "atom srv.asked is allocated in world v"]]
+  (l/given [asked-in [(l/in-world? v (:asked srv)) "reset! updates :asked in-place only when the atom address is allocated in world v"]]
     (= (reduce (fn [x p] (append-step srv s x p)) v (:peers s))
        (l/reset-in
          (l/reset-in v (:asked srv) (asked-after-sends srv s (l/deref-in v (:asked srv)) (:peers s)))
@@ -604,11 +607,10 @@
     (l/exact (append-steps-ps srv s (:peers s) v asked-in))]})
 
 (l/deflemma replicate-msg-round-zero
-  "A freshly built replication message has the default CheckQuorum `:round`."
+  "A freshly built replication message already has `:round 0`."
   [[s RaftState] [p :i32] [room Room]]
-  (= (assoc (cluster/replicate-msg s p room) :round (w/default-round)) (cluster/replicate-msg s p room))
-  {:proof [(l/unfold cluster/replicate-msg cluster/append-msg cluster/install-snapshot-msg
-                     w/default-round)
+  (= (assoc (cluster/replicate-msg s p room) :round 0) (cluster/replicate-msg s p room))
+  {:proof [(l/unfold cluster/replicate-msg cluster/append-msg cluster/install-snapshot-msg)
            (l/then l/split (l/simp [core/append-request core/install-snapshot-request]))]})
 
 (l/deflemma last-new-index-assoc-round
@@ -616,39 +618,11 @@
   (= (core/last-new-index (assoc m :round r)) (core/last-new-index m))
   {:proof [(l/simp [core/last-new-index])]})
 
-(l/deflemma handle-vote-reply-round
-  "A vote reply has the default CheckQuorum `:round`."
-  [[st RaftState] [msg Message]]
-  (= (assoc (:reply (core/handle-request-vote st msg)) :round (w/default-round))
-     (:reply (core/handle-request-vote st msg)))
-  {:proof [(l/simp [core/handle-request-vote core/reply-vote w/default-round core/append-request])]})
-
-(l/deflemma handle-append-reply-round
-  "An AppendEntries reply has the default CheckQuorum `:round`."
-  [[st RaftState] [msg Message]]
-  (= (assoc (:reply (core/handle-append-entries st msg)) :round (w/default-round))
-     (:reply (core/handle-append-entries st msg)))
-  {:proof [(l/unfold core/handle-append-entries core/append-entries-reply w/default-round)
-           l/dsimp
-           (l/split)
-           [(l/simp [core/reply-append core/append-request])]
-           [(l/split)
-            [(l/simp [core/reply-append core/append-request])]
-            [(l/simp [core/reply-append core/append-request])
-             (l/if [ht (= (:term (core/entry-at (:log st) (:prev-log-index msg))) (:prev-log-term msg))]
-               [(l/simp [ht])]
-               [(l/simp [ht])])]]]})
-
-(l/deflemma handle-snap-reply-round
-  "An InstallSnapshot reply has the default CheckQuorum `:round`."
-  [[st RaftState] [msg Message]]
-  (= (assoc (:reply (core/handle-install-snapshot st msg)) :round (w/default-round))
-     (:reply (core/handle-install-snapshot st msg)))
-  {:proof [(l/unfold core/handle-install-snapshot core/install-snapshot-reply w/default-round)
-           l/dsimp
-           (l/split)
-           [(l/simp [core/reply-append core/append-request])]
-           [(l/simp [core/reply-append core/append-request])]]})
+(l/deflemma heard-from-keeps-round
+  "Recording a peer's CheckQuorum answer preserves `(:round heard)`."
+  [[h Heard] [peer :i32] [term :nat] [r :nat]]
+  (= (:round (protocol/heard-from h peer term r)) (:round h))
+  {:proof [(l/unfold protocol/heard-from) (l/split) [(l/simp)] [(l/simp)]]})
 
 (l/deflemma get-of-lookup-some
   [[m [:map :i32 Asked]] [p :i32] [a Asked]]
@@ -699,7 +673,7 @@
 (l/deflemma note-answer-world
   "server/note-answer! updates (:heard srv) and (:asked srv) cleanly via asked-after-answer."
   [[v :world] [srv Server] [msg Message]]
-  (l/given [asked-in [(l/in-world? v (:asked srv)) "atom srv.asked is allocated in world v"]]
+  (l/given [asked-in [(l/in-world? v (:asked srv)) "reset! updates :asked in-place only when the atom address is allocated in world v"]]
     (= (l/after v (server/note-answer! srv msg))
        (l/reset-in
          (l/reset-in v (:heard srv)
@@ -725,35 +699,345 @@
       [l/grind]
       [(l/simp [asked-in])]]]]})
 
-(l/deflemma send-entries-step-eq
-  "One real server/send-entries! at clock 0 with max-room equals send-and-ask-step."
+(l/defspec sends-step-r
+  "One peer step of sends-to-acc-r carrying CheckQuorum `:round r`."
+  [[srv Server] [s RaftState] [r :nat] [acc SendsAcc] [p :i32]] SendsAcc
+  (if (not= p (:id srv))
+    (let [m (assoc (cluster/replicate-msg s p (room-of (:asked acc) p)) :round r)]
+      {:evs (conj (:evs acc) (send-event srv s m))
+       :asked (asked-after-send (:asked acc) p m)})
+    acc))
+
+(l/defspec sends-to-acc-r
+  [[srv Server] [s RaftState] [asked [:map :i32 Asked]] [r :nat] [ps [:vec :i32]]] SendsAcc
+  (reduce (fn [acc p] (sends-step-r srv s r acc p)) (mk-sends-acc [] asked) ps))
+
+(l/defspec sends-to-r
+  [[srv Server] [s RaftState] [asked [:map :i32 Asked]] [r :nat] [ps [:vec :i32]]] [:vec WorldEvent]
+  (:evs (sends-to-acc-r srv s asked r ps)))
+
+(l/defspec asked-after-sends-r
+  [[srv Server] [s RaftState] [asked [:map :i32 Asked]] [r :nat] [ps [:vec :i32]]] [:map :i32 Asked]
+  (:asked (sends-to-acc-r srv s asked r ps)))
+
+(l/defspec send-and-ask-step-r
+  [[srv Server] [s RaftState] [r :nat] [v :world] [p :i32]] :world
+  (let [asked (l/deref-in v (:asked srv))
+        m (assoc (cluster/replicate-msg s p (room-of asked p)) :round r)]
+    (l/reset-in (l/reset-in v (:asked srv) (asked-after-send asked p m))
+                w/events
+                (conj (l/deref-in v w/events) (send-event srv s m)))))
+
+(l/defspec append-step-r
+  [[srv Server] [s RaftState] [r :nat] [v :world] [p :i32]] :world
+  (if (not= p (:id srv)) (send-and-ask-step-r srv s r v p) v))
+
+(l/defspec learner-step-r
+  [[srv Server] [s RaftState] [r :nat] [v :world] [p :i32]] :world
+  (if (and (not= p (:id srv)) (= (core/member? (:peers s) p) false))
+    (send-and-ask-step-r srv s r v p)
+    v))
+
+(l/defspec append-sends-r
+  "Replication events with explicit CheckQuorum `:round r`."
+  [[srv Server] [s RaftState] [learners [:vec :i32]] [asked [:map :i32 Asked]] [r :nat]] [:vec WorldEvent]
+  (sends-to-r srv s asked r (concat (:peers s) (not-members s learners))))
+
+(l/deflemma sends-to-acc-r-zero-aux
+  [[srv Server] [s RaftState] [ps [:vec :i32]] [acc SendsAcc]]
+  (= (reduce (fn [a p] (sends-step-r srv s 0 a p)) acc ps)
+     (reduce (fn [a p] (sends-step srv s a p)) acc ps))
+  {:proof
+   [(l/induction ps :generalizing [acc] :ih ih
+      [] [(l/simp)]
+      [p & ps]
+      [(l/simp :only [List/foldl])
+       (l/have h1 (= (sends-step-r srv s 0 acc p) (sends-step srv s acc p))
+         :by [(l/simp [sends-step-r sends-step replicate-msg-round-zero])])
+       (l/rw [h1])
+       (l/exact (ih (sends-step srv s acc p)))])]})
+
+(l/deflemma sends-to-acc-r-zero
+  [[srv Server] [s RaftState] [asked [:map :i32 Asked]] [ps [:vec :i32]]]
+  (= (sends-to-acc-r srv s asked 0 ps) (sends-to-acc srv s asked ps))
+  {:proof [(l/unfold sends-to-acc-r sends-to-acc) (l/exact (sends-to-acc-r-zero-aux srv s ps (mk-sends-acc [] asked)))]})
+
+(l/deflemma append-sends-r-zero
+  [[srv Server] [s RaftState] [learners [:vec :i32]] [asked [:map :i32 Asked]]]
+  (= (append-sends-r srv s learners asked 0) (append-sends srv s learners asked))
+  {:proof [(l/simp [append-sends-r append-sends sends-to-r sends-to sends-to-acc-r-zero])]})
+
+(l/deflemma sends-to-acc-r-fold
+  [[srv Server] [s RaftState] [r :nat] [ps [:vec :i32]] [evs [:vec WorldEvent]] [asked [:map :i32 Asked]]]
+  (= (reduce (fn [acc p] (sends-step-r srv s r acc p)) (mk-sends-acc evs asked) ps)
+     (mk-sends-acc (concat evs (sends-to-r srv s asked r ps))
+                   (asked-after-sends-r srv s asked r ps)))
+  {:proof
+   [(l/unfold sends-to-r asked-after-sends-r sends-to-acc-r mk-sends-acc)
+    (l/induction ps :generalizing [evs asked] :ih ih
+      [] [(l/simp)]
+      [p & ps]
+      [(l/simp :only [List/foldl])
+       (l/if [self (= p (:id srv))]
+         [(l/have h1 (= (sends-step-r srv s r {:evs evs :asked asked} p) {:evs evs :asked asked})
+            :by [(l/simp [sends-step-r self])])
+          (l/have h2 (= (sends-step-r srv s r {:evs [] :asked asked} p) {:evs [] :asked asked})
+            :by [(l/simp [sends-step-r self])])
+          (l/rw [h1 h2])
+          (l/exact (ih evs asked))]
+         [(l/have h1 (= (sends-step-r srv s r {:evs evs :asked asked} p)
+                        {:evs (concat evs (cons (send-event srv s (assoc (cluster/replicate-msg s p (room-of asked p)) :round r)) []))
+                         :asked (asked-after-send asked p (assoc (cluster/replicate-msg s p (room-of asked p)) :round r))})
+            :by [(l/simp [sends-step-r self])])
+          (l/have h2 (= (sends-step-r srv s r {:evs [] :asked asked} p)
+                        {:evs (cons (send-event srv s (assoc (cluster/replicate-msg s p (room-of asked p)) :round r)) [])
+                         :asked (asked-after-send asked p (assoc (cluster/replicate-msg s p (room-of asked p)) :round r))})
+            :by [(l/simp [sends-step-r self])])
+          (l/rw [h1 h2])
+          (l/have lhs := (ih (concat evs (cons (send-event srv s (assoc (cluster/replicate-msg s p (room-of asked p)) :round r)) []))
+                             (asked-after-send asked p (assoc (cluster/replicate-msg s p (room-of asked p)) :round r))))
+          (l/have rhs := (ih (cons (send-event srv s (assoc (cluster/replicate-msg s p (room-of asked p)) :round r)) [])
+                             (asked-after-send asked p (assoc (cluster/replicate-msg s p (room-of asked p)) :round r))))
+          (l/rw [lhs rhs])
+          (l/simp [List/append-assoc])])])]})
+
+(l/deflemma sends-to-r-cons
+  [[srv Server] [s RaftState] [asked [:map :i32 Asked]] [r :nat] [p :i32] [ps [:vec :i32]]]
+  (and (= (sends-to-r srv s asked r (cons p ps))
+          (if (not= p (:id srv))
+            (cons (send-event srv s (assoc (cluster/replicate-msg s p (room-of asked p)) :round r))
+                  (sends-to-r srv s (asked-after-send asked p (assoc (cluster/replicate-msg s p (room-of asked p)) :round r)) r ps))
+            (sends-to-r srv s asked r ps)))
+       (= (asked-after-sends-r srv s asked r (cons p ps))
+          (if (not= p (:id srv))
+            (asked-after-sends-r srv s (asked-after-send asked p (assoc (cluster/replicate-msg s p (room-of asked p)) :round r)) r ps)
+            (asked-after-sends-r srv s asked r ps))))
+  {:proof
+   [(l/unfold sends-to-r asked-after-sends-r sends-to-acc-r)
+    (l/simp :only [List/foldl])
+    (l/if [self (= p (:id srv))]
+      [(l/have hstep (= (sends-step-r srv s r (mk-sends-acc [] asked) p) (mk-sends-acc [] asked))
+         :by [(l/simp [sends-step-r mk-sends-acc self])])
+       (l/rw [hstep])
+       (l/simp [self])]
+      [(l/have hstep (= (sends-step-r srv s r (mk-sends-acc [] asked) p)
+                        (mk-sends-acc (cons (send-event srv s (assoc (cluster/replicate-msg s p (room-of asked p)) :round r)) [])
+                                      (asked-after-send asked p (assoc (cluster/replicate-msg s p (room-of asked p)) :round r))))
+         :by [(l/simp [sends-step-r mk-sends-acc self])])
+       (l/rw [hstep])
+       (l/rw [(sends-to-acc-r-fold srv s r ps
+                                   (cons (send-event srv s (assoc (cluster/replicate-msg s p (room-of asked p)) :round r)) [])
+                                   (asked-after-send asked p (assoc (cluster/replicate-msg s p (room-of asked p)) :round r)))])
+       (l/simp [self mk-sends-acc sends-to-r asked-after-sends-r sends-to-acc-r])])]})
+
+(l/deflemma append-steps-ps-r
+  [[srv Server] [s RaftState] [r :nat] [ps [:vec :i32]] [v :world]]
+  (l/given [asked-in [(l/in-world? v (:asked srv)) "reset! updates :asked in-place only when the atom address is allocated in world v"]]
+    (= (reduce (fn [x p] (append-step-r srv s r x p)) v ps)
+       (l/reset-in
+         (l/reset-in v (:asked srv) (asked-after-sends-r srv s (l/deref-in v (:asked srv)) r ps))
+         w/events
+         (concat (l/deref-in v w/events) (sends-to-r srv s (l/deref-in v (:asked srv)) r ps)))))
+  {:proof
+   [(l/induction ps :generalizing [v] :ih ih
+      [] [(l/simp [asked-after-sends-r sends-to-r sends-to-acc-r mk-sends-acc asked-in])]
+      [p & ps]
+      [(l/simp :only [List/foldl])
+       (l/obtain [hs ha] := (sends-to-r-cons srv s (l/deref-in v (:asked srv)) r p ps))
+       (l/if [self (= p (:id srv))]
+         [(l/have hstep (= (append-step-r srv s r v p) v) :by [(l/simp [append-step-r self])])
+          (l/rw [hstep hs ha])
+          (l/simp [self])
+          (l/exact (ih v asked-in))]
+         [(l/have hstep (= (append-step-r srv s r v p) (send-and-ask-step-r srv s r v p))
+            :by [(l/simp [append-step-r self])])
+          (l/have in1 (l/in-world? (send-and-ask-step-r srv s r v p) (:asked srv))
+            :by [(l/simp [send-and-ask-step-r asked-in])])
+          (l/have h := (ih (send-and-ask-step-r srv s r v p) in1))
+          (l/rw [hstep h])
+          (l/simp [asked-in] :at [hs ha])
+          (l/simp [send-and-ask-step-r hs ha self asked-in])])])]})
+
+(l/deflemma learner-steps-r
+  [[srv Server] [s RaftState] [r :nat] [ls [:vec :i32]] [v :world]]
+  (l/given [asked-in [(l/in-world? v (:asked srv)) "reset! updates :asked in-place only when the atom address is allocated in world v"]]
+    (= (reduce (fn [x p] (learner-step-r srv s r x p)) v ls)
+       (l/reset-in
+         (l/reset-in v (:asked srv) (asked-after-sends-r srv s (l/deref-in v (:asked srv)) r (not-members s ls)))
+         w/events
+         (concat (l/deref-in v w/events) (sends-to-r srv s (l/deref-in v (:asked srv)) r (not-members s ls))))))
+  {:proof
+   [(l/unfold not-members)
+    (l/induction ls :generalizing [v] :ih ih
+      [] [(l/simp [asked-after-sends-r sends-to-r sends-to-acc-r mk-sends-acc asked-in])]
+      [p & ps]
+      [(l/simp :only [List/foldl])
+       (l/if [member (= (core/member? (:peers s) p) true)]
+         [(l/have hstep (= (learner-step-r srv s r v p) v) :by [(l/simp [learner-step-r member])])
+          (l/rw [hstep])
+          (l/simp [member])
+          (l/exact (ih v asked-in))]
+         [(l/simp :at member)
+          (l/obtain [hs ha] := (sends-to-r-cons srv s (l/deref-in v (:asked srv)) r p (filter (fn [q] (= (core/member? (:peers s) q) false)) ps)))
+          (l/if [self (= p (:id srv))]
+            [(l/have hstep (= (learner-step-r srv s r v p) v) :by [(l/simp [learner-step-r self])])
+             (l/rw [hstep])
+             (l/simp [member List/getD-eq-getElem?-getD])
+             (l/simp [List/getD-eq-getElem?-getD] :at [hs ha])
+             (l/rw [hs ha])
+             (l/simp [self])
+             (l/have hih := (ih v asked-in))
+             (l/simp [List/getD-eq-getElem?-getD] :at hih)
+             (l/exact hih)]
+            [(l/have hstep (= (learner-step-r srv s r v p) (send-and-ask-step-r srv s r v p))
+               :by [(l/simp [learner-step-r member self])])
+             (l/have in1 (l/in-world? (send-and-ask-step-r srv s r v p) (:asked srv))
+               :by [(l/simp [send-and-ask-step-r asked-in])])
+             (l/have h := (ih (send-and-ask-step-r srv s r v p) in1))
+             (l/rw [hstep h])
+             (l/simp [List/getD-eq-getElem?-getD asked-in] :at [hs ha])
+             (l/simp [send-and-ask-step-r hs ha member self asked-in])])])])]})
+
+(l/deflemma send-entries-step-eq-r
+  "One real server/send-entries! at clock 0 with max-room equals send-and-ask-step-r with its real CheckQuorum `:round`."
   [[v :world] [srv Server] [s RaftState] [p :i32]]
   (l/given [asked-in [(l/in-world? v (:asked srv)) "atom srv.asked is allocated in world v"]
             st-eq [(= (l/deref-in v (:state srv)) s) "srv.state in v equals s"]
             clk [(= ((:clock srv)) 0) "((:clock srv)) equals 0"]
             mr [(= (:raft.limits/max-room srv) (cluster/max-room)) "srv.raft.limits/max-room equals (cluster/max-room)"]]
     (= (l/after v (server/send-entries! srv s p))
-       (send-and-ask-step srv s v p)))
+       (send-and-ask-step-r srv s (:round (l/deref-in v (:heard srv))) v p)))
   {:proof
    [(l/simp :at st-eq)
     (l/have hroom := (room-val-world v srv p asked-in clk mr))
     (l/have hroom-st := (room-state-world v srv p))
     (l/simp [server/send-entries! server/note-asked! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event send-event
-             send-and-ask-step asked-after-send hroom hroom-st st-eq clk
-             last-new-index-assoc-round replicate-msg-round-zero])
+             send-and-ask-step-r asked-after-send hroom hroom-st st-eq clk
+             last-new-index-assoc-round])
     (l/if [he (= (empty? (:entries (cluster/replicate-msg s p (room-of (l/deref-in v (:asked srv)) p)))) true)]
       [(l/simp [asked-in] :at he)
        (l/simp [he asked-in st-eq])]
       [(l/simp [asked-in] :at he)
-       (l/simp [he asked-in st-eq])]) ]})
+       (l/simp [he asked-in st-eq])])]})
+
+(l/deflemma broadcast-append-world-r
+  "broadcast-append! logs append-sends-r carrying its real CheckQuorum `:round`."
+  [[a :world] [srv Server]]
+  (l/given [asked-in [(l/in-world? a (:asked srv)) "reset! updates :asked in-place only when the atom address is allocated in world a"]
+            clk [(= ((:clock srv)) 0) "model server clock is frozen at 0 so asked-at timestamps match send-and-ask-step"]
+            mr [(= (:raft.limits/max-room srv) (cluster/max-room)) "room-of defaults to cluster/max-room when no prior ask is recorded"]]
+    (= (l/after a (server/broadcast-append! srv))
+       (l/reset-in
+         (l/reset-in a (:asked srv)
+                     (asked-after-sends-r srv (l/deref-in a (:state srv)) (l/deref-in a (:asked srv))
+                                          (:round (l/deref-in a (:heard srv)))
+                                          (:peers (l/deref-in a (:state srv)))))
+         w/events
+         (concat (l/deref-in a w/events)
+                 (append-sends-r srv (l/deref-in a (:state srv)) [] (l/deref-in a (:asked srv))
+                                 (:round (l/deref-in a (:heard srv))))))))
+  {:proof
+   [(l/unfold append-sends-r)
+    (l/simp [not-members])
+    (l/have hsteps := (append-steps-ps-r srv (l/deref-in a (:state srv)) (:round (l/deref-in a (:heard srv))) (:peers (l/deref-in a (:state srv))) a asked-in))
+    (l/simp [List/getD-eq-getElem?-getD] :at hsteps)
+    (l/rw [(<- hsteps)])
+    (l/unfold server/broadcast-append!)
+    l/dsimp
+    (l/apply (l/doseq-fold (fn [v] (and (= (l/heap v RaftState) (l/heap a RaftState))
+                                        (= (l/heap v Heard) (l/heap a Heard))
+                                        (l/in-world? v (:asked srv))))))
+    [(l/intro acc p same)
+     (l/obtain [_ v] := acc)
+     (l/obtain [same-heap same-heard acc-in] := same)
+     (l/simp :at [same-heap same-heard acc-in])
+     (l/unfold append-step-r)
+     (l/if [other (not= p (:id srv))]
+       [(l/simp [other])
+        (l/have hs := (send-entries-step-eq-r v srv (l/deref-in a (:state srv)) p acc-in (by (l/simp [same-heap])) clk mr))
+        (l/simp [List/getD-eq-getElem?-getD same-heard] :at hs)
+        (l/exact hs)]
+       (l/simp [other]))]
+    [(l/intro v p same)
+     (l/obtain [same-heap same-heard v-in] := same)
+     (l/unfold append-step-r send-and-ask-step-r)
+     l/split
+     [(l/simp [same-heap same-heard v-in])]
+     [(l/exact [same-heap same-heard v-in])]]
+    [(l/exact [rfl rfl asked-in])]]})
+
+(l/deflemma broadcast-learners-world-r
+  "broadcast-learners! logs replication to learners carrying its real CheckQuorum `:round`."
+  [[a :world] [srv Server]]
+  (l/given [asked-in [(l/in-world? a (:asked srv)) "reset! updates :asked in-place only when the atom address is allocated in world a"]
+            clk [(= ((:clock srv)) 0) "model server clock is frozen at 0 so asked-at timestamps match send-and-ask-step"]
+            mr [(= (:raft.limits/max-room srv) (cluster/max-room)) "room-of defaults to cluster/max-room when no prior ask is recorded"]]
+    (= (l/after a (server/broadcast-learners! srv))
+       (if (= (:role (l/deref-in a (:state srv))) :leader)
+         (l/reset-in
+           (l/reset-in a (:asked srv)
+                       (asked-after-sends-r srv (l/deref-in a (:state srv)) (l/deref-in a (:asked srv))
+                                            (:round (l/deref-in a (:heard srv)))
+                                            (not-members (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)))))
+           w/events
+           (concat (l/deref-in a w/events)
+                   (sends-to-r srv (l/deref-in a (:state srv)) (l/deref-in a (:asked srv))
+                               (:round (l/deref-in a (:heard srv)))
+                               (not-members (l/deref-in a (:state srv)) (l/deref-in a (:learners srv))))))
+         a)))
+  {:proof
+   [(l/unfold server/broadcast-learners!)
+    l/dsimp
+    (l/if [leader (= (:role (l/deref-in a (:state srv))) :leader)]
+      [(l/simp :at leader)
+       (l/simp [leader])
+       (l/have hls := (learner-steps-r srv (l/deref-in a (:state srv)) (:round (l/deref-in a (:heard srv))) (l/deref-in a (:learners srv)) a asked-in))
+       (l/simp [List/getD-eq-getElem?-getD] :at hls)
+       (l/rw [(<- hls)])
+       (l/apply (l/doseq-fold (fn [v] (and (= (l/heap v RaftState) (l/heap a RaftState))
+                                           (= (l/heap v Heard) (l/heap a Heard))
+                                           (l/in-world? v (:asked srv))))))
+       [(l/intro acc p same)
+        (l/obtain [_ v] := acc)
+        (l/obtain [same-heap same-heard acc-in] := same)
+        (l/simp :at [same-heap same-heard acc-in])
+        (l/unfold learner-step-r)
+        l/split
+        [(l/have hs := (send-entries-step-eq-r v srv (l/deref-in a (:state srv)) p acc-in (by (l/simp [same-heap])) clk mr))
+         (l/simp [List/getD-eq-getElem?-getD same-heard] :at hs)
+         (l/exact hs)]
+        [l/rfl]]
+       [(l/intro v p same)
+        (l/obtain [same-heap same-heard v-in] := same)
+        (l/unfold learner-step-r send-and-ask-step-r)
+        l/split
+        [(l/simp [same-heap same-heard v-in])]
+        [(l/exact [same-heap same-heard v-in])]]
+       [(l/exact [rfl rfl asked-in])]]
+      [(l/simp :at leader) (l/simp [leader])])]})
+
+(l/deflemma send-entries-step-eq
+  "One real server/send-entries! at clock 0 with max-room and round 0 equals send-and-ask-step."
+  [[v :world] [srv Server] [s RaftState] [p :i32]]
+  (l/given [asked-in [(l/in-world? v (:asked srv)) "reset! updates :asked in-place only when the atom address is allocated in world v"]
+            st-eq [(= (l/deref-in v (:state srv)) s) "binds the server's live state atom to s so send-entries! reads s"]
+            hr0 [(= (:round (l/deref-in v (:heard srv))) 0) "round-0 specialization matches legacy send-and-ask-step without a CheckQuorum round"]
+            clk [(= ((:clock srv)) 0) "model server clock is frozen at 0 so asked-at timestamps match send-and-ask-step"]
+            mr [(= (:raft.limits/max-room srv) (cluster/max-room)) "room-of defaults to cluster/max-room when no prior ask is recorded"]]
+    (= (l/after v (server/send-entries! srv s p))
+       (send-and-ask-step srv s v p)))
+  {:proof
+   [(l/rw [(send-entries-step-eq-r v srv s p asked-in st-eq clk mr) hr0])
+    (l/simp [send-and-ask-step-r send-and-ask-step replicate-msg-round-zero])]})
 
 (l/deflemma broadcast-append-world
-  "broadcast-append! logs append-sends of the state it reads and updates (:asked srv),
+  "broadcast-append! at round 0 logs append-sends of the state it reads and updates (:asked srv),
   and changes nothing else."
   [[a :world] [srv Server]]
-  (l/given [asked-in [(l/in-world? a (:asked srv)) "atom srv.asked is allocated in world a"]
-            clk [(= ((:clock srv)) 0) "((:clock srv)) equals 0"]
-            mr [(= (:raft.limits/max-room srv) (cluster/max-room)) "srv.raft.limits/max-room equals (cluster/max-room)"]]
+  (l/given [asked-in [(l/in-world? a (:asked srv)) "reset! updates :asked in-place only when the atom address is allocated in world a"]
+            hr0 [(= (:round (l/deref-in a (:heard srv))) 0) "round-0 specialization matches legacy append-sends without a CheckQuorum round"]
+            clk [(= ((:clock srv)) 0) "model server clock is frozen at 0 so asked-at timestamps match send-and-ask-step"]
+            mr [(= (:raft.limits/max-room srv) (cluster/max-room)) "room-of defaults to cluster/max-room when no prior ask is recorded"]]
     (= (l/after a (server/broadcast-append! srv))
        (l/reset-in
          (l/reset-in a (:asked srv)
@@ -763,34 +1047,13 @@
          (concat (l/deref-in a w/events)
                  (append-sends srv (l/deref-in a (:state srv)) [] (l/deref-in a (:asked srv)))))))
   {:proof
-   [(l/rw [(<- (append-steps srv (l/deref-in a (:state srv)) a asked-in))])
-    (l/unfold server/broadcast-append!)
-    l/dsimp
-    (l/apply (l/doseq-fold (fn [v] (and (= (l/heap v RaftState) (l/heap a RaftState))
-                                        (l/in-world? v (:asked srv))))))
-    [(l/intro acc p same)
-     (l/obtain [_ v] := acc)
-     (l/obtain [same-heap acc-in] := same)
-     (l/simp :at [same-heap acc-in])
-     (l/unfold append-step)
-     (l/if [other (not= p (:id srv))]
-       [(l/simp [other])
-        (l/have hs := (send-entries-step-eq v srv (l/deref-in a (:state srv)) p acc-in (by (l/simp [same-heap])) clk mr))
-        (l/simp [List/getD-eq-getElem?-getD] :at hs)
-        (l/exact hs)]
-       (l/simp [other]))]
-    [(l/intro v p same)
-     (l/obtain [same-heap v-in] := same)
-     (l/unfold append-step send-and-ask-step)
-     l/split
-     [(l/simp [same-heap v-in])]
-     [(l/exact [same-heap v-in])]]
-    [(l/exact [rfl asked-in])]]})
+   [(l/rw [(broadcast-append-world-r a srv asked-in clk mr) hr0])
+    (l/simp [asked-after-sends-r asked-after-sends append-sends-r-zero sends-to-acc-r-zero])]})
 
 (l/deflemma learner-steps
   "learner-step over the learners logs a message to each that isn't a member and updates (:asked srv)."
   [[srv Server] [s RaftState] [ls [:vec :i32]] [v :world]]
-  (l/given [asked-in [(l/in-world? v (:asked srv)) "atom srv.asked is allocated in world v"]]
+  (l/given [asked-in [(l/in-world? v (:asked srv)) "reset! updates :asked in-place only when the atom address is allocated in world v"]]
     (= (reduce (fn [x p] (learner-step srv s x p)) v ls)
        (l/reset-in
          (l/reset-in v (:asked srv) (asked-after-sends srv s (l/deref-in v (:asked srv)) (not-members s ls)))
@@ -829,12 +1092,13 @@
              (l/simp [send-and-ask-step hs ha member self asked-in])])])]) ]})
 
 (l/deflemma broadcast-learners-world
-  "broadcast-learners! logs a leader's messages to the learners that aren't members,
+  "broadcast-learners! at round 0 logs a leader's messages to the learners that aren't members,
   updates (:asked srv), and changes nothing else."
   [[a :world] [srv Server]]
-  (l/given [asked-in [(l/in-world? a (:asked srv)) "atom srv.asked is allocated in world a"]
-            clk [(= ((:clock srv)) 0) "((:clock srv)) equals 0"]
-            mr [(= (:raft.limits/max-room srv) (cluster/max-room)) "srv.raft.limits/max-room equals (cluster/max-room)"]]
+  (l/given [asked-in [(l/in-world? a (:asked srv)) "reset! updates :asked in-place only when the atom address is allocated in world a"]
+            hr0 [(= (:round (l/deref-in a (:heard srv))) 0) "round-0 specialization matches legacy append-sends without a CheckQuorum round"]
+            clk [(= ((:clock srv)) 0) "model server clock is frozen at 0 so asked-at timestamps match send-and-ask-step"]
+            mr [(= (:raft.limits/max-room srv) (cluster/max-room)) "room-of defaults to cluster/max-room when no prior ask is recorded"]]
     (= (l/after a (server/broadcast-learners! srv))
        (if (= (:role (l/deref-in a (:state srv))) :leader)
          (l/reset-in
@@ -847,34 +1111,8 @@
                              (not-members (l/deref-in a (:state srv)) (l/deref-in a (:learners srv))))))
          a)))
   {:proof
-   [(l/unfold server/broadcast-learners!)
-    l/dsimp
-    (l/if [leader (= (:role (l/deref-in a (:state srv))) :leader)]
-      [(l/simp :at leader)
-       (l/simp [leader])
-       (l/have hls := (learner-steps srv (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) a asked-in))
-       (l/simp [List/getD-eq-getElem?-getD] :at hls)
-       (l/rw [(<- hls)])
-       (l/apply (l/doseq-fold (fn [v] (and (= (l/heap v RaftState) (l/heap a RaftState))
-                                           (l/in-world? v (:asked srv))))))
-       [(l/intro acc p same)
-        (l/obtain [_ v] := acc)
-        (l/obtain [same-heap acc-in] := same)
-        (l/simp :at [same-heap acc-in])
-        (l/unfold learner-step)
-        l/split
-        [(l/have hs := (send-entries-step-eq v srv (l/deref-in a (:state srv)) p acc-in (by (l/simp [same-heap])) clk mr))
-         (l/simp [List/getD-eq-getElem?-getD] :at hs)
-         (l/exact hs)]
-        [l/rfl]]
-       [(l/intro v p same)
-        (l/obtain [same-heap v-in] := same)
-        (l/unfold learner-step send-and-ask-step)
-        l/split
-        [(l/simp [same-heap v-in])]
-        [(l/exact [same-heap v-in])]]
-       [(l/exact [rfl asked-in])]]
-      [(l/simp :at leader) (l/simp [leader])])]})
+   [(l/rw [(broadcast-learners-world-r a srv asked-in clk mr) hr0])
+    (l/simp [asked-after-sends-r asked-after-sends sends-to-r sends-to sends-to-acc-r-zero])]})
 
 (l/defprop non-io-heaps-same?
   "RaftState, Heard, :bool, and learners heaps are unchanged from world a to world b."
@@ -930,6 +1168,134 @@
      [(l/simp [non-io-heaps-same?])]]
     [(l/simp [non-io-heaps-same? List/getD-eq-getElem?-getD] :at *)
      l/grind]]})
+
+(l/defspec effective-sync-seq
+  "Effective `:seq` emitted by `raft.server/sync-learners-to-peers!`: an unsynced leader
+  automatically downgrades any non-negative `seq` to a read-only probe (`-1`)."
+  [[s RaftState] [m LearnerMeta] [seq :i64]] :i64
+  (if (or (not= (:role s) :leader)
+          (< seq 0)
+          (= (ops/learner-synced? s m) true))
+    seq
+    -1))
+
+(l/deflemma persist-learners-world
+  "Real `server/persist-learners!` under `WorldServerIO` appends the exact
+  `(learners, learner-meta, event-pos)` record to `w/learner-writes` and leaves `w/events`
+  and all Raft state heaps untouched."
+  [[a :world] [srv Server]]
+  (= (l/after a (server/persist-learners! srv))
+     (l/reset-in a w/learner-writes
+                 (conj (l/deref-in a w/learner-writes)
+                       {:node (:id (l/deref-in a (:state srv)))
+                        :learners (l/deref-in a (:learners srv))
+                        :meta (l/deref-in a (:learner-meta srv))
+                        :event-pos (count (l/deref-in a w/events))})))
+  {:proof
+   [(l/unfold server/persist-learners! w/cproto-WorldIO-ServerIO-io-save-learners!
+              w/WorldServerIO-ServerIO-io-save-learners!)
+    l/dsimp]})
+
+(l/defspec sync-learners-events
+  "The `:sync-learners` `:send` events emitted by `WorldServerIO/io-sync-learners!`
+  when a leader broadcasts its versioned learner list `(ls, m)` with sequence `seq`
+  to every peer returned by `ops/learner-sync-peers`."
+  [[s RaftState] [ls [:vec :i32]] [m LearnerMeta] [seq :i64]] [:vec WorldEvent]
+  (if (= (:role s) :leader)
+    (let [eff (effective-sync-seq s m seq)]
+      (map (fn [p] {:kind :send :node (:id s)
+                    :msgs [(ops/sync-learners-msg (:id s) p (:current-term s) eff (:ver-term m) (:ver-seq m) ls)]
+                    :state s})
+           (ops/learner-sync-peers s m)))
+    []))
+
+(l/defspec sync-learners-step
+  [[s RaftState] [ls [:vec :i32]] [m LearnerMeta] [eff :i64] [v :world] [p :i32]] :world
+  (l/reset-in v w/events
+    (conj (l/deref-in v w/events)
+          {:kind :send :node (:id s)
+           :msgs [(ops/sync-learners-msg (:id s) p (:current-term s) eff (:ver-term m) (:ver-seq m) ls)]
+           :state s})))
+
+(l/deflemma sync-learners-fold
+  [[s RaftState] [ls [:vec :i32]] [m LearnerMeta] [eff :i64] [ps [:vec :i32]] [v :world]]
+  (= (reduce (fn [acc p] (sync-learners-step s ls m eff acc p)) v ps)
+     (l/reset-in v w/events
+       (concat (l/deref-in v w/events)
+               (map (fn [p] {:kind :send :node (:id s)
+                             :msgs [(ops/sync-learners-msg (:id s) p (:current-term s) eff (:ver-term m) (:ver-seq m) ls)]
+                             :state s})
+                    ps))))
+  {:proof
+   [(l/induction ps :generalizing [v] :ih ih
+      [] [(l/simp)]
+      [p & more]
+      [(l/simp :only [List/foldl])
+       (l/rw [(ih _)])
+       (l/simp [sync-learners-step List/append-assoc])])]})
+
+(l/deflemma sync-learners-world
+  "Real `server/sync-learners-to-peers!` under `WorldServerIO` appends the exact
+  `:sync-learners` `:send` events to `w/events` and changes nothing else (and never writes disk)."
+  [[a :world] [srv Server] [seq :i64]]
+  (= (l/after a (server/sync-learners-to-peers! srv seq))
+     (l/reset-in a w/events
+                 (concat (l/deref-in a w/events)
+                         (sync-learners-events (l/deref-in a (:state srv))
+                                               (l/deref-in a (:learners srv))
+                                               (l/deref-in a (:learner-meta srv))
+                                               seq))))
+  {:proof
+   [(l/unfold server/sync-learners-to-peers! w/cproto-WorldIO-ServerIO-io-sync-learners!
+              w/WorldServerIO-ServerIO-io-sync-learners! sync-learners-events effective-sync-seq)
+    l/dsimp
+    (l/if [ld (= (:role (l/deref-in a (:state srv))) :leader)]
+      [(l/simp :at ld)
+       (l/simp [ld])
+       (l/have hls := (sync-learners-fold (l/deref-in a (:state srv))
+                                          (l/deref-in a (:learners srv))
+                                          (l/deref-in a (:learner-meta srv))
+                                          (if (or (< seq 0) (= (ops/learner-synced? (l/deref-in a (:state srv)) (l/deref-in a (:learner-meta srv))) true)) seq -1)
+                                          (by (l/split) [l/omega] [l/omega])
+                                          (ops/learner-sync-peers (l/deref-in a (:state srv)) (l/deref-in a (:learner-meta srv))) a))
+       (l/simp [List/getD-eq-getElem?-getD] :at hls)
+       (l/rw [(<- hls)])
+       (l/apply (l/doseq-fold (fn [_] (= 0 0))))
+       [(l/intro acc p _)
+        (l/obtain [_ v] := acc)
+        (l/simp [sync-learners-step List/getD-eq-getElem?-getD])]
+       [(l/intro _ _ _) l/rfl]
+       [l/rfl]]
+      [(l/simp :at ld)
+       (l/simp [ld])])]})
+
+(l/deflemma sync-learners-preserves-heaps
+  "sync-learners-to-peers! never mutates RaftState, Heard, :bool, or learners heaps."
+  [[a :world] [srv Server] [seq :i64]]
+  (non-io-heaps-same? a (l/after a (server/sync-learners-to-peers! srv seq)))
+  {:proof
+   [(l/rw [(sync-learners-world a srv seq (by l/omega))])
+    (l/simp [non-io-heaps-same?])]})
+
+(l/deflemma idle-leader-sync-peers-empty
+  "When a leader is synced in its current term and every voting peer `p != id` has
+  acknowledged the current learner version in `:write-acks`, `ops/learner-sync-peers`
+  returns `[]`."
+  [[s RaftState] [m LearnerMeta]]
+  (l/given [synced [(= (ops/learner-synced? s m) true) "leader must be synced in its current term before skipping probes"]
+            acked  [(l/forall [p :in (:peers s)]
+                      (l/implies (not= p (:id s)) (l/in? p (:write-acks m))))
+                    "every other voting peer has already acknowledged the leader's current learner version"]]
+    (= (ops/learner-sync-peers s m) []))
+  {:proof
+   [(l/unfold ops/learner-sync-peers)
+    (l/have ld (= (:role s) :leader) :by [(l/unfold ops/learner-synced? :at synced) (l/simp :at synced) (l/exact (And/left synced))])
+    (l/simp [ld synced List/filter-eq-nil-iff])
+    (l/intro p p-in p-nm)
+    (l/if [eq (= p (:id s))]
+      [(l/exact eq)]
+      [(l/have hmem := (acked p p-in eq))
+       (l/simp [core/member? hmem] :at p-nm)])]})
 
 (l/deflemma sends-to-both
   "One list of peers after another, threading the updated :asked table."
@@ -1000,6 +1366,581 @@
     {:proof
      [(l/exact (sends-to-from srv s asked (concat (:peers s) (not-members s learners)) e e-in))]}))
 
+(l/deflemma sends-to-r-from
+  "Each event of sends-to-r is a replication message with real `:round r` to a peer in ps, never to srv itself."
+  [[srv Server] [s RaftState] [asked [:map :i32 Asked]] [r :nat] [ps [:vec :i32]] [e WorldEvent]]
+  (l/given [e-in [(l/in? e (sends-to-r srv s asked r ps)) "restricts e to events emitted by sends-to-r so its destination peer and message shape are known"]]
+    (l/exists [p :i32 room Room]
+      (and (not= p (:id srv)) (= e (send-event srv s (assoc (cluster/replicate-msg s p room) :round r))))))
+  {:proof
+   [(l/induction ps :generalizing [asked] :ih ih
+      [] [(l/simp [sends-to-r sends-to-acc-r mk-sends-acc] :at e-in)]
+      [p & ps]
+      [(l/obtain [hs _] := (sends-to-r-cons srv s asked r p ps))
+       (l/rw [hs] :at e-in)
+       (l/if [self (= p (:id srv))]
+         [(l/simp [self] :at e-in)
+          (l/exact (ih asked e-in))]
+         [(l/simp [self] :at e-in)
+          (l/obtain (or eq in-tail) := e-in)
+          [(l/exact [p (room-of asked p) self eq])]
+          [(l/exact (ih _ in-tail))]])])]})
+
+(l/deflemma sends-to-r-from-in
+  "Each event of sends-to-r is a replication message with `:round r` to a peer in ps (not srv itself)."
+  [[srv Server] [s RaftState] [asked [:map :i32 Asked]] [r :nat] [ps [:vec :i32]] [e WorldEvent]]
+  (l/given [e-in [(l/in? e (sends-to-r srv s asked r ps)) "restricts e to events emitted by sends-to-r so its destination peer and message shape are known"]]
+    (l/exists [p :i32 room Room]
+      (and (l/in? p ps) (not= p (:id srv)) (= e (send-event srv s (assoc (cluster/replicate-msg s p room) :round r))))))
+  {:proof
+   [(l/induction ps :generalizing [asked] :ih ih
+      [] [(l/simp [sends-to-r sends-to-acc-r mk-sends-acc] :at e-in)]
+      [p & ps]
+      [(l/obtain [hs _] := (sends-to-r-cons srv s asked r p ps))
+       (l/rw [hs] :at e-in)
+       (l/if [self (= p (:id srv))]
+         [(l/simp [self] :at e-in)
+          (l/obtain [q rm q-in q-ne q-eq] := (ih asked e-in))
+          (l/exact [q rm (by (l/simp [q-in])) q-ne q-eq])]
+         [(l/simp [self] :at e-in)
+          (l/obtain (or eq in-tail) := e-in)
+          [(l/exact [p (room-of asked p) (by l/simp) self eq])]
+          [(l/obtain [q rm q-in q-ne q-eq] := (ih _ in-tail))
+           (l/exact [q rm (by (l/simp [q-in])) q-ne q-eq])]])])]})
+
+(l/deflemma append-sends-r-from
+  "Each event of append-sends-r is a replication message with `:round r` to a peer or learner, never to srv itself."
+  [[srv Server] [s RaftState] [learners [:vec :i32]] [asked [:map :i32 Asked]] [r :nat] [e WorldEvent]]
+  (l/given [e-in [(l/in? e (append-sends-r srv s learners asked r)) "restricts e to events emitted by append-sends-r so its destination peer and message shape are known"]]
+    (l/exists [p :i32 room Room]
+      (and (not= p (:id srv)) (= e (send-event srv s (assoc (cluster/replicate-msg s p room) :round r))))))
+  {:proof
+   [(l/exact (sends-to-r-from srv s asked r (concat (:peers s) (not-members s learners)) e e-in))]})
+
+(l/defthm leader-heartbeat-quiescence
+  "Steady-state leader heartbeat quiescence (Ongaro §5.2): when an alive, healthy,
+  converged leader (not cut off, not removed, cluster metadata acknowledged by all
+  voting peers) runs `server/tick!`:
+  1. `w/learner-writes` is completely unchanged (ZERO sidecar learner disk writes).
+  2. Every I/O event in `w/events` is strictly a `:send` of a replication message
+     (`:append-entries` or `:install-snapshot`) — ZERO WAL `:persist` disk writes
+     and ZERO extra control RPCs."
+  [[a :world] [srv Server]]
+  (l/given [clock-zero [(= ((:clock srv)) 0) "model server clock reads 0 so asked-at timestamps match broadcast-append-world-r"]
+            mr [(= (:raft.limits/max-room srv) (cluster/max-room)) "server uses standard cluster/max-room replication budget"]
+            alive [(= (l/deref-in a (:alive srv)) true) "stopped servers do nothing on tick"]
+            leads [(= (:role (l/deref-in a (:state srv))) :leader) "heartbeat quiescence applies to leaders"]
+            not-cut [(= (protocol/cut-off? (l/deref-in a (:state srv)) (l/deref-in a (:heard srv)) 0) false)
+                     "a cut-off leader steps down and persists instead of sending a steady-state heartbeat"]
+            not-rem [(= (protocol/should-step-down-removed? (l/deref-in a (:state srv))) false)
+                     "a removed leader steps down and persists instead of sending a steady-state heartbeat"]
+            due [(<= (l/deref-in a (:next-heartbeat srv)) 0) "heartbeat timer is due at time 0"]
+            hb-in [(l/in-world? a (:next-heartbeat srv)) "heartbeat atom is allocated in world a"]
+            hd-in [(l/in-world? a (:heard srv)) "heard atom is allocated in world a"]
+            ask-in [(l/in-world? a (:asked srv)) "asked atom is allocated in world a"]
+            synced [(= (ops/learner-synced? (l/deref-in a (:state srv)) (l/deref-in a (:learner-meta srv))) true)
+                    "leader has completed its initial term metadata probe"]
+            acked [(l/forall [p :in (:peers (l/deref-in a (:state srv)))]
+                     (l/implies (not= p (:id (l/deref-in a (:state srv))))
+                       (l/in? p (:write-acks (l/deref-in a (:learner-meta srv))))))
+                   "all other voting peers have converged on the leader's current learner metadata"]
+            empty-ev [(= (l/len (l/deref-in a w/events)) 0) "start with zero prior events so we inspect only I/O events emitted by this tick"]]
+    (and (= (l/deref-in (l/after a (server/tick! srv)) w/learner-writes)
+            (l/deref-in a w/learner-writes))
+         (l/forall [e :in (l/deref-in (l/after a (server/tick! srv)) w/events)]
+           (and (= (:kind e) :send)
+                (l/forall [msg :in (:msgs e)]
+                  (or (= (:type msg) :append-entries)
+                      (= (:type msg) :install-snapshot)))))))
+  {:proof
+   [(l/have hev-nil (= (l/deref-in a w/events) []) :by [(l/simp :at empty-ev) (l/exact empty-ev)])
+    (l/have hempty := (idle-leader-sync-peers-empty (l/deref-in a (:state srv)) (l/deref-in a (:learner-meta srv)) synced acked))
+    (l/simp [List/getD-eq-getElem?-getD hd-in hb-in] :at [alive leads not-cut not-rem due hev-nil hempty])
+    (l/have hnot-lt := (Int/not-lt-of-ge due))
+    (l/refine [?_ (fn [e e-in] ?_)])
+    [(l/unfold server/tick! server/heartbeat-or-election! server/tick-at! server/alive?)
+     (l/simp [clock-zero mr alive leads not-cut not-rem due hnot-lt hb-in hd-in ask-in
+              broadcast-append-world-r broadcast-learners-world-r sync-learners-world
+              sync-learners-events hempty])]
+    [(l/unfold server/tick! server/heartbeat-or-election! server/tick-at! server/alive? :at e-in)
+     (l/simp [clock-zero mr alive leads not-cut not-rem due hnot-lt hb-in hd-in ask-in
+              broadcast-append-world-r broadcast-learners-world-r sync-learners-world
+              sync-learners-events hempty hev-nil] :at e-in)
+     (l/obtain (or in-app in-lrn) := e-in)
+     [(l/obtain [p room _ eq] := (append-sends-r-from srv _ [] _ _ e in-app))
+      (l/rw [eq])
+      (l/simp [send-event])
+      (l/unfold cluster/replicate-msg)
+      (l/split)
+      [(l/simp [cluster/install-snapshot-msg core/install-snapshot-request])]
+      [(l/simp [cluster/append-msg core/append-request])]]
+     [(l/obtain [p room _ eq] := (sends-to-r-from srv _ _ _ _ e in-lrn))
+      (l/rw [eq])
+      (l/simp [send-event])
+      (l/unfold cluster/replicate-msg)
+      (l/split)
+      [(l/simp [cluster/install-snapshot-msg core/install-snapshot-request])]
+      [(l/simp [cluster/append-msg core/append-request])]]]]})
+
+(l/defmutant learner-sync-peers-syncs-every-tick
+  "Production mutant: ignoring `:write-acks` in `ops/learner-sync-peers` causes a
+  converged leader to emit redundant `:sync-learners` RPCs on every heartbeat tick
+  and MUST be caught by `leader-heartbeat-quiescence`."
+  ops/learner-sync-peers
+  {(filterv (fn [p] (not (core/member? (:write-acks meta) p))) others) others}
+  {:noticed-by [leader-heartbeat-quiescence]})
+
+(l/deflemma promote-pre-events-no-learner-msgs
+  "Every event emitted by `persist!`, `broadcast-append!`, and `broadcast-learners!`
+  during `promote-learner!` carries zero `:sync-learners` or `:sync-learners-ack` messages."
+  [[srv Server] [s RaftState] [ls [:vec :i32]] [asked [:map :i32 Asked]] [r :nat] [e WorldEvent]]
+  (l/given [e-in [(l/in? e (concat (concat [{:kind :persist :node (:id srv) :msgs [] :state s}]
+                                           (append-sends-r srv s [] asked r))
+                                   (if (= (:role s) :leader)
+                                     (sends-to-r srv s (asked-after-sends-r srv s asked r (:peers s)) r (not-members s ls))
+                                     [])))
+                  "e is one of the pre-save WAL/replication events emitted during promote-learner!"]]
+    (l/forall [m :in (:msgs e)]
+      (and (not= (:type m) :sync-learners)
+           (not= (:type m) :sync-learners-ack))))
+  {:proof
+   [(l/intro m hm)
+    (l/simp :at e-in)
+    (l/obtain (or h1 h23) := e-in)
+    [(l/rw [h1] :at hm) (l/simp :at hm)]
+    [(l/obtain (or h2 h3) := h23)
+     [(l/obtain [p room _ eq] := (append-sends-r-from srv s [] asked r e h2))
+      (l/rw [eq] :at hm)
+      (l/simp [send-event] :at hm)
+      (l/rw [hm])
+      (l/unfold cluster/replicate-msg)
+      (l/split)
+      [(l/simp [cluster/install-snapshot-msg core/install-snapshot-request])]
+      [(l/simp [cluster/append-msg core/append-request])]]
+     [(l/if [hl (= (:role s) :leader)]
+        [(l/simp [hl] :at h3)
+         (l/obtain [p room _ eq] := (sends-to-r-from srv s _ r _ e h3))
+         (l/rw [eq] :at hm)
+         (l/simp [send-event] :at hm)
+         (l/rw [hm])
+         (l/unfold cluster/replicate-msg)
+         (l/split)
+         [(l/simp [cluster/install-snapshot-msg core/install-snapshot-request])]
+         [(l/simp [cluster/append-msg core/append-request])]]
+        [(l/simp [hl] :at h3)])]]]})
+
+(l/deflemma promote-tail-event-pos
+  "In `concat (concat pre mid) post`, if every event in `mid` carries no `:sync-learners`
+  or `:sync-learners-ack` message, then any index `k >= len pre` carrying one satisfies
+  `len (concat pre mid) <= k`."
+  [[pre [:vec WorldEvent]] [mid [:vec WorldEvent]] [post [:vec WorldEvent]] [k :nat] [m Message]]
+  (l/given [hno [(l/forall [e :in mid]
+                   (l/forall [mm :in (:msgs e)]
+                     (and (not= (:type mm) :sync-learners)
+                          (not= (:type mm) :sync-learners-ack))))
+                 "no pre-save event in mid emits a learner control RPC"]
+            hk [(and (<= (l/len pre) k) (< k (l/len (concat (concat pre mid) post))))
+                "index k refers to an event emitted during this step"]
+            hm [(l/in? m (:msgs (nth (concat (concat pre mid) post) k)))
+                "m is one of the messages sent by event k"]
+            hty [(or (= (:type m) :sync-learners) (= (:type m) :sync-learners-ack))
+                 "m is a learner sync or ack message"]]
+    (<= (l/len (concat pre mid)) k))
+  {:proof
+   [(l/if [hge (<= (l/len (concat pre mid)) k)]
+      [(l/exact hge)]
+      [(l/have hlt (< k (l/len (concat pre mid))) :by [l/omega])
+       (l/have hge0 (<= (l/len pre) k) :by [l/omega])
+       (l/have hkm (< (- k (l/len pre)) (l/len mid)) :by [(l/simp :at hlt) l/omega])
+       (l/have heq (= (nth (concat (concat pre mid) post) k) (nth mid (- k (l/len pre))))
+         :by [(l/simp [List/getD-eq-getElem?-getD (List/getElem?-append-left hlt) (List/getElem?-append-right hge0) (List/getElem?-append-left hkm)])])
+       (l/rw [heq] :at hm)
+       (l/have hmem (l/in? (nth mid (- k (l/len pre))) mid)
+         :by [(l/simp [List/getD-eq-getElem?-getD (List/getElem?-eq-getElem hkm) List/getElem-mem])])
+       (l/have hbad := (hno _ hmem m hm))
+       (l/simp [hbad] :at hty)])]})
+
+(l/defprop learner-step-keeps-disk-synced?
+  "Write-ahead durability contract for any real server step taking world `a` to `a'`:
+  whenever the node's durable learner state `(learners, ver-term, ver-seq)` changes,
+  `w/learner-writes` appends a matching `LearnerWrite` `lw` for post-step
+  `(:id state, learners, learner-meta)`, AND every `:sync-learners` or `:sync-learners-ack`
+  message emitted during the step sits at event index `k >= (:event-pos lw)` — i.e., the
+  sidecar disk save completes strictly BEFORE any learner RPC or acknowledgement leaves the node."
+  [[a :world] [a' :world] [srv Server]]
+  (let [pre-ls   (l/deref-in a (:learners srv))
+        pre-m    (l/deref-in a (:learner-meta srv))
+        post-ls  (l/deref-in a' (:learners srv))
+        post-m   (l/deref-in a' (:learner-meta srv))
+        pre-lws  (l/deref-in a w/learner-writes)
+        post-lws (l/deref-in a' w/learner-writes)
+        pre-ev   (l/deref-in a w/events)
+        post-ev  (l/deref-in a' w/events)]
+    (l/implies (or (not= post-ls pre-ls)
+                   (not= (:ver-term post-m) (:ver-term pre-m))
+                   (not= (:ver-seq post-m) (:ver-seq pre-m)))
+      (l/exists [lw LearnerWrite]
+        (and (= post-lws (conj pre-lws lw))
+             (= (:node lw) (:id (l/deref-in a' (:state srv))))
+             (= (:learners lw) post-ls)
+             (= (:meta lw) post-m)
+             (l/forall [k :nat]
+               (l/implies (and (<= (l/len pre-ev) k) (< k (l/len post-ev)))
+                 (l/forall [msg :in (:msgs (nth post-ev k))]
+                   (l/implies (or (= (:type msg) :sync-learners)
+                                  (= (:type msg) :sync-learners-ack))
+                     (<= (:event-pos lw) k))))))))))
+
+(l/defthm learner-handlers-keep-disk-synced
+  "End-to-end server-level learner write-ahead durability across ALL real learner
+  handlers (`server/apply-learner-sync!`, `server/apply-learner-ack!`,
+  `server/add-learner!`, and `server/promote-learner!`):
+  1. Whenever any handler changes durable learner state `(learners, ver-term, ver-seq)`,
+     it durably saves the exact post-step state to `w/learner-writes`.
+  2. Every `:sync-learners-ack` reply and `:sync-learners` broadcast emitted during
+     the step is strictly ordered AFTER that disk write (`(:event-pos lw) <= k`)."
+  [[a :world] [srv Server] [msg Message] [peer :i32] [seq :i64]]
+  (l/given [st-in [(l/in-world? a (:state srv)) "server state atom is allocated in world a"]
+            ls-in [(l/in-world? a (:learners srv)) "server learners atom is allocated in world a"]
+            lm-in [(l/in-world? a (:learner-meta srv)) "server learner-meta atom is allocated in world a"]
+            ask-in [(l/in-world? a (:asked srv)) "server asked atom is allocated in world a"]
+            mr [(= (:raft.limits/max-room srv) (cluster/max-room)) "server uses standard cluster/max-room replication budget"]
+            clock-zero [(= ((:clock srv)) 0) "model server clock reads 0 so broadcast-append-world-r applies"]]
+    (and (learner-step-keeps-disk-synced? a (l/after a (server/apply-learner-sync! srv msg)) srv)
+         (learner-step-keeps-disk-synced? a (l/after a (server/apply-learner-ack! srv msg)) srv)
+         (learner-step-keeps-disk-synced? a (l/after a (server/add-learner! srv peer seq)) srv)
+         (learner-step-keeps-disk-synced? a (l/after a (server/promote-learner! srv peer)) srv)))
+  {:proof
+   [(l/refine [?_ ?_ ?_ ?_])
+    ;; 1. server/apply-learner-sync!
+    [(l/unfold learner-step-keeps-disk-synced? server/apply-learner-sync!)
+     l/dsimp
+     (l/intro hchg)
+     (l/if [ht (= (:type msg) :sync-learners)]
+       [(l/if [hc (= (:changed (ops/apply-learner-sync-step (l/deref-in a (:state srv))
+                                                           (l/deref-in a (:learners srv))
+                                                           (l/deref-in a (:learner-meta srv)) msg)) true)]
+          [(l/simp [List/getD-eq-getElem?-getD st-in ls-in lm-in] :at hc)
+           (l/simp [List/getD-eq-getElem?-getD ht hc st-in ls-in lm-in persist-learners-world server/send!
+                    w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send!])
+           (l/split)
+           [(l/simp [List/getD-eq-getElem?-getD st-in ls-in lm-in])
+            (l/intro k hk1 hk2 m hm hty) l/omega]
+           [(l/simp [List/getD-eq-getElem?-getD st-in ls-in lm-in])
+            (l/intro k hk1 hk2 m hm hty) l/omega]]
+          [(l/simp [List/getD-eq-getElem?-getD st-in ls-in lm-in] :at hc)
+           (l/simp [List/getD-eq-getElem?-getD ht hc st-in ls-in lm-in] :at hchg)
+           (l/split :at hchg)
+           [(l/simp [List/getD-eq-getElem?-getD st-in ls-in lm-in server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send!] :at hchg)]
+           [(l/simp [List/getD-eq-getElem?-getD st-in ls-in lm-in] :at hchg)]])]
+       [(l/simp [ht] :at hchg)])]
+    ;; 2. server/apply-learner-ack!
+    [(l/unfold learner-step-keeps-disk-synced? server/apply-learner-ack!)
+     l/dsimp
+     (l/intro hchg)
+     (l/if [ht (= (:type msg) :sync-learners-ack)]
+       [(l/if [hp (= (:persist (ops/apply-learner-ack-step (l/deref-in a (:state srv))
+                                                           (l/deref-in a (:learners srv))
+                                                           (l/deref-in a (:learner-meta srv)) msg)) true)]
+          [(l/simp [List/getD-eq-getElem?-getD st-in ls-in lm-in] :at hp)
+           (l/if [hc (= (:changed (ops/apply-learner-ack-step (l/deref-in a (:state srv))
+                                                              (l/deref-in a (:learners srv))
+                                                              (l/deref-in a (:learner-meta srv)) msg)) true)]
+             [(l/simp [List/getD-eq-getElem?-getD st-in ls-in lm-in] :at hc)
+              (l/if [hb (= (:broadcast (ops/apply-learner-ack-step (l/deref-in a (:state srv))
+                                                                   (l/deref-in a (:learners srv))
+                                                                   (l/deref-in a (:learner-meta srv)) msg)) true)]
+                [(l/simp [List/getD-eq-getElem?-getD st-in ls-in lm-in] :at hb)
+                 (l/simp [List/getD-eq-getElem?-getD ht hc hp hb st-in ls-in lm-in persist-learners-world])
+                 (l/rw [(sync-learners-world _ srv 0 (by l/omega))])
+                 (l/simp [List/getD-eq-getElem?-getD st-in ls-in lm-in])
+                 (l/intro k hk1 hk2 m hm hty) l/omega]
+                [(l/simp [List/getD-eq-getElem?-getD st-in ls-in lm-in] :at hb)
+                 (l/simp [List/getD-eq-getElem?-getD ht hc hp hb st-in ls-in lm-in persist-learners-world])
+                 (l/intro k hk1 hk2 m hm hty) l/omega])]
+             [(l/simp [List/getD-eq-getElem?-getD st-in ls-in lm-in] :at hc)
+              (l/if [hb (= (:broadcast (ops/apply-learner-ack-step (l/deref-in a (:state srv))
+                                                                    (l/deref-in a (:learners srv))
+                                                                    (l/deref-in a (:learner-meta srv)) msg)) true)]
+                [(l/simp [List/getD-eq-getElem?-getD st-in ls-in lm-in] :at hb)
+                 (l/simp [List/getD-eq-getElem?-getD ht hc hp hb st-in ls-in lm-in persist-learners-world] :at hchg)
+                 (l/rw [(sync-learners-world _ srv 0 (by l/omega))] :at hchg)
+                 (l/simp [List/getD-eq-getElem?-getD st-in ls-in lm-in] :at hchg)]
+                [(l/simp [List/getD-eq-getElem?-getD st-in ls-in lm-in] :at hb)
+                 (l/simp [List/getD-eq-getElem?-getD ht hc hp hb st-in ls-in lm-in persist-learners-world] :at hchg)])])]
+          [(l/simp [List/getD-eq-getElem?-getD st-in ls-in lm-in] :at hp)
+           (l/if [hc (= (:changed (ops/apply-learner-ack-step (l/deref-in a (:state srv))
+                                                              (l/deref-in a (:learners srv))
+                                                              (l/deref-in a (:learner-meta srv)) msg)) true)]
+             [(l/simp [List/getD-eq-getElem?-getD st-in ls-in lm-in] :at hc)
+              (l/if [hb (= (:broadcast (ops/apply-learner-ack-step (l/deref-in a (:state srv))
+                                                                   (l/deref-in a (:learners srv))
+                                                                   (l/deref-in a (:learner-meta srv)) msg)) true)]
+                [(l/simp [List/getD-eq-getElem?-getD st-in ls-in lm-in] :at hb)
+                 (l/simp [List/getD-eq-getElem?-getD ht hc hp hb st-in ls-in lm-in] :at hchg)
+                 (l/rw [(sync-learners-world _ srv 0 (by l/omega))] :at hchg)
+                 (l/simp [List/getD-eq-getElem?-getD st-in ls-in lm-in] :at hchg)
+                 (l/unfold ops/apply-learner-ack-step :at [hp hchg])
+                 l/grind]
+                [(l/simp [List/getD-eq-getElem?-getD st-in ls-in lm-in] :at hb)
+                 (l/simp [List/getD-eq-getElem?-getD ht hc hp hb st-in ls-in lm-in] :at hchg)
+                 (l/unfold ops/apply-learner-ack-step :at [hp hchg])
+                 l/grind])]
+             [(l/simp [List/getD-eq-getElem?-getD st-in ls-in lm-in] :at hc)
+              (l/if [hb (= (:broadcast (ops/apply-learner-ack-step (l/deref-in a (:state srv))
+                                                                   (l/deref-in a (:learners srv))
+                                                                   (l/deref-in a (:learner-meta srv)) msg)) true)]
+                [(l/simp [List/getD-eq-getElem?-getD st-in ls-in lm-in] :at hb)
+                 (l/simp [List/getD-eq-getElem?-getD ht hc hp hb st-in ls-in lm-in] :at hchg)
+                 (l/rw [(sync-learners-world _ srv 0 (by l/omega))] :at hchg)
+                 (l/simp [List/getD-eq-getElem?-getD st-in ls-in lm-in] :at hchg)]
+                [(l/simp [List/getD-eq-getElem?-getD st-in ls-in lm-in] :at hb)
+                 (l/simp [List/getD-eq-getElem?-getD ht hc hp hb st-in ls-in lm-in] :at hchg)])])])]
+       [(l/simp [ht] :at hchg)])]
+    ;; 3. server/add-learner!
+    [(l/unfold learner-step-keeps-disk-synced? server/add-learner! server/alive?)
+     l/dsimp
+     (l/intro hchg)
+     (l/if [ha (= (l/deref-in a (:alive srv)) true)]
+       [(l/simp [List/getD-eq-getElem?-getD] :at ha)
+        (l/if [hs (= (ops/learner-synced? (l/deref-in a (:state srv)) (l/deref-in a (:learner-meta srv))) true)]
+          [(l/simp [List/getD-eq-getElem?-getD ls-in lm-in] :at hs)
+           (l/simp [List/getD-eq-getElem?-getD ha hs ls-in lm-in persist-learners-world])
+           (l/rw [(sync-learners-world _ srv seq (by l/omega))])
+           (l/simp [List/getD-eq-getElem?-getD ls-in lm-in])
+           (l/intro k hk1 hk2 m hm hty) l/omega]
+          [(l/simp [List/getD-eq-getElem?-getD ls-in lm-in] :at hs)
+           (l/simp [List/getD-eq-getElem?-getD ha hs ls-in lm-in persist-learners-world])
+           (l/rw [(sync-learners-world _ srv seq (by l/omega))])
+           (l/simp [List/getD-eq-getElem?-getD ls-in lm-in])
+           (l/intro k hk1 hk2 m hm hty) l/omega])]
+       [(l/simp [List/getD-eq-getElem?-getD] :at ha)
+        (l/simp [List/getD-eq-getElem?-getD ha] :at hchg)])]
+    ;; 4. server/promote-learner!
+    [(l/unfold learner-step-keeps-disk-synced? server/promote-learner! server/alive?)
+     l/dsimp
+     (l/intro hchg)
+     (l/if [ha (= (l/deref-in a (:alive srv)) true)]
+       [(l/simp [List/getD-eq-getElem?-getD] :at ha)
+        (l/if [hp (= (:promoted (ops/promote-learner (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) peer)) true)]
+          [(l/simp [List/getD-eq-getElem?-getD st-in ls-in] :at hp)
+           (l/if [hs (= (ops/learner-synced? (:state (ops/promote-learner (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) peer))
+                                             (l/deref-in a (:learner-meta srv))) true)]
+             [(l/simp [List/getD-eq-getElem?-getD st-in ls-in lm-in] :at hs)
+              (l/simp [List/getD-eq-getElem?-getD ha hp hs st-in ls-in lm-in ask-in clock-zero mr
+                       server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist!
+                       broadcast-append-world-r broadcast-learners-world-r persist-learners-world])
+              (l/rw [(sync-learners-world _ srv 0 (by l/omega))])
+              (l/simp [List/getD-eq-getElem?-getD st-in ls-in lm-in ask-in])
+              (l/split)
+              [(l/simp [List/getD-eq-getElem?-getD st-in ls-in lm-in ask-in])
+               (l/intro k hk1 hk2 m hm hty)
+               (l/have hno := (promote-pre-events-no-learner-msgs srv
+                                (:state (ops/promote-learner (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) peer))
+                                (:learners (ops/promote-learner (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) peer))
+                                (l/deref-in a (:asked srv)) (:round (l/deref-in a (:heard srv)))))
+               (l/have hres := (promote-tail-event-pos (l/deref-in a w/events)
+                                 (concat (concat [{:kind :persist :node (:id srv) :msgs []
+                                                   :state (:state (ops/promote-learner (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) peer))}]
+                                                 (append-sends-r srv (:state (ops/promote-learner (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) peer)) [] (l/deref-in a (:asked srv)) (:round (l/deref-in a (:heard srv)))))
+                                         (sends-to-r srv (:state (ops/promote-learner (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) peer))
+                                                     (asked-after-sends-r srv (:state (ops/promote-learner (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) peer)) (l/deref-in a (:asked srv)) (:round (l/deref-in a (:heard srv))) (:peers (:state (ops/promote-learner (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) peer))))
+                                                     (:round (l/deref-in a (:heard srv)))
+                                                     (not-members (:state (ops/promote-learner (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) peer))
+                                                                  (:learners (ops/promote-learner (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) peer)))))
+                                 (sync-learners-events (:state (ops/promote-learner (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) peer))
+                                                       (:learners (ops/promote-learner (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) peer))
+                                                       (ops/bump-learner-ver (:state (ops/promote-learner (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) peer))
+                                                                             (l/deref-in a (:learner-meta srv)))
+                                                       0)
+                                 k m
+                                 (by (l/intro e he) (l/simp [List/getD-eq-getElem?-getD st-in ls-in lm-in ask-in] :at [he hno]) (l/obtain (or he1 he2) := he) [(l/rw [he1]) (l/simp)] [(l/apply (hno e)) l/simp-all])
+                                 (by (l/simp [List/getD-eq-getElem?-getD List/append-assoc st-in ls-in lm-in ask-in]) (l/refine [hk1 (by l/omega)]))
+                                 (by (l/simp [List/getD-eq-getElem?-getD List/append-assoc st-in ls-in lm-in ask-in]) (l/exact hm))
+                                 hty))
+               (l/simp [List/getD-eq-getElem?-getD List/append-assoc st-in ls-in lm-in ask-in] :at [hres :goal])
+               l/omega]
+              [(l/simp [List/getD-eq-getElem?-getD st-in ls-in lm-in ask-in])
+               (l/intro k hk1 hk2 m hm hty)
+               (l/have hno := (promote-pre-events-no-learner-msgs srv
+                                (:state (ops/promote-learner (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) peer))
+                                (:learners (ops/promote-learner (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) peer))
+                                (l/deref-in a (:asked srv)) (:round (l/deref-in a (:heard srv)))))
+               (l/have hres := (promote-tail-event-pos (l/deref-in a w/events)
+                                 (concat [{:kind :persist :node (:id srv) :msgs []
+                                           :state (:state (ops/promote-learner (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) peer))}]
+                                         (append-sends-r srv (:state (ops/promote-learner (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) peer)) [] (l/deref-in a (:asked srv)) (:round (l/deref-in a (:heard srv)))))
+                                 (sync-learners-events (:state (ops/promote-learner (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) peer))
+                                                       (:learners (ops/promote-learner (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) peer))
+                                                       (ops/bump-learner-ver (:state (ops/promote-learner (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) peer))
+                                                                             (l/deref-in a (:learner-meta srv)))
+                                                       0)
+                                 k m
+                                 (by (l/intro e he) (l/simp [List/getD-eq-getElem?-getD st-in ls-in lm-in ask-in] :at [he hno]) (l/obtain (or he1 he2) := he) [(l/rw [he1]) (l/simp)] [(l/apply (hno e)) l/simp-all])
+                                 (by (l/simp [List/getD-eq-getElem?-getD List/append-assoc st-in ls-in lm-in ask-in]) (l/refine [hk1 (by l/omega)]))
+                                 (by (l/simp [List/getD-eq-getElem?-getD List/append-assoc st-in ls-in lm-in ask-in]) (l/exact hm))
+                                 hty))
+               (l/simp [List/getD-eq-getElem?-getD List/append-assoc st-in ls-in lm-in ask-in] :at [hres :goal])
+               l/omega]]
+             [(l/simp [List/getD-eq-getElem?-getD st-in ls-in lm-in] :at hs)
+              (l/simp [List/getD-eq-getElem?-getD ha hp hs st-in ls-in lm-in ask-in clock-zero mr
+                       server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist!
+                       broadcast-append-world-r broadcast-learners-world-r persist-learners-world])
+              (l/rw [(sync-learners-world _ srv 0 (by l/omega))])
+              (l/simp [List/getD-eq-getElem?-getD st-in ls-in lm-in ask-in])
+              (l/split)
+              [(l/simp [List/getD-eq-getElem?-getD st-in ls-in lm-in ask-in])
+               (l/intro k hk1 hk2 m hm hty)
+               (l/have hno := (promote-pre-events-no-learner-msgs srv
+                                (:state (ops/promote-learner (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) peer))
+                                (:learners (ops/promote-learner (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) peer))
+                                (l/deref-in a (:asked srv)) (:round (l/deref-in a (:heard srv)))))
+               (l/have hres := (promote-tail-event-pos (l/deref-in a w/events)
+                                 (concat (concat [{:kind :persist :node (:id srv) :msgs []
+                                                   :state (:state (ops/promote-learner (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) peer))}]
+                                                 (append-sends-r srv (:state (ops/promote-learner (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) peer)) [] (l/deref-in a (:asked srv)) (:round (l/deref-in a (:heard srv)))))
+                                         (sends-to-r srv (:state (ops/promote-learner (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) peer))
+                                                     (asked-after-sends-r srv (:state (ops/promote-learner (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) peer)) (l/deref-in a (:asked srv)) (:round (l/deref-in a (:heard srv))) (:peers (:state (ops/promote-learner (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) peer))))
+                                                     (:round (l/deref-in a (:heard srv)))
+                                                     (not-members (:state (ops/promote-learner (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) peer))
+                                                                  (:learners (ops/promote-learner (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) peer)))))
+                                 (sync-learners-events (:state (ops/promote-learner (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) peer))
+                                                       (:learners (ops/promote-learner (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) peer))
+                                                       (l/deref-in a (:learner-meta srv))
+                                                       0)
+                                 k m
+                                 (by (l/intro e he) (l/simp [List/getD-eq-getElem?-getD st-in ls-in lm-in ask-in] :at [he hno]) (l/obtain (or he1 he2) := he) [(l/rw [he1]) (l/simp)] [(l/apply (hno e)) l/simp-all])
+                                 (by (l/simp [List/getD-eq-getElem?-getD List/append-assoc st-in ls-in lm-in ask-in]) (l/refine [hk1 (by l/omega)]))
+                                 (by (l/simp [List/getD-eq-getElem?-getD List/append-assoc st-in ls-in lm-in ask-in]) (l/exact hm))
+                                 hty))
+               (l/simp [List/getD-eq-getElem?-getD List/append-assoc st-in ls-in lm-in ask-in] :at [hres :goal])
+               l/omega]
+              [(l/simp [List/getD-eq-getElem?-getD st-in ls-in lm-in ask-in])
+               (l/intro k hk1 hk2 m hm hty)
+               (l/have hno := (promote-pre-events-no-learner-msgs srv
+                                (:state (ops/promote-learner (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) peer))
+                                (:learners (ops/promote-learner (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) peer))
+                                (l/deref-in a (:asked srv)) (:round (l/deref-in a (:heard srv)))))
+               (l/have hres := (promote-tail-event-pos (l/deref-in a w/events)
+                                 (concat [{:kind :persist :node (:id srv) :msgs []
+                                           :state (:state (ops/promote-learner (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) peer))}]
+                                         (append-sends-r srv (:state (ops/promote-learner (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) peer)) [] (l/deref-in a (:asked srv)) (:round (l/deref-in a (:heard srv)))))
+                                 (sync-learners-events (:state (ops/promote-learner (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) peer))
+                                                       (:learners (ops/promote-learner (l/deref-in a (:state srv)) (l/deref-in a (:learners srv)) peer))
+                                                       (l/deref-in a (:learner-meta srv))
+                                                       0)
+                                 k m
+                                 (by (l/intro e he) (l/simp [List/getD-eq-getElem?-getD st-in ls-in lm-in ask-in] :at [he hno]) (l/obtain (or he1 he2) := he) [(l/rw [he1]) (l/simp)] [(l/apply (hno e)) l/simp-all])
+                                 (by (l/simp [List/getD-eq-getElem?-getD List/append-assoc st-in ls-in lm-in ask-in]) (l/refine [hk1 (by l/omega)]))
+                                 (by (l/simp [List/getD-eq-getElem?-getD List/append-assoc st-in ls-in lm-in ask-in]) (l/exact hm))
+                                 hty))
+               (l/simp [List/getD-eq-getElem?-getD List/append-assoc st-in ls-in lm-in ask-in] :at [hres :goal])
+               l/omega]])]
+          [(l/simp [List/getD-eq-getElem?-getD st-in ls-in] :at hp)
+           (l/simp [List/getD-eq-getElem?-getD ha hp st-in ls-in] :at hchg)])]
+       [(l/simp [List/getD-eq-getElem?-getD] :at ha)
+        (l/simp [List/getD-eq-getElem?-getD ha] :at hchg)])]]})
+
+(l/defmutant apply-learner-sync-skips-persist-mutant
+  "Production mutant: dropping `(persist-learners! server)` in `server/apply-learner-sync!`
+  lets a follower acknowledge a learner without saving it to disk and MUST be caught by
+  `learner-handlers-keep-disk-synced`."
+  server/apply-learner-sync!
+  {(when (:changed r)
+     (reset! (:learners server) (:learners r))
+     (reset! (:learner-meta server) (:meta r))
+     (persist-learners! server))
+   (when (:changed r)
+     (reset! (:learners server) (:learners r))
+     (reset! (:learner-meta server) (:meta r)))}
+  {:noticed-by [learner-handlers-keep-disk-synced]})
+
+(l/defmutant apply-learner-sync-sends-ack-before-persist-mutant
+  "Production mutant: sending `:sync-learners-ack` BEFORE `(persist-learners! server)` in
+  `server/apply-learner-sync!` violates write-ahead ordering (crash between send and save
+  loses an acknowledged learner) and MUST be caught by `learner-handlers-keep-disk-synced`."
+  server/apply-learner-sync!
+  {(let [s (deref (:state server))
+         r (ops/apply-learner-sync-step s (deref (:learners server)) (deref (:learner-meta server)) msg)]
+     (when (:changed r)
+       (reset! (:learners server) (:learners r))
+       (reset! (:learner-meta server) (:meta r))
+       (persist-learners! server))
+     (when (:reply r)
+       (send! server (:from msg) (:reply r))))
+   (let [s (deref (:state server))
+         r (ops/apply-learner-sync-step s (deref (:learners server)) (deref (:learner-meta server)) msg)]
+     (when (:changed r)
+       (reset! (:learners server) (:learners r))
+       (reset! (:learner-meta server) (:meta r)))
+     (when (:reply r)
+       (send! server (:from msg) (:reply r)))
+     (when (:changed r)
+       (persist-learners! server)))}
+  {:noticed-by [learner-handlers-keep-disk-synced]})
+
+(l/defmutant apply-learner-ack-skips-persist-mutant
+  "Production mutant: dropping `(when (:persist r) (persist-learners! server))` in
+  `server/apply-learner-ack!` loses adopted learner state on leader crash and MUST be
+  caught by `learner-handlers-keep-disk-synced`."
+  server/apply-learner-ack!
+  {(when (:persist r) (persist-learners! server)) nil}
+  {:noticed-by [learner-handlers-keep-disk-synced]})
+
+(l/defmutant add-learner-skips-persist-mutant
+  "Production mutant: dropping `(persist-learners! server)` in `server/add-learner!`
+  loses newly added learners on leader crash and MUST be caught by
+  `learner-handlers-keep-disk-synced`."
+  server/add-learner!
+  {(persist-learners! server) nil}
+  {:noticed-by [learner-handlers-keep-disk-synced]})
+
+(l/defmutant promote-learner-skips-persist-mutant
+  "Production mutant: dropping `(persist-learners! server)` in `server/promote-learner!`
+  leaves stale learner metadata on disk after promotion and MUST be caught by
+  `learner-handlers-keep-disk-synced`."
+  server/promote-learner!
+  {(persist-learners! server) nil}
+  {:noticed-by [learner-handlers-keep-disk-synced]})
+
+(l/deflemma sends-step-r-congr-id
+  [[srv1 Server] [srv2 Server] [s RaftState] [r :nat] [acc SendsAcc] [p :i32]]
+  (l/given [same-id [(= (:id srv1) (:id srv2)) "sends-step-r tags events with (:id srv), so equal server IDs yield identical events"]]
+    (= (sends-step-r srv1 s r acc p) (sends-step-r srv2 s r acc p)))
+  {:proof [(l/simp [sends-step-r send-event same-id])]})
+
+(l/deflemma sends-to-r-congr-id
+  [[srv1 Server] [srv2 Server] [s RaftState] [asked [:map :i32 Asked]] [r :nat] [ps [:vec :i32]]]
+  (l/given [same-id [(= (:id srv1) (:id srv2)) "sends-step-r tags events with (:id srv), so equal server IDs yield identical events"]]
+    (= (sends-to-r srv1 s asked r ps) (sends-to-r srv2 s asked r ps)))
+  {:proof
+   [(l/unfold sends-to-r sends-to-acc-r)
+    (l/have h (l/forall [acc SendsAcc]
+                (= (reduce (fn [a p] (sends-step-r srv1 s r a p)) acc ps)
+                   (reduce (fn [a p] (sends-step-r srv2 s r a p)) acc ps)))
+      :by [(l/induction ps :ih ih
+             [] [(l/intro acc) l/rfl]
+             [p & more]
+             [(l/intro acc)
+              (l/simp :only [List/foldl])
+              (l/rw [(sends-step-r-congr-id srv1 srv2 s r acc p same-id)])
+              (l/exact (ih _))])])
+    (l/rw [(h (mk-sends-acc [] asked))])]})
+
+(l/deflemma append-sends-r-congr-id
+  "append-sends-r depends on srv only through (:id srv), never its atom addresses."
+  [[srv1 Server] [srv2 Server] [s RaftState] [learners [:vec :i32]] [asked [:map :i32 Asked]] [r :nat]]
+  (l/given [same-id [(= (:id srv1) (:id srv2)) "sends-step-r tags events with (:id srv), so equal server IDs yield identical events"]]
+    (= (append-sends-r srv1 s learners asked r) (append-sends-r srv2 s learners asked r)))
+  {:proof [(l/unfold append-sends-r) (l/exact (sends-to-r-congr-id srv1 srv2 s asked r _ same-id))]})
+
+(l/deflemma listen-nobody-leader-round
+  "listen from nobody-heard at time 0 for a leader sets :round to 1."
+  [[s RaftState]]
+  (l/given [leader [(= (:role s) :leader) "protocol/listen only opens a new CheckQuorum round when s is a leader"]]
+    (= (:round (protocol/listen s (protocol/nobody-heard) 0 150)) 1))
+  {:proof [(l/simp [protocol/listen protocol/nobody-heard leader])]})
+
 (l/deflemma append-sends-none
   "Without learners it is a message to each peer."
   [[srv Server] [s RaftState] [asked [:map :i32 Asked]]]
@@ -1008,13 +1949,13 @@
 
 (l/deflemma sends-step-congr-id
   [[srv1 Server] [srv2 Server] [s RaftState] [acc SendsAcc] [p :i32]]
-  (l/given [same-id [(= (:id srv1) (:id srv2)) "srv1 has server id srv2.id"]]
+  (l/given [same-id [(= (:id srv1) (:id srv2)) "sends-step-r tags events with (:id srv), so equal server IDs yield identical events"]]
     (= (sends-step srv1 s acc p) (sends-step srv2 s acc p)))
   {:proof [(l/simp [sends-step send-event same-id])]})
 
 (l/deflemma sends-to-congr-id
   [[srv1 Server] [srv2 Server] [s RaftState] [asked [:map :i32 Asked]] [ps [:vec :i32]]]
-  (l/given [same-id [(= (:id srv1) (:id srv2)) "srv1 has server id srv2.id"]]
+  (l/given [same-id [(= (:id srv1) (:id srv2)) "sends-step-r tags events with (:id srv), so equal server IDs yield identical events"]]
     (= (sends-to srv1 s asked ps) (sends-to srv2 s asked ps)))
   {:proof
    [(l/unfold sends-to sends-to-acc)
@@ -1033,7 +1974,7 @@
 (l/deflemma append-sends-congr-id
   "append-sends depends on srv only through (:id srv), never its atom addresses."
   [[srv1 Server] [srv2 Server] [s RaftState] [learners [:vec :i32]] [asked [:map :i32 Asked]]]
-  (l/given [same-id [(= (:id srv1) (:id srv2)) "srv1 has server id srv2.id"]]
+  (l/given [same-id [(= (:id srv1) (:id srv2)) "sends-step-r tags events with (:id srv), so equal server IDs yield identical events"]]
     (= (append-sends srv1 s learners asked) (append-sends srv2 s learners asked)))
   {:proof [(l/unfold append-sends) (l/exact (sends-to-congr-id srv1 srv2 s asked _ same-id))]})
 
@@ -1047,11 +1988,39 @@
            (l/rw [(And/left (sends-to-both srv s asked (:peers s) (not-members s learners)))])
            (l/simp [not-members])]})
 
+(l/deflemma sends-to-r-both
+  "One list of peers after another with `:round r`, threading the updated :asked table."
+  [[srv Server] [s RaftState] [asked [:map :i32 Asked]] [r :nat] [ps [:vec :i32]] [qs [:vec :i32]]]
+  (and (= (sends-to-r srv s asked r (concat ps qs))
+          (concat (sends-to-r srv s asked r ps)
+                  (sends-to-r srv s (asked-after-sends-r srv s asked r ps) r qs)))
+       (= (asked-after-sends-r srv s asked r (concat ps qs))
+          (asked-after-sends-r srv s (asked-after-sends-r srv s asked r ps) r qs)))
+  {:proof
+   [(l/unfold sends-to-r asked-after-sends-r sends-to-acc-r)
+    (l/rw [List/foldl-append])
+    (l/have h := (sends-to-acc-r-fold srv s r qs
+                                      (:evs (reduce (fn [acc p] (sends-step-r srv s r acc p)) (mk-sends-acc [] asked) ps))
+                                      (:asked (reduce (fn [acc p] (sends-step-r srv s r acc p)) (mk-sends-acc [] asked) ps))))
+    (l/simp [sends-to-r asked-after-sends-r sends-to-acc-r mk-sends-acc] :at [h :goal])
+    (l/rw [h])
+    (l/simp)]})
+
+(l/deflemma append-sends-r-both
+  "What broadcast-append! and then broadcast-learners! log with `:round r`."
+  [[srv Server] [s RaftState] [learners [:vec :i32]] [asked [:map :i32 Asked]] [r :nat]]
+  (= (append-sends-r srv s learners asked r)
+     (concat (append-sends-r srv s [] asked r)
+             (sends-to-r srv s (asked-after-sends-r srv s asked r (:peers s)) r (not-members s learners))))
+  {:proof [(l/unfold append-sends-r)
+           (l/rw [(And/left (sends-to-r-both srv s asked r (:peers s) (not-members s learners)))])
+           (l/simp [not-members])]})
+
 (l/deflemma sends-to-fresh-nodup
   "Over distinct peers none of which currently owe an answer, every peer gets max-room."
   [[srv Server] [s RaftState] [asked [:map :i32 Asked]] [ps [:vec :i32]]]
   (l/given [nd (distinct-ids? ps)
-            fresh [(l/forall [p :in ps] (= (get asked p) nil)) "every p in ps satisfies (= (get asked p) nil)"]]
+            fresh [(l/forall [p :in ps] (= (get asked p) nil)) "no peer in ps has an unacknowledged in-flight batch, so room-of grants full max-room"]]
     (= (sends-to srv s asked ps)
        (mapcat (fn [p] (if (not= p (:id srv)) [(send-event srv s (cluster/replicate-msg s p (cluster/max-room)))] [])) ps)))
   {:proof
@@ -1078,11 +2047,36 @@
                    [(l/simp :at he) (l/simp [he l/get-after-assoc qne (fresh q (by (l/simp [q-in])))])])])
           (l/simp [self hr htail])])])]})
 
-(l/deflemma request-vote-round
-  "A freshly built RequestVote message has the default CheckQuorum `:round`."
-  [[s RaftState] [p :i32]]
-  (= (assoc (cluster/request-vote-msg s p) :round (w/default-round)) (cluster/request-vote-msg s p))
-  {:proof [(l/simp [cluster/request-vote-msg core/vote-request w/default-round core/append-request])]})
+(l/deflemma sends-to-r-fresh-nodup
+  "Over distinct peers none of which currently owe an answer, every peer gets max-room with `:round r`."
+  [[srv Server] [s RaftState] [asked [:map :i32 Asked]] [r :nat] [ps [:vec :i32]]]
+  (l/given [nd (distinct-ids? ps)
+            fresh [(l/forall [p :in ps] (= (get asked p) nil)) "no peer in ps has an unacknowledged in-flight batch, so room-of grants full max-room"]]
+    (= (sends-to-r srv s asked r ps)
+       (mapcat (fn [p] (if (not= p (:id srv)) [(send-event srv s (assoc (cluster/replicate-msg s p (cluster/max-room)) :round r))] [])) ps)))
+  {:proof
+   [(l/induction ps :generalizing [asked] :ih ih
+      [] (l/simp [sends-to-r sends-to-acc-r mk-sends-acc])
+      [p & ps]
+      [(l/obtain [p-notin nd-ps] := (Iff/forward List/nodup-cons nd))
+       (l/obtain [hs _] := (sends-to-r-cons srv s asked r p ps))
+       (l/rw [hs])
+       (l/have fp (= (get asked p) nil) := (fresh p (by l/simp)))
+       (l/have hr (= (room-of asked p) (cluster/max-room)) :by [(l/simp [room-of fp])])
+       (l/if [self (= p (:id srv))]
+         [(l/have htail := (ih asked nd-ps (fn [q q-in] (fresh q (by (l/simp [q-in]))))))
+          (l/simp [self htail])]
+         [(l/have htail
+            (= (sends-to-r srv s (asked-after-send asked p (assoc (cluster/replicate-msg s p (cluster/max-room)) :round r)) r ps)
+               (mapcat (fn [p] (if (not= p (:id srv)) [(send-event srv s (assoc (cluster/replicate-msg s p (cluster/max-room)) :round r))] [])) ps))
+            :by [(l/apply (ih _ nd-ps))
+                 (l/intro q q-in)
+                 (l/have qne (not= q p) :by [(l/intro eq) (l/subst eq) (l/exact (p-notin q-in))])
+                 (l/unfold asked-after-send)
+                 (l/if [he (= (empty? (:entries (assoc (cluster/replicate-msg s p (cluster/max-room)) :round r))) true)]
+                   [(l/simp :at he) (l/simp [he (fresh q (by (l/simp [q-in])))])]
+                   [(l/simp :at he) (l/simp [he l/get-after-assoc qne (fresh q (by (l/simp [q-in])))])])])
+          (l/simp [self hr htail])])])]})
 
 (l/deflemma broadcast-vote-world
   "broadcast-vote! logs a send of each of vote-msgs, with the state it reads,
@@ -1100,7 +2094,7 @@
     (l/simp :only [List/foldl-map])
     (l/apply (l/doseq-fold (fn [v] (= (l/heap v RaftState) (l/heap a RaftState)))))
     [(l/intro acc p same-heap)
-     (l/simp [send-step server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event send-event same-heap request-vote-round])]
+     (l/simp [send-step server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event send-event same-heap])]
     [(l/intro v p same-heap)
      (l/simp [send-step same-heap])]
     [l/rfl]]})
@@ -1176,11 +2170,11 @@
     (l/unfold c/vote-of :at votes)
     (l/simp [t1 t2 t3 t4] :at votes)]}))
 
-(l/deflemma append-msg-ok
-  "AppendEntries from a leader that voted for itself, at a valid snapshot
-  boundary, to another node or back to the node that answered it: ok at the
-  leader's state."
-  [[step Step] [s RaftState] [p :i32] [room Room]]
+(l/deflemma append-msg-ok-r
+  "AppendEntries with real CheckQuorum `:round r` from a leader that voted for itself,
+  at a valid snapshot boundary, to another node or back to the node that answered it:
+  ok at the leader's state."
+  [[step Step] [s RaftState] [p :i32] [room Room] [r :nat]]
   (l/given [
     leader (leader-role? s)
     self (voted-for-self? s)
@@ -1193,11 +2187,11 @@
                 (or (= (:type (:msg step)) :append-entries)
                     (= (:type (:msg step)) :install-snapshot)
                     (= (:type (:msg step)) :append-entries-response)))) "at least one case holds: (not= p (:id s)) or (and (delivered? step) (= p (:from (:msg step))) (or (= (..."]]
-    (send-ok? step s (cluster/append-msg s p room))
+    (send-ok? step s (assoc (cluster/append-msg s p room) :round r))
     {:proof
-   [(l/have to-p (= (:to (cluster/append-msg s p room)) p)
+   [(l/have to-p (= (:to (assoc (cluster/append-msg s p room) :round r)) p)
       :by (l/simp [cluster/append-msg core/append-request]))
-    (l/have from-s (= (:from (cluster/append-msg s p room)) (:id s))
+    (l/have from-s (= (:from (assoc (cluster/append-msg s p room) :round r)) (:id s))
       :by (l/simp [cluster/append-msg core/append-request]))
     (l/unfold send-ok? vote-at?)
     (l/refine [?_ from-s (fn [_] leader) ?_ ?_ ?_
@@ -1220,6 +2214,80 @@
      (l/rw [to-p from-s])
      (l/exact to)]]}))
 
+(l/deflemma append-msg-ok
+  "AppendEntries from a leader that voted for itself, at a valid snapshot
+  boundary, to another node or back to the node that answered it: ok at the
+  leader's state."
+  [[step Step] [s RaftState] [p :i32] [room Room]]
+  (l/given [
+    leader (leader-role? s)
+    self (voted-for-self? s)
+    real (real-id? (:id s))
+    boundary [(or (<= (l/int (:snapshot-index s)) 0)
+                 (< (l/int (:snapshot-index s)) (l/int (core/next-index s p)))) "at least one case holds: (<= (l/int (:snapshot-index s)) 0) or (< (l/int (:snapshot-index s)) (l/int (core/next-index s ..."]
+    to [(or (not= p (:id s))
+           (and (delivered? step)
+                (= p (:from (:msg step)))
+                (or (= (:type (:msg step)) :append-entries)
+                    (= (:type (:msg step)) :install-snapshot)
+                    (= (:type (:msg step)) :append-entries-response)))) "at least one case holds: (not= p (:id s)) or (and (delivered? step) (= p (:from (:msg step))) (or (= (..."]]
+    (send-ok? step s (cluster/append-msg s p room))
+    {:proof
+     [(l/have h := (append-msg-ok-r step s p room 0 leader self real boundary to))
+      (l/have hz (= (assoc (cluster/append-msg s p room) :round 0) (cluster/append-msg s p room))
+        :by [(l/simp [cluster/append-msg core/append-request])])
+      (l/rw [hz] :at h)
+      (l/exact h)]}))
+
+(l/deflemma replicate-msg-ok-r
+  "replicate-msg with real CheckQuorum `:round r` from a leader that voted for itself,
+  to another node or back to the node that answered it: ok at the leader's state."
+  [[step Step] [s RaftState] [p :i32] [room Room] [r :nat]]
+  (l/given [
+    leader (leader-role? s)
+    self (voted-for-self? s)
+    real (real-id? (:id s))
+    to [(or (not= p (:id s))
+           (and (delivered? step)
+                (= p (:from (:msg step)))
+                (or (= (:type (:msg step)) :append-entries)
+                    (= (:type (:msg step)) :install-snapshot)
+                    (= (:type (:msg step)) :append-entries-response)))) "at least one case holds: (not= p (:id s)) or (and (delivered? step) (= p (:from (:msg step))) (or (= (..."]]
+    (send-ok? step s (assoc (cluster/replicate-msg s p room) :round r))
+    {:proof
+   [(l/unfold cluster/replicate-msg)
+    (l/if [pos (< 0 (:snapshot-index s))]
+      [(l/have pos-i (< 0 (l/int (:snapshot-index s)))
+         :by [(l/exact pos)])
+       (l/if [le (<= (core/next-index s p) (:snapshot-index s))]
+         ;; InstallSnapshot branch
+         [(l/simp :only [pos le ite-true])
+          (l/have to-p (= (:to (assoc (cluster/install-snapshot-msg s p) :round r)) p)
+            :by (l/simp [cluster/install-snapshot-msg core/install-snapshot-request]))
+          (l/have from-s (= (:from (assoc (cluster/install-snapshot-msg s p) :round r)) (:id s))
+            :by (l/simp [cluster/install-snapshot-msg core/install-snapshot-request]))
+          (l/unfold send-ok? vote-at?)
+          (l/refine [?_ from-s (fn [_] leader)
+                     (by (l/simp [c/appended-entries cluster/install-snapshot-msg core/install-snapshot-request]))
+                     (fn [reply] (by (l/simp [cluster/install-snapshot-msg core/install-snapshot-request] :at reply)))
+                     (fn [_] (by (l/rw [to-p from-s]) (l/exact to)))
+                     (Or/left (by (l/simp [c/appended-entries cluster/install-snapshot-msg core/install-snapshot-request])))
+                     (fn [_] [(by (l/rw [to-p]) (l/simp [cluster/install-snapshot-msg core/install-snapshot-request])) pos-i])
+                     (fn [ae] (by (l/simp [cluster/install-snapshot-msg core/install-snapshot-request] :at ae)))])
+          (l/intro _)
+          (l/have voted := (And/left (self (Or/right leader))))
+          (l/simp [c/vote-of cluster/install-snapshot-msg core/install-snapshot-request voted real])]
+         ;; AppendEntries branch with snapshot-index > 0 and next > snapshot-index
+         [(l/have gt (< (l/int (:snapshot-index s)) (l/int (core/next-index s p)))
+            :by [l/omega])
+          (l/simp :only [pos le ite-true ite-false])
+          (l/exact (append-msg-ok-r step s p room r leader self real (Or/right gt) to))])]
+      ;; AppendEntries branch with snapshot-index <= 0
+      [(l/have nonpos (<= (l/int (:snapshot-index s)) 0)
+         :by [(l/simp :at pos) l/omega])
+       (l/simp :only [pos ite-false])
+       (l/exact (append-msg-ok-r step s p room r leader self real (Or/left nonpos) to))])]}))
+
 (l/deflemma replicate-msg-ok
   "replicate-msg from a leader that voted for itself, to another node or
   back to the node that answered it: ok at the leader's state."
@@ -1236,38 +2304,9 @@
                     (= (:type (:msg step)) :append-entries-response)))) "at least one case holds: (not= p (:id s)) or (and (delivered? step) (= p (:from (:msg step))) (or (= (..."]]
     (send-ok? step s (cluster/replicate-msg s p room))
     {:proof
-   [(l/unfold cluster/replicate-msg)
-    (l/if [pos (< 0 (:snapshot-index s))]
-      [(l/have pos-i (< 0 (l/int (:snapshot-index s)))
-         :by [(l/exact pos)])
-       (l/if [le (<= (core/next-index s p) (:snapshot-index s))]
-         ;; InstallSnapshot branch
-         [(l/simp :only [pos le ite-true])
-          (l/have to-p (= (:to (cluster/install-snapshot-msg s p)) p)
-            :by (l/simp [cluster/install-snapshot-msg core/install-snapshot-request]))
-          (l/have from-s (= (:from (cluster/install-snapshot-msg s p)) (:id s))
-            :by (l/simp [cluster/install-snapshot-msg core/install-snapshot-request]))
-          (l/unfold send-ok? vote-at?)
-          (l/refine [?_ from-s (fn [_] leader)
-                     (by (l/simp [c/appended-entries cluster/install-snapshot-msg core/install-snapshot-request]))
-                     (fn [reply] (by (l/simp [cluster/install-snapshot-msg core/install-snapshot-request] :at reply)))
-                     (fn [_] (by (l/rw [to-p from-s]) (l/exact to)))
-                     (Or/left (by (l/simp [c/appended-entries cluster/install-snapshot-msg core/install-snapshot-request])))
-                     (fn [_] [(by (l/rw [to-p])) pos-i])
-                     (fn [ae] (by (l/simp [cluster/install-snapshot-msg core/install-snapshot-request] :at ae)))])
-          (l/intro _)
-          (l/have voted := (And/left (self (Or/right leader))))
-          (l/simp [c/vote-of cluster/install-snapshot-msg core/install-snapshot-request voted real])]
-         ;; AppendEntries branch with snapshot-index > 0 and next > snapshot-index
-         [(l/have gt (< (l/int (:snapshot-index s)) (l/int (core/next-index s p)))
-            :by [l/omega])
-          (l/simp :only [pos le ite-true ite-false])
-          (l/exact (append-msg-ok step s p room leader self real (Or/right gt) to))])]
-      ;; AppendEntries branch with snapshot-index <= 0
-      [(l/have nonpos (<= (l/int (:snapshot-index s)) 0)
-         :by [(l/simp :at pos) l/omega])
-       (l/simp :only [pos ite-false])
-       (l/exact (append-msg-ok step s p room leader self real (Or/left nonpos) to))])]}))
+     [(l/have h := (replicate-msg-ok-r step s p room 0 leader self real to))
+      (l/rw [replicate-msg-round-zero] :at h)
+      (l/exact h)]}))
 
 (l/deflemma sends-as-leader
   "Only a leader sends more after an answer."
@@ -1364,6 +2403,27 @@
     ;; its vote is the node's own, in its term
     (l/intro _)
     (l/simp [c/vote-of cluster/request-vote-msg core/vote-request self real])]}))
+
+(l/deflemma append-sends-r-ok
+  "Replication with real CheckQuorum `:round r` by a leader that voted for itself:
+  every event is a send, and every message is ok at the leader's state."
+  [[step Step] [srv Server] [s RaftState] [learners [:vec :i32]] [asked [:map :i32 Asked]] [r :nat]]
+  (l/given [
+    same-id [(= (:id srv) (:id s)) "srv has server id s.id"]
+    leader (leader-role? s)
+    self (voted-for-self? s)
+    real (real-id? (:id s))]
+    (l/forall [e :in (append-sends-r srv s learners asked r)]
+      (and (= (:kind e) :send) (l/forall [m :in (:msgs e)] (send-ok? step s m))))
+    {:proof
+   [(l/intro e e-in)
+    (l/obtain [p room other sent] := (append-sends-r-from _ _ _ _ _ _ e-in))
+    (l/subst sent)
+    (l/refine [rfl ?_])
+    (l/intro m m-in)
+    (l/simp [send-event] :at m-in)
+    (l/subst m-in)
+    (l/exact (replicate-msg-ok-r step s p room r leader self real (Or/left (by (l/rw [(<- same-id)]) (l/exact other)))))]}))
 
 (l/deflemma append-sends-ok
   "Replication by a leader that voted for itself: every event is a
@@ -1805,7 +2865,7 @@
     {:proof
    [(l/if [was-leader (= (:role st) :leader)]
       [(l/simp [c/act w/model-server server/heartbeat-or-election! w/time-zero server/tick-at! server/alive? w/event elect was-leader
-                broadcast-append-world broadcast-learners-world])
+                protocol/nobody-heard broadcast-append-world broadcast-learners-world])
        (l/rw [(<- append-sends-both)])
        (l/exact (sends-only-ok _ _ _ (append-sends-ok _ _ _ _ _ rfl was-leader self real)))]
       (l/if [mem (= (core/member? (:peers st) (:id st)) true)]
@@ -1813,15 +2873,15 @@
          (l/have ext (extends? st (core/start-election st)) := [same-id (Or/left (by l/omega))])
          (l/have real' (not= (:id (core/start-election st)) -1) :by [(l/rw [same-id]) (l/exact real)])
          (l/simp [c/act w/model-server server/heartbeat-or-election! w/time-zero server/tick-at! server/alive? server/start-election!
-                  server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event elect was-leader mem broadcast-append-world broadcast-vote-world broadcast-learners-world])
+                  server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event elect was-leader mem protocol/nobody-heard broadcast-append-world-r broadcast-vote-world broadcast-learners-world])
          l/split
          [(l/rename leader)
           (l/apply (persist-then-sends-ok _ _ _ _ _ ext))
-          (l/exact (append-sends-ok _ _ _ _ _ (Eq/symm same-id) leader (start-election-voted-for-self st mem) real'))]
+          (l/exact (append-sends-r-ok _ _ _ _ _ _ (Eq/symm same-id) leader (start-election-voted-for-self st mem) real'))]
          [(l/apply (persist-then-sends-ok _ _ _ _ _ ext))
           (l/exact (vote-sends-ok _ _ _ (Eq/symm same-id) (Eq/trans self-vote (Eq/symm same-id)) real'))]]
         [(l/simp [c/act w/model-server server/heartbeat-or-election! w/time-zero server/tick-at! server/alive? server/start-election!
-                  server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event elect was-leader mem broadcast-learners-world])
+                  server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event elect was-leader mem protocol/nobody-heard broadcast-learners-world])
          (l/exact [trivial rfl (by (l/simp [persists-only?]))])]))]}))
 
 (l/deflemma who-takes-leads
@@ -1851,7 +2911,7 @@
     (l/have ext (extends? st (core/append-command st (:command step)))
       :by (l/simp [extends? core/append-command advance-commit-keeps]))
     (l/simp [c/act w/model-server w/time-zero server/submit! server/submit-batch! metrics/inc-counter! core/append-commands server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event not-elect submit
-             broadcast-append-world])
+             protocol/nobody-heard broadcast-append-world])
     (l/if [takes (= (cluster/takes? st [(:command step)]) true)]
       [(l/have leader := (who-takes-leads st _ takes))
        (l/simp [takes])
@@ -1883,7 +2943,7 @@
     (l/have ext (extends? st (core/append-client-entry st (:client-id step) (:request-id step) (:command step)))
       :by (l/simp [extends? core/append-client-entry advance-commit-keeps]))
     (l/simp [c/act w/model-server w/time-zero server/submit-client! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event not-elect not-submit submit-c
-             broadcast-append-world])
+             protocol/nobody-heard broadcast-append-world])
     (l/if [takes (= (cluster/takes? st [(:command step)]) true)]
       (l/if [fresh (= (core/new-client-request? st (:client-id step) (:request-id step)) true)]
         [(l/have leader := (who-takes-leads st _ takes))
@@ -1932,7 +2992,7 @@
     (l/have not-submit-c (not= (:kind step) :submit-client) :by [(l/rw [ap]) l/decide])
     (l/have not-cmp (not= (:kind step) :compact) :by [(l/rw [ap]) l/decide])
     (l/simp [c/act w/model-server w/time-zero server/add-peer! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event
-             not-elect not-submit not-submit-c not-cmp ap broadcast-append-world broadcast-learners-world])
+             not-elect not-submit not-submit-c not-cmp ap protocol/nobody-heard persist-learners-world broadcast-append-world broadcast-learners-world])
     (l/if [ok (= (core/can-add-peer? st (:peer step)) true)]
       [(l/have leader (= (:role st) :leader)
          :by [(l/unfold core/can-add-peer? core/can-change-config? :at ok) (l/simp :at ok) (l/exact (And/left (And/left ok)))])
@@ -1971,7 +3031,7 @@
     (l/have not-cmp (not= (:kind step) :compact) :by [(l/rw [rp]) l/decide])
     (l/have not-ap (not= (:kind step) :add-peer) :by [(l/rw [rp]) l/decide])
     (l/simp [c/act w/model-server w/time-zero server/remove-peer! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event
-             not-elect not-submit not-submit-c not-cmp not-ap rp broadcast-append-world])
+             not-elect not-submit not-submit-c not-cmp not-ap rp protocol/nobody-heard persist-learners-world broadcast-append-world])
     (l/if [ok (= (core/can-remove-peer? st (:peer step)) true)]
       [(l/have leader (= (:role st) :leader)
          :by [(l/unfold core/can-remove-peer? core/can-change-config? :at ok) (l/simp :at ok) (l/exact (And/left (And/left ok)))])
@@ -2001,7 +3061,7 @@
     (l/obtain [ne ns nsc nc nap nrp] := delivered)
     (l/simp [c/act w/model-server server/handle! server/send-entries! server/room server/owes-answer?
              server/note-asked! server/note-answer! server/answer-ms server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event
-             server/reset-deadline! w/time-zero ne ns nsc nc nap nrp rv handle-vote-reply-round])
+             server/reset-deadline! w/time-zero ne ns nsc nc nap nrp rv])
     (l/apply (persist-then-sends-ok _ _ _ _ _ ext))
     (l/intro e e-in)
     (l/simp :at e-in)
@@ -2041,11 +3101,11 @@
     (l/obtain [ne ns nsc nc nap nrp] := delivered)
     (l/simp [c/act w/model-server server/handle! server/send-entries! server/room server/owes-answer?
              server/note-asked! server/note-answer! server/answer-ms server/became-leader? server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event
-             server/reset-deadline! w/time-zero ne ns nsc nc nap nrp vr broadcast-append-world])
+             server/reset-deadline! w/time-zero ne ns nsc nc nap nrp vr protocol/nobody-heard broadcast-append-world-r])
     l/split
     [(l/rename leader)
      (l/apply (persist-then-sends-ok _ _ _ _ _ ext))
-     (l/exact (append-sends-ok _ _ _ _ _ (Eq/symm (And/left ext)) (And/right leader)
+     (l/exact (append-sends-r-ok _ _ _ _ _ _ (Eq/symm (And/left ext)) (And/right leader)
                                (vote-response-voted-for-self st (:msg step) self)
                                (by (l/rw [(And/left ext)]) (l/exact real))))]
     [(l/exact (persist-then-sends-ok _ _ _ _ [] ext (by l/simp)))]]}))
@@ -2061,7 +3121,7 @@
     (l/obtain [ne ns nsc nc nap nrp] := delivered)
     (l/simp [c/act w/model-server server/handle! server/send-entries! server/room server/owes-answer?
              server/note-asked! server/note-answer! server/answer-ms server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event
-             server/reset-deadline! w/time-zero ne ns nsc nc nap nrp ae handle-append-reply-round])
+             server/reset-deadline! w/time-zero ne ns nsc nc nap nrp ae])
     (l/apply (persist-then-sends-ok _ _ _ _ _ ext))
     (l/intro e e-in)
     (l/simp :at e-in)
@@ -2072,15 +3132,15 @@
     (l/subst m-in)
     (l/obtain [answer from to none] := (append-entries-reply-shape st (:msg step)))
     (l/unfold send-ok?)
-    (l/refine [(append-entries-reply-vote-at _ st (:msg step))
-               (by (l/rw [from (And/left ext)]))
-               (fn [h] (by (l/rw [answer] :at h) (l/simp :at h)))
-               (by (l/rw [none]) l/simp)
-               (fn [h] (by (l/rw [answer] :at h) (l/simp :at h)))
-               (fn [_] (Or/right [[ne ns nsc nc nap nrp] to (Or/left ae)]))
-               (Or/left none)
-               (fn [h] (by (l/rw [answer] :at h) (l/simp :at h)))
-               (fn [h] (by (l/rw [answer] :at h) (l/simp :at h)))])]}))
+    (l/refine [(vote-at-of-no-vote _ _ (by (l/simp [answer])) (by (l/simp [answer])) (by (l/simp [answer])) (by (l/simp [answer])))
+               (by (l/simp [from (And/left ext)]))
+               (fn [h] (by (l/simp [answer] :at h)))
+               (by (l/simp [c/appended-entries] :at [none :goal]) (l/intro e he) (l/simp [answer] :at he))
+               (fn [h] (by (l/simp [answer] :at h)))
+               (fn [_] (Or/right [[ne ns nsc nc nap nrp] (by (l/simp [to])) (Or/left ae)]))
+               (Or/left (by (l/simp [c/appended-entries answer])))
+               (fn [h] (by (l/simp [answer] :at h)))
+               (fn [h] (by (l/simp [answer] :at h)))])]}))
 
 (l/deflemma append-response-action-ok
   "An AppendEntries answer: handle! persists the new state, and a leader
@@ -2098,7 +3158,7 @@
     (l/obtain [ne ns nsc nc nap nrp] := delivered)
     (l/simp [c/act w/model-server server/handle! note-answer-world room-val-world room-state-world
              send-entries-step-eq send-and-ask-step send-event server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event
-             server/reset-deadline! w/time-zero ne ns nsc nc nap nrp ar replicate-msg-round-zero])
+             server/reset-deadline! w/time-zero ne ns nsc nc nap nrp ar protocol/nobody-heard heard-from-keeps-round replicate-msg-round-zero])
     l/split
     ;; the leader sends the follower more
     [(l/rename more)
@@ -2127,7 +3187,7 @@
     (l/obtain [ne ns nsc nc nap nrp] := delivered)
     (l/simp [c/act w/model-server server/handle! server/send-entries! server/room server/owes-answer?
              server/note-asked! server/note-answer! server/answer-ms server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event
-             server/reset-deadline! w/time-zero ne ns nsc nc nap nrp is-snap handle-snap-reply-round])
+             server/reset-deadline! w/time-zero ne ns nsc nc nap nrp is-snap])
     (l/apply (persist-then-sends-ok _ _ _ _ _ ext))
     (l/intro e e-in)
     (l/simp :at e-in)
@@ -2138,15 +3198,15 @@
     (l/subst m-in)
     (l/obtain [answer from to none] := (install-snapshot-reply-shape st (:msg step)))
     (l/unfold send-ok?)
-    (l/refine [(install-snapshot-reply-vote-at _ st (:msg step))
-               (by (l/rw [from (And/left ext)]))
-               (fn [h] (by (l/rw [answer] :at h) (l/simp :at h)))
-               (by (l/rw [none]) l/simp)
-               (fn [h] (by (l/rw [answer] :at h) (l/simp :at h)))
-               (fn [_] (Or/right [[ne ns nsc nc nap nrp] to (Or/right (Or/left is-snap))]))
-               (Or/left none)
-               (fn [h] (by (l/rw [answer] :at h) (l/simp :at h)))
-               (fn [h] (by (l/rw [answer] :at h) (l/simp :at h)))])]}))
+    (l/refine [(vote-at-of-no-vote _ _ (by (l/simp [answer])) (by (l/simp [answer])) (by (l/simp [answer])) (by (l/simp [answer])))
+               (by (l/simp [from (And/left ext)]))
+               (fn [h] (by (l/simp [answer] :at h)))
+               (by (l/simp [c/appended-entries] :at [none :goal]) (l/intro e he) (l/simp [answer] :at he))
+               (fn [h] (by (l/simp [answer] :at h)))
+               (fn [_] (Or/right [[ne ns nsc nc nap nrp] (by (l/simp [to])) (Or/right (Or/left is-snap))]))
+               (Or/left (by (l/simp [c/appended-entries answer])))
+               (fn [h] (by (l/simp [answer] :at h)))
+               (fn [h] (by (l/simp [answer] :at h)))])]}))
 
 (l/deflemma other-action-ok
   "Any other message: handle! does nothing."
@@ -2211,18 +3271,18 @@
    [(l/if [elect (= (:kind step) :tick)]
       (l/if [was-leader (= (:role st) :leader)]
         [(l/simp [c/act w/model-server server/heartbeat-or-election! w/time-zero server/tick-at! server/alive? w/event elect was-leader
-                  broadcast-append-world broadcast-learners-world])
+                  protocol/nobody-heard broadcast-append-world broadcast-learners-world])
          (l/exact self)]
         (l/if [mem (= (core/member? (:peers st) (:id st)) true)]
           [(l/simp [c/act w/model-server server/heartbeat-or-election! w/time-zero server/tick-at! server/alive? server/start-election!
-                    server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event elect was-leader mem broadcast-append-world broadcast-vote-world broadcast-learners-world])
+                    server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event elect was-leader mem protocol/nobody-heard broadcast-append-world-r broadcast-vote-world broadcast-learners-world])
            (l/exact (start-election-voted-for-self st mem))]
           [(l/simp [c/act w/model-server server/heartbeat-or-election! w/time-zero server/tick-at! server/alive? server/start-election!
-                    server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event elect was-leader mem broadcast-learners-world])
+                    server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event elect was-leader mem protocol/nobody-heard broadcast-learners-world])
            (l/exact self)]))
       (l/if [submit (= (:kind step) :submit)]
         [(l/simp [c/act w/model-server w/time-zero server/submit! server/submit-batch! metrics/inc-counter! core/append-commands server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event elect submit
-                  broadcast-append-world])
+                  protocol/nobody-heard broadcast-append-world])
          (l/if [takes (= (cluster/takes? st [(:command step)]) true)]
            [(l/simp [takes])
             (l/then (l/apply (voted-for-self-congr _ _ self))
@@ -2230,7 +3290,7 @@
            [(l/simp [takes]) (l/exact self)])]
         (l/if [submit-c (= (:kind step) :submit-client)]
           [(l/simp [c/act w/model-server w/time-zero server/submit-client! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event elect submit submit-c
-                    broadcast-append-world])
+                    protocol/nobody-heard broadcast-append-world])
            (l/if [takes (= (cluster/takes? st [(:command step)]) true)]
              (l/if [fresh (= (core/new-client-request? st (:client-id step) (:request-id step)) true)]
                [(l/simp [takes fresh])
@@ -2245,15 +3305,15 @@
              (l/exact (voted-for-self-congr _ _ self role vote id term))]
             (l/if [ap (= (:kind step) :add-peer)]
               [(l/simp [c/act w/model-server w/time-zero server/add-peer! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event
-                        elect submit submit-c compact ap broadcast-append-world broadcast-learners-world])
+                        elect submit submit-c compact ap protocol/nobody-heard persist-learners-world broadcast-append-world broadcast-learners-world])
                (l/if [ok (= (core/can-add-peer? st (:peer step)) true)]
-                 [(l/simp [ok broadcast-learners-world])
+                 [(l/simp [ok protocol/nobody-heard broadcast-learners-world])
                   (l/then (l/apply (voted-for-self-congr _ _ self))
                           (l/simp [core/append-add-peer ok advance-commit-fields advance-commit-keeps]))]
                  [(l/simp [ok]) (l/exact self)])]
               (l/if [rp (= (:kind step) :remove-peer)]
                 [(l/simp [c/act w/model-server w/time-zero server/remove-peer! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event
-                          elect submit submit-c compact ap rp broadcast-append-world])
+                          elect submit submit-c compact ap rp protocol/nobody-heard persist-learners-world broadcast-append-world])
                  (l/if [ok (= (core/can-remove-peer? st (:peer step)) true)]
                    [(l/simp [ok])
                     (l/then (l/apply (voted-for-self-congr _ _ self))
@@ -2262,7 +3322,7 @@
                 ;; a delivered message: each handler keeps it
                 [(l/simp [c/act w/model-server server/handle! note-answer-world room-val-world room-state-world
                           send-entries-step-eq send-and-ask-step send-event server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event
-                          server/reset-deadline! w/time-zero elect submit submit-c compact ap rp broadcast-append-world])
+                          server/reset-deadline! w/time-zero elect submit submit-c compact ap rp protocol/nobody-heard heard-from-keeps-round broadcast-append-world-r])
                  (l/if [rv (= (:type (:msg step)) :request-vote)]
                    [(l/simp [rv]) (l/exact (request-vote-voted-for-self st _ self))]
                    (l/if [vr (= (:type (:msg step)) :request-vote-response)]
@@ -2544,3 +3604,26 @@
   {:proof
    [(l/unfold c/run-node)
     (l/simp [c/restart-crashed c/restart-node core/restarted crash])]})
+
+(l/defmutant crash-restart-mutant-keeps-role
+  "Phase P.6 M-7 mutant: forgetting to reset `:role` to `:follower` on restart leaves a crashed leader thinking it still leads."
+  core/restarted
+  {:follower (:role state)}
+  {:noticed-by [crash-ends-the-role]})
+
+(l/defmutant crash-vote-mutant-skips-persist-before-reply
+  "Phase P.6 M-7 mutant: replying to RequestVote before persisting allows a crashed node to forget its vote and vote twice in one term."
+  server/handle!
+  {(let [r (core/handle-request-vote (deref state) msg)]
+     (reset! state (:state r))
+     (when (:granted (:reply r))
+       (reset-deadline! server))
+     (persist! server)
+     (send! server (:from msg) (:reply r)))
+   (let [r (core/handle-request-vote (deref state) msg)]
+     (reset! state (:state r))
+     (when (:granted (:reply r))
+       (reset-deadline! server))
+     (send! server (:from msg) (:reply r))
+     (persist! server))}
+  {:noticed-by [crash-vote-safety]})

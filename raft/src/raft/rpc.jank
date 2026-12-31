@@ -14,6 +14,7 @@
             [raft.core :as core]
             [raft.guests :as guests]
             [raft.links :as links]
+            [raft.ops :as ops]
             [raft.tcp :as tcp]
             [raft.bin :as bin]
             [raft.protocol :as protocol]
@@ -56,17 +57,28 @@
       (= op :promote-learner)
       (= op :transfer-leadership)))
 
+(defn waiting-op?
+  "Ops that enqueue a wait entry in `(:waits rpc-state)` and must respect `max-pending`."
+  [op]
+  (or (= op :kv-put)
+      (= op :read-index)
+      (= op :add-peer)
+      (= op :remove-peer)
+      (= op :add-learner)
+      (= op :promote-learner)))
+
 (defn rpc-dispatch-decision
   "Determine whether an incoming client/admin RPC may execute on this node:
    - Read-only `:status` / `:kv-get` are always allowed;
    - Write/admin ops on a non-leader are rejected with `:not-leader`;
-   - `:kv-put` when pending proposals reached `max-pending` is rejected with
-     `:overloaded`."
+   - Any waiting op (`:kv-put`, `:read-index`, `:add-peer`, `:remove-peer`,
+     `:add-learner`, `:promote-learner`) when pending requests reached `max-pending`
+     is rejected with `:overloaded`."
   [role op pending max-pending]
   (cond
     (not (write-or-admin-op? op)) :allow
     (not= role :leader) :not-leader
-    (and (= op :kv-put) (not (can-accept-proposal? pending max-pending))) :overloaded
+    (and (waiting-op? op) (not (can-accept-proposal? pending max-pending))) :overloaded
     :else :allow))
 
 (defn not-leader-reply [leader-hint term]
@@ -128,11 +140,14 @@
 
 (defn wait-done?
   "Whether the leader of `state` may answer ok. Its log only grows while it
-  leads the wait's term, so the write at `:index` is still the client's."
+  leads the wait's term, so the write at `:index` is still the client's.
+  `:add-learner` requires durable `:sync-learners-ack` from a majority of `:peers`.
+  Pending config waits (`:index 0`) waiting on `learners-reconfig-safe?` are never done."
   [state w]
-  (if (= (:op w) :read-index)
-    (:ok (protocol/confirm-read-index state (:acks w)))
-    (>= (:commit-index state) (:index w))))
+  (cond
+    (= (:op w) :read-index) (:ok (protocol/confirm-read-index state (:acks w)))
+    (= (:op w) :add-learner) (core/majority? (:peers state) (:acks w))
+    :else (and (> (:index w) 0) (>= (:commit-index state) (:index w)))))
 
 (defn wait-outcome
   "What becomes of a wait: `:ok`, `:unknown-outcome` once this node no longer
@@ -160,6 +175,19 @@
   (if (and (= (:op w) :read-index)
            (= (:term w) (:term msg))
            (= (:seq w) (:seq msg)))
+    (assoc w :acks (core/add-vote (:acks w) (:from msg)))
+    w))
+
+(defn add-learner-ack
+  "Count a peer's durable `:sync-learners-ack` for the `:add-learner` wait matching
+  `:term`, positive `:seq`, and version `>= (term, ver-seq)`."
+  [w msg]
+  (if (and (= (:op w) :add-learner)
+           (> (:seq w) 0)
+           (= (:term w) (:term msg))
+           (= (:seq w) (:seq msg))
+           (ops/learner-ver-ge? (get msg :last-log-term 0) (get msg :last-log-index 0)
+                                (:term w) (:index w)))
     (assoc w :acks (core/add-vote (:acks w) (:from msg)))
     w))
 
@@ -211,6 +239,79 @@
         (server/send! srv p {:type :read-check :from (:id srv) :to p
                              :term (:current-term s) :seq seq})))))
 
+(defn flush-pending-learner-waits!
+  "Once a leader completes its majority learner probe in its current term,
+  materialize any queued `:add-learner` waits (`:seq 0`) on top of the recovered
+  learner list, and materialize any queued voter reconfig waits (`:index 0`) once
+  `learners-reconfig-safe?` holds for both old and new voter sets."
+  [srv rpc-state]
+  (let [s (deref (:state srv))
+        ma (:learner-meta srv)]
+    (when (and ma (ops/learner-synced? s (deref ma)))
+      (let [term (:current-term s)
+            ws (deref (:waits rpc-state))]
+        (when (some (fn [w] (and (= (:term w) term)
+                                 (or (and (= (:op w) :add-learner) (= (:seq w) 0))
+                                     (and (or (= (:op w) :add-peer)
+                                              (= (:op w) :remove-peer)
+                                              (= (:op w) :promote-learner))
+                                          (= (:index w) 0)))))
+                    ws)
+          (let [updated
+                (mapv (fn [w]
+                        (cond
+                          (and (= (:op w) :add-learner) (= (:seq w) 0) (= (:term w) term))
+                          (let [seq (swap! (:read-seq rpc-state) inc)]
+                            (server/add-learner! srv (:client-id w) seq)
+                            (let [vs (:ver-seq (deref ma))]
+                              (assoc w :seq seq :index vs :acks [(:id srv)])))
+
+                          (and (= (:op w) :add-peer) (= (:index w) 0) (= (:term w) term))
+                          (let [cur (deref (:state srv))
+                                peer (:client-id w)
+                                new-peers (conj (:peers cur) peer)]
+                            (if (and (core/can-add-peer? cur peer)
+                                     (server/learners-reconfig-safe? srv new-peers))
+                              (if (server/add-peer! srv peer)
+                                (do
+                                  (server/sync-learners-to-peers! srv 0)
+                                  (assoc w :index (core/last-index (:log (deref (:state srv))))))
+                                w)
+                              (do
+                                (server/sync-learners-to-peer! srv peer)
+                                w)))
+
+                          (and (= (:op w) :remove-peer) (= (:index w) 0) (= (:term w) term))
+                          (let [cur (deref (:state srv))
+                                peer (:client-id w)
+                                new-peers (core/remove-from-vec (:peers cur) peer)]
+                            (if (and (core/can-remove-peer? cur peer)
+                                     (server/learners-reconfig-safe? srv new-peers))
+                              (if (server/remove-peer! srv peer)
+                                (do
+                                  (server/sync-learners-to-peers! srv 0)
+                                  (assoc w :index (core/last-index (:log (deref (:state srv))))))
+                                w)
+                              w))
+
+                          (and (= (:op w) :promote-learner) (= (:index w) 0) (= (:term w) term))
+                          (let [cur (deref (:state srv))
+                                peer (:client-id w)
+                                new-peers (conj (:peers cur) peer)]
+                            (if (and (ops/can-promote-learner? cur (deref (:learners srv)) peer)
+                                     (server/learners-reconfig-safe? srv new-peers))
+                              (if (server/promote-learner! srv peer)
+                                (assoc w :index (core/last-index (:log (deref (:state srv)))))
+                                w)
+                              (do
+                                (server/sync-learners-to-peer! srv peer)
+                                w)))
+
+                          :else w))
+                      ws)]
+            (reset! (:waits rpc-state) updated))))))
+  nil)
+
 (defn handle-read-msg!
   "The messages of read indexes: answer a leader's check, or count an answer."
   [srv rpc-state msg]
@@ -226,6 +327,14 @@
       (when (read-check-answer? s msg)
         (swap! (:waits rpc-state)
                (fn [ws] (mapv (fn [w] (add-read-ack w msg)) ws))))
+
+      :sync-learners-ack
+      (do
+        (server/apply-learner-ack! srv msg)
+        (flush-pending-learner-waits! srv rpc-state)
+        (when (read-check-answer? s msg)
+          (swap! (:waits rpc-state)
+                 (fn [ws] (mapv (fn [w] (add-learner-ack w msg)) ws)))))
 
       nil)
     nil))
@@ -243,18 +352,19 @@
                         (+' now (:wait-ms rpc-state)))))
 
 (defn wait-for-config!
-  "Specular D-4 fix: admin membership RPCs (`:add-peer`, `:remove-peer`,
-  `:promote-learner`) wait until their appended configuration entry at `index`
-  is committed before acknowledging `{:ok true}`."
+  "Admin membership RPCs (`:add-peer`, `:remove-peer`, `:promote-learner`) count
+  toward `:pending` and wait until their appended configuration entry at `index`
+  is committed."
   [rpc-state fd op term index peer now]
+  (swap! (:pending rpc-state) (fn [p] (accept-proposal p (:max-pending rpc-state))))
   (add-wait! rpc-state
              (make-wait fd op term index peer 0 0 (+' now (:wait-ms rpc-state)))))
 
 (defn start-put!
   "Append the client's write, unless this node has it already, and wait for its commit.
   Without a client id (`< 0`) it is appended whenever it is asked.
-  Specular D-6 fix: `:client-id 0` is deduplicated consistently with `raft.core`,
-  and `:client-id >= 0` with negative `:request-id` is rejected with `:bad-request`."
+  `:client-id 0` is deduplicated consistently with `raft.core`, and
+  `:client-id >= 0` with negative `:request-id` is rejected with `:bad-request`."
   [srv rpc-state fd req now]
   (let [s (deref (:state srv))
         term (:current-term s)
@@ -294,9 +404,76 @@
 (defn start-read-index! [srv rpc-state fd now]
   (let [seq (swap! (:read-seq rpc-state) inc)
         term (:current-term (deref (:state srv)))]
+    (swap! (:pending rpc-state) (fn [p] (accept-proposal p (:max-pending rpc-state))))
     (send-read-check! srv seq)
     (add-wait! rpc-state
                (make-wait fd :read-index term 0 0 0 seq (+' now (:wait-ms rpc-state))))))
+
+(defn start-add-learner!
+  "Durably record `peer` as a learner on a synced leader, broadcast a versioned
+  `:sync-learners` write with a fresh `:seq`, and wait until a majority of voting
+  peers in `term` durably store and acknowledge it before replying `:ok`. If this
+  leader has not yet completed its majority probe for `term`, queue the wait
+  (`:seq 0`) and trigger a read-only probe (`-1`) first so stale local state can
+  never overwrite a follower's newer learner list."
+  [srv rpc-state fd peer now]
+  (let [s (deref (:state srv))
+        term (:current-term s)
+        ma (:learner-meta srv)]
+    (swap! (:pending rpc-state) (fn [p] (accept-proposal p (:max-pending rpc-state))))
+    (if (and ma (ops/learner-synced? s (deref ma)))
+      (let [seq (swap! (:read-seq rpc-state) inc)]
+        (server/add-learner! srv peer seq)
+        (let [vs (:ver-seq (deref ma))]
+          (add-wait! rpc-state
+                     (assoc (make-wait fd :add-learner term vs peer 0 seq (+' now (:wait-ms rpc-state)))
+                            :acks [(:id srv)]))))
+      (do
+        (server/sync-learners-to-peers! srv -1)
+        (add-wait! rpc-state
+                   (make-wait fd :add-learner term 0 peer 0 0 (+' now (:wait-ms rpc-state))))))))
+
+(defn start-config-change!
+  "Enforce the joint-quorum learner barrier (`learners-reconfig-safe?`) before
+  appending a voter reconfiguration (`:add-peer`, `:remove-peer`, `:promote-learner`).
+  If the leader's current learner version is not yet acknowledged by a majority of both
+  old and new voters, queue a pending config wait (`:index 0`) and sync learners first."
+  [srv rpc-state fd op peer now]
+  (let [s (deref (:state srv))
+        term (:current-term s)
+        role (:role s)
+        hint (own-leader-hint srv rpc-state)
+        eligible? (cond
+                    (= op :add-peer) (core/can-add-peer? s peer)
+                    (= op :remove-peer) (core/can-remove-peer? s peer)
+                    (= op :promote-learner) (ops/can-promote-learner? s (deref (:learners srv)) peer)
+                    :else false)
+        new-peers (if (= op :remove-peer)
+                    (core/remove-from-vec (:peers s) peer)
+                    (conj (:peers s) peer))]
+    (if-not eligible?
+      {:ok false :error :rejected :leader-hint hint :term term :value 0
+       :role role :id (:id srv) :commit (:commit-index s) :peers (:peers s)}
+      (if (server/learners-reconfig-safe? srv new-peers)
+        (let [ok (cond
+                   (= op :add-peer) (server/add-peer! srv peer)
+                   (= op :remove-peer) (server/remove-peer! srv peer)
+                   (= op :promote-learner) (server/promote-learner! srv peer)
+                   :else false)]
+          (if ok
+            (do
+              (when (or (= op :add-peer) (= op :remove-peer))
+                (server/sync-learners-to-peers! srv 0))
+              (wait-for-config! rpc-state fd op term
+                                (core/last-index (:log (deref (:state srv))))
+                                peer now))
+            {:ok false :error :rejected :leader-hint hint :term term :value 0
+             :role role :id (:id srv) :commit (:commit-index s) :peers (:peers s)}))
+        (do
+          (server/sync-learners-to-peers! srv 0)
+          (when (or (= op :add-peer) (= op :promote-learner))
+            (server/sync-learners-to-peer! srv peer))
+          (wait-for-config! rpc-state fd op term 0 peer now))))))
 
 (defn finish-wait!
   "The reply of a wait whose outcome is known."
@@ -305,9 +482,8 @@
         term (:current-term s)
         op (:op w)
         put? (= op :kv-put)
-        config? (or (= op :add-peer) (= op :remove-peer) (= op :promote-learner))]
-    (when put?
-      (swap! (:pending rpc-state) complete-proposal))
+        config? (or (= op :add-peer) (= op :remove-peer) (= op :add-learner) (= op :promote-learner))]
+    (swap! (:pending rpc-state) complete-proposal)
     (cond
       (not= outcome :ok) (error-reply outcome (own-leader-hint srv rpc-state) term)
       put? (ok-reply term (:index w))
@@ -315,9 +491,9 @@
       :else (ok-reply term (:commit-index s)))))
 
 (defn valid-rpc-request?
-  "Specular Raft D-4 & D-5 fix: validate required fields and scalar types for every
-  RPC op before dispatch so malformed client frames return `:bad-request` instead of
-  throwing or mutating cluster membership with phantom `nil`/non-positive peers."
+  "Validate required fields and scalar types for every RPC op before dispatch so
+  malformed client frames return `:bad-request` instead of throwing or mutating
+  cluster membership with phantom `nil`/non-positive peers."
   [req]
   (if-not (map? req)
     false
@@ -373,33 +549,16 @@
         (start-put! srv rpc-state fd req ((:clock srv)))
 
         (= op :add-peer)
-        (if (server/add-peer! srv (:peer req))
-          (wait-for-config! rpc-state fd :add-peer term
-                            (core/last-index (:log (deref (:state srv))))
-                            (:peer req) ((:clock srv)))
-          {:ok false :error :rejected :leader-hint hint :term term :value 0
-           :role role :id (:id srv) :commit (:commit-index s) :peers (:peers s)})
+        (start-config-change! srv rpc-state fd :add-peer (:peer req) ((:clock srv)))
 
         (= op :remove-peer)
-        (if (server/remove-peer! srv (:peer req))
-          (wait-for-config! rpc-state fd :remove-peer term
-                            (core/last-index (:log (deref (:state srv))))
-                            (:peer req) ((:clock srv)))
-          {:ok false :error :rejected :leader-hint hint :term term :value 0
-           :role role :id (:id srv) :commit (:commit-index s) :peers (:peers s)})
+        (start-config-change! srv rpc-state fd :remove-peer (:peer req) ((:clock srv)))
 
         (= op :add-learner)
-        (do
-          (server/add-learner! srv (:peer req))
-          (ok-reply term (:peer req)))
+        (start-add-learner! srv rpc-state fd (:peer req) ((:clock srv)))
 
         (= op :promote-learner)
-        (if (server/promote-learner! srv (:peer req))
-          (wait-for-config! rpc-state fd :promote-learner term
-                            (core/last-index (:log (deref (:state srv))))
-                            (:peer req) ((:clock srv)))
-          {:ok false :error :rejected :leader-hint hint :term term :value 0
-           :role role :id (:id srv) :commit (:commit-index s) :peers (:peers s)})
+        (start-config-change! srv rpc-state fd :promote-learner (:peer req) ((:clock srv)))
 
         (= op :transfer-leadership)
         (if (server/transfer-leadership! srv (:target req))
@@ -411,6 +570,10 @@
         {:ok false :error :unknown-op :leader-hint hint :term term :value 0
          :role role :id (:id srv) :commit (:commit-index s) :peers (:peers s)}))))
 
+(def ^:private rpc-next-id (atom 0))
+(def ^:private rpc-live (atom {}))
+(def ^:private rpc-waiting (atom {}))
+
 (defn start-rpc-server!
   "Listen to clients on `port`. `l` is a `raft.links/Links` handle (plain, TLS, or simulated)."
   ([port] (start-rpc-server! port links/plain-links))
@@ -418,13 +581,23 @@
    (let [lfd (links/listen! l port)]
      (when (neg? lfd)
        (throw (ex-info (str "raft rpc listen failed on port " port) {:port port :rc lfd})))
-     {:port port :listener lfd :rpc/links l :clients (atom [])})))
+     (let [sid (swap! rpc-next-id inc)]
+       (swap! rpc-live assoc sid true)
+       (swap! rpc-waiting assoc sid [])
+       {:port port :listener lfd :rpc/links l :clients (atom []) :sid sid}))))
 
 (defn- answer!
-  "Say `reply` and hang up. The node goes on meanwhile, however slow the client is to read it."
+  "Say `reply` and hang up. Guards against unencodable replies so custom `:apply`
+  values never crash the RPC event loop."
   [l link reply]
-  (links/post! l link (bin/encode-frame reply))
-  (links/close-when-sent! l link))
+  (let [frame (try
+                (if (bin/encodable? reply (bin/max-levels))
+                  (bin/encode-frame reply)
+                  (bin/encode-frame (error-reply :encoding-error 0 0)))
+                (catch cpp/jank.runtime.object_ref _
+                  (bin/encode-frame (error-reply :encoding-error 0 0))))]
+    (links/post! l link frame)
+    (links/close-when-sent! l link)))
 
 (defn finish-waits!
   "Answer every waiting request whose outcome is known, and return how many
@@ -441,7 +614,7 @@
           (answer! l (:fd w) (finish-wait! srv rpc-state w outcome)))))
     (count (deref (:waits rpc-state)))))
 
-(defn poll-rpc-server! [{:rpc/keys [links] :keys [listener clients]} srv rpc-state]
+(defn poll-rpc-server! [{:rpc/keys [links] :keys [listener clients sid]} srv rpc-state]
   (let [new-clients (links/let-in! links listener)]
     (links/close-sent! links)
     (let [cur-clients (into (deref clients) new-clients)
@@ -462,7 +635,12 @@
                                                 (throw e)))
                                             (error-reply :bad-request 0 0)))]
                                (links/known! links link)
-                               (when (not= (:error resp) :waiting)
+                               (if (= (:error resp) :waiting)
+                                 (do
+                                   (when (> sid 0)
+                                     (let [ws (get (deref rpc-waiting) sid [])]
+                                       (swap! rpc-waiting assoc sid (conj ws link))))
+                                   nil)
                                  (answer! links link resp))
                                acc)
 
@@ -475,6 +653,12 @@
                        cur-clients)]
       (reset! clients kept)
       (finish-waits! links srv rpc-state)
+      (let [live (deref rpc-live)]
+        (when (and (> sid 0) (get live sid false))
+          (let [ws (deref (:waits rpc-state))]
+            (swap! rpc-waiting assoc sid
+                   (vec (filter (fn [fd] (>= fd 0))
+                                (map (fn [w] (:fd w)) ws)))))))
       (count cur-clients))))
 
 (defn open-links
@@ -483,12 +667,34 @@
   (concat (guests/open-doors [listener])
           (links/sockets links (deref clients))))
 
-(defn close-rpc-server! [{:rpc/keys [links] :keys [listener clients]}]
-  (doseq [link (deref clients)]
-    (links/close! links link))
-  (reset! clients [])
-  (links/forget-certificates! links)
-  (links/close-listener! links listener))
+(defn close-rpc-server!
+  "Idempotently shut down an RPC server, closing tracked clients, pending waiting
+  connections, and the listener exactly once so a repeated close never kills a
+  reused OS FD."
+  ([rpc-srv] (close-rpc-server! rpc-srv nil))
+  ([{:rpc/keys [links] :keys [listener clients sid]} rpc-state]
+   (let [live? (if (> sid 0) (get (deref rpc-live) sid false) true)]
+     (when live?
+       (let [tracked (if (> sid 0) (get (deref rpc-waiting) sid []) [])]
+         (when (> sid 0)
+           (swap! rpc-live dissoc sid)
+           (swap! rpc-waiting dissoc sid))
+         (let [state-fds (if (some? rpc-state)
+                           (vec (map (fn [w] (:fd w)) (deref (:waits rpc-state))))
+                           [])
+               wait-fds (vec (distinct (concat tracked state-fds)))]
+           (doseq [link (deref clients)]
+             (links/close! links link))
+           (reset! clients [])
+           (doseq [wfd wait-fds]
+             (when (>= wfd 0)
+               (links/close! links wfd)))
+           (when (some? rpc-state)
+             (reset! (:waits rpc-state) [])
+             (reset! (:pending rpc-state) 0))
+           (links/forget-certificates! links)
+           (links/close-listener! links listener)))))
+   nil))
 
 (defn- reply-on
   "What comes back on `link` before `deadline`. A request that didn't go out whole was not done

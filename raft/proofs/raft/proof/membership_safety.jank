@@ -3173,6 +3173,22 @@
      [(l/exact (absurd h5 n5))]
      [(l/exact (absurd h6 n6))]]]}))
 
+(l/deflemma append-sends-r-ne-id
+  "Every message sent by cs/append-sends-r has (:to m) != (:id srv)."
+  [[srv Server] [s RaftState] [learners [:vec :i32]] [asked [:map :i32 w/Asked]] [r :nat] [e WorldEvent] [m Message]]
+  (l/given [e-in [(l/in? e (cs/append-sends-r srv s learners asked r)) "restricts e to events emitted by broadcast-append! so its send shape is known"]
+            m-in [(l/in? m (:msgs e)) "restricts m to messages actually carried by event e"]]
+    (not= (:to m) (:id srv))
+    {:proof
+   [(l/obtain [p room other sent] := (cs/append-sends-r-from _ _ _ _ _ _ e-in))
+    (l/simp [cs/send-event] :at sent)
+    (l/rw [sent] :at m-in)
+    (l/simp :at m-in)
+    (l/obtain [to-is _] := (cm/replicate-msg-cases s p room))
+    (l/rw [m-in])
+    (l/simp [to-is])
+    (l/exact other)]}))
+
 (l/deflemma append-sends-ne-id
   "Every message sent by cs/append-sends has (:to m) != (:id srv)."
   [[srv Server] [s RaftState] [learners [:vec :i32]] [asked [:map :i32 w/Asked]] [e WorldEvent] [m Message]]
@@ -3214,16 +3230,31 @@
     w (cs/wire? m)]
     (not= (:to m) (:from m))
     {:proof
-   [(l/have append-ne
+   [(l/have append-ne-r
+      (l/forall [learners [:vec :i32] r :nat]
+        (l/implies (l/exists [e :in (cs/append-sends-r (w/model-server st) (es/handled-state st step) learners (:asked step) r)]
+                     (l/in? m (:msgs e)))
+          (not= (:to m) (:from m))))
+      := (fn [learners r [e e-in m-in]]
+           (by (l/have ne := (append-sends-r-ne-id _ _ _ _ r e m e-in m-in))
+               (l/obtain (or [room is-ae] [_ is-is]) := (cm/append-sends-r-out _ _ _ _ r e m e-in m-in))
+               [(l/have mt (= (:to m) (:to (cluster/append-msg (es/handled-state st step) (:to m) room))) :by [(l/rw [is-ae]) l/rfl])
+                (l/have mf (= (:from m) (:from (cluster/append-msg (es/handled-state st step) (:to m) room))) :by [(l/rw [is-ae]) l/rfl])
+                (l/rw [mf])
+                (l/simp [cluster/append-msg core/append-request w/model-server id-eq] :at [ne :goal])
+                (l/exact ne)]
+               [(l/have mf (= (:from m) (:from (cluster/install-snapshot-msg (es/handled-state st step) (:to m)))) :by [(l/rw [is-is]) l/rfl])
+                (l/rw [mf])
+                (l/simp [cluster/install-snapshot-msg core/install-snapshot-request w/model-server id-eq] :at [ne :goal])
+                (l/exact ne)])))
+    (l/have append-ne
       (l/forall [learners [:vec :i32]]
         (l/implies (l/exists [e :in (cs/append-sends (w/model-server st) (es/handled-state st step) learners (:asked step))]
                      (l/in? m (:msgs e)))
           (not= (:to m) (:from m))))
       := (fn [learners [e e-in m-in]]
-           (by (l/have ne := (append-sends-ne-id _ _ _ _ e m e-in m-in))
-               (l/obtain (or [room is-ae] [_ is-is]) := (cm/append-sends-out _ _ _ _ e m e-in m-in))
-               [(l/rw [is-ae] :at [ne :goal]) (l/simp [cluster/append-msg core/append-request w/model-server id-eq] :at [ne :goal]) (l/exact ne)]
-               [(l/rw [is-is] :at [ne :goal]) (l/simp [cluster/install-snapshot-msg core/install-snapshot-request w/model-server id-eq] :at [ne :goal]) (l/exact ne)])))
+           (by (l/rw [(<- cs/append-sends-r-zero)] :at e-in)
+               (l/exact (append-ne-r learners 0 [e e-in m-in])))))
     (l/obtain [e e-in [_ m-in]] := out)
     (l/unfold cm/step-events :at e-in)
     (l/when [tk (= (:kind step) :tick)]
@@ -3236,7 +3267,7 @@
              (l/obtain (or pe rest) := e-in)
              [(l/rw [pe] :at m-in) (l/simp :at m-in)]
              [(l/if [ld2 (= (:role (es/handled-state st step)) :leader)]
-                [(l/simp [ld2] :at rest) (l/exact (append-ne _ [e rest m-in]))]
+                [(l/simp [ld2] :at rest) (l/exact (append-ne-r _ _ [e rest m-in]))]
                 [(l/rw [(if-fails ld2)] :at rest)
                  (l/have ne := (vote-sends-ne-id _ _ e m rest m-in))
                  (l/have is-rv := (cm/vote-sends-out _ _ e m rest m-in))
@@ -3302,7 +3333,7 @@
        (l/obtain (or pe rest) := e-in)
        [(l/rw [pe] :at m-in) (l/simp :at m-in)]
        [(l/if [ld2 (= (server/became-leader? (:role st) (:role (es/handled-state st step))) true)]
-          [(l/simp [ld2] :at rest) (l/exact (append-ne _ [e rest m-in]))]
+          [(l/simp [ld2] :at rest) (l/exact (append-ne-r _ _ [e rest m-in]))]
           (l/simp [ld2] :at rest))]])
     (l/simp [vr] :at e-in)
     (l/when [ae (= (:type (:msg step)) :append-entries)]
@@ -4816,7 +4847,7 @@
     (< 0 (l/len (core/remove-from-vec (:peers d) p)))
     {:proof
    [(l/simp [core/can-remove-peer?] :at can)
-    (l/obtain [_ _ mem big] := can)
+    (l/obtain [_ _ _ mem big] := can)
     (l/have p-in := (Iff/forward (ss/member-iff (:peers d) p) mem))
     (l/have rlen := (remove-from-vec-len (:peers d) p nd p-in))
     l/omega]}))
@@ -5996,7 +6027,7 @@
       [(l/rw [eq-p e-is (active-config-snoc (:snapshot-config (:disk x)) (:log (:disk x)) _)
               (active-config-snoc init (L (:id (:disk x))) _)])
        (l/simp [core/can-remove-peer?] :at can)
-       (l/obtain [_ _ pmem big] := can)
+       (l/obtain [_ _ _ pmem big] := can)
        (l/have p-in := (Iff/forward (ss/member-iff _ _) pmem))
        (l/obtain [val2 _] := (remove-peer-valid (:peers (:disk x)) (:peer step) p-val p-in (by l/omega)))
        (l/have pos2 (< 0 (l/len (core/remove-from-vec (:peers (:disk x)) (:peer step)))) := (And/left (And/right val2)))
@@ -6454,7 +6485,7 @@
                 ;; :remove-peer
                 [(l/have can2 := can)
                  (l/simp [core/can-remove-peer?] :at can2)
-                 (l/obtain [ccc _ pmem big] := can2)
+                 (l/obtain [ccc _ not-self pmem big] := can2)
                  (l/obtain [gu-pos cfg-prev p-val wit] := (ccc-witness ccc))
                  (l/have p-in := (Iff/forward (ss/member-iff _ _) pmem))
                  (l/obtain [val2 od2] := (remove-peer-valid (:peers (:disk x)) (:peer step) p-val p-in (by l/omega)))
@@ -6520,27 +6551,45 @@
          := (by (l/simp :at pos) l/omega))
        (l/refine [(by (l/simp [cluster/append-msg core/append-request])) (Or/left le)])])]}))
 
+(l/deflemma append-sends-r-ae-boundary
+  "An AppendEntries in cs/append-sends-r is append-msg to its addressee with
+  the snapshot boundary holding."
+  [[srv w/Server] [s RaftState] [learners [:vec :i32]] [asked [:map :i32 w/Asked]] [r :nat] [e w/WorldEvent] [m Message]]
+  (l/given [
+    e-in [(l/in? e (cs/append-sends-r srv s learners asked r)) "restricts e to events emitted by broadcast-append! so its send shape is known"]
+    m-in [(l/in? m (:msgs e)) "restricts m to messages actually carried by event e"]
+    is-ae [(= (:type m) :append-entries) "snapshot-boundary property applies to AppendEntries rather than InstallSnapshot"]]
+    (and (cs/from-the-log? s m)
+       (or (<= (l/int (:snapshot-index s)) 0)
+           (< (l/int (:snapshot-index s)) (l/int (core/next-index s (:to m))))))
+    {:proof
+   [(l/obtain [p room other sent] := (cs/append-sends-r-from _ _ _ _ _ _ e-in))
+    (l/simp [cs/send-event] :at sent)
+    (l/rw [sent] :at m-in)
+    (l/simp :at m-in)
+    (l/rw [m-in] :at [is-ae :goal])
+    (l/simp :at is-ae)
+    (l/obtain [to-is ae-eq bnd] := (replicate-msg-ae-boundary s p room is-ae))
+    (l/have to-ae (= (:to (cluster/append-msg s p room)) p)
+      :by [(l/simp [cluster/append-msg core/append-request])])
+    (l/unfold cs/from-the-log?)
+    (l/simp [to-is])
+    (l/exact [[room (by (l/rw [ae-eq]) (l/simp [to-ae]))] bnd])]}))
+
 (l/deflemma append-sends-ae-boundary
   "An AppendEntries in cs/append-sends is append-msg to its addressee with
   the snapshot boundary holding."
   [[srv w/Server] [s RaftState] [learners [:vec :i32]] [asked [:map :i32 w/Asked]] [e w/WorldEvent] [m Message]]
   (l/given [
-    e-in [(l/in? e (cs/append-sends srv s learners asked)) "e is present in (cs/append-sends srv s learners asked)"]
-    m-in [(l/in? m (:msgs e)) "m is present in e.msgs"]
-    is-ae [(= (:type m) :append-entries) "m has message type :append-entries"]]
+    e-in [(l/in? e (cs/append-sends srv s learners asked)) "restricts e to events emitted by broadcast-append! so its send shape is known"]
+    m-in [(l/in? m (:msgs e)) "restricts m to messages actually carried by event e"]
+    is-ae [(= (:type m) :append-entries) "snapshot-boundary property applies to AppendEntries rather than InstallSnapshot"]]
     (and (cs/from-the-log? s m)
        (or (<= (l/int (:snapshot-index s)) 0)
            (< (l/int (:snapshot-index s)) (l/int (core/next-index s (:to m))))))
     {:proof
-   [(l/obtain [p room other sent] := (cs/append-sends-from _ _ _ _ _ e-in))
-    (l/simp [cs/send-event] :at sent)
-    (l/rw [sent] :at m-in)
-    (l/simp :at m-in)
-    (l/rw [m-in] :at [is-ae :goal])
-    (l/obtain [to-is ae-eq bnd] := (replicate-msg-ae-boundary s p room is-ae))
-    (l/unfold cs/from-the-log?)
-    (l/rw [to-is])
-    (l/exact [[room ae-eq] bnd])]}))
+   [(l/rw [(<- cs/append-sends-r-zero)] :at e-in)
+    (l/exact (append-sends-r-ae-boundary srv s learners asked 0 e m e-in m-in is-ae))]}))
 
 (l/deflemma out-ae-boundary
   "Any AppendEntries sent in a step is a leader's append-msg with the snapshot
@@ -6572,7 +6621,7 @@
              [(l/rw [f1] :at m-in) (l/simp :at m-in)]
              [(l/if [ld (= (:role (es/handled-state st step)) :leader)]
                 [(l/rw [(if-holds ld)] :at rest)
-                 (l/exact [ld (append-sends-ae-boundary _ _ _ _ e m rest m-in is-ae)])]
+                 (l/exact [ld (append-sends-r-ae-boundary _ _ _ _ _ e m rest m-in is-ae)])]
                 [(l/rw [(if-fails ld)] :at rest)
                  (l/simp [cs/vote-msgs] :at rest)
                  (l/obtain [p _ eq] := rest)
@@ -6646,14 +6695,14 @@
           [(l/simp [ld2] :at rest)
            (l/have is-ld (= (:role (es/handled-state st step)) :leader)
              := (by (l/unfold server/became-leader? :at ld2) (l/simp :at ld2) (l/exact (And/right ld2))))
-           (l/exact [is-ld (append-sends-ae-boundary _ _ _ _ e m rest m-in is-ae)])]
+           (l/exact [is-ld (append-sends-r-ae-boundary _ _ _ _ _ e m rest m-in is-ae)])]
           (l/simp [ld2] :at rest))]])
     (l/rw [(if-fails vr)] :at e-in)
     (l/when [ae (= (:type (:msg step)) :append-entries)]
       [(l/rw [(if-holds ae)] :at e-in) (l/simp :at e-in)
        (l/obtain (or f1 f2) := e-in)
        [(l/rw [f1] :at m-in) (l/simp :at m-in)]
-       [(l/have eq := (one-send _ f2)) (l/rw [eq cm/ae-reply-type] :at is-ae) (l/simp :at is-ae)]])
+       [(l/have eq := (one-send _ f2)) (l/rw [eq] :at is-ae) (l/simp [cm/ae-reply-type] :at is-ae)]])
     (l/rw [(if-fails ae)] :at e-in)
     (l/when [ar (= (:type (:msg step)) :append-entries-response)]
       [(l/rw [(if-holds ar)] :at e-in)
@@ -6670,14 +6719,14 @@
            (l/obtain [to-is ae-eq bnd] :=
              (replicate-msg-ae-boundary (es/handled-state st step) (:from (:msg step)) _ is-ae))
            (l/rw [to-is])
-           (l/exact [(cs/sends-as-leader _ _ _ _ more) [_ ae-eq] bnd])]
+           (l/exact [(cs/sends-as-leader _ _ _ _ more) [_ (by (l/rw [ae-eq]))] bnd])]
           [(l/rw [(if-fails more)] :at rest) (l/simp :at rest)])]])
     (l/rw [(if-fails ar)] :at e-in)
     (l/if [is (= (:type (:msg step)) :install-snapshot)]
       [(l/rw [(if-holds is)] :at e-in) (l/simp :at e-in)
        (l/obtain (or f1 f2) := e-in)
        [(l/rw [f1] :at m-in) (l/simp :at m-in)]
-       [(l/have eq := (one-send _ f2)) (l/rw [eq (And/left (cs/install-snapshot-reply-shape _ _))] :at is-ae) (l/simp :at is-ae)]]
+       [(l/have eq := (one-send _ f2)) (l/rw [eq] :at is-ae) (l/simp [(And/left (cs/install-snapshot-reply-shape _ _))] :at is-ae)]]
       [(l/rw [(if-fails is)] :at e-in) (l/simp :at e-in)])]}))
 
 (l/deflemma out-ack-term-ge
@@ -7171,15 +7220,26 @@
      (l/obtain [term-is entries-of prev-of lc-of] := (cm/append-msg-shape (es/handled-state (:disk x) step) (:to m) room))
      (l/have from-is (= (:from m) (:id (es/handled-state (:disk x) step)))
        := (by (l/rw [is-append]) (l/simp [cluster/append-msg core/append-request])))
-     (l/rw [(<- is-append)] :at [term-is entries-of prev-of lc-of])
+     (l/have mt (= (:term m) (:term (cluster/append-msg (es/handled-state (:disk x) step) (:to m) room))) :by [(l/rw [is-append]) l/rfl])
+     (l/have me (= (:entries m) (:entries (cluster/append-msg (es/handled-state (:disk x) step) (:to m) room))) :by [(l/rw [is-append]) l/rfl])
+     (l/have mpi (= (:prev-log-index m) (:prev-log-index (cluster/append-msg (es/handled-state (:disk x) step) (:to m) room))) :by [(l/rw [is-append]) l/rfl])
+     (l/have mpt (= (:prev-log-term m) (:prev-log-term (cluster/append-msg (es/handled-state (:disk x) step) (:to m) room))) :by [(l/rw [is-append]) l/rfl])
+     (l/have mlc (= (:leader-commit m) (:leader-commit (cluster/append-msg (es/handled-state (:disk x) step) (:to m) room))) :by [(l/rw [is-append]) l/rfl])
+     (l/rw [(<- mt)] :at term-is)
+     (l/rw [(<- me)] :at entries-of)
+     (l/rw [(<- mpi) (<- mpt)] :at prev-of)
+     (l/rw [(<- mlc)] :at lc-of)
      (l/have dc := (lm/drop-contig-from 0 (L2 (:id (:disk x))) (l/nat (l/int (:snapshot-index (es/handled-state (:disk x) step)))) contig2))
      (l/simp :only [Nat/zero-add] :at dc)
      (l/have frag (lm/ae-frag? m)
-       := (by (l/rw [is-append])
-              (l/exact (lm/append-msg-frag-from (l/nat (l/int (:snapshot-index (es/handled-state (:disk x) step))))
-                         (es/handled-state (:disk x) step) (:to m) room
-                         (by (l/rw [log-is2]) (l/exact dc))
-                         (by (l/obtain (or z gt) := bnd) [(l/exact (Or/left (by l/omega)))] [(l/exact (Or/right (by l/omega)))])))))
+       := (by (l/have f0 := (lm/append-msg-frag-from (l/nat (l/int (:snapshot-index (es/handled-state (:disk x) step))))
+                              (es/handled-state (:disk x) step) (:to m) room
+                              (by (l/rw [log-is2]) (l/exact dc))
+                              (by (l/obtain (or z gt) := bnd) [(l/exact (Or/left (by l/omega)))] [(l/exact (Or/right (by l/omega)))])))
+              (l/have mty (= (:type m) (:type (cluster/append-msg (es/handled-state (:disk x) step) (:to m) room))) :by [(l/rw [is-append]) l/rfl])
+              (l/unfold lm/ae-frag? c/appended-entries :at [f0 :goal])
+              (l/rw [mty me mpi])
+              (l/exact f0)))
      (l/rw [term-is (<- x2-g)])
      (l/refine [tpos (by l/omega) (by (l/rw [from-is same-id]) (l/exact x2-lid))
                 (fn [e e-in] ?_) (fn [one] ?_) frag (by (l/rw [lc-of]) (l/exact self-c))])
@@ -8764,3 +8824,185 @@
                          l/omega))
                    (fn [cand] (absurd cand (not-candidate x)))])]]
       [(l/rw [step-down-nodes-network]) (l/exact answered)]]}))
+
+;; ---------------------------------------------------------------------------
+;; Top-level dynamic membership safety theorems (Phase P.6 C-4 & Phase P.1 D-1)
+;; ---------------------------------------------------------------------------
+
+(l/deflemma dyn-cluster-step-inv
+  "One `m/dyn-cluster-step` preserves `dyn-inv?` (incrementing the entry cap by 1)."
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [a DynAction]
+   [G [:fn :nat [:vec Entry]]] [lid [:fn :nat :i32]] [L [:fn :i32 [:vec Entry]]]]
+  (l/given [u-nd (cs/distinct-ids? universe)
+            init-val (valid-cfg? init)
+            small (cs/fits-i64-nat? (+ cap 1))
+            inv (dyn-inv? universe init cap nodes G lid L)]
+    (l/exists [G2 [:fn :nat [:vec Entry]] lid2 [:fn :nat :i32] L2 [:fn :i32 [:vec Entry]]]
+      (dyn-inv? universe init (+ cap 1) (l/result w (m/dyn-cluster-step nodes a)) G2 lid2 L2)))
+  {:proof
+   [(l/unfold m/dyn-cluster-step)
+    (l/if [del (= (:kind a) :deliver)]
+      [(l/simp [del])
+       (l/if [ok (< (:pick a) (l/len (s/network nodes)))]
+         [(l/simp [ok s/step-and-restart List/nth-by-lookup (List/lookup-inside ok)])
+          (l/have addr (dyn-addressed? (s/network nodes) (:to (nth (s/network nodes) (:pick a)))
+                         {:kind :deliver :msg (nth (s/network nodes) (:pick a))
+                          :crash (:crash a) :cut (:cut a) :asked (:asked a)
+                          :command 0 :client-id 0 :request-id 0 :compact-index 0
+                          :peer 0 :learners [] :commands [] :waits (w/idle)})
+            :by [(l/unfold dyn-addressed?)
+                 (l/apply Or/left)
+                 (l/simp [List/nth-by-lookup (List/lookup-inside ok) (List/nth-is-in ok)])])
+          (l/simp [List/nth-by-lookup (List/lookup-inside ok)] :at addr)
+          (l/obtain [G2 lid2 L2 [inv2 _ _]] := (dyn-step-nodes-inv w universe init cap nodes _ _ u-nd init-val small addr G lid L inv))
+          (l/exact [G2 lid2 L2 (restart-dyn-inv universe init (+ cap 1) _ _ (:crash a) G2 lid2 L2 inv2)])]
+         [(l/simp [ok])
+          (l/exact [G lid L (dyn-inv-cap-mono universe init cap nodes G lid L inv)])])]
+      [(l/simp [del s/step-and-restart])
+       (l/have addr := (dyn-step-of-addressed (s/network nodes) (:node a) a))
+       (l/obtain [G2 lid2 L2 [inv2 _ _]] := (dyn-step-nodes-inv w universe init cap nodes (:node a) (m/dyn-step-of a) u-nd init-val small addr G lid L inv))
+       (l/exact [G2 lid2 L2 (restart-dyn-inv universe init (+ cap 1) _ (:node a) (:crash a) G2 lid2 L2 inv2)])])]})
+
+(l/deflemma dyn-run-from-inv
+  "Any sequence of `DynAction`s preserves `dyn-inv?`."
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [nodes [:vec Node]] [actions [:vec DynAction]]
+   [G [:fn :nat [:vec Entry]]] [lid [:fn :nat :i32]] [L [:fn :i32 [:vec Entry]]]]
+  (l/given [u-nd (cs/distinct-ids? universe)
+            init-val (valid-cfg? init)
+            small (cs/fits-i64-nat? (+ cap (l/len actions)))
+            inv (dyn-inv? universe init cap nodes G lid L)]
+    (l/exists [G2 [:fn :nat [:vec Entry]] lid2 [:fn :nat :i32] L2 [:fn :i32 [:vec Entry]]]
+      (dyn-inv? universe init (+ cap (l/len actions)) (l/result w (m/run-dyn-from nodes actions)) G2 lid2 L2)))
+  {:proof
+   [(l/unfold m/run-dyn-from)
+    (l/induction actions :generalizing [w cap nodes G lid L] :ih ih
+      [] [(l/simp) (l/exact [G lid L inv])]
+      [a & more]
+      [(l/simp :only [List/foldl])
+       (l/have sm1 (cs/fits-i64-nat? (+ cap 1)) :by [(l/simp [l/big-int] :at [small :goal]) l/omega])
+       (l/obtain [G1 lid1 L1 inv1] := (dyn-cluster-step-inv w universe init cap nodes a G lid L u-nd init-val sm1 inv))
+       (l/have sm2 (cs/fits-i64-nat? (+ (+ cap 1) (l/len more))) :by [(l/simp [l/big-int] :at [small :goal]) l/omega])
+       (l/obtain [G2 lid2 L2 inv2] := (ih (l/after w (m/dyn-cluster-step nodes a)) (+ cap 1) _ G1 lid1 L1 sm2 inv1))
+       (l/have hlen (= (+ cap (l/len (cons a more))) (+ (+ cap 1) (l/len more))) :by [(l/simp) l/omega])
+       (l/rw [hlen])
+       (l/exact [G2 lid2 L2 inv2])])]})
+
+(l/deflemma dyn-run-keeps-inv
+  "From `m/boot-dyn`, any run of `m/run-dyn-cluster` shorter than `i64max` actions satisfies `dyn-inv?`."
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [actions [:vec DynAction]]]
+  (l/given [ok (m/valid-dyn-cluster? universe init)
+            short [(< (l/len actions) 9223372036854775807) "prevents signed 64-bit log index overflow across the trace since each action appends at most one entry"]]
+    (l/exists [G [:fn :nat [:vec Entry]] lid [:fn :nat :i32] L [:fn :i32 [:vec Entry]]]
+      (dyn-inv? universe init (l/len actions) (l/result w (m/run-dyn-cluster universe init actions)) G lid L)))
+  {:proof
+   [(l/unfold m/valid-dyn-cluster? :at ok)
+    (l/obtain [u-nd u-real _ init-val _] := (dyn-ids-ok-spec universe init ok))
+    (l/unfold m/run-dyn-cluster)
+    (l/have sm (cs/fits-i64-nat? (+ 0 (l/len actions))) :by [(l/unfold cs/fits-i64-nat?) l/omega])
+    (l/obtain [G lid L inv] := (dyn-run-from-inv w universe init 0 (m/boot-dyn universe init) actions
+                                 boot-G boot-lid boot-L u-nd init-val sm (boot-dyn-inv universe init u-real init-val)))
+    (l/have hz (= (+ 0 (l/len actions)) (l/len actions)) :by [l/omega])
+    (l/rw [hz] :at inv)
+    (l/exact [G lid L inv])]})
+
+(l/defthm dyn-election-safety
+  "Dynamic Election Safety: at most one leader per term across arbitrary single-server membership changes and crashes."
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [actions [:vec DynAction]]]
+  (l/given [ok (m/valid-dyn-cluster? universe init)
+            short [(< (l/len actions) 9223372036854775807) "prevents signed 64-bit log index overflow across the trace since each action appends at most one entry"]]
+    (= (s/leaders-agree? (l/result w (m/run-dyn-cluster universe init actions))) true))
+  {:proof
+   [(l/obtain [G lid L inv] := (dyn-run-keeps-inv w universe init actions ok short))
+    (l/exact (dyn-leaders-agree-of universe init _ _ G lid L inv))]})
+
+(l/defthm dyn-one-sender
+  "Dynamic One Sender per Term: at most one AppendEntries/InstallSnapshot sender per term."
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [actions [:vec DynAction]]]
+  (l/given [ok (m/valid-dyn-cluster? universe init)
+            short [(< (l/len actions) 9223372036854775807) "prevents signed 64-bit log index overflow across the trace since each action appends at most one entry"]]
+    (= (s/ae-senders-agree? (s/network (l/result w (m/run-dyn-cluster universe init actions)))) true))
+  {:proof
+   [(l/obtain [G lid L [_ _ _ _ _ _ _ sent snap-sent _]] := (dyn-run-keeps-inv w universe init actions ok short))
+    (l/have from-lid (l/forall [msg :in (s/network (l/result w (m/run-dyn-cluster universe init actions)))]
+                       (l/implies (= (s/leader-msg? msg) true) (= (:from msg) (lid (:term msg)))))
+      :by [(l/intro msg msg-in leads)
+           (l/simp [s/leader-msg?] :at leads)
+           (l/obtain (or entries snap) := leads)
+           [(l/obtain [_ _ from _] := (sent msg msg-in entries)) (l/exact from)]
+           [(l/obtain [_ _ from _] := (snap-sent msg msg-in snap)) (l/exact from)]])
+    (l/unfold s/ae-senders-agree?)
+    (l/apply l/reduce-true)
+    (l/intro a a-in)
+    l/dsimp
+    (l/rw [(if-holds rfl)])
+    (l/apply l/reduce-true)
+    (l/intro b b-in)
+    (l/if [a-leads (= (s/leader-msg? a) true)]
+      (l/if [b-leads (= (s/leader-msg? b) true)]
+        (l/if [same (= (:term a) (:term b))]
+          (l/simp [same (from-lid a a-in a-leads) (from-lid b b-in b-leads)])
+          (l/simp [same]))
+        (l/simp [b-leads]))
+      (l/simp [a-leads]))]})
+
+(l/defthm dyn-log-matching
+  "Dynamic Log Matching: same index & term implies identical log prefix across membership changes."
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [actions [:vec DynAction]]]
+  (l/given [ok (m/valid-dyn-cluster? universe init)
+            short [(< (l/len actions) 9223372036854775807) "prevents signed 64-bit log index overflow across the trace since each action appends at most one entry"]]
+    (= (s/logs-match? (l/result w (m/run-dyn-cluster universe init actions))) true))
+  {:proof
+   [(l/obtain [G lid L inv] := (dyn-run-keeps-inv w universe init actions ok short))
+    (l/exact (dyn-logs-match-of universe init _ _ G lid L inv))]})
+
+(l/defthm dyn-leader-completeness
+  "Dynamic Leader Completeness: every leader holds every entry committed in its term or any earlier term."
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [actions [:vec DynAction]]]
+  (l/given [ok (m/valid-dyn-cluster? universe init)
+            short [(< (l/len actions) 9223372036854775807) "prevents signed 64-bit log index overflow across the trace since each action appends at most one entry"]]
+    (= (s/leaders-complete? (l/result w (m/run-dyn-cluster universe init actions))) true))
+  {:proof
+   [(l/obtain [G lid L inv] := (dyn-run-keeps-inv w universe init actions ok short))
+    (l/exact (dyn-leaders-complete-of universe init _ _ G lid L inv))]})
+
+(l/defthm dyn-state-machine-safety
+  "Dynamic State Machine Safety: any two nodes agree on all committed entries up to the smaller commit index."
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [actions [:vec DynAction]]]
+  (l/given [ok (m/valid-dyn-cluster? universe init)
+            short [(< (l/len actions) 9223372036854775807) "prevents signed 64-bit log index overflow across the trace since each action appends at most one entry"]]
+    (= (s/commits-agree? (l/result w (m/run-dyn-cluster universe init actions))) true))
+  {:proof
+   [(l/obtain [G lid L inv] := (dyn-run-keeps-inv w universe init actions ok short))
+    (l/exact (dyn-commits-agree-of universe init _ _ G lid L inv))]})
+
+(l/defthm dyn-commands-safety
+  "Dynamic Committed Commands Safety: any two nodes that committed as much hold the exact same state-machine store."
+  [[w :world] [universe [:vec :i32]] [init [:vec :i32]] [actions [:vec DynAction]]]
+  (l/given [ok (m/valid-dyn-cluster? universe init)
+            short [(< (l/len actions) 9223372036854775807) "prevents signed 64-bit log index overflow across the trace since each action appends at most one entry"]]
+    (= (s/same-stores? (l/result w (m/run-dyn-cluster universe init actions)) w/apply-command) true))
+  {:proof
+   [(l/obtain [G lid L inv] := (dyn-run-keeps-inv w universe init actions ok short))
+    (l/exact (dyn-same-stores-of universe init _ _ G lid L inv))]})
+
+(l/defthm can-remove-peer-rejects-self
+  "Phase P.1 D-1 fix (universal over REAL `raft.core/can-remove-peer?`): a leader can NEVER
+  directly remove itself from `:peers` (it must transfer leadership first), preventing the
+  uncommitted self-removal + crash/CheckQuorum permanent election deadlock."
+  [[st RaftState]]
+  (= (core/can-remove-peer? st (:id st)) false)
+  {:proof [(l/simp [core/can-remove-peer?])]})
+
+(l/defmutant dyn-mutant-self-removal-allowed
+  "Phase P.1 D-1 / P.6 C-4 mutant: removing `(not= peer (:id state))` from `core/can-remove-peer?`
+  re-introduces direct leader self-removal and MUST be caught."
+  core/can-remove-peer?
+  {(not= peer (:id state)) true}
+  {:noticed-by [can-remove-peer-rejects-self]})
+
+(l/defmutant dyn-mutant-skips-current-term-config-guard
+  "Phase P.6 C-4 mutant (Ongaro 2015 §4.1 bug): removing the current-term commit check from
+  `core/can-change-config?` breaks dynamic election safety and MUST be caught."
+  core/can-change-config?
+  {(= (:term (entry-at (:log state) (:commit-index state))) (:current-term state)) true}
+  {:noticed-by [dyn-election-safety]})

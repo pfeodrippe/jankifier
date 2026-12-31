@@ -13,5 +13,5 @@
          :include-dirs ["../jank2lean"]}
   :aliases {;; jank's REPL and nREPL server, with proofs: what an editor's jack-in starts.
             "repl"  ["run" "-m" "jank2lean.repl" "--"]
-            ;; lein prove FILE.jank '@check its.namespace'
+            ;; Whole-suite manifest check: lein prove --manifest tools/manifest.txt (use `lein repl` for iteration)
             "prove" ["run" "-m" "jank2lean.main" "--"]})

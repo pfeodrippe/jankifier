@@ -3,8 +3,9 @@
   `infer-type`, `defspec`/`defprop`, and theorem statements). Part of the TCB."
   (:require [clojure.string :as str]
             [clojure.walk :as walk]
+            [jankifier.math :as math]
             [jank2lean.schema :as schema]
-            [jank2lean.lean-core :refer [contains-sym? cpp-raw-decls dynamic-defaults effect-names fresh-result-types int-notes ir-fresh ir-last-name join-str lean-fns lean-ident lean-name loop-proof-obligations named-fuels named-measures nil-default-notes projection-lets? spec-registry strict-int? strict-names? strict-nil? symbol-key unsupported!]]
+            [jank2lean.lean-core :refer [contains-sym? cpp-raw-decls dynamic-defaults effect-names fresh-result-types int-notes ir-fresh ir-last-name join-str lean-fns lean-ident lean-name loop-proof-obligations named-fuels named-measures nil-default-notes plain-int-def? projection-lets? spec-registry strict-int? strict-names? strict-nil? symbol-key unsupported!]]
             [jank2lean.slicing :refer [binder-triples core-stdlib-registry cpp-arguments cpp-model-key expand-in-ns fn-clauses head-name kw-field-name lean-fact-of library-fn method-not-read model-op no-translation resolved-key spec-lean-name spec-of-sym split-binders symbol->lean theorem-op var-in]]))
 
 (declare arg->lean binder-type default-for-type env-struct-type expr->lean form-mentions? heap-field infer-type)
@@ -2076,7 +2077,7 @@
   (cond
     (and (= expected "JankVal") (literal? e)) (jank-val-literal e)
     (nil? e) (nil-for env)
-    (and (integer? e) (or (> e 2147483647) (< e -2147483648)))
+    (and (integer? e) (or (> e math/i32-max) (< e math/i32-min)))
       ;; Outside Int32: Lean would wrap the literal silently at Int32 (jank's
       ;; default model type). jank_big_lit only elaborates at a type with a
       ;; JankBigLit instance and with a proof that the literal fits it.
@@ -3071,6 +3072,18 @@
     (deref dynamic-defaults)
     order))
 
+(defn plain-int-def->lean
+  "Emit a plain immutable integer `(def x ...)` (with no explicit `l/defschema`)
+  as a collision-free Lean `macro` expanding to the exact integer literal so it
+  works polymorphically at `Nat`, `Int`, `Int32`, `UInt32`, `Int64`, `UInt64`
+  and is 100% transparent to `simp`, `omega`, `grind`, `decide`, and `whnf`."
+  [nm key]
+  (when (plain-int-def? key)
+    (let [n (deref (resolve (symbol key)))
+          rhs (if (neg? n) (str "(-" (subs (str n) 1) ")") (str n))]
+      [(str "macro \"" nm "\" : term => `(" rhs ")")
+       "Int"])))
+
 (defn def->lean [key src env]
   (let [form (expand-in-ns (read-string src) (:ns env))
         value (last form)]
@@ -3099,14 +3112,15 @@
               [(if (:mutual? env) joined (str "mutual\n" joined "\nend"))
                (or (first (deref rets)) "Int32")])))
           )
-      (let [ret (or (schema/lean-ret-hint key 0)
-                    (infer-type value env))]
-        [(str "def " (get (:names env) key (lean-name key)) " : " ret " :=\n  "
-              (if (and (seq? value) (= 'atom (first value)))
-                ;; (def a (atom init)): the state field holds init.
-                (expr->lean (second value) env ret)
-                (expr->lean value env ret)))
-         ret]))))
+      (or (plain-int-def->lean (get (:names env) key (lean-name key)) key)
+          (let [ret (or (schema/lean-ret-hint key 0)
+                        (infer-type value env))]
+            [(str "def " (get (:names env) key (lean-name key)) " : " ret " :=\n  "
+                  (if (and (seq? value) (= 'atom (first value)))
+                    ;; (def a (atom init)): the state field holds init.
+                    (expr->lean (second value) env ret)
+                    (expr->lean value env ret)))
+             ret])))))
 
 (defn translate-defs [order env]
   (reset! loop-proof-obligations [])

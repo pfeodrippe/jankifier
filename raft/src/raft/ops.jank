@@ -23,9 +23,9 @@
        (>= (get (:match state) target 0) (core/last-index (:log state)))))
 
 (defn can-transfer-to?
-  "Specular D-9A fix: when `last-index = 0`, require `target` to have actually
-  answered in the leader's current-term `heard` set so an uncontacted term-0
-  peer is never picked for `TimeoutNow`."
+  "When `last-index = 0`, require `target` to have actually answered in the
+  leader's current-term `heard` set so an uncontacted term-0 peer is never
+  picked for `TimeoutNow`."
   [state heard target]
   (and (can-transfer-leadership? state target)
        (or (> (core/last-index (:log state)) 0)
@@ -34,7 +34,7 @@
 
 (defn pick-transfer-target
   "First peer in `(:peers state)` eligible for immediate leadership handoff, or nil.
-  1-arity requires `last-index > 0` (D-9A); 2-arity also accepts peers heard in the
+  1-arity requires `last-index > 0`; 2-arity also accepts peers heard in the
   current term when `last-index = 0`."
   ([state]
    (if (> (core/last-index (:log state)) 0)
@@ -107,3 +107,210 @@
     {:state state
      :learners learners
      :promoted false}))
+
+;; ---------------------------------------------------------------------------
+;; Versioned Quorum-Read Learner Register
+;;
+;; Each node stores a durable learner list tagged with a monotonically ordered
+;; ballot `(ver-term, ver-seq)` (strictly unique per leader write by Election
+;; Safety). Probes (`:seq -1`) never overwrite follower state; writes (`:seq >= 0`,
+;; including empty-list writes after promotion/removal) overwrite ONLY when
+;; `(ver-term, ver-seq)` is strictly newer; and a newly elected leader must read
+;; a majority of voting peers in its current term before issuing any write.
+;; ---------------------------------------------------------------------------
+
+(defn empty-learner-meta
+  "Initial versioned learner register metadata (version `(0, 0)`, not yet synced)."
+  []
+  {:ver-term 0
+   :ver-seq 0
+   :synced-term 0
+   :probe-term 0
+   :probe-acks []
+   :write-acks []})
+
+(defn learner-ver-gt?
+  "Strict lexicographic order on `(ver-term, ver-seq)`."
+  [t1 s1 t2 s2]
+  (or (> t1 t2)
+      (and (= t1 t2) (> s1 s2))))
+
+(defn learner-ver-ge?
+  "Non-strict lexicographic order on `(ver-term, ver-seq)`."
+  [t1 s1 t2 s2]
+  (or (> t1 t2)
+      (and (= t1 t2) (>= s1 s2))))
+
+(defn learner-synced?
+  "True iff `state` is currently `:leader` and has either completed a majority
+  probe in its current term or is a single-node cluster where self is already
+  a majority."
+  [state meta]
+  (and (= (:role state) :leader)
+       (or (= (:synced-term meta) (:current-term state))
+           (core/majority? (:peers state) [(:id state)]))))
+
+(defn learner-sync-peers
+  "Voting peers (excluding self) that still need a `:sync-learners` message from
+  a leader: while probing, every peer that has not yet answered this term's probe;
+  once synced in the current term, only peers not yet in `:write-acks` for the
+  current learner version. Returns `[]` for non-leaders and for idle synced leaders
+  whose peers have all acknowledged."
+  [state meta]
+  (if (not= (:role state) :leader)
+    []
+    (let [id (:id state)
+          t (:current-term state)
+          others (filterv (fn [p] (not= p id)) (:peers state))]
+      (if (learner-synced? state meta)
+        (filterv (fn [p] (not (core/member? (:write-acks meta) p))) others)
+        (if (= (:probe-term meta) t)
+          (filterv (fn [p] (not (core/member? (:probe-acks meta) p))) others)
+          others)))))
+
+(defn learner-quorum-in?
+  "True iff the acknowledged peers in `acks` that belong to `peers` form a majority of `peers`."
+  [peers acks]
+  (core/majority? peers (filterv (fn [p] (core/member? peers p)) acks)))
+
+(defn learners-reconfig-safe?
+  "Joint-quorum learner barrier: a leader may safely append a voter reconfiguration
+  from `(:peers state)` to `new-peers` iff:
+  1. It has completed its majority learner probe in its current term (`learner-synced?`), AND
+  2. Either no learner write has ever occurred (`ver-term = 0, ver-seq = 0`), or the
+     leader has synced in its current term and its current learner version
+     `(ver-term, ver-seq)` is durably acknowledged by a majority of BOTH
+     `(:peers state)` and `new-peers`."
+  [state meta new-peers]
+  (and (learner-synced? state meta)
+       (or (and (= (:ver-term meta) 0) (= (:ver-seq meta) 0))
+           (and (= (:synced-term meta) (:current-term state))
+                (learner-quorum-in? (:peers state) (:write-acks meta))
+                (learner-quorum-in? new-peers (:write-acks meta))))))
+
+(defn bump-learner-ver
+  "Advance the leader's monotonic `(ver-term, ver-seq)` version for a new write
+  in `(:current-term state)` and reset `:write-acks` to self."
+  [state meta]
+  (let [t (:current-term state)
+        next-s (if (= (:ver-term meta) t) (inc (:ver-seq meta)) 1)]
+    (assoc meta :ver-term t :ver-seq next-s :synced-term t :write-acks [(:id state)])))
+
+(defn clean-learners
+  "Filter `learners` to distinct positive IDs that are not already voting members of `state`."
+  [state learners]
+  (reduce (fn [acc p]
+            (if (int? p)
+              (add-learner state acc p)
+              acc))
+          []
+          learners))
+
+(defn sync-learners-msg
+  "Construct a leader-to-peer learner sync message.
+  `seq = -1` is a read-only probe; `seq >= 0` is a versioned write at `(ver-term, ver-seq)`."
+  ([from to term learners] (sync-learners-msg from to term 0 0 0 learners))
+  ([from to term seq learners] (sync-learners-msg from to term seq 0 0 learners))
+  ([from to term seq ver-term ver-seq learners]
+   {:type :sync-learners
+    :from from
+    :to to
+    :term term
+    :seq seq
+    :last-log-term ver-term
+    :last-log-index ver-seq
+    :snapshot-config (vec learners)}))
+
+(defn sync-learners-ack-msg
+  "Acknowledge a `:sync-learners` probe or write, returning the follower's durable
+  `(ver-term, ver-seq, learners)`."
+  ([from to term seq learners] (sync-learners-ack-msg from to term seq 0 0 learners))
+  ([from to term seq ver-term ver-seq learners]
+   {:type :sync-learners-ack
+    :from from
+    :to to
+    :term term
+    :seq seq
+    :last-log-term ver-term
+    :last-log-index ver-seq
+    :snapshot-config (vec learners)}))
+
+(defn apply-learner-sync-step
+  "Pure non-leader handler for `:sync-learners`:
+  - Probes (`seq < 0`) NEVER overwrite local state and echo our durable `(ver-term, ver-seq, learners)`.
+  - Writes (`seq >= 0`, including empty lists `[]`) overwrite ONLY if incoming `(ver-term, ver-seq)`
+    is strictly newer than our durable version; stale writes are ignored and we reply with our newer state."
+  [state learners meta msg]
+  (if (and (= (:type msg) :sync-learners)
+           (not= (:role state) :leader)
+           (>= (:term msg) (:current-term state)))
+    (let [seq-num (get msg :seq 0)
+          vt (get msg :last-log-term 0)
+          vs (get msg :last-log-index 0)
+          cur-vt (:ver-term meta)
+          cur-vs (:ver-seq meta)]
+      (if (and (>= seq-num 0)
+               (learner-ver-gt? vt vs cur-vt cur-vs))
+        (let [clean (clean-learners state (:snapshot-config msg))
+              meta' (assoc meta :ver-term vt :ver-seq vs)]
+          {:changed true
+           :learners clean
+           :meta meta'
+           :reply (sync-learners-ack-msg (:id state) (:from msg) (:term msg)
+                                         seq-num vt vs clean)})
+        {:changed false
+         :learners learners
+         :meta meta
+         :reply (sync-learners-ack-msg (:id state) (:from msg) (:term msg)
+                                       seq-num cur-vt cur-vs learners)}))
+    {:changed false :learners learners :meta meta :reply nil}))
+
+(defn apply-learner-ack-step
+  "Pure leader handler for `:sync-learners-ack`:
+  - Adopts any strictly newer `(ver-term, ver-seq, learners)` from a voting peer in
+    the current term (even when our local learner list is non-empty).
+  - Tracks probe acks (`seq = -1`) from voting peers in the current term; once a
+    majority of voting peers have answered, marks `:synced-term = current-term` and
+    (if any non-zero learner version exists) bumps `(ver-term, ver-seq)` and triggers
+    a broadcast of the recovered learner list.
+  - Once synced in the current term, records any peer `from > 0` whose acked version
+    is `>= (ver-term, ver-seq)` in `:write-acks` to satisfy the joint-quorum barrier
+    `learners-reconfig-safe?` across voter reconfigurations."
+  [state learners meta msg]
+  (if (and (= (:type msg) :sync-learners-ack)
+           (= (:role state) :leader)
+           (= (:term msg) (:current-term state))
+           (> (:from msg) 0))
+    (let [t (:current-term state)
+          from (:from msg)
+          voter? (core/member? (:peers state) from)
+          seq-num (get msg :seq 0)
+          vt (get msg :last-log-term 0)
+          vs (get msg :last-log-index 0)
+          newer? (and voter? (learner-ver-gt? vt vs (:ver-term meta) (:ver-seq meta)))
+          learners1 (if newer? (clean-learners state (:snapshot-config msg)) learners)
+          meta1 (if newer? (assoc meta :ver-term vt :ver-seq vs) meta)]
+      (if (and voter? (not= (:synced-term meta1) t) (= seq-num -1))
+        (let [base-acks (if (= (:probe-term meta1) t) (:probe-acks meta1) [(:id state)])
+              acks (core/add-vote base-acks from)]
+          (if (core/majority? (:peers state) acks)
+            (if (and (= (:ver-term meta1) 0) (= (:ver-seq meta1) 0) (empty? learners1))
+              {:changed true :persist newer? :broadcast false :learners learners1
+               :meta (assoc meta1 :synced-term t :probe-term t :probe-acks acks :write-acks acks)}
+              (let [meta2 (assoc (bump-learner-ver state meta1)
+                                 :probe-term t
+                                 :probe-acks acks)]
+                {:changed true :persist true :broadcast true :learners learners1 :meta meta2}))
+            {:changed true :persist newer? :broadcast false :learners learners1
+             :meta (assoc meta1 :probe-term t :probe-acks acks)}))
+        (if newer?
+          (if (= (:synced-term meta1) t)
+            {:changed true :persist true :broadcast true :learners learners1 :meta (bump-learner-ver state meta1)}
+            {:changed true :persist true :broadcast false :learners learners1 :meta meta1})
+          (if (and (= (:synced-term meta1) t)
+                   (learner-ver-ge? vt vs (:ver-term meta1) (:ver-seq meta1))
+                   (not (core/member? (:write-acks meta1) from)))
+            {:changed true :persist false :broadcast false :learners learners1
+             :meta (assoc meta1 :write-acks (core/add-vote (:write-acks meta1) from))}
+            {:changed false :persist false :broadcast false :learners learners1 :meta meta1}))))
+    {:changed false :persist false :broadcast false :learners learners :meta meta}))

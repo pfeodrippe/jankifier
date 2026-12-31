@@ -14,7 +14,7 @@
             [raft.proof.entries-safety :as es]
             [raft.proof.membership :as m :refer [DynAction]]
             [raft.proof.membership-safety :as ms]
-            [raft.proof.model :refer [Entry Heard Message PreVoteState RaftState]]
+            [raft.proof.model :refer [Entry Heard LearnerMeta Message PreVoteState RaftState]]
             [raft.proof.node :as n]
             [raft.proof.servers :as s]
             [raft.proof.servers-safety :as ss]
@@ -50,13 +50,21 @@
       (= (:type msg) :install-snapshot)))
 
 (l/deflemma take-base-message
-  "handle-ext! gives a base message to handle!."
+  "handle-ext! gives a base message to handle!, except a non-transfer RequestVote
+  refused while hearing a healthy leader (Ongaro §4.2.3 / Phase P.1 D-3)."
   [[w :world] [st RaftState] [step Step]]
-  (l/given [deliver (deliver-step? step) base (base-msg? (:msg step))]
+  (l/given [deliver (deliver-step? step)
+            base (base-msg? (:msg step))
+            not-refused [(l/implies (= (:type (:msg step)) :request-vote)
+                           (or (<= (:deadline (:waits step)) 0) (not= (:round (:msg step)) 0)))
+                         "a RequestVote is either not heard-by-leader or carries a non-zero transfer :round"]]
     (= (l/result w (n/act st step)) (l/result w (c/act st step false)))
     {:proof
      [(l/obtain (or rv vr ae ar is) := base)
-      [(l/simp [n/act n/take-message c/act server/handle-ext! deliver rv])]
+      [(l/rcases (not-refused rv) [not-hears non-zero])
+       [(l/have nh (not (< 0 (:deadline (:waits step)))) :by [l/omega])
+        (l/simp [n/act n/take-message c/act server/handle-ext! server/hears-leader? w/model-server w/time-zero deliver rv nh])]
+       [(l/simp [n/act n/take-message c/act server/handle-ext! server/hears-leader? w/time-zero deliver rv non-zero])]]
       [(l/simp [n/act n/take-message c/act server/handle-ext! deliver vr])]
       [(l/simp [n/act n/take-message c/act server/handle-ext! deliver ae])]
       [(l/simp [n/act n/take-message c/act server/handle-ext! deliver ar])]
@@ -70,27 +78,84 @@
 (l/defschema timer [[crash :bool] [cut :nat] [asked [:map :i32 w/Asked]]] Step)
 
 (l/defprop side-msg?
-  "A message about a hand-over or a pre-vote: what raft.proof.crash doesn't have."
+  "A message outside raft.proof.crash's consensus core: hand-over, pre-vote,
+  learner-sync / ack, or a denied vote reply (which casts no vote and carries no entries)."
   [[msg Message]]
-  (or (= (:type msg) :timeout-now) (= (:type msg) :pre-vote) (= (:type msg) :pre-vote-response)))
+  (or (= (:type msg) :timeout-now)
+      (= (:type msg) :pre-vote)
+      (= (:type msg) :pre-vote-response)
+      (= (:type msg) :sync-learners)
+      (= (:type msg) :sync-learners-ack)
+      (and (= (:type msg) :request-vote-response) (= (:granted msg) false))))
+
+(l/defspec transfer-vote-msgs
+  "The RequestVote messages tagged with `:round 1` sent by `broadcast-transfer-vote!`."
+  [[srv Server] [s RaftState]] [:vec Message]
+  (map (fn [p] (assoc (cluster/request-vote-msg s p) :round 1))
+       (remove (fn [p] (= p (:id srv))) (:peers s))))
+
+(l/deflemma broadcast-transfer-vote-world
+  "broadcast-transfer-vote! sends transfer RequestVotes (`:round 1`) and changes nothing else."
+  [[a :world] [srv Server]]
+  (= (l/after a (server/broadcast-transfer-vote! srv))
+     (l/reset-in a w/events
+                 (concat (l/deref-in a w/events)
+                         (map (fn [m] (cs/send-event srv (l/deref-in a (:state srv)) m))
+                              (transfer-vote-msgs srv (l/deref-in a (:state srv)))))))
+  {:proof
+   [(l/rw [(<- cs/send-steps)])
+    (l/unfold server/broadcast-transfer-vote! transfer-vote-msgs)
+    l/dsimp
+    (l/simp :only [List/foldl-map])
+    (l/apply (l/doseq-fold (fn [v] (= (l/heap v RaftState) (l/heap a RaftState)))))
+    [(l/intro acc p same-heap)
+     (l/simp [cs/send-step server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event cs/send-event same-heap])]
+    [(l/intro v p same-heap)
+     (l/simp [cs/send-step same-heap])]
+    [l/rfl]]})
+
+(l/defspec transfer-election-events
+  "What a node writes and sends when an accepted TimeoutNow starts a transfer election
+  (Phase P.1 D-3: broadcasts RequestVote tagged with `:round 1`)."
+  [[st RaftState] [step Step]] [:vec WorldEvent]
+  (let [s2 (ops/handle-timeout-now st (:msg step))]
+    (cons {:kind :persist :node (:id st) :msgs [] :state s2}
+          (if (= (:role s2) :leader)
+            (cs/append-sends-r (w/model-server st) s2 [] (:asked step) 1)
+            (map (fn [m] (cs/send-event (w/model-server st) s2 m))
+                 (transfer-vote-msgs (w/model-server st) s2))))))
 
 (l/deflemma act-timeout-now
-  "TimeoutNow starts an election, as the timer does."
+  "TimeoutNow starts a transfer election: transitions to the same state as the timer,
+  persists it, and broadcasts AppendEntries (`:round 1`) if 1-node leader or RequestVote (`:round 1`)."
   [[w :world] [st RaftState] [step Step]]
   (l/given [deliver (deliver-step? step)
             now [(= (:type (:msg step)) :timeout-now) "step.msg has message type :timeout-now"]
             accepted [(= (ops/timeout-now-accepted? st (:msg step)) true) "(ops/timeout-now-accepted? st (:msg step)) holds"]]
-    (= (l/result w (n/act st step))
-       (l/result w (c/act st (timer (:crash step) (:cut step) (:asked step)) false)))
+    (and (= (:events (l/result w (n/act st step))) (transfer-election-events st step))
+         (= (:state (l/result w (n/act st step)))
+            (es/handled-state st (timer (:crash step) (:cut step) (:asked step)))))
     {:proof
      [(l/have checked := accepted)
       (l/unfold ops/timeout-now-accepted? :at checked)
       (l/simp :at checked)
       (l/obtain [_ _ follower member _] := checked)
-      (l/simp [n/act n/take-message c/act timer server/handle-ext! server/heartbeat-or-election! w/time-zero server/tick-at!
-               server/alive? server/start-election! ops/handle-timeout-now
-               w/model-server server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event server/reset-deadline! w/time-zero deliver now accepted follower member
-               cs/broadcast-append-world cs/broadcast-vote-world cs/broadcast-learners-world])]}))
+      (l/have hst (= (ops/handle-timeout-now st (:msg step))
+                     (es/handled-state st (timer (:crash step) (:cut step) (:asked step))))
+        :by [(l/simp [ops/handle-timeout-now es/handled-state timer accepted follower member])])
+      (l/if [ld (= (:role (ops/handle-timeout-now st (:msg step))) :leader)]
+        [(l/have hr := (cs/listen-nobody-leader-round (ops/handle-timeout-now st (:msg step)) ld))
+         (l/rw [hst] :at [ld hr])
+         (l/simp [n/act n/take-message server/handle-ext! server/reset-deadline! w/time-zero
+                  w/model-server server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist!
+                  w/event deliver now accepted ld transfer-election-events hst
+                  cs/broadcast-append-world-r hr])
+         (l/exact (cs/append-sends-r-congr-id _ _ _ _ _ _ rfl))]
+        [(l/rw [hst] :at ld)
+         (l/simp [n/act n/take-message server/handle-ext! server/reset-deadline! w/time-zero
+                  w/model-server server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist!
+                  w/event deliver now accepted ld transfer-election-events hst
+                  broadcast-transfer-vote-world cs/send-event transfer-vote-msgs])])]}))
 
 (l/deflemma act-timeout-now-ignored
   "A TimeoutNow that isn't accepted does nothing."
@@ -108,14 +173,18 @@
 (l/defschema promised [[st RaftState] [step Step]] PreVoteState)
 
 (defn steps-up?
-  "Whether a pre-vote rejection carrying a higher term makes a non-leader node step down (Specular D-1)."
+  "Whether a higher-term pre-vote rejection (Specular D-1) or denied vote reply steps down."
   [st step]
-  (and (= (:kind step) :deliver)
-       (= (:type (:msg step)) :pre-vote-response)
-       (not= (:role st) :leader)
-       (= (:granted (:msg step)) false)
-       (< (:current-term st) (:term (:msg step)))
-       (<= (:deadline (:waits step)) 0)))
+  (or (and (= (:kind step) :deliver)
+           (= (:type (:msg step)) :pre-vote-response)
+           (not= (:role st) :leader)
+           (= (:granted (:msg step)) false)
+           (< (:current-term st) (:term (:msg step)))
+           (<= (:deadline (:waits step)) 0))
+      (and (= (:kind step) :deliver)
+           (= (:type (:msg step)) :request-vote-response)
+           (= (:granted (:msg step)) false)
+           (< (:current-term st) (:term (:msg step))))))
 (l/defschema steps-up? [[st RaftState] [step Step]] :bool)
 
 (defn starts-election?
@@ -139,13 +208,20 @@
 (l/defschema starts-election? [[st RaftState] [step Step]] :bool)
 
 (defn aside?
-  "Whether the step is none of raft.proof.crash: a message about a hand-over or a pre-vote,
-  or the timer of a node that doesn't lead."
+  "Whether the step is outside raft.proof.crash's core consensus transitions: a hand-over,
+  pre-vote, learner-sync / ack, leader-lease-refused RequestVote, denied vote reply, or non-leader tick."
   [st step]
   (or (and (= (:kind step) :deliver)
            (or (= (:type (:msg step)) :timeout-now)
                (= (:type (:msg step)) :pre-vote)
-               (= (:type (:msg step)) :pre-vote-response)))
+               (= (:type (:msg step)) :pre-vote-response)
+               (= (:type (:msg step)) :sync-learners)
+               (= (:type (:msg step)) :sync-learners-ack)
+               (and (= (:type (:msg step)) :request-vote)
+                    (< 0 (:deadline (:waits step)))
+                    (= (:round (:msg step)) 0))
+               (and (= (:type (:msg step)) :request-vote-response)
+                    (= (:granted (:msg step)) false))))
       (and (= (:kind step) :tick) (not= (:role st) :leader))))
 (l/defschema aside? [[st RaftState] [step Step]] :bool)
 
@@ -160,10 +236,10 @@
 
 (l/defspec give-up-events
   "What a leader writes and sends when giving up: if removed from `:peers`, it first
-  broadcasts AppendEntries (D-3), then persists `step-down-live` (D-7)."
+  broadcasts AppendEntries (carrying its real `:heard` `:round`), then persists `step-down-live`."
   [[st RaftState] [step Step]] [:vec WorldEvent]
   (if (= (protocol/should-step-down-removed? st) true)
-    (concat (cs/append-sends (w/model-server st) st [] (:asked step))
+    (concat (cs/append-sends-r (w/model-server st) st [] (:asked step) (:round (:heard (:waits step))))
             [{:kind :persist :node (:id st) :msgs [] :state (protocol/step-down-live st)}])
     [{:kind :persist :node (:id st) :msgs [] :state (protocol/step-down-live st)}]))
 
@@ -239,14 +315,26 @@
                  (l/have is-up (= (steps-up? st step) true)
                    :by [(l/simp [steps-up? deliver promise not-leader h1 hi due])])
                  (l/simp [is-up] :at no-up)])
-          (l/simp [n/act n/take-message c/act timer server/handle-ext! server/hears-leader? w/time-zero
-                   server/start-election! w/model-server server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event
-                   deliver promise not-hears won not-leader h1 h2
-                   cs/broadcast-append-world cs/broadcast-vote-world])]
-         [(l/simp [n/act n/take-message c/act timer server/handle-ext! server/hears-leader? w/time-zero
-                   server/start-election! w/model-server server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event
-                   deliver promise not-hears won not-leader h1
-                   cs/broadcast-append-world cs/broadcast-vote-world])])]
+          (l/if [ld (= (:role (core/start-election st)) :leader)]
+            [(l/have hr := (cs/listen-nobody-leader-round (core/start-election st) ld))
+             (l/simp [n/act n/take-message c/act timer server/handle-ext! server/hears-leader? w/time-zero
+                      server/start-election! w/model-server server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event
+                      deliver promise not-hears won not-leader h1 h2 ld hr
+                      cs/broadcast-append-world-r cs/broadcast-vote-world])]
+            [(l/simp [n/act n/take-message c/act timer server/handle-ext! server/hears-leader? w/time-zero
+                      server/start-election! w/model-server server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event
+                      deliver promise not-hears won not-leader h1 h2 ld
+                      cs/broadcast-append-world-r cs/broadcast-vote-world])])]
+         [(l/if [ld (= (:role (core/start-election st)) :leader)]
+            [(l/have hr := (cs/listen-nobody-leader-round (core/start-election st) ld))
+             (l/simp [n/act n/take-message c/act timer server/handle-ext! server/hears-leader? w/time-zero
+                      server/start-election! w/model-server server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event
+                      deliver promise not-hears won not-leader h1 ld hr
+                      cs/broadcast-append-world-r cs/broadcast-vote-world])]
+            [(l/simp [n/act n/take-message c/act timer server/handle-ext! server/hears-leader? w/time-zero
+                      server/start-election! w/model-server server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event
+                      deliver promise not-hears won not-leader h1 ld
+                      cs/broadcast-append-world-r cs/broadcast-vote-world])])])]
       [(l/intro no-up no-start)
        (l/simp [starts-election? deliver promise no-up] :at no-start)
        (l/if [hears (< 0 (:deadline (:waits step)))]
@@ -272,20 +360,41 @@
                [(l/simp [n/act n/take-message server/handle-ext! server/hears-leader? w/time-zero
                          w/model-server deliver promise hears leads not-won h1])])])])]]}))
 
+(l/deflemma concat-congr
+  [[a1 [:vec WorldEvent]] [a2 [:vec WorldEvent]] [b1 [:vec WorldEvent]] [b2 [:vec WorldEvent]]]
+  (l/given [ha [(= a1 a2) "congruence requires equal prefix event lists to conclude equal concatenations"]
+            hb [(= b1 b2) "congruence requires equal suffix event lists to conclude equal concatenations"]]
+    (= (concat a1 b1) (concat a2 b2)))
+  {:proof [(l/rw [ha hb])]})
+
 (l/deflemma act-heartbeat
-  "The timer of a leader that a majority answers and is still a member is raft.proof.crash's."
+  "The timer of a leader that a majority answers and is still a member keeps its state,
+  broadcasts AppendEntries/InstallSnapshot carrying its real CheckQuorum `:round`, and
+  syncs its learner list to all voting peers."
   [[w :world] [st RaftState] [step Step]]
   (l/given [tick [(= (:kind step) :tick) "step has action kind :tick"] leads (cs/leader-role? st)
             goes-on [(= (gives-up? st step) false) "(gives-up? st step) is false"]]
-    (= (l/result w (n/act st step)) (l/result w (c/act st step false)))
+    (and (= (:state (l/result w (n/act st step))) st)
+         (= (:events (l/result w (n/act st step)))
+            (concat (cs/append-sends-r (w/model-server st) st (:learners step) (:asked step)
+                                       (:round (protocol/listen st (:heard (:waits step)) 0 150)))
+                    (cs/sync-learners-events st (:learners step) (ops/empty-learner-meta) 0))))
     {:proof
      [(l/have both (and (= (protocol/cut-off? st (:heard (:waits step)) 0) false)
                         (= (protocol/should-step-down-removed? st) false))
         :by [(l/simp [gives-up? tick] :at goes-on) l/grind])
       (l/obtain [there kept] := both)
-      (l/simp [n/act n/on-time c/act server/tick! server/heartbeat-or-election! w/time-zero server/tick-at!
-               server/alive? w/model-server w/event tick leads there kept
-               cs/broadcast-append-world cs/broadcast-learners-world])]}))
+      (l/refine [?_ ?_])
+      [(l/simp [n/act n/on-time server/tick! server/heartbeat-or-election! w/time-zero server/tick-at!
+                server/alive? w/model-server w/event tick leads there kept
+                cs/broadcast-append-world-r cs/broadcast-learners-world-r cs/sync-learners-world])]
+      [(l/simp [n/act n/on-time server/tick! server/heartbeat-or-election! w/time-zero server/tick-at!
+                server/alive? w/model-server w/event tick leads there kept
+                cs/broadcast-append-world-r cs/broadcast-learners-world-r cs/sync-learners-world])
+       (l/rw [(<- List/append-assoc) (<- cs/append-sends-r-both)])
+       (l/exact (concat-congr _ _ _ _
+                  (cs/append-sends-r-congr-id _ _ _ _ _ _ rfl)
+                  rfl))]]}))
 
 (l/deflemma act-gives-up
   "A leader that gives up broadcasts AppendEntries if removed (D-3), then steps down live (D-7)."
@@ -302,8 +411,8 @@
       (l/if [rem (= (protocol/should-step-down-removed? st) true)]
         [(l/simp [n/act n/on-time server/tick! server/step-aside! w/time-zero server/alive?
                   server/reset-deadline! w/time-zero server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/model-server w/event give-up-events
-                  tick rem cs/broadcast-append-world])
-         (l/exact (cs/append-sends-congr-id _ _ _ _ _ rfl))]
+                  tick rem cs/broadcast-append-world-r])
+         (l/exact (cs/append-sends-r-congr-id _ _ _ _ _ _ rfl))]
         [(l/simp :at rem)
          (l/have cut (= (protocol/cut-off? st (:heard (:waits step)) 0) true)
            :by [(l/rcases cond-true [c r]) [(l/exact c)] [(l/simp [rem] :at r)]])
@@ -311,54 +420,64 @@
                   server/reset-deadline! w/time-zero server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/model-server w/event give-up-events
                   tick rem cut])])]}))
 
-(l/defspec questions
-  "What a node in state `st` asks the others before an election (with `:round` normalized
-  to `w/default-round` as in `server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send!`)."
-  [[st RaftState]] [:vec Message]
-  (map (fn [p] (assoc (protocol/pre-vote-request st p) :round (w/default-round))) (remove (fn [p] (= p (:id st))) (:peers st))))
-
-(l/deflemma pre-vote-request-round
-  "Normalizing a PreVote message's `:round` to `(w/default-round)` ignores the round number."
-  [[s RaftState] [p :i32] [round :nat]]
-  (= (assoc (protocol/pre-vote-request-round s p round) :round (w/default-round))
-     (assoc (protocol/pre-vote-request s p) :round (w/default-round)))
-  {:proof [(l/simp [protocol/pre-vote-request protocol/pre-vote-request-round w/default-round core/append-request])]})
+(l/defspec questions-round
+  "What a node in state `st` asks the others before an election at PreVote round `round`."
+  [[st RaftState] [round :nat]] [:vec Message]
+  (map (fn [p] (protocol/pre-vote-request-round st p round))
+       (remove (fn [p] (= p (:id st))) (:peers st))))
 
 (l/deflemma broadcast-pre-vote-world
-  "broadcast-pre-vote! sends them, and changes nothing else."
+  "broadcast-pre-vote! sends PreVote requests carrying the live PreVote `:round`, and changes nothing else."
   [[a :world] [srv Server]]
   (l/given [own [(= (:id (l/deref-in a (:state srv))) (:id srv)) "srv.state in a has server id srv.id"]]
     (= (l/after a (server/broadcast-pre-vote! srv))
        (l/reset-in a w/events
                    (concat (l/deref-in a w/events)
                            (map (fn [m] (cs/send-event srv (l/deref-in a (:state srv)) m))
-                                (questions (l/deref-in a (:state srv)))))))
+                                (questions-round (l/deref-in a (:state srv))
+                                                 (:round (l/deref-in a (:pre-vote srv))))))))
     {:proof
      [(l/rw [(<- cs/send-steps)])
-      (l/unfold server/broadcast-pre-vote! questions)
+      (l/unfold server/broadcast-pre-vote! questions-round)
       (l/rw [own])
       l/dsimp
       (l/simp :only [List/foldl-map])
-      (l/apply (l/doseq-fold (fn [v] (= (l/heap v RaftState) (l/heap a RaftState)))))
-      [(l/intro acc p same-heap)
-       (l/simp [cs/send-step server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event cs/send-event same-heap pre-vote-request-round])]
-      [(l/intro v p same-heap)
-       (l/simp [cs/send-step same-heap])]
-      [l/rfl]]}))
+      (l/apply (l/doseq-fold (fn [v] (and (= (l/heap v RaftState) (l/heap a RaftState))
+                                          (= (l/heap v PreVoteState) (l/heap a PreVoteState))))))
+      [(l/intro acc p same-heaps)
+       (l/obtain [hs hp] := same-heaps)
+       (l/simp [cs/send-step server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event cs/send-event hs hp])]
+      [(l/intro v p same-heaps)
+       (l/obtain [hs hp] := same-heaps)
+       (l/simp [cs/send-step hs hp])]
+      [(l/exact [rfl rfl])]]}))
 
+
+(l/defspec tick-election-events
+  "What a node writes and sends when a timer tick starts an election (carrying its real
+  `:heard` `:round` if it immediately wins as a 1-node leader)."
+  [[st RaftState] [step Step]] [:vec WorldEvent]
+  (let [s2 (core/start-election st)]
+    (if (= (:role s2) :leader)
+      (cons {:kind :persist :node (:id st) :msgs [] :state s2}
+            (cs/append-sends-r (w/model-server st) s2 [] (:asked step)
+                               (:round (protocol/listen s2 (:heard (:waits step)) 0 150))))
+      (cm/step-events st (timer (:crash step) (:cut step) (:asked step))))))
 
 (l/deflemma act-timer
   "The timer of any other node starts an election if the node is alone, else it asks the
-  others, when nothing was heard of a leader until its deadline."
+  others with its real PreVote `:round`, when nothing was heard of a leader until its deadline."
   [[w :world] [st RaftState] [step Step]]
   (l/given [tick [(= (:kind step) :tick) "step has action kind :tick"] follows [(not= (:role st) :leader) "st is not in role :leader"]]
     (and (l/implies (= (starts-election? st step) true)
-           (= (l/result w (n/act st step))
-              (l/result w (c/act st (timer (:crash step) (:cut step) (:asked step)) false))))
+           (and (= (:events (l/result w (n/act st step))) (tick-election-events st step))
+                (= (:state (l/result w (n/act st step)))
+                   (es/handled-state st (timer (:crash step) (:cut step) (:asked step))))))
          (l/implies (= (starts-election? st step) false)
            (= (l/result w (n/act st step))
               {:events (if (and (<= (:deadline (:waits step)) 0) (= (core/member? (:peers st) (:id st)) true))
-                         (map (fn [m] (cs/send-event (w/model-server st) st m)) (questions st))
+                         (map (fn [m] (cs/send-event (w/model-server st) st m))
+                              (questions-round st (:round (protocol/start-pre-vote-round st (:round (protocol/empty-pre-vote))))))
                          [])
                :state st})))
     {:proof
@@ -376,10 +495,16 @@
                             (protocol/pre-vote-won? st (protocol/start-pre-vote st)))
               :by [(l/simp [protocol/pre-vote-won? protocol/start-pre-vote protocol/start-pre-vote-round protocol/empty-pre-vote member])])
             (l/if [alone (= (protocol/pre-vote-won? st (protocol/start-pre-vote st)) true)]
-              [(l/simp [n/act n/on-time c/act timer server/tick! server/heartbeat-or-election! w/time-zero server/tick-at! server/alive?
-                        server/start-pre-election! metrics/inc-counter! server/start-election! starts-election?
-                        w/model-server server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event w/idle tick follows there not-rem silent due member active won-eq active0 won0 alone
-                        cs/broadcast-append-world cs/broadcast-vote-world])]
+              [(l/if [ld (= (:role (core/start-election st)) :leader)]
+                 [(l/simp [n/act n/on-time tick-election-events es/handled-state timer server/tick! server/heartbeat-or-election! w/time-zero server/tick-at! server/alive?
+                           server/start-pre-election! metrics/inc-counter! server/start-election! starts-election?
+                           w/model-server server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event w/idle tick follows there not-rem silent due member active won-eq active0 won0 alone ld
+                           cs/broadcast-append-world-r])
+                  (l/exact (cs/append-sends-r-congr-id _ _ _ _ _ _ rfl))]
+                 [(l/simp [n/act n/on-time tick-election-events cm/step-events es/handled-state timer server/tick! server/heartbeat-or-election! w/time-zero server/tick-at! server/alive?
+                           server/start-pre-election! metrics/inc-counter! server/start-election! starts-election?
+                           w/model-server server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event w/idle tick follows there not-rem silent due member active won-eq active0 won0 alone ld
+                           cs/broadcast-vote-world cs/send-event cs/vote-msgs])])]
               [(l/simp :at alone)
                (l/simp [n/act n/on-time server/tick! server/heartbeat-or-election! w/time-zero server/tick-at! server/alive?
                         server/start-pre-election! metrics/inc-counter! starts-election?
@@ -399,33 +524,56 @@
                   w/model-server tick follows there not-rem silent (Int/not-le-of-gt due)])])]}))
 
 (l/defspec answer
-  "What a node in state `st` tells one that asks whether it would vote for it (with `:round`
-  normalized to `w/default-round` as in `server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send!`)."
+  "What a node in state `st` tells one that asks whether it would vote for it,
+  carrying the real echoed `:round` from `(:msg step)`."
   [[st RaftState] [step Step]] Message
-  (assoc (if (< 0 (:deadline (:waits step)))
-           (protocol/reply-pre-vote (:id st) (:from (:msg step)) (:current-term st) false (:round (:msg step)))
-           (:reply (protocol/handle-pre-vote st (:msg step))))
-         :round (w/default-round)))
+  (if (< 0 (:deadline (:waits step)))
+    (protocol/reply-pre-vote (:id st) (:from (:msg step)) (:current-term st) false (:round (:msg step)))
+    (:reply (protocol/handle-pre-vote st (:msg step)))))
 
 (l/defspec events-beside
-  "What a node sends in a step that raft.proof.crash doesn't have, without an election."
+  "What a node writes/sends in an `aside?` step without starting an election or stepping up."
   [[st RaftState] [step Step]] [:vec WorldEvent]
   (cond
     (and (= (:kind step) :deliver) (= (:type (:msg step)) :pre-vote))
     [(cs/send-event (w/model-server st) st (answer st step))]
 
+    (and (= (:kind step) :deliver) (= (:type (:msg step)) :request-vote)
+         (< 0 (:deadline (:waits step))) (= (:round (:msg step)) 0))
+    [(cs/send-event (w/model-server st) st
+                    (core/reply-vote (:id st) (:from (:msg step)) (:current-term st) false))]
+
+    (and (= (:kind step) :deliver) (= (:type (:msg step)) :sync-learners))
+    (if (and (not= (:role st) :leader) (>= (:term (:msg step)) (:current-term st)))
+      (let [m (:msg step)
+            upd (and (>= (:seq m) 0)
+                     (= (ops/learner-ver-gt? (:last-log-term m) (:last-log-index m) 0 0) true))]
+        [(cs/send-event (w/model-server st) st
+                        (if upd
+                          (ops/sync-learners-ack-msg (:id st) (:from m) (:term m) (:seq m)
+                                                     (:last-log-term m) (:last-log-index m)
+                                                     (ops/clean-learners st (:snapshot-config m)))
+                          (ops/sync-learners-ack-msg (:id st) (:from m) (:term m) (:seq m) 0 0 [])))])
+      [])
+
+    (and (= (:kind step) :deliver) (= (:type (:msg step)) :sync-learners-ack))
+    (let [r (ops/apply-learner-ack-step st [] (ops/empty-learner-meta) (:msg step))]
+      (if (:broadcast r)
+        (cs/sync-learners-events st (:learners r) (:meta r) 0)
+        []))
+
+    (and (= (:kind step) :deliver) (= (:type (:msg step)) :request-vote-response)
+         (= (:granted (:msg step)) false))
+    [{:kind :persist :node (:id st) :msgs [] :state st}]
+
     (and (= (:kind step) :tick) (<= (:deadline (:waits step)) 0) (= (core/member? (:peers st) (:id st)) true))
-    (map (fn [m] (cs/send-event (w/model-server st) st m)) (questions st))
+    (map (fn [m] (cs/send-event (w/model-server st) st m))
+         (questions-round st (:round (protocol/start-pre-vote-round st (:round (protocol/empty-pre-vote))))))
 
     :else []))
 
-(l/deflemma answer-round
-  [[st RaftState] [step Step]]
-  (= (assoc (answer st step) :round (w/default-round)) (answer st step))
-  {:proof [(l/unfold answer) (l/then l/split (l/simp [protocol/reply-pre-vote protocol/handle-pre-vote w/default-round core/append-request]))]})
-
 (l/deflemma act-question
-  "A node that is asked for a pre-vote only answers."
+  "A node that is asked for a pre-vote only answers (preserving its real echoed `:round`)."
   [[w :world] [st RaftState] [step Step]]
   (l/given [deliver (deliver-step? step)
             question [(= (:type (:msg step)) :pre-vote) "step.msg has message type :pre-vote"]]
@@ -435,19 +583,195 @@
      [(l/if [hears (< 0 (:deadline (:waits step)))]
         (l/simp [n/act n/take-message server/handle-ext! server/answer-pre-vote! server/hears-leader? answer w/time-zero
                  w/model-server server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event cs/send-event deliver question hears
-                 protocol/reply-pre-vote w/default-round core/append-request])
+                 protocol/reply-pre-vote])
         (l/simp [n/act n/take-message server/handle-ext! server/answer-pre-vote! server/hears-leader? answer w/time-zero
                  w/model-server server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event cs/send-event deliver question hears
-                 protocol/handle-pre-vote protocol/reply-pre-vote w/default-round core/append-request]))]}))
+                 protocol/handle-pre-vote protocol/reply-pre-vote]))]}))
+
+(l/deflemma act-refused-rv
+  "Phase P.1 D-3 (Ongaro §4.2.3): a node hearing a healthy leader refuses a disruptive
+  non-transfer RequestVote without changing state or term, replying with a denied vote."
+  [[w :world] [st RaftState] [step Step]]
+  (l/given [deliver (deliver-step? step)
+            rv [(= (:type (:msg step)) :request-vote) "leader-lease vote refusal applies specifically to incoming RequestVote RPCs"]
+            hears [(< 0 (:deadline (:waits step))) "Ongaro §4.2.3 only refuses RequestVote while the node hears an active leader"]
+            non-transfer [(= (:round (:msg step)) 0) "authorized TimeoutNow transfers carry :round > 0 and bypass the leader-lease refusal"]]
+    (= (l/result w (n/act st step))
+       {:events [(cs/send-event (w/model-server st) st
+                                (core/reply-vote (:id st) (:from (:msg step)) (:current-term st) false))]
+        :state st})
+    {:proof
+     [(l/simp [n/act n/take-message server/handle-ext! server/hears-leader? w/time-zero
+               w/model-server server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event cs/send-event
+               deliver rv hears non-transfer])]}))
+
+(l/deflemma act-sync-learners
+  "Phase P.1 D-4: applying `:sync-learners` on a non-leader updates `:learners` &
+  `:learner-meta`, persists them, and replies with `:sync-learners-ack` (leaving RaftState unchanged)."
+  [[w :world] [st RaftState] [step Step]]
+  (l/given [deliver (deliver-step? step)
+            sl [(= (:type (:msg step)) :sync-learners) "dispatches the :sync-learners branch in server/handle-ext!"]]
+    (= (l/result w (n/act st step)) {:events (events-beside st step) :state st})
+    {:proof
+     [(l/if [ok (and (not= (:role st) :leader) (>= (:term (:msg step)) (:current-term st)))]
+        [(l/obtain [fol hge] := ok)
+         (l/if [upd (and (>= (:seq (:msg step)) 0)
+                         (= (ops/learner-ver-gt? (:last-log-term (:msg step)) (:last-log-index (:msg step)) 0 0) true))]
+           [(l/obtain [hs hgt] := upd)
+            (l/simp [n/act n/take-message server/handle-ext! server/apply-learner-sync!
+                     ops/apply-learner-sync-step ops/empty-learner-meta
+                     server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send!
+                     cs/persist-learners-world cs/send-event events-beside
+                     w/model-server deliver sl fol hge hs hgt])]
+           [(l/simp [n/act n/take-message server/handle-ext! server/apply-learner-sync!
+                     ops/apply-learner-sync-step ops/empty-learner-meta
+                     server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send!
+                     cs/send-event events-beside w/model-server deliver sl fol hge upd])])]
+        [(l/simp [n/act n/take-message server/handle-ext! server/apply-learner-sync!
+                  ops/apply-learner-sync-step events-beside w/model-server deliver sl ok])])]}))
+
+(l/deflemma act-sync-learners-ack
+  "Phase P.1 D-4: applying `:sync-learners-ack` on a leader adopts strictly newer
+  versions and broadcasts `:sync-learners` when quorum probe completes (leaving RaftState unchanged)."
+  [[w :world] [st RaftState] [step Step]]
+  (l/given [deliver (deliver-step? step)
+            sla [(= (:type (:msg step)) :sync-learners-ack) "dispatches the :sync-learners-ack branch in server/handle-ext!"]]
+    (= (l/result w (n/act st step)) {:events (events-beside st step) :state st})
+    {:proof
+     [(l/simp [n/act n/take-message server/handle-ext! server/apply-learner-ack!
+               events-beside w/model-server deliver sla])
+      (l/if [hch (= (:changed (ops/apply-learner-ack-step st [] (ops/empty-learner-meta) (:msg step))) true)]
+        [(l/if [hp (= (:persist (ops/apply-learner-ack-step st [] (ops/empty-learner-meta) (:msg step))) true)]
+           [(l/if [hbr (= (:broadcast (ops/apply-learner-ack-step st [] (ops/empty-learner-meta) (:msg step))) true)]
+              [(l/simp [hch hp hbr cs/persist-learners-world cs/sync-learners-world])]
+              [(l/simp :at hbr) (l/simp [hch hp hbr cs/persist-learners-world])])]
+           [(l/simp :at hp)
+            (l/if [hbr (= (:broadcast (ops/apply-learner-ack-step st [] (ops/empty-learner-meta) (:msg step))) true)]
+              [(l/simp [hch hp hbr cs/sync-learners-world])]
+              [(l/simp :at hbr) (l/simp [hch hp hbr])])])]
+        [(l/simp :at hch)
+         (l/have hnp (= (:persist (ops/apply-learner-ack-step st [] (ops/empty-learner-meta) (:msg step))) false)
+           :by [(l/unfold ops/apply-learner-ack-step :at [hch :goal]) (l/simp :at [hch :goal]) l/grind])
+         (l/have hnb (= (:broadcast (ops/apply-learner-ack-step st [] (ops/empty-learner-meta) (:msg step))) false)
+           :by [(l/unfold ops/apply-learner-ack-step :at [hch :goal]) (l/simp :at [hch :goal]) l/grind])
+         (l/simp [hch hnp hnb])])]}))
+
+(l/deflemma act-denied-vr
+  "Delivering a denied RequestVoteResponse (`:granted false`) steps down on a higher term
+  and otherwise persists unchanged state with no outgoing messages."
+  [[w :world] [st RaftState] [step Step]]
+  (l/given [deliver (deliver-step? step)
+            vr [(= (:type (:msg step)) :request-vote-response) "dispatches the vote-response handler in server/handle!"]
+            denied [(= (:granted (:msg step)) false) "granted responses can elect a leader and broadcast AppendEntries; this lemma covers denials"]]
+    (and (l/implies (= (steps-up? st step) true)
+           (= (l/result w (n/act st step))
+              {:events [{:kind :persist :node (:id st) :msgs [] :state (core/step-down st (:term (:msg step)))}]
+               :state (core/step-down st (:term (:msg step)))}))
+         (l/implies (= (steps-up? st step) false)
+           (= (l/result w (n/act st step))
+              {:events [{:kind :persist :node (:id st) :msgs [] :state st}]
+               :state st})))
+    {:proof
+     [(l/refine [?_ ?_])
+      [(l/intro up)
+       (l/have hi (< (:current-term st) (:term (:msg step)))
+         :by [(l/simp [steps-up? deliver vr denied] :at up) (l/exact up)])
+       (l/simp [n/act n/take-message server/handle-ext! server/handle! core/handle-vote-response
+                core/step-down server/became-leader? w/model-server server/persist!
+                w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event
+                deliver vr denied hi])]
+      [(l/intro no-up)
+       (l/have le (not (< (:current-term st) (:term (:msg step))))
+         :by [(l/intro hi) (l/simp [steps-up? deliver vr denied hi] :at no-up)])
+       (l/simp [n/act n/take-message server/handle-ext! server/handle! core/handle-vote-response
+                core/vote-response-state core/vote-response-eligible? server/became-leader?
+                w/model-server server/persist!
+                w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event
+                deliver vr denied le])]]}))
+
+(l/defspec next-learner-meta
+  "Updated learner metadata after a mutation on state `s`."
+  [[s RaftState] [m LearnerMeta]] LearnerMeta
+  (if (ops/learner-synced? s m)
+    (ops/bump-learner-ver s m)
+    m))
 
 (l/deflemma learners-only
-  "add-learner! changes only the server's learners."
-  [[w :world] [srv Server] [peer :i32]]
-  (l/given [alive [(= (l/deref-in w (:alive srv)) true) "srv.alive in w holds"]]
-    (= (l/after w (server/add-learner! srv peer))
-       (l/reset-in w (:learners srv)
-                   (ops/add-learner (l/deref-in w (:state srv)) (l/deref-in w (:learners srv)) peer)))
-    {:proof [(l/simp :at alive) (l/simp [server/add-learner! server/alive? alive])]}))
+  "add-learner! updates only the server's learners (+ version meta when synced) and emits `:sync-learners` events via WorldServerIO."
+  [[w :world] [srv Server] [peer :i32] [seq :i64]]
+  (l/given [alive [(= (l/deref-in w (:alive srv)) true) "add-learner! is a no-op on stopped/crashed servers"]
+            ls-in [(l/in-world? w (:learners srv)) "reset! updates :learners in-place only when the atom address is allocated in world w"]
+            lm-in [(l/in-world? w (:learner-meta srv)) "reset! updates :learner-meta in-place only when the atom address is allocated in world w"]]
+    (= (l/after w (server/add-learner! srv peer seq))
+      (l/reset-in
+        (l/reset-in
+          (l/reset-in
+            (l/reset-in w (:learners srv)
+                        (ops/add-learner (l/deref-in w (:state srv)) (l/deref-in w (:learners srv)) peer))
+            (:learner-meta srv)
+            (next-learner-meta (l/deref-in w (:state srv)) (l/deref-in w (:learner-meta srv))))
+          w/learner-writes
+          (conj (l/deref-in w w/learner-writes)
+                {:node (:id (l/deref-in w (:state srv)))
+                 :learners (ops/add-learner (l/deref-in w (:state srv)) (l/deref-in w (:learners srv)) peer)
+                 :meta (next-learner-meta (l/deref-in w (:state srv)) (l/deref-in w (:learner-meta srv)))
+                 :event-pos (count (l/deref-in w w/events))}))
+        w/events
+        (concat (l/deref-in w w/events)
+                (cs/sync-learners-events (l/deref-in w (:state srv))
+                                         (ops/add-learner (l/deref-in w (:state srv)) (l/deref-in w (:learners srv)) peer)
+                                         (next-learner-meta (l/deref-in w (:state srv)) (l/deref-in w (:learner-meta srv)))
+                                         seq))))
+    {:proof [(l/simp :at alive)
+             (l/if [hs (= (ops/learner-synced? (l/deref-in w (:state srv)) (l/deref-in w (:learner-meta srv))) true)]
+               [(l/simp [List/getD-eq-getElem?-getD lm-in] :at hs)
+                (l/simp [server/add-learner! server/alive? next-learner-meta alive ls-in lm-in hs cs/persist-learners-world])
+                (l/rw [(cs/sync-learners-world _ srv seq (by l/omega))])
+                (l/simp [ls-in lm-in])]
+               [(l/simp [List/getD-eq-getElem?-getD lm-in] :at hs)
+                (l/simp [server/add-learner! server/alive? next-learner-meta alive ls-in lm-in hs cs/persist-learners-world])
+                (l/rw [(cs/sync-learners-world _ srv seq (by l/omega))])
+                (l/simp [ls-in lm-in])])]}))
+
+(l/defthm add-learner-broadcasts-sync-learners
+  "Phase P.1 D-4 theorem over real `raft.server/add-learner!` and `WorldServerIO`:
+  when an alive synced leader adds a learner with sequence `seq`, it bumps its
+  learner version, persists the updated learner list, and emits a `:sync-learners`
+  event carrying the updated learner list, version, and `seq` to every voting peer `p != id`."
+  [[w :world] [srv Server] [peer :i32] [seq :i64] [p :i32]]
+  (l/given [alive [(= (l/deref-in w (:alive srv)) true) "add-learner! is a no-op on stopped/crashed servers"]
+            ls-in [(l/in-world? w (:learners srv)) "reset! updates :learners in-place only when the atom address is allocated in world w"]
+            lm-in [(l/in-world? w (:learner-meta srv)) "reset! updates :learner-meta in-place only when the atom address is allocated in world w"]
+            leads [(= (:role (l/deref-in w (:state srv))) :leader) "only a leader broadcasts :sync-learners to voting peers"]
+            synced [(= (ops/learner-synced? (l/deref-in w (:state srv)) (l/deref-in w (:learner-meta srv))) true) "an unsynced leader downgrades broadcasts to read-only probes (-1) instead of seq writes"]
+            mem   [(l/in? p (:peers (l/deref-in w (:state srv)))) "sync-learners-to-peers! broadcasts exclusively to current voting peers"]
+            other [(not= p (:id (l/deref-in w (:state srv)))) "the leader skips sending a network message to itself"]]
+    (let [s (l/deref-in w (:state srv))
+          ls (ops/add-learner s (l/deref-in w (:learners srv)) peer)
+          m' (ops/bump-learner-ver s (l/deref-in w (:learner-meta srv)))]
+      (l/in? {:kind :send :node (:id s)
+              :msgs [(ops/sync-learners-msg (:id s) p (:current-term s) seq (:ver-term m') (:ver-seq m') ls)]
+              :state s}
+             (l/deref-in (l/after w (server/add-learner! srv peer seq)) w/events))))
+  {:proof
+   [(l/rw [(learners-only w srv peer seq (by l/omega) alive ls-in lm-in)])
+    (l/simp [List/getD-eq-getElem?-getD] :at [leads mem synced other])
+    (l/have hbumped (= (ops/learner-synced? (l/deref-in w (:state srv))
+                                            (ops/bump-learner-ver (l/deref-in w (:state srv)) (l/deref-in w (:learner-meta srv)))) true)
+      :by [(l/simp [ops/learner-synced? ops/bump-learner-ver leads])])
+    (l/simp [List/getD-eq-getElem?-getD] :at hbumped)
+    (l/simp [next-learner-meta synced cs/sync-learners-events cs/effective-sync-seq ops/learner-sync-peers leads hbumped])
+    (l/apply Or/right)
+    (l/refine [p ?_ rfl])
+    (l/simp [ops/bump-learner-ver core/member? mem other])
+    (l/try-step l/grind)]})
+
+(l/defmutant add-learner-skips-sync-broadcast
+  "Production mutant (Phase P.1 D-4): omitting `sync-learners-to-peers!` in `server/add-learner!`
+  loses the learner on leader failover and MUST be caught."
+  server/add-learner!
+  {(sync-learners-to-peers! server seq) nil}
+  {:noticed-by [add-learner-broadcasts-sync-learners]})
 
 (l/defspec promotion
   "The step of raft.proof.crash that makes the learner a member."
@@ -456,12 +780,16 @@
 
 (l/deflemma act-promote
   "promote-learner! adds the learner as add-peer! does, if it is one and has caught
-  up, and does nothing otherwise."
+  up, persists the updated learner list, and broadcasts `:sync-learners`."
   [[w :world] [st RaftState] [step Step]]
   (l/given [promote [(= (:kind step) :promote) "step has action kind :promote"]]
     (and (= (:events (l/result w (n/act st step)))
             (if (= (ops/can-promote-learner? st (:learners step) (:peer step)) true)
-              (cm/step-events st (promotion step))
+              (concat (cm/step-events st (promotion step))
+                      (cs/sync-learners-events (es/handled-state st (promotion step))
+                                               (ops/remove-learner (:learners step) (:peer step))
+                                               (next-learner-meta (es/handled-state st (promotion step)) (ops/empty-learner-meta))
+                                               0))
               []))
          (= (:state (l/result w (n/act st step)))
             (if (= (ops/can-promote-learner? st (:learners step) (:peer step)) true)
@@ -472,11 +800,21 @@
         [(l/have can-add (= (core/can-add-peer? st (:peer step)) true)
            :by [(l/unfold ops/can-promote-learner? :at can) (l/simp :at can) (l/simp [can])])
          (l/obtain [_ leads _] := (cm/can-add-peer-leader st (:peer step) can-add))
-         (l/simp [n/act n/promote server/promote-learner! server/alive? ops/promote-learner w/model-server w/time-zero
-                  server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event cs/broadcast-append-world cs/broadcast-learners-world promote can
-                  promotion cm/step-events es/handled-state can-add leads])
-         (l/rw [(<- cs/append-sends-both)])
-         (l/exact (cs/append-sends-congr-id _ _ _ _ _ rfl))]
+         (l/if [hs (= (ops/learner-synced? (es/handled-state st (promotion step)) (ops/empty-learner-meta)) true)]
+           [(l/simp [es/handled-state promotion can-add] :at hs)
+            (l/simp [n/act n/promote server/promote-learner! server/alive? ops/promote-learner w/model-server w/time-zero
+                     server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event
+                     protocol/nobody-heard cs/broadcast-append-world cs/broadcast-learners-world cs/persist-learners-world cs/sync-learners-world
+                     next-learner-meta promote can promotion cm/step-events es/handled-state can-add leads hs])
+            (l/rw [(<- List/append-assoc) (<- cs/append-sends-both)])
+            (l/exact (concat-congr _ _ _ _ (cs/append-sends-congr-id _ _ _ _ _ rfl) rfl))]
+           [(l/simp [es/handled-state promotion can-add] :at hs)
+            (l/simp [n/act n/promote server/promote-learner! server/alive? ops/promote-learner w/model-server w/time-zero
+                     server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event
+                     protocol/nobody-heard cs/broadcast-append-world cs/broadcast-learners-world cs/persist-learners-world cs/sync-learners-world
+                     next-learner-meta promote can promotion cm/step-events es/handled-state can-add leads hs])
+            (l/rw [(<- List/append-assoc) (<- cs/append-sends-both)])
+            (l/exact (concat-congr _ _ _ _ (cs/append-sends-congr-id _ _ _ _ _ rfl) rfl))])]
         (l/simp [n/act n/promote server/promote-learner! server/alive? ops/promote-learner w/model-server
                  promote can]))]}))
 
@@ -505,16 +843,14 @@
           (l/simp [n/act n/submit-batch server/submit-batch! w/model-server batch leads none])
           [(l/simp :at none)
            (l/simp [n/act n/submit-batch server/submit-batch! metrics/inc-counter! w/model-server w/time-zero
-                    server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event cs/broadcast-append-world batch-events batch leads none])
+                    server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event
+                    protocol/nobody-heard cs/broadcast-append-world batch-events batch leads none])
            (l/exact (cs/append-sends-congr-id _ _ _ _ _ rfl))])
         (l/simp [n/act n/submit-batch server/submit-batch! w/model-server batch leads]))]}))
 
 (l/defspec real-events
-  "What a node in state `st` writes and sends in a step, by the steps of
-  raft.proof.crash: whatever starts an election is the node's timer, and a promoted
-  learner is an added peer. Questions about a vote and answers to them are beside those,
-  pre-vote term step-up writes `step-down`, and a leader that gives up writes `step-down-live`
-  (broadcasting AppendEntries first when removed)."
+  "What a node in state `st` writes and sends in a step, preserving real `:round` tags
+  verbatim across PreVote, CheckQuorum, TimeoutNow transfer, and leader-lease refusals."
   [[st RaftState] [step Step]] [:vec WorldEvent]
   (cond
     (= (:kind step) :transfer)
@@ -524,7 +860,11 @@
 
     (= (:kind step) :promote)
     (if (= (ops/can-promote-learner? st (:learners step) (:peer step)) true)
-      (cm/step-events st (promotion step))
+      (concat (cm/step-events st (promotion step))
+              (cs/sync-learners-events (es/handled-state st (promotion step))
+                                       (ops/remove-learner (:learners step) (:peer step))
+                                       (next-learner-meta (es/handled-state st (promotion step)) (ops/empty-learner-meta))
+                                       0))
       [])
 
     (= (:kind step) :submit-batch)
@@ -533,7 +873,13 @@
       [])
 
     (= (starts-election? st step) true)
-    (cm/step-events st (timer (:crash step) (:cut step) (:asked step)))
+    (cond
+      (and (= (:kind step) :deliver) (= (:type (:msg step)) :timeout-now))
+      (transfer-election-events st step)
+      (= (:kind step) :tick)
+      (tick-election-events st step)
+      :else
+      (cm/step-events st (timer (:crash step) (:cut step) (:asked step))))
 
     (= (steps-up? st step) true)
     [{:kind :persist :node (:id st) :msgs [] :state (core/step-down st (:term (:msg step)))}]
@@ -543,6 +889,11 @@
 
     (= (gives-up? st step) true)
     (give-up-events st step)
+
+    (= (:kind step) :tick)
+    (concat (cs/append-sends-r (w/model-server st) st (:learners step) (:asked step)
+                               (:round (protocol/listen st (:heard (:waits step)) 0 150)))
+            (cs/sync-learners-events st (:learners step) (ops/empty-learner-meta) 0))
 
     :else (cm/step-events st step)))
 
@@ -589,12 +940,21 @@
   {:transparent true})
 
 (l/deflemma an-election-or-not
-  "Of the steps that raft.proof.crash doesn't have, those that start an election are its
-  timer, higher-term pre-vote rejections step down, and the others change nothing."
+  "Of the steps outside raft.proof.crash's core consensus path: those that start an
+  election act as the timer (or transfer election with `:round 1`), higher-term rejections
+  step down, and the others leave state unchanged with `events-beside`."
   [[w :world] [st RaftState] [step Step]]
   (and (l/implies (= (starts-election? st step) true)
-         (= (l/result w (n/act st step))
-            (l/result w (c/act st (timer (:crash step) (:cut step) (:asked step)) false))))
+         (and (= (:events (l/result w (n/act st step)))
+                 (cond
+                   (and (= (:kind step) :deliver) (= (:type (:msg step)) :timeout-now))
+                   (transfer-election-events st step)
+                   (= (:kind step) :tick)
+                   (tick-election-events st step)
+                   :else
+                   (cm/step-events st (timer (:crash step) (:cut step) (:asked step)))))
+              (= (:state (l/result w (n/act st step)))
+                 (es/handled-state st (timer (:crash step) (:cut step) (:asked step))))))
        (l/implies (= (steps-up? st step) true)
          (= (l/result w (n/act st step))
             {:events [{:kind :persist :node (:id st) :msgs [] :state (core/step-down st (:term (:msg step)))}]
@@ -608,30 +968,58 @@
          [(l/have is (= (starts-election? st step) (ops/timeout-now-accepted? st (:msg step))) :by [(l/simp [starts-election? deliver now])])
           (l/have no-up (= (steps-up? st step) false) :by [(l/simp [steps-up? deliver now])])
           (l/rw [is no-up])
-          (l/refine [(fn [yes] (act-timeout-now w st step deliver now yes))
+          (l/refine [(fn [yes] (by (l/simp [deliver now]) (l/exact (act-timeout-now w st step deliver now yes))))
                      (fn [h] (by (l/simp :at h)))
                      (fn [no _ _] ?_)])
           (l/rw [(act-timeout-now-ignored w st step deliver now no)])
           (l/simp [events-beside deliver now])]
          [(l/if [promise (= (:type (:msg step)) :pre-vote-response)]
             [(l/obtain [up yes no] := (act-promised w st step deliver promise))
-             (l/refine [yes up (fn [none no-up _] ?_)])
+             (l/refine [(fn [h] (by (l/rw [(yes h)]) (l/simp [deliver promise es/act-state cm/act-events])))
+                        up
+                        (fn [none no-up _] ?_)])
              (l/rw [(no no-up none)])
              (l/simp [events-beside deliver promise])]
-            [(l/have is (= (starts-election? st step) false) :by [(l/simp [starts-election? deliver now promise])])
-             (l/have no-up (= (steps-up? st step) false) :by [(l/simp [steps-up? deliver now promise])])
-             (l/rw [is no-up])
-             (l/refine [(fn [no] (by (l/simp :at no)))
-                        (fn [no] (by (l/simp :at no)))
-                        (fn [_ _ beside] ?_)])
-             (l/have question (= (:type (:msg step)) :pre-vote) :by [(l/simp [aside? deliver now promise] :at beside) (l/exact beside)])
-             (l/rw [(act-question w st step deliver question)])
-             (l/simp [events-beside deliver question])])])]
+            [(l/if [vr (= (:type (:msg step)) :request-vote-response)]
+               [(l/have is (= (starts-election? st step) false) :by [(l/simp [starts-election? deliver vr])])
+                (l/rw [is])
+                (l/refine [(fn [no] (by (l/simp :at no)))
+                           (fn [up] ?_)
+                           (fn [_ no-up beside] ?_)])
+                [(l/have denied (= (:granted (:msg step)) false)
+                   :by [(l/simp [steps-up? deliver vr] :at up) (l/exact (And/left up))])
+                 (l/exact ((And/left (act-denied-vr w st step deliver vr denied)) up))]
+                [(l/have denied (= (:granted (:msg step)) false)
+                   :by [(l/simp [aside? deliver vr] :at beside) (l/exact beside)])
+                 (l/rw [((And/right (act-denied-vr w st step deliver vr denied)) no-up)])
+                 (l/simp [events-beside deliver vr denied])]]
+               [(l/have is (= (starts-election? st step) false) :by [(l/simp [starts-election? deliver now promise vr])])
+                (l/have no-up (= (steps-up? st step) false) :by [(l/simp [steps-up? deliver now promise vr])])
+                (l/rw [is no-up])
+                (l/refine [(fn [no] (by (l/simp :at no)))
+                           (fn [no] (by (l/simp :at no)))
+                           (fn [_ _ beside] ?_)])
+                (l/simp [aside? deliver now promise vr] :at beside)
+                (l/if [question (= (:type (:msg step)) :pre-vote)]
+                  [(l/rw [(act-question w st step deliver question)])
+                   (l/simp [events-beside deliver question])]
+                  [(l/if [sl (= (:type (:msg step)) :sync-learners)]
+                     [(l/rw [(act-sync-learners w st step deliver sl)])
+                      (l/simp)]
+                     [(l/if [sla (= (:type (:msg step)) :sync-learners-ack)]
+                        [(l/rw [(act-sync-learners-ack w st step deliver sla)])
+                         (l/simp)]
+                        [(l/simp [question sl sla] :at beside)
+                         (l/obtain [rv hears rz] := beside)
+                         (l/rw [(act-refused-rv w st step deliver rv hears rz)])
+                         (l/simp [events-beside deliver rv hears rz])])])])])])])]
       [(l/have no-up (= (steps-up? st step) false) :by [(l/simp [steps-up? deliver])])
        (l/if [tick (and (= (:kind step) :tick) (not= (:role st) :leader))]
          [(l/obtain [is-tick follows] := tick)
           (l/obtain [yes no] := (act-timer w st step is-tick follows))
-          (l/refine [yes (fn [h] (by (l/rw [no-up] :at h) (l/simp :at h))) (fn [none _ _] ?_)])
+          (l/refine [(fn [h] (by (l/simp [deliver is-tick]) (l/exact (yes h))))
+                     (fn [h] (by (l/rw [no-up] :at h) (l/simp :at h)))
+                     (fn [none _ _] ?_)])
           (l/rw [(no none)])
           (l/simp [events-beside is-tick])]
          [(l/refine [(fn [no] ?_) (fn [h] (by (l/rw [no-up] :at h) (l/simp :at h))) (fn [_ _ no] ?_)])
@@ -643,7 +1031,7 @@
   "A node that was stopped or cut off for a while doesn't disturb its cluster: when its
   timer fires it only asks the others, and as long as no majority has promised a vote (and
   no higher-term rejection arrived) it stays as it is, in its old term. One that hears a
-  leader refuses, and stays as it is too."
+  leader refuses (echoing the real `:round`), and stays as it is too."
   [[w :world] [st RaftState] [step Step]]
   (l/given [follows [(not= (:role st) :leader) "PreVote applies only to non-leader nodes before campaigning"]]
     (and (l/implies (= (:kind step) :tick) (= (core/majority? (:peers st) [(:id st)]) false)
@@ -655,8 +1043,7 @@
          (l/implies (= (:kind step) :deliver) (= (:type (:msg step)) :pre-vote) (< 0 (:deadline (:waits step)))
            (= (l/result w (n/act st step))
               {:events [(cs/send-event (w/model-server st) st
-                                       (assoc (protocol/reply-pre-vote (:id st) (:from (:msg step)) (:current-term st) false)
-                                              :round (w/default-round)))]
+                                       (protocol/reply-pre-vote (:id st) (:from (:msg step)) (:current-term st) false (:round (:msg step))))]
                :state st})))
     {:proof
      [(l/refine [(fn [tick few] ?_) (fn [deliver promise few no-up] ?_) (fn [deliver question hears] ?_)])
@@ -672,6 +1059,31 @@
        (l/exact (And/right ((And/right (And/right (an-election-or-not w st step))) none no-up (by (l/simp [aside? deliver promise])))))]
       [(l/rw [(act-question w st step deliver question)])
        (l/simp [answer hears protocol/reply-pre-vote])]]}))
+
+(l/defthm disruptive-request-vote-refused-while-hearing-leader
+  "Phase P.1 D-3 (Ongaro §4.2.3): a node hearing a healthy leader refuses any non-transfer
+  RequestVote (`:round 0`) without incrementing its term or changing state, replying with a
+  denied vote at its current term."
+  [[w :world] [st RaftState] [step Step]]
+  (l/given [deliver (deliver-step? step)
+            rv [(= (:type (:msg step)) :request-vote) "leader-lease vote refusal applies specifically to incoming RequestVote RPCs"]
+            hears [(< 0 (:deadline (:waits step))) "Ongaro §4.2.3 only refuses RequestVote while the node hears an active leader"]
+            non-transfer [(= (:round (:msg step)) 0) "authorized TimeoutNow transfers carry :round > 0 and bypass the leader-lease refusal"]]
+    (and (= (:state (l/result w (n/act st step))) st)
+         (= (:events (l/result w (n/act st step)))
+            [(cs/send-event (w/model-server st) st
+                            (core/reply-vote (:id st) (:from (:msg step)) (:current-term st) false))])))
+  {:proof
+   [(l/rw [(act-refused-rv w st step deliver rv hears non-transfer)])
+    (l/simp [cs/send-event w/model-server])]})
+
+(l/defmutant disruptive-vote-bypasses-leader-lease
+  "Production mutant (Phase P.1 D-3): disabling the leader-lease guard on `:request-vote`
+  in `server/handle-ext!` lets a removed/partitioned candidate disrupt a healthy cluster
+  and MUST be caught."
+  server/handle-ext!
+  {(and (hears-leader? server) (= (get msg :round 0) 0)) false}
+  {:noticed-by [disruptive-request-vote-refused-while-hearing-leader]})
 
 (l/defmutant an-election-without-a-majority
   "A node starts an election before a majority has promised its vote."
@@ -694,7 +1106,7 @@
       (l/when [transfer (= (:kind step) :transfer)]
         (l/if [can (= (ops/can-transfer-to? st (protocol/nobody-heard) (:peer step)) true)]
           (l/simp [n/act n/hand-over server/transfer-leadership! server/alive? metrics/inc-counter!
-                   w/model-server server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event ops/timeout-now-msg w/default-round core/append-request transfer can])
+                   w/model-server server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event ops/timeout-now-msg transfer can])
           (l/simp [n/act n/hand-over server/transfer-leadership! server/alive? metrics/inc-counter!
                    w/model-server server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event transfer can])))
       (l/when [promote (= (:kind step) :promote)]
@@ -707,8 +1119,9 @@
          (l/simp [batch])])
       (l/obtain [elects ups stays] := (an-election-or-not w st step))
       (l/when [starts (= (starts-election? st step) true)]
-        [(l/rw [(elects starts)])
-         (l/simp [transfer promote batch starts es/act-state cm/act-events])])
+        [(l/obtain [ev st2] := (elects starts))
+         (l/rw [ev st2])
+         (l/simp [transfer promote batch starts])])
       (l/simp :at starts)
       (l/when [up (= (steps-up? st step) true)]
         [(l/rw [(ups up)])
@@ -723,19 +1136,35 @@
         [(l/rw [(act-gives-up w st step ends)])
          (l/simp [transfer promote batch starts up beside ends])])
       (l/simp :at ends)
+      (l/when [tick (= (:kind step) :tick)]
+        [(l/have leads (= (:role st) :leader)
+           :by [(l/simp [aside? tick] :at beside) (l/exact beside)])
+         (l/obtain [st2 ev2] := (act-heartbeat w st step tick leads ends))
+         (l/rw [ev2 st2])
+         (l/simp [transfer promote batch starts up beside ends tick es/handled-state leads])])
       (l/have same (= (l/result w (n/act st step)) (l/result w (c/act st step false)))
         :by [(l/if [deliver (= (:kind step) :deliver)]
                [(l/obtain (or base side) := (known deliver))
-                [(l/exact (take-base-message w st step deliver base))]
-                [(l/rcases side [is is is])
+                [(l/have not-ref
+                   (l/implies (= (:type (:msg step)) :request-vote)
+                     (or (<= (:deadline (:waits step)) 0) (not= (:round (:msg step)) 0)))
+                   := (fn [rv]
+                        (by (l/if [hears (< 0 (:deadline (:waits step)))]
+                              [(l/if [rz (= (:round (:msg step)) 0)]
+                                 [(l/simp [aside? deliver rv hears rz] :at beside)]
+                                 [(l/exact (Or/right rz))])]
+                              [(l/exact (Or/left (by l/omega)))]))))
+                 (l/exact (take-base-message w st step deliver base not-ref))]
+                [(l/obtain (or is is is is is [is1 is2]) := side)
                  [(l/simp [aside? deliver is] :at beside)]
                  [(l/simp [aside? deliver is] :at beside)]
-                 [(l/simp [aside? deliver is] :at beside)]]]
-               [(l/if [tick (= (:kind step) :tick)]
-                  [(l/exact (act-heartbeat w st step tick (by (l/simp [aside? tick] :at beside) (l/exact beside)) ends))]
-                  [(l/simp [n/act transfer promote batch deliver tick])])])])
+                 [(l/simp [aside? deliver is] :at beside)]
+                 [(l/simp [aside? deliver is] :at beside)]
+                 [(l/simp [aside? deliver is] :at beside)]
+                 [(l/simp [aside? deliver is1 is2] :at beside)]]]
+               [(l/simp [n/act transfer promote batch deliver tick])])])
       (l/rw [same])
-      (l/simp [transfer promote batch starts up beside ends es/act-state cm/act-events])]}))
+      (l/simp [transfer promote batch starts up beside ends tick es/act-state cm/act-events])]}))
 
 ;; ---------------------------------------------------------------------------
 ;; Beside any cluster there is one that raft.proof.membership can reach, whose
@@ -780,36 +1209,228 @@
         (l/simp [crash events state])
         (l/simp [crash events state]))]}))
 
+(l/defprop round-equiv?
+  "Two messages agree on every Raft consensus field (differing at most in their CheckQuorum/transfer `:round` tag)."
+  [[a Message] [b Message]]
+  (= (assoc a :round 0) (assoc b :round 0)))
+
+(l/deflemma round-equiv-refl
+  [[a Message]]
+  (round-equiv? a a)
+  {:proof [(l/unfold round-equiv?) l/rfl]})
+
+(l/deflemma round-equiv-symm
+  [[a Message] [b Message]]
+  (l/given [h (round-equiv? a b)]
+    (round-equiv? b a)
+    {:proof [(l/unfold round-equiv? :at [h :goal]) (l/exact (Eq/symm h))]}))
+
+(l/deflemma round-equiv-trans
+  [[a Message] [b Message] [c Message]]
+  (l/given [h1 (round-equiv? a b) h2 (round-equiv? b c)]
+    (round-equiv? a c)
+    {:proof [(l/unfold round-equiv? :at [h1 h2 :goal]) (l/exact (Eq/trans h1 h2))]}))
+
+(l/deflemma round-equiv-assoc
+  [[a Message] [r :nat]]
+  (round-equiv? (assoc a :round r) a)
+  {:proof [(l/unfold round-equiv?) (l/cases a) (l/simp)]})
+
+(l/deflemma round-equiv-as-assoc
+  "Two `round-equiv?` messages become identical once `:round` is replaced with the other's."
+  [[a Message] [b Message]]
+  (l/given [eq (round-equiv? a b)]
+    (= b (assoc a :round (:round b)))
+    {:proof
+     [(l/unfold round-equiv? :at eq)
+      (l/cases a)
+      (l/cases b)
+      (l/simp :at eq)
+      (l/simp [eq])]}))
+
+(l/deflemma round-equiv-side
+  "Two `round-equiv?` messages agree on `side-msg?`."
+  [[a Message] [b Message]]
+  (l/given [eq (round-equiv? a b)]
+    (l/iff (side-msg? a) (side-msg? b))
+    {:proof [(l/rw [(round-equiv-as-assoc a b eq)]) (l/unfold side-msg?) (l/simp)]}))
+
+(l/defprop event-round-equiv?
+  "Two WorldEvents have the same `:kind`, `:node`, `:state`, and pairwise `round-equiv?` `:msgs`."
+  [[e1 WorldEvent] [e2 WorldEvent]]
+  (and (= (:kind e1) (:kind e2))
+       (= (:node e1) (:node e2))
+       (= (:state e1) (:state e2))
+       (= (l/len (:msgs e1)) (l/len (:msgs e2)))
+       (l/forall [i :nat] (l/implies (< i (l/len (:msgs e1)))
+                            (round-equiv? (nth (:msgs e1) i) (nth (:msgs e2) i))))))
+
+(l/deflemma event-round-equiv-refl
+  [[e WorldEvent]]
+  (event-round-equiv? e e)
+  {:proof [(l/exact [rfl rfl rfl rfl (fn [i _] (round-equiv-refl _))])]} )
+
+(l/deflemma event-round-equiv-send-msg
+  [[srv Server] [s RaftState] [m1 Message] [m2 Message]]
+  (l/given [eq (round-equiv? m1 m2)]
+    (event-round-equiv? (cs/send-event srv s m1) (cs/send-event srv s m2))
+    {:proof
+     [(l/refine [rfl rfl rfl rfl (fn [i hi] ?_)])
+      (l/simp [cs/send-event] :at [hi :goal])
+      (l/have hz (= i 0) :by [l/omega])
+      (l/rw [hz])
+      (l/simp [eq])]}))
+
+(l/defprop events-round-equiv?
+  "Two event lists have the same length and pairwise `event-round-equiv?` entries."
+  [[es1 [:vec WorldEvent]] [es2 [:vec WorldEvent]]]
+  (and (= (l/len es1) (l/len es2))
+       (l/forall [i :nat] (l/implies (< i (l/len es1))
+                            (event-round-equiv? (nth es1 i) (nth es2 i))))))
+
+(l/deflemma events-round-equiv-refl
+  [[es [:vec WorldEvent]]]
+  (events-round-equiv? es es)
+  {:proof [(l/exact [rfl (fn [i _] (event-round-equiv-refl _))])]} )
+
+(l/deflemma events-round-equiv-symm
+  [[es1 [:vec WorldEvent]] [es2 [:vec WorldEvent]]]
+  (l/given [h (events-round-equiv? es1 es2)]
+    (events-round-equiv? es2 es1)
+    {:proof
+     [(l/obtain [hlen hall] := h)
+      (l/refine [(Eq/symm hlen) (fn [i hi] ?_)])
+      (l/obtain [hk hn hs hml hms] := (hall i (by (l/rw [hlen]) (l/exact hi))))
+      (l/exact [(Eq/symm hk) (Eq/symm hn) (Eq/symm hs) (Eq/symm hml)
+                (fn [j hj] (round-equiv-symm _ _ (hms j (by (l/rw [hml]) (l/exact hj)))))])]}))
+
+(l/deflemma events-round-equiv-trans
+  [[es1 [:vec WorldEvent]] [es2 [:vec WorldEvent]] [es3 [:vec WorldEvent]]]
+  (l/given [h1 (events-round-equiv? es1 es2) h2 (events-round-equiv? es2 es3)]
+    (events-round-equiv? es1 es3)
+    {:proof
+     [(l/obtain [hl1 ha1] := h1)
+      (l/obtain [hl2 ha2] := h2)
+      (l/refine [(Eq/trans hl1 hl2) (fn [i hi] ?_)])
+      (l/obtain [hk1 hn1 hs1 hml1 hms1] := (ha1 i hi))
+      (l/obtain [hk2 hn2 hs2 hml2 hms2] := (ha2 i (by (l/rw [(<- hl1)]) (l/exact hi))))
+      (l/exact [(Eq/trans hk1 hk2) (Eq/trans hn1 hn2) (Eq/trans hs1 hs2) (Eq/trans hml1 hml2)
+                (fn [j hj] (round-equiv-trans _ _ _ (hms1 j hj) (hms2 j (by (l/rw [(<- hml1)]) (l/exact hj)))))])]}))
+
+(l/deflemma events-round-equiv-cons
+  [[e1 WorldEvent] [e2 WorldEvent] [es1 [:vec WorldEvent]] [es2 [:vec WorldEvent]]]
+  (l/given [he (event-round-equiv? e1 e2) hes (events-round-equiv? es1 es2)]
+    (events-round-equiv? (cons e1 es1) (cons e2 es2))
+    {:proof
+     [(l/obtain [hlen hall] := hes)
+      (l/refine [(by (l/simp [hlen])) (fn [i hi] ?_)])
+      (l/cases i
+        0 [(l/simp) (l/exact he)]
+        (inc j) [(l/simp :at [hi :goal]) (l/exact (hall j hi))])]}))
+
+(l/deflemma events-round-equiv-take
+  [[es1 [:vec WorldEvent]] [es2 [:vec WorldEvent]] [k :nat]]
+  (l/given [h (events-round-equiv? es1 es2)]
+    (events-round-equiv? (List/take k es1) (List/take k es2))
+    {:proof
+     [(l/obtain [hlen hall] := h)
+      (l/refine [(by (l/simp [hlen])) (fn [i hi] ?_)])
+      (l/simp :at hi)
+      (l/have h1 (< i (l/len es1)) :by [l/omega])
+      (l/have h2 (< i (l/len es2)) :by [l/omega])
+      (l/have ht1 (= (nth (List/take k es1) i) (nth es1 i))
+        :by [(l/rw [List/nth-by-lookup List/nth-by-lookup])
+             (l/rw [(List/lookup-inside (by (l/simp) l/omega)) (List/lookup-inside h1)])
+             (l/simp)])
+      (l/have ht2 (= (nth (List/take k es2) i) (nth es2 i))
+        :by [(l/rw [List/nth-by-lookup List/nth-by-lookup])
+             (l/rw [(List/lookup-inside (by (l/simp [hlen]) l/omega)) (List/lookup-inside h2)])
+             (l/simp)])
+      (l/rw [ht1 ht2])
+      (l/exact (hall i h1))]}))
+
+(l/deflemma disk-step-round-equiv
+  [[es1 [:vec WorldEvent]] [es2 [:vec WorldEvent]] [d RaftState]]
+  (l/given [h (events-round-equiv? es1 es2)]
+    (= (reduce c/disk-step d es1) (reduce c/disk-step d es2))
+    {:proof
+     [(l/induction es1 :generalizing [es2 d] :ih ih
+        [] [(l/obtain [hlen _] := h) (l/simp :at hlen)
+            (l/rw [(Iff/forward List/length-eq-zero-iff (Eq/symm hlen))])]
+        [e1 & r1]
+        [(l/cases es2
+           [] [(l/obtain [hlen _] := h) (l/simp :at hlen)]
+           [e2 & r2]
+           [(l/obtain [hlen hall] := h)
+            (l/obtain [hk _ hst _ _] := (hall 0 (by (l/simp))))
+            (l/simp :at [hk hst])
+            (l/simp :only [List/foldl])
+            (l/have hone (= (c/disk-step d e1) (c/disk-step d e2)) :by [(l/simp [c/disk-step hk hst])])
+            (l/rw [hone])
+            (l/apply (ih r2 _))
+            (l/refine [(by (l/simp :at hlen) l/omega) (fn [i hi] ?_)])
+            (l/have hnext := (hall (+ i 1) (by (l/simp) l/omega)))
+            (l/simp :at hnext)
+            (l/exact hnext)])])]}))
+
 (l/defprop sent-too?
-  "All of `xs` but the side-msg?s are in `ys`."
+  "All of `xs` but the side-msg?s are in `ys` up to their CheckQuorum/transfer `:round` tag."
   [[xs [:vec Message]] [ys [:vec Message]]]
-  (l/forall [msg :in xs] (l/implies (not (side-msg? msg)) (l/in? msg ys))))
+  (l/forall [msg :in xs] (l/implies (not (side-msg? msg)) (l/exists [m2 :in ys] (round-equiv? msg m2)))))
 
 (l/defprop beside?
-  "`m` is as the node `n`, and sent at least as much."
+  "`m` is as the node `n`, and sent at least as much (up to `:round`)."
   [[m Node] [n Node]]
   (and (= (:mem m) (:mem n)) (= (:disk m) (:disk n)) (sent-too? (:sent n) (:sent m))))
+
+(l/deflemma sends-too-equiv
+  "Whoever sent as much still does after `events-round-equiv?` event lists."
+  [[es1 [:vec WorldEvent]] [es2 [:vec WorldEvent]] [xs [:vec Message]] [ys [:vec Message]]]
+  (l/given [he (events-round-equiv? es1 es2) before (sent-too? xs ys)]
+    (sent-too? (reduce c/sent-step xs es1) (reduce c/sent-step ys es2))
+    {:proof
+     [(l/induction es1 :generalizing [es2 xs ys] :ih ih
+        [] [(l/obtain [hlen _] := he) (l/simp :at hlen)
+            (l/rw [(Iff/forward List/length-eq-zero-iff (Eq/symm hlen))])
+            (l/simp) (l/exact before)]
+        [e1 & r1]
+        [(l/cases es2
+           [] [(l/obtain [hlen _] := he) (l/simp :at hlen)]
+           [e2 & r2]
+           [(l/obtain [hlen hall] := he)
+            (l/obtain [hk _ _ hml hms] := (hall 0 (by (l/simp))))
+            (l/simp :at [hk hml hms])
+            (l/simp :only [List/foldl])
+            (l/apply (ih r2 _ _ [(by (l/simp :at hlen) l/omega)
+                                 (fn [i hi] (by (l/have hn := (hall (+ i 1) (by (l/simp) l/omega))) (l/simp :at hn) (l/exact hn)))]))
+            (l/intro msg msg-in other)
+            (l/unfold c/sent-step :at [msg-in :goal])
+            (l/if [send (= (:kind e1) :send)]
+              [(l/have send2 (= (:kind e2) :send) :by [(l/rw [(<- hk)]) (l/exact send)])
+               (l/simp [send send2] :at [msg-in :goal])
+               (l/obtain (or old new) := msg-in)
+               [(l/obtain [m2 m2-in eq] := (before msg old other))
+                (l/exact [m2 (Or/left m2-in) eq])]
+               [(l/obtain [idx idx-lt is-msg] := (List/in-has-a-position new))
+                (l/have m2-in (l/in? (nth (:msgs e2) idx) (:msgs e2))
+                  :by [(l/rw [List/nth-by-lookup (List/lookup-inside (by l/omega))]) (l/simp)])
+                (l/have eq1 := (hms idx idx-lt))
+                (l/have at1 (= (nth (:msgs e1) idx) msg)
+                  :by [(l/rw [List/nth-by-lookup (List/lookup-inside idx-lt) is-msg]) (l/simp)])
+                (l/rw [List/nth-by-lookup] :at at1)
+                (l/rw [at1] :at eq1)
+                (l/rw [(<- List/nth-by-lookup)] :at eq1)
+                (l/exact [(nth (:msgs e2) idx) (Or/right m2-in) eq1])]]
+              [(l/have send2 (not= (:kind e2) :send) :by [(l/rw [(<- hk)]) (l/exact send)])
+               (l/simp [send send2] :at [msg-in :goal])
+               (l/exact (before msg msg-in other))])])])]}))
 
 (l/deflemma sends-too
   "Whoever sent as much has after the same events."
   [[events [:vec WorldEvent]] [xs [:vec Message]] [ys [:vec Message]]]
   (l/given [before (sent-too? xs ys)]
     (sent-too? (reduce c/sent-step xs events) (reduce c/sent-step ys events))
-    {:proof
-     [(l/induction events :generalizing [xs ys] :ih ih
-        [] [(l/simp) (l/exact before)]
-        [e & es]
-        [(l/simp :only [List/foldl])
-         (l/apply ih)
-         (l/intro msg msg-in other)
-         (l/unfold c/sent-step :at [msg-in :goal])
-         (l/if [send (= (:kind e) :send)]
-           [(l/simp [send] :at [msg-in :goal])
-            (l/obtain (or old new) := msg-in)
-            [(l/exact (Or/left (before msg old other)))]
-            [(l/exact (Or/right new))]]
-           [(l/simp [send] :at [msg-in :goal])
-            (l/exact (before msg msg-in other))])])]}))
+    {:proof [(l/exact (sends-too-equiv events events xs ys (events-round-equiv-refl events) before))]}))
 
 (l/deflemma sent-stays
   "What was sent stays sent."
@@ -827,22 +1448,106 @@
            [(l/simp [send]) (l/exact (Or/left before))]
            [(l/simp [send]) (l/exact before)])])]}))
 
+(l/defprop side-sends?
+  "Every event in `es` is a `:send` whose messages are all `side-msg?`."
+  [[es [:vec WorldEvent]]]
+  (l/forall [e :in es]
+    (and (= (:kind e) :send) (l/forall [msg :in (:msgs e)] (side-msg? msg)))))
+
+(l/deflemma sync-learners-events-side-sends
+  "Every event emitted by `cs/sync-learners-events` is a `:send` of a `:sync-learners` `side-msg?`."
+  [[s RaftState] [ls [:vec :i32]] [m LearnerMeta] [seq :i64]]
+  (side-sends? (cs/sync-learners-events s ls m seq))
+  {:proof
+   [(l/intro e e-in)
+    (l/unfold cs/sync-learners-events :at e-in)
+    (l/if [ld (= (:role s) :leader)]
+      [(l/simp [ld] :at e-in)
+       (l/obtain [p _ eq] := e-in)
+       (l/rw [(<- eq)])
+       (l/refine [rfl (fn [msg msg-in] ?_)])
+       (l/simp :at msg-in)
+       (l/rw [msg-in])
+       (l/simp [side-msg? ops/sync-learners-msg])]
+      [(l/simp [ld] :at e-in)])]})
+
+(l/deflemma side-sends-disk
+  "Pure `side-sends?` events never change disk state."
+  [[es [:vec WorldEvent]] [d RaftState]]
+  (l/given [hs (side-sends? es)]
+    (= (reduce c/disk-step d es) d)
+    {:proof
+     [(l/induction es :ih ih
+        [] (l/simp)
+        [e & more]
+        [(l/have h1 := (And/left (hs e List/first-is-in)))
+         (l/simp :only [List/foldl])
+         (l/have step1 (= (c/disk-step d e) d) :by [(l/simp [c/disk-step h1])])
+         (l/rw [step1])
+         (l/exact (ih (fn [e2 e2-in] (hs e2 (List/in-rest _ e2-in)))))])]}))
+
+(l/deflemma side-sends-sent-too
+  "Pure `side-sends?` events add no non-side messages."
+  [[es [:vec WorldEvent]] [xs [:vec Message]] [ys [:vec Message]]]
+  (l/given [hs (side-sends? es) before (sent-too? xs ys)]
+    (sent-too? (reduce c/sent-step xs es) ys)
+    {:proof
+     [(l/intro msg msg-in other)
+      (l/obtain (or old [e e-in send in-e]) := (cm/sent-from _ _ msg msg-in))
+      [(l/exact (before msg old other))]
+      [(l/exact (absurd ((And/right (hs e e-in)) msg in-e) other))]]}))
+
+(l/defprop events-beside-equiv?
+  "`es1` equals `base ++ tail` where `base` is `events-round-equiv?` to `es2` and `tail` is `side-sends?`."
+  [[es1 [:vec WorldEvent]] [es2 [:vec WorldEvent]]]
+  (l/exists [base [:vec WorldEvent] tail [:vec WorldEvent]]
+    (and (= es1 (concat base tail))
+         (events-round-equiv? base es2)
+         (side-sends? tail))))
+
+(l/deflemma events-beside-of-round
+  [[es1 [:vec WorldEvent]] [es2 [:vec WorldEvent]]]
+  (l/given [h (events-round-equiv? es1 es2)]
+    (events-beside-equiv? es1 es2)
+    {:proof [(l/exact [es1 [] (by (l/simp)) h (fn [e e-in] (by (l/simp :at e-in)))])]}))
+
+(l/deflemma beside-settled-equiv
+  "Two `events-beside-equiv?` steps keep nodes beside each other (including any trailing `side-sends?`)."
+  [[m Node] [n Node] [step2 Step] [step Step] [es1 [:vec WorldEvent]] [es2 [:vec WorldEvent]] [st RaftState]]
+  (l/given [near (beside? m n)
+            crash [(= (:crash step2) (:crash step)) "both simulated steps must agree on whether a crash occurs so settled disk/mem match"]
+            cut [(= (:cut step2) (:cut step)) "both simulated steps must truncate I/O events at the same crash prefix"]
+            he (events-beside-equiv? es1 es2)]
+    (beside? (settled m step2 es2 st) (settled n step es1 st))
+    {:proof
+     [(l/obtain [_ disk sent] := near)
+      (l/obtain [base tail eq-es hr htail] := he)
+      (l/unfold settled)
+      (l/rw [crash cut disk eq-es])
+      (l/if [crashed (= (:crash step) true)]
+        [(l/rw [(if-holds crashed) (if-holds crashed)])
+         (l/rw [List/take-append List/foldl-append List/foldl-append])
+         (l/have htail-k (side-sends? (List/take (- (:cut step) (l/len base)) tail))
+           := (fn [e e-in] (htail e (List/in-take-is-in e-in))))
+         (l/rw [(side-sends-disk _ _ htail-k)])
+         (l/have ht := (events-round-equiv-take base es2 (:cut step) hr))
+         (l/have hd := (disk-step-round-equiv _ _ (:disk n) ht))
+         (l/exact [(Eq/symm hd) (Eq/symm hd) (side-sends-sent-too _ _ _ htail-k (sends-too-equiv _ _ _ _ ht sent))])]
+        [(l/rw [(if-fails crashed) (if-fails crashed)])
+         (l/rw [List/foldl-append List/foldl-append])
+         (l/rw [(side-sends-disk _ _ htail)])
+         (l/have hd := (disk-step-round-equiv base es2 (:disk n) hr))
+         (l/exact [rfl (Eq/symm hd) (side-sends-sent-too _ _ _ htail (sends-too-equiv base es2 _ _ hr sent))])])]}))
+
 (l/deflemma beside-settled
   "The same step keeps them so."
   [[m Node] [n Node] [step2 Step] [step Step] [events [:vec WorldEvent]] [st RaftState]]
   (l/given [near (beside? m n)
-            crash [(= (:crash step2) (:crash step)) "step2.crash equals step.crash"]
-            cut [(= (:cut step2) (:cut step)) "step2.cut equals step.cut"]]
+            crash [(= (:crash step2) (:crash step)) "both simulated steps must agree on whether a crash occurs so settled disk/mem match"]
+            cut [(= (:cut step2) (:cut step)) "both simulated steps must truncate I/O events at the same crash prefix"]]
     (beside? (settled m step2 events st) (settled n step events st))
-    {:proof
-     [(l/obtain [_ disk sent] := near)
-      (l/unfold settled)
-      (l/rw [crash cut disk])
-      (l/if [crashed (= (:crash step) true)]
-        [(l/rw [(if-holds crashed) (if-holds crashed)])
-         (l/exact [rfl rfl (sends-too _ _ _ sent)])]
-        [(l/rw [(if-fails crashed) (if-fails crashed)])
-         (l/exact [rfl rfl (sends-too _ _ _ sent)])])]}))
+    {:proof [(l/exact (beside-settled-equiv m n step2 step events events st near crash cut
+                        (events-beside-of-round _ _ (events-round-equiv-refl events))))]}))
 
 (l/defprop synced?
   "The node's state is on its disk."
@@ -850,56 +1555,64 @@
   (= (:mem n) (:disk n)))
 
 (l/defprop quiet?
-  "These events only send side-msg?s."
-  [[events [:vec WorldEvent]]]
+  "These events only send side-msg?s (or re-persist the node's unchanged state `st`)."
+  [[st RaftState] [events [:vec WorldEvent]]]
   (l/forall [e :in events]
-    (and (= (:kind e) :send) (l/forall [msg :in (:msgs e)] (side-msg? msg)))))
+    (or (and (= (:kind e) :send) (l/forall [msg :in (:msgs e)] (side-msg? msg)))
+        (and (= (:kind e) :persist) (= (:state e) st)))))
 
 (l/deflemma quiet-disk
-  "They write nothing."
+  "They leave disk at `st`."
   [[events [:vec WorldEvent]] [st RaftState]]
-  (l/given [quiet (quiet? events)]
+  (l/given [quiet (quiet? st events)]
     (= (reduce c/disk-step st events) st)
     {:proof
      [(l/induction events :ih ih
         [] (l/simp)
         [e & es]
-        [(l/have send := (And/left (quiet e List/first-is-in)))
-         (l/have one (= (c/disk-step st e) st) :by [(l/simp [c/disk-step send])])
-         (l/simp :only [List/foldl])
-         (l/rw [one])
-         (l/exact (ih (fn [e2 e2-in] (quiet e2 (List/in-rest _ e2-in)))))])]}))
+        [(l/obtain (or [send _] [pers st-eq]) := (quiet e List/first-is-in))
+         [(l/have one (= (c/disk-step st e) st) :by [(l/simp [c/disk-step send])])
+          (l/simp :only [List/foldl])
+          (l/rw [one])
+          (l/exact (ih (fn [e2 e2-in] (quiet e2 (List/in-rest _ e2-in)))))]
+         [(l/have one (= (c/disk-step st e) st) :by [(l/simp [c/disk-step pers st-eq])])
+          (l/simp :only [List/foldl])
+          (l/rw [one])
+          (l/exact (ih (fn [e2 e2-in] (quiet e2 (List/in-rest _ e2-in)))))]])]}))
 
 (l/deflemma quiet-sends
   "And send nothing else."
-  [[events [:vec WorldEvent]] [xs [:vec Message]] [ys [:vec Message]]]
-  (l/given [quiet (quiet? events) before (sent-too? xs ys)]
+  [[st RaftState] [events [:vec WorldEvent]] [xs [:vec Message]] [ys [:vec Message]]]
+  (l/given [quiet (quiet? st events) before (sent-too? xs ys)]
     (sent-too? (reduce c/sent-step xs events) ys)
     {:proof
      [(l/intro msg msg-in other)
-      (l/obtain (or old [e e-in _ in-e]) := (cm/sent-from _ _ msg msg-in))
+      (l/obtain (or old [e e-in send in-e]) := (cm/sent-from _ _ msg msg-in))
       [(l/exact (before msg old other))]
-      [(l/exact (absurd ((And/right (quiet e e-in)) msg in-e) other))]]}))
+      [(l/obtain (or [_ side] [pers _]) := (quiet e e-in))
+       [(l/exact (absurd (side msg in-e) other))]
+       [(l/rw [pers] :at send) (l/simp :at send)]]]}))
 
 (l/deflemma beside-quiet
   "So the other node needs no step for them."
   [[m Node] [n Node] [step Step] [events [:vec WorldEvent]]]
-  (l/given [near (beside? m n) synced (synced? n) quiet (quiet? events)]
+  (l/given [near (beside? m n) synced (synced? n) quiet (quiet? (:mem n) events)]
     (beside? m (settled n step events (:mem n)))
     {:proof
      [(l/obtain [mem disk sent] := near)
       (l/unfold synced? :at synced)
       (l/unfold settled)
       (l/if [crashed (= (:crash step) true)]
-        [(l/have start (quiet? (List/take (:cut step) events)) := (fn [e e-in] (quiet e (List/in-take-is-in e-in))))
+        [(l/have start (quiet? (:mem n) (List/take (:cut step) events)) := (fn [e e-in] (quiet e (List/in-take-is-in e-in))))
          (l/rw [(if-holds crashed)])
-         (l/refine [?_ ?_ (quiet-sends _ _ _ start sent)])
-         [(l/simp :only [(quiet-disk _ (:disk n) start)]) (l/rw [mem synced])]
-         [(l/simp :only [(quiet-disk _ (:disk n) start)]) (l/exact disk)]]
+         (l/refine [?_ ?_ (quiet-sends (:mem n) _ _ _ start sent)])
+         [(l/rw [(<- synced)]) (l/simp :only [(quiet-disk _ (:mem n) start)]) (l/exact mem)]
+         [(l/rw [(<- synced)]) (l/simp :only [(quiet-disk _ (:mem n) start)]) (l/rw [disk synced])]]
         [(l/rw [(if-fails crashed)])
-         (l/refine [mem ?_ (quiet-sends _ _ _ quiet sent)])
-         (l/simp :only [(quiet-disk _ (:disk n) quiet)])
-         (l/exact disk)])]}))
+         (l/refine [mem ?_ (quiet-sends (:mem n) _ _ _ quiet sent)])
+         (l/rw [(<- synced)])
+         (l/simp :only [(quiet-disk _ (:mem n) quiet)])
+         (l/rw [disk synced])])]}))
 
 (l/defspec restarted-after
   "Node `n` after the node `target` started again, if it crashed."
@@ -934,8 +1647,11 @@
     {:proof
      [(l/obtain [mem disk sent] := ab)
       (l/obtain [mem2 disk2 sent2] := bc)
-      (l/exact [(Eq/trans mem mem2) (Eq/trans disk disk2)
-                (fn [msg msg-in other] (sent msg (sent2 msg msg-in other) other))])]}))
+      (l/refine [(Eq/trans mem mem2) (Eq/trans disk disk2) (fn [msg msg-in other] ?_)])
+      (l/obtain [m2 m2-in eq1] := (sent2 msg msg-in other))
+      (l/have other2 (not (side-msg? m2)) := (fn [s2] (other (Iff/backward (round-equiv-side msg m2 eq1) s2))))
+      (l/obtain [m3 m3-in eq2] := (sent m2 m2-in other2))
+      (l/exact [m3 m3-in (round-equiv-trans msg m2 m3 eq1 eq2)])]}))
 
 ;; ---------------------------------------------------------------------------
 ;; Clusters beside each other
@@ -984,7 +1700,7 @@
       (l/exact one)]}))
 
 (l/deflemma sent-beside
-  "What is on the network is on the other one, but for the TimeoutNow messages."
+  "What is on the network is on the other one (up to `:round`), but for the side-msg?s."
   [[ms [:vec Node]] [nodes [:vec Node]]]
   (l/given [near (all-beside? ms nodes)]
     (sent-too? (s/network nodes) (s/network ms))
@@ -992,7 +1708,8 @@
      [(l/intro msg msg-in other)
       (l/obtain [n n-in in-n] := (Iff/forward (ss/mem-network _ _) msg-in))
       (l/obtain [m m-in [_ _ sent]] := (the-one-beside ms nodes n near n-in))
-      (l/exact (Iff/backward (ss/mem-network _ _) [m m-in (sent msg in-n other)]))]}))
+      (l/obtain [m2 m2-in eq] := (sent msg in-n other))
+      (l/exact [m2 (Iff/backward (ss/mem-network _ _) [m m-in m2-in]) eq])]}))
 
 (defn bare
   "The node without what it sent."
@@ -1109,14 +1826,14 @@
     [(l/rw [same]) (l/simp [cluster/request-vote-msg core/vote-request])]
     [(l/rw [same]) (l/simp [core/handle-request-vote core/reply-vote])]
     [(l/have answer := (And/left (cs/append-entries-reply-shape st (:msg step))))
-     (l/rw [(<- same)] :at answer) (l/simp [answer])]
+     (l/rw [same]) (l/simp [answer])]
     [(l/have answer := (And/left (cs/install-snapshot-reply-shape st (:msg step))))
-     (l/rw [(<- same)] :at answer) (l/simp [answer])]]})
+     (l/rw [same]) (l/simp [answer])]]})
 
 (l/deflemma beside-itself
   [[n Node]]
   (beside? n n)
-  {:proof [(l/exact [rfl rfl (fn [_ msg-in _] msg-in)])]})
+  {:proof [(l/exact [rfl rfl (fn [msg msg-in _] [msg msg-in (round-equiv-refl msg)])])]})
 
 (l/deflemma all-beside-trans
   "Clusters that are beside each other."
@@ -1278,14 +1995,134 @@
 ;; What a step of the program is there
 ;; ---------------------------------------------------------------------------
 
+(l/deflemma sends-to-r-round-equiv
+  "sends-to-r with any `:round r` is `events-round-equiv?` to sends-to (`:round 0`)."
+  [[srv Server] [s RaftState] [asked [:map :i32 w/Asked]] [r :nat] [ps [:vec :i32]]]
+  (events-round-equiv? (cs/sends-to-r srv s asked r ps) (cs/sends-to srv s asked ps))
+  {:proof
+   [(l/induction ps :generalizing [asked] :ih ih
+      [] [(l/simp [cs/sends-to-r cs/sends-to cs/sends-to-acc-r cs/sends-to-acc cs/mk-sends-acc])
+          (l/exact (events-round-equiv-refl []))]
+      [p & more]
+      [(l/obtain [hs1 _] := (cs/sends-to-r-cons srv s asked r p more))
+       (l/obtain [hs2 _] := (cs/sends-to-cons srv s asked p more))
+       (l/rw [hs1 hs2])
+       (l/if [self (= p (:id srv))]
+         [(l/simp [self]) (l/exact (ih asked))]
+         [(l/simp [self])
+          (l/have ha (= (cs/asked-after-send asked p (assoc (cluster/replicate-msg s p (cs/room-of asked p)) :round r))
+                        (cs/asked-after-send asked p (cluster/replicate-msg s p (cs/room-of asked p))))
+            :by [(l/simp [cs/asked-after-send core/last-new-index])])
+          (l/rw [ha])
+          (l/exact (events-round-equiv-cons _ _ _ _
+                     (event-round-equiv-send-msg srv s _ _ (round-equiv-assoc _ _))
+                     (ih _)))])])]} )
+
+(l/deflemma append-sends-r-round-equiv
+  "append-sends-r with any `:round r` is `events-round-equiv?` to append-sends (`:round 0`)."
+  [[srv Server] [s RaftState] [learners [:vec :i32]] [asked [:map :i32 w/Asked]] [r :nat]]
+  (events-round-equiv? (cs/append-sends-r srv s learners asked r) (cs/append-sends srv s learners asked))
+  {:proof [(l/unfold cs/append-sends-r cs/append-sends)
+           (l/exact (sends-to-r-round-equiv srv s asked r _))]})
+
+(l/deflemma transfer-vote-sends-round-equiv
+  "transfer-vote-msgs sent events (`:round 1`) are `events-round-equiv?` to ordinary vote-msgs (`:round 0`)."
+  [[srv Server] [s RaftState]]
+  (events-round-equiv? (map (fn [m] (cs/send-event srv s m)) (transfer-vote-msgs srv s))
+                       (map (fn [m] (cs/send-event srv s m)) (cs/vote-msgs srv s)))
+  {:proof
+   [(l/unfold transfer-vote-msgs cs/vote-msgs)
+    (l/have hgen (l/forall [ps [:vec :i32]]
+                   (events-round-equiv?
+                     (map (fn [m] (cs/send-event srv s m)) (map (fn [p] (assoc (cluster/request-vote-msg s p) :round 1)) ps))
+                     (map (fn [m] (cs/send-event srv s m)) (map (fn [p] (cluster/request-vote-msg s p)) ps))))
+      :by [(l/intro ps)
+           (l/induction ps :ih ih
+             [] [(l/simp) (l/exact (events-round-equiv-refl []))]
+             [p & more]
+             [(l/simp :at [ih :goal])
+              (l/exact (events-round-equiv-cons _ _ _ _
+                         (event-round-equiv-send-msg srv s _ _ (round-equiv-assoc _ _))
+                         ih))])])
+    (l/exact (hgen _))]})
+
+(l/deflemma handled-state-round-equiv
+  "raft.proof.entries-safety/handled-state ignores `:round` on delivered messages."
+  [[st RaftState] [step Step] [m2 Message]]
+  (l/given [deliver (deliver-step? step) eq (round-equiv? (:msg step) m2)]
+    (= (es/handled-state st (assoc step :msg m2)) (es/handled-state st step))
+    {:proof
+     [(l/have hm := (round-equiv-as-assoc (:msg step) m2 eq))
+      (l/unfold es/handled-state)
+      (l/rw [hm])
+      (l/simp [deliver core/handle-request-vote core/request-vote-state core/request-vote-granted?
+               core/vote-grant-condition? core/vote-advance-state core/vote-next-term
+               core/handle-vote-response core/vote-response-state core/vote-response-eligible?
+               core/handle-append-entries core/append-entries-state core/last-new-index
+               core/handle-append-response core/append-response-state
+               core/handle-install-snapshot core/install-snapshot-state])]}))
+
+(l/deflemma step-events-round-equiv
+  "cm/step-events on two `round-equiv?` delivered messages produces `events-round-equiv?` events."
+  [[st RaftState] [step Step] [m2 Message]]
+  (l/given [deliver (deliver-step? step) eq (round-equiv? (:msg step) m2)]
+    (events-round-equiv? (cm/step-events st step) (cm/step-events st (assoc step :msg m2)))
+    {:proof
+     [(l/have hm := (round-equiv-as-assoc (:msg step) m2 eq))
+      (l/have hst := (handled-state-round-equiv st step m2 deliver eq))
+      (l/unfold cm/step-events)
+      (l/rw [hst])
+      (l/simp [deliver])
+      (l/rw [hm])
+      (l/when [rv (= (:type (:msg step)) :request-vote)]
+        [(l/simp [rv core/handle-request-vote core/request-vote-granted? core/vote-grant-condition? core/vote-advance-state core/vote-next-term])
+         (l/exact (events-round-equiv-refl _))])
+      (l/when [vr (= (:type (:msg step)) :request-vote-response)]
+        [(l/simp [vr]) (l/exact (events-round-equiv-refl _))])
+      (l/when [ae (= (:type (:msg step)) :append-entries)]
+        [(l/simp [ae])
+         (l/have hr (= (:reply (core/handle-append-entries st (assoc (:msg step) :round (:round m2))))
+                       (:reply (core/handle-append-entries st (:msg step))))
+           :by [(l/simp [core/handle-append-entries core/append-entries-reply core/last-new-index])])
+         (l/simp [ae] :at hr)
+         (l/rw [hr])
+         (l/refine (events-round-equiv-cons _ _ _ _ (event-round-equiv-refl _)
+                     (events-round-equiv-cons _ _ _ _ ?_ (events-round-equiv-refl []))))
+         (l/exact (event-round-equiv-send-msg _ _ _ _
+                    (round-equiv-trans _ _ _ (round-equiv-assoc _ _) (round-equiv-symm _ _ (round-equiv-assoc _ _)))))])
+      (l/when [ar (= (:type (:msg step)) :append-entries-response)]
+        [(l/have ha (= (cs/asked-after-answer (:asked step) (assoc (:msg step) :round (:round m2)))
+                       (cs/asked-after-answer (:asked step) (:msg step)))
+           :by [(l/simp [cs/asked-after-answer])])
+         (l/have hs (= (server/sends-more? st (es/handled-state st step) (assoc (:msg step) :round (:round m2))
+                                           (cs/room-of (cs/asked-after-answer (:asked step) (:msg step)) (:from (:msg step))))
+                       (server/sends-more? st (es/handled-state st step) (:msg step)
+                                           (cs/room-of (cs/asked-after-answer (:asked step) (:msg step)) (:from (:msg step)))))
+           :by [(l/simp [server/sends-more?])])
+         (l/simp [ar ha hs])
+         (l/exact (events-round-equiv-refl _))])
+      (l/when [is (= (:type (:msg step)) :install-snapshot)]
+        [(l/simp [is])
+         (l/have hr (= (:reply (core/handle-install-snapshot st (assoc (:msg step) :round (:round m2))))
+                       (:reply (core/handle-install-snapshot st (:msg step))))
+           :by [(l/simp [core/handle-install-snapshot core/install-snapshot-reply])])
+         (l/simp [is] :at hr)
+         (l/rw [hr])
+         (l/refine (events-round-equiv-cons _ _ _ _ (event-round-equiv-refl _)
+                     (events-round-equiv-cons _ _ _ _ ?_ (events-round-equiv-refl []))))
+         (l/exact (event-round-equiv-send-msg _ _ _ _
+                    (round-equiv-trans _ _ _ (round-equiv-assoc _ _) (round-equiv-symm _ _ (round-equiv-assoc _ _)))))])
+      (l/simp [rv vr ae ar is])
+      (l/exact (events-round-equiv-refl []))]}))
+
 (l/defprop acts-as?
-  "What the node `target` does in `step` is `step2` of raft.proof.crash."
+  "What the node `target` does in `step` is `step2` of raft.proof.crash (up to `:round` and trailing `side-sends?`)."
   [[nodes [:vec Node]] [target :i32] [step Step] [step2 Step]]
   (and (= (:crash step2) (:crash step))
        (= (:cut step2) (:cut step))
        (l/forall [n :in nodes]
          (l/implies (= (:id (:mem n)) target)
-           (and (= (real-events (:mem n) step) (cm/step-events (:mem n) step2))
+           (and (events-beside-equiv? (real-events (:mem n) step) (cm/step-events (:mem n) step2))
                 (= (real-state (:mem n) step) (es/handled-state (:mem n) step2)))))))
 
 (l/deflemma elections-are-beside
@@ -1296,15 +2133,19 @@
     {:proof
      [(l/if [deliver (= (:kind step) :deliver)]
         [(l/simp [aside? deliver] :at there)
-         (l/obtain [not-now [_ not-promise]] := there)
-         (l/simp [starts-election? steps-up? deliver not-now not-promise])]
+         (l/obtain [not-now [_ [not-promise [_ [_ [_ not-vr]]]]]] := there)
+         (l/refine [(by (l/simp [starts-election? deliver not-now not-promise]))
+                    (by (l/if [vr (= (:type (:msg step)) :request-vote-response)]
+                          [(l/have ng := (not-vr vr))
+                           (l/simp [steps-up? deliver not-promise vr ng])]
+                          [(l/simp [steps-up? deliver not-promise vr])]))])]
         [(l/simp [aside? deliver] :at there)
          (l/simp [starts-election? steps-up? deliver])
          (l/intro tick follows)
          (l/exact (absurd (there tick) follows))])]}))
 
 (l/deflemma acts-as-itself
-  "Most steps are the same step there."
+  "Most steps are the same step there (up to CheckQuorum `:round` and trailing `:sync-learners`)."
   [[nodes [:vec Node]] [target :i32] [step Step]]
   (l/given [stays [(not= (:kind step) :transfer) "step is not a :transfer step"] same [(not= (:kind step) :promote) "step is not a :promote step"]
             single [(not= (:kind step) :submit-batch) "step is not a :submit-batch step"]
@@ -1318,10 +2159,16 @@
       (l/have not-beside := (there n n-in mine))
       (l/obtain [none no-up] := (elections-are-beside _ _ not-beside))
       (l/unfold real-events real-state)
-      (l/simp [stays same single none no-up not-beside (goes-on n n-in mine)])]}))
+      (l/if [tick (= (:kind step) :tick)]
+        [(l/have leads (= (:role (:mem n)) :leader)
+           :by [(l/simp [aside? tick] :at not-beside) (l/exact not-beside)])
+         (l/simp [stays same single none no-up not-beside (goes-on n n-in mine) tick cm/step-events es/handled-state leads])
+         (l/exact [_ _ rfl (append-sends-r-round-equiv _ _ _ _ _) (sync-learners-events-side-sends _ _ _ 0 (by l/omega))])]
+        [(l/simp [stays same single none no-up not-beside (goes-on n n-in mine) tick])
+         (l/exact (events-beside-of-round _ _ (events-round-equiv-refl _)))])]}))
 
 (l/deflemma acts-as-the-timer
-  "One that starts an election is the timer there."
+  "One that starts an election is the timer there (up to transfer `:round 1`)."
   [[nodes [:vec Node]] [target :i32] [step Step]]
   (l/given [stays [(not= (:kind step) :transfer) "step is not a :transfer step"] same [(not= (:kind step) :promote) "step is not a :promote step"]
             single [(not= (:kind step) :submit-batch) "step is not a :submit-batch step"]
@@ -1331,10 +2178,48 @@
     {:proof
      [(l/refine [rfl rfl (fn [n n-in mine] ?_)])
       (l/unfold real-events real-state)
-      (l/simp [stays same single (starts n n-in mine)])]}))
+      (l/simp [stays same single (starts n n-in mine)])
+      (l/apply events-beside-of-round)
+      (l/if [tn (and (= (:kind step) :deliver) (= (:type (:msg step)) :timeout-now))]
+        [(l/obtain [del is-tn] := tn)
+         (l/have acc (= (ops/timeout-now-accepted? (:mem n) (:msg step)) true)
+           :by [(l/have hs := (starts n n-in mine)) (l/simp [starts-election? del is-tn] :at hs) (l/exact hs)])
+         (l/have chk := acc)
+         (l/unfold ops/timeout-now-accepted? :at chk)
+         (l/simp :at chk)
+         (l/obtain [_ _ fol mem _] := chk)
+         (l/have hst (= (ops/handle-timeout-now (:mem n) (:msg step))
+                        (core/start-election (:mem n)))
+           :by [(l/simp [ops/handle-timeout-now acc])])
+         (l/simp [del is-tn transfer-election-events cm/step-events es/handled-state timer hst fol mem])
+         (l/if [ld (= (:role (core/start-election (:mem n))) :leader)]
+           [(l/simp [ld])
+            (l/exact (events-round-equiv-refl _))]
+           [(l/simp [ld])
+            (l/exact (events-round-equiv-cons _ _ _ _ (event-round-equiv-refl _)
+                       (transfer-vote-sends-round-equiv _ _)))])]
+        [(l/simp [tn])
+         (l/if [tk (= (:kind step) :tick)]
+           [(l/have fol (not= (:role (:mem n)) :leader)
+              :by [(l/have hs := (starts n n-in mine)) (l/simp [starts-election? tk] :at hs) (l/exact (And/left hs))])
+            (l/have mem (= (core/member? (:peers (:mem n)) (:id (:mem n))) true)
+              :by [(l/have hs := (starts n n-in mine))
+                   (l/if [hm (= (core/member? (:peers (:mem n)) (:id (:mem n))) true)]
+                     [(l/exact hm)]
+                     [(l/simp :at hm)
+                      (l/simp [starts-election? tk fol protocol/pre-vote-won? protocol/start-pre-vote protocol/start-pre-vote-round hm] :at hs)])])
+            (l/simp [tk tick-election-events cm/step-events es/handled-state timer fol mem])
+            (l/if [ld (= (:role (core/start-election (:mem n))) :leader)]
+              [(l/simp [ld])
+               (l/exact (events-round-equiv-cons _ _ _ _ (event-round-equiv-refl _)
+                          (events-round-equiv-trans _ _ _
+                            (append-sends-r-round-equiv _ _ _ _ _)
+                            (events-round-equiv-symm _ _ (append-sends-r-round-equiv _ _ _ _ _)))))]
+              [(l/simp [ld]) (l/exact (events-round-equiv-refl _))])]
+           [(l/simp [tk]) (l/exact (events-round-equiv-refl _))])])]}))
 
 (l/deflemma acts-beside
-  "Two nodes that are beside each other stay so when they do the same."
+  "Two nodes that are beside each other stay so when they do the same (up to `:round`)."
   [[nodes [:vec Node]] [m Node] [n Node] [target :i32] [step Step] [step2 Step]]
   (l/given [as (acts-as? nodes target step step2) n-in (cs/in-cluster? n nodes) near (beside? m n)]
     (beside? (restarted-after (stepped m target step2) target (:crash step2))
@@ -1347,8 +2232,8 @@
       (l/rw [(And/left near)])
       (l/if [mine (= (:id (:mem n)) target)]
         [(l/obtain [events state] := (does n n-in mine))
-         (l/rw [(if-holds mine) (if-holds mine) events state])
-         (l/exact (beside-settled m n step2 step _ _ near crash cut))]
+         (l/rw [(if-holds mine) (if-holds mine) state])
+         (l/exact (beside-settled-equiv m n step2 step _ _ _ near crash cut events))]
         [(l/rw [(if-fails mine) (if-fails mine)])
          (l/exact near)])]}))
 
@@ -1377,9 +2262,9 @@
   (l/forall [m Node] (l/implies (beside? m n) (beside? m (real-stepped n target step)))))
 
 (l/defprop only-hands-over?
-  "The step changes nothing for `n`, which sends at most side-msg?s."
+  "The step changes nothing for `n`, which sends at most side-msg?s (or re-persists unchanged state)."
   [[n Node] [step Step]]
-  (and (quiet? (real-events (:mem n) step))
+  (and (quiet? (:mem n) (real-events (:mem n) step))
        (= (real-state (:mem n) step) (:mem n))))
 
 (l/deflemma quiet-is-still
@@ -1433,31 +2318,86 @@
                               (Eq/trans mine (Eq/symm is-target))))]}))
 
 (l/deflemma beside-is-quiet
-  "Questions and answers are side-msg?s."
+  "Aside steps only send side-msg?s or re-persist unchanged state `st`."
   [[st RaftState] [step Step]]
-  (quiet? (events-beside st step))
+  (quiet? st (events-beside st step))
   {:proof
    [(l/intro e e-in)
     (l/unfold events-beside :at e-in)
     (l/if [question (and (= (:kind step) :deliver) (= (:type (:msg step)) :pre-vote))]
       [(l/rw [(if-holds question)] :at e-in)
        (l/rw [(Iff/forward List/mem-singleton e-in)])
-       (l/refine [rfl (fn [msg msg-in] ?_)])
+       (l/refine (Or/left [rfl (fn [msg msg-in] ?_)]))
        (l/rw [(Iff/forward List/mem-singleton msg-in)])
        (l/unfold answer)
        (l/then l/split (l/simp [side-msg? protocol/reply-pre-vote protocol/handle-pre-vote]))]
       [(l/rw [(if-fails question)] :at e-in)
-       (l/if [asks (and (= (:kind step) :tick) (<= (:deadline (:waits step)) 0) (= (core/member? (:peers st) (:id st)) true))]
-         [(l/rw [(if-holds asks)] :at e-in)
-          (l/obtain [m m-in is] := (Iff/forward List/mem-map e-in))
-          (l/rw [(<- is)])
-          (l/refine [rfl (fn [msg msg-in] ?_)])
+       (l/if [refused (and (= (:kind step) :deliver) (= (:type (:msg step)) :request-vote)
+                           (< 0 (:deadline (:waits step))) (= (:round (:msg step)) 0))]
+         [(l/rw [(if-holds refused)] :at e-in)
+          (l/rw [(Iff/forward List/mem-singleton e-in)])
+          (l/refine (Or/left [rfl (fn [msg msg-in] ?_)]))
           (l/rw [(Iff/forward List/mem-singleton msg-in)])
-          (l/obtain [p _ asked] := (Iff/forward List/mem-map m-in))
-          (l/rw [(<- asked)])
-          (l/simp [side-msg? protocol/pre-vote-request protocol/pre-vote-request-round])]
-         [(l/rw [(if-fails asks)] :at e-in)
-          (l/simp :at e-in)])])]})
+          (l/simp [side-msg? core/reply-vote])]
+         [(l/rw [(if-fails refused)] :at e-in)
+          (l/if [sl (and (= (:kind step) :deliver) (= (:type (:msg step)) :sync-learners))]
+            [(l/rw [(if-holds sl)] :at e-in)
+             (l/if [ok (and (not= (:role st) :leader) (>= (:term (:msg step)) (:current-term st)))]
+               [(l/simp [ok cs/send-event] :at e-in)
+                (l/rw [e-in])
+                (l/refine (Or/left [rfl (fn [msg msg-in] ?_)]))
+                (l/simp :at msg-in)
+                (l/rw [msg-in])
+                (l/split)
+                [(l/simp [side-msg? ops/sync-learners-ack-msg])]
+                [(l/simp [side-msg? ops/sync-learners-ack-msg])]]
+               [(l/simp [ok] :at e-in)])]
+            [(l/rw [(if-fails sl)] :at e-in)
+             (l/if [sla (and (= (:kind step) :deliver) (= (:type (:msg step)) :sync-learners-ack))]
+               [(l/rw [(if-holds sla)] :at e-in)
+                (l/if [hbr (= (:broadcast (ops/apply-learner-ack-step st [] (ops/empty-learner-meta) (:msg step))) true)]
+                  [(l/simp [hbr] :at e-in)
+                   (l/exact (Or/left (sync-learners-events-side-sends _ _ _ 0 (by l/omega) e e-in)))]
+                  [(l/simp [hbr] :at e-in)])]
+               [(l/rw [(if-fails sla)] :at e-in)
+                (l/if [denied (and (= (:kind step) :deliver) (= (:type (:msg step)) :request-vote-response)
+                                   (= (:granted (:msg step)) false))]
+                  [(l/rw [(if-holds denied)] :at e-in)
+                   (l/rw [(Iff/forward List/mem-singleton e-in)])
+                   (l/exact (Or/right [rfl rfl]))]
+                  [(l/rw [(if-fails denied)] :at e-in)
+                   (l/if [asks (and (= (:kind step) :tick) (<= (:deadline (:waits step)) 0) (= (core/member? (:peers st) (:id st)) true))]
+                     [(l/rw [(if-holds asks)] :at e-in)
+                      (l/obtain [m m-in is] := (Iff/forward List/mem-map e-in))
+                      (l/rw [(<- is)])
+                      (l/refine (Or/left [rfl (fn [msg msg-in] ?_)]))
+                      (l/rw [(Iff/forward List/mem-singleton msg-in)])
+                      (l/obtain [p _ asked] := (Iff/forward List/mem-map m-in))
+                      (l/rw [(<- asked)])
+                      (l/simp [side-msg? protocol/pre-vote-request protocol/pre-vote-request-round])]
+                     [(l/rw [(if-fails asks)] :at e-in)
+                      (l/simp :at e-in)])])])])])])]})
+
+(l/deflemma steps-up-facts
+  "Unpacking `steps-up?`: step is `:deliver`, `:term` strictly exceeds `:current-term`,
+  and `starts-election?` is false."
+  [[st RaftState] [step Step]]
+  (l/given [up [(= (steps-up? st step) true) "only higher-term rejection steps trigger a term step-up without starting an election"]]
+    (and (= (:kind step) :deliver)
+         (< (:current-term st) (:term (:msg step)))
+         (= (starts-election? st step) false))
+    {:proof
+     [(l/have del (= (:kind step) :deliver)
+        :by [(l/if [d (= (:kind step) :deliver)] [(l/exact d)] [(l/simp [steps-up? d] :at up)])])
+      (l/have hi (< (:current-term st) (:term (:msg step)))
+        :by [(l/if [h (< (:current-term st) (:term (:msg step)))] [(l/exact h)] [(l/simp [steps-up? h] :at up)])])
+      (l/have no-st (= (starts-election? st step) false)
+        :by [(l/if [pvr (= (:type (:msg step)) :pre-vote-response)]
+               [(l/simp [starts-election? del pvr up])]
+               [(l/have vr (= (:type (:msg step)) :request-vote-response)
+                  :by [(l/if [v (= (:type (:msg step)) :request-vote-response)] [(l/exact v)] [(l/simp [steps-up? pvr v] :at up)])])
+                (l/simp [starts-election? del vr])])])
+      (l/exact [del hi no-st])]}))
 
 (l/deflemma steps-up-inv
   "A higher-term pre-vote rejection that steps down keeps the invariant (Specular D-1)."
@@ -1480,10 +2420,7 @@
             (l/unfold synced? :at nsync)
             (l/if [mine (= (:id (:mem n)) target)]
               [(l/have up := (ups n n-in mine))
-               (l/have deliver (= (:kind step) :deliver) :by [(l/simp [steps-up?] :at up) (l/exact (And/left up))])
-               (l/have no-start (= (starts-election? (:mem n) step) false)
-                 :by [(l/simp [starts-election? deliver up])
-                      (l/simp [steps-up?] :at up) (l/simp [(And/left (And/right up))])])
+               (l/obtain [deliver _ no-start] := (steps-up-facts (:mem n) step up))
                (l/have evs (= (real-events (:mem n) step)
                               [{:kind :persist :node (:id (:mem n)) :msgs [] :state (core/step-down (:mem n) (:term (:msg step)))}])
                  :by [(l/simp [real-events deliver no-start up])])
@@ -1506,12 +2443,7 @@
             (l/unfold synced? :at nsync)
             (l/if [mine (= (:id (:mem n)) target)]
               [(l/have up := (ups n n-in mine))
-               (l/have deliver (= (:kind step) :deliver) :by [(l/simp [steps-up?] :at up) (l/exact (And/left up))])
-               (l/have hi (< (:current-term (:mem n)) (:term (:msg step)))
-                 :by [(l/simp [steps-up?] :at up) (l/exact (And/left (And/right (And/right (And/right (And/right up))))))])
-               (l/have no-start (= (starts-election? (:mem n) step) false)
-                 :by [(l/simp [starts-election? deliver up])
-                      (l/simp [steps-up?] :at up) (l/simp [(And/left (And/right up))])])
+               (l/obtain [deliver hi no-start] := (steps-up-facts (:mem n) step up))
                (l/have evs (= (real-events (:mem n) step)
                               [{:kind :persist :node (:id (:mem n)) :msgs [] :state (core/step-down (:mem n) (:term (:msg step)))}])
                  :by [(l/simp [real-events deliver no-start up])])
@@ -1532,12 +2464,7 @@
          (l/unfold synced? :at nsync)
          (l/if [mine (= (:id (:mem n)) target)]
            [(l/have up := (ups n n-in mine))
-            (l/have deliver (= (:kind step) :deliver) :by [(l/simp [steps-up?] :at up) (l/exact (And/left up))])
-            (l/have hi (< (:current-term (:mem n)) (:term (:msg step)))
-              :by [(l/simp [steps-up?] :at up) (l/exact (And/left (And/right (And/right (And/right (And/right up))))))])
-            (l/have no-start (= (starts-election? (:mem n) step) false)
-              :by [(l/simp [starts-election? deliver up])
-                   (l/simp [steps-up?] :at up) (l/simp [(And/left (And/right up))])])
+            (l/obtain [deliver hi no-start] := (steps-up-facts (:mem n) step up))
             (l/have evs (= (real-events (:mem n) step)
                            [{:kind :persist :node (:id (:mem n)) :msgs [] :state (core/step-down (:mem n) (:term (:msg step)))}])
               :by [(l/simp [real-events deliver no-start up])])
@@ -1649,6 +2576,15 @@
          (l/simp :only [List/foldl-append List/foldl])
          (l/simp [c/sent-step is-persist])])]}))
 
+(l/deflemma append-sends-r-only-send
+  [[srv Server] [st RaftState] [asked [:map :i32 w/Asked]] [r :nat]]
+  (l/forall [e :in (cs/append-sends-r srv st [] asked r)] (= (:kind e) :send))
+  {:proof
+   [(l/intro e e-in)
+    (l/obtain [_ _ _ sent] := (cs/append-sends-r-from srv st [] asked r e e-in))
+    (l/rw [sent])
+    (l/simp [cs/send-event])]})
+
 (l/deflemma append-sends-only-send
   [[srv Server] [st RaftState] [asked [:map :i32 w/Asked]]]
   (l/forall [e :in (cs/append-sends srv st [] asked)] (= (:kind e) :send))
@@ -1700,13 +2636,15 @@
                  :by [(l/rw [same-disk])
                       (l/exact (only-sends-write-nothing _ (:mem n)
                                  (fn [e e-in] (append-sends-only-send _ _ _ e (List/in-take-is-in e-in)))))])
-               (l/have disk-n-cases := (disk-step-after-sends (cs/append-sends (w/model-server (:mem n)) (:mem n) [] (:asked step))
+               (l/have disk-n-cases := (disk-step-after-sends (cs/append-sends-r (w/model-server (:mem n)) (:mem n) [] (:asked step) (:round (:heard (:waits step))))
                                          {:kind :persist :node (:id (:mem n)) :msgs [] :state (protocol/step-down-live (:mem n))}
                                          (:mem n) (protocol/step-down-live (:mem n)) (:cut step)
-                                         (append-sends-only-send _ _ _) rfl rfl))
-               (l/have sent-eq := (sent-step-ignores-persist (cs/append-sends (w/model-server (:mem n)) (:mem n) [] (:asked step))
+                                         (append-sends-r-only-send _ _ _ _) rfl rfl))
+               (l/have sent-eq := (sent-step-ignores-persist (cs/append-sends-r (w/model-server (:mem n)) (:mem n) [] (:asked step) (:round (:heard (:waits step))))
                                     {:kind :persist :node (:id (:mem n)) :msgs [] :state (protocol/step-down-live (:mem n))}
                                     (:sent n) (:cut step) rfl))
+               (l/have hr-eq := (events-round-equiv-take _ _ (:cut step)
+                                  (append-sends-r-round-equiv (w/model-server (:mem n)) (:mem n) [] (:asked step) (:round (:heard (:waits step))))))
                (l/unfold stepped real-stepped settled restarted-after c/restart-crashed)
                (l/rw [mem (if-holds mine) (if-holds crash) evs hb-evs])
                (l/unfold give-up-events)
@@ -1714,11 +2652,11 @@
                (l/obtain (or d1 d2) := disk-n-cases)
                [(l/rw [d1])
                 (l/simp [c/restart-node mine crash beside?])
-                (l/exact (sends-too _ _ _ sent))]
+                (l/exact (sends-too-equiv _ _ _ _ hr-eq sent))]
                [(l/rw [d2])
                 (l/have fid (= (:id (protocol/step-down-live (:mem n))) target) :by [(l/simp [protocol/step-down-live mine])])
                 (l/simp [c/restart-node mine crash fid restarted-of-step-down-live beside?])
-                (l/exact (sends-too _ _ _ sent))]]
+                (l/exact (sends-too-equiv _ _ _ _ hr-eq sent))]]
               [(l/have other (not= (:id (:mem m)) target) :by [(l/rw [mem]) (l/exact mine)])
                (l/simp [restarted-after stepped real-stepped other mine])
                (l/exact [mem disk sent])])]
@@ -1747,10 +2685,13 @@
                (l/have fid (= (:id (protocol/step-down-live (:mem n))) target) :by [(l/simp [protocol/step-down-live mine])])
                (l/have swn := (only-sends-write-nothing (cs/append-sends (w/model-server (:mem n)) (:mem n) [] (:asked step))
                                 (:mem n) (append-sends-only-send _ _ _)))
+               (l/have swn-r := (only-sends-write-nothing (cs/append-sends-r (w/model-server (:mem n)) (:mem n) [] (:asked step) (:round (:heard (:waits step))))
+                                  (:mem n) (append-sends-r-only-send _ _ _ _)))
+               (l/have hr-eq := (append-sends-r-round-equiv (w/model-server (:mem n)) (:mem n) [] (:asked step) (:round (:heard (:waits step)))))
                (l/simp [stepped real-stepped settled restarted-after c/restart-crashed ms/step-down-node ms/stepped-down-state
-                        give-up-events mem mine crash evs st2 hb-evs hb-st rem-n same-disk (<- nsync) fid swn
+                        give-up-events mem mine crash evs st2 hb-evs hb-st rem-n same-disk (<- nsync) fid swn swn-r
                         List/foldl-append List/foldl c/disk-step c/sent-step beside?])
-               (l/exact (sends-too _ _ _ sent))]
+               (l/exact (sends-too-equiv _ _ _ _ hr-eq sent))]
               [(l/have other (not= (:id (:mem m)) target) :by [(l/rw [mem]) (l/exact mine)])
                (l/simp [restarted-after stepped real-stepped other mine])
                (l/exact [mem disk sent])])])]
@@ -1841,7 +2782,8 @@
          (l/refine (acting-inv w universe init cap nodes history least target step (promotion step) distinct valid small
                      known [rfl rfl (fn [n n-in mine] ?_)] (fn [_ _] ?_) inv))
          [(l/rw [(only n n-in mine)])
-          (l/simp [real-events real-state promote can])]
+          (l/simp [real-events real-state promote can])
+          (l/exact [_ _ rfl (events-round-equiv-refl _) (sync-learners-events-side-sends _ _ _ 0 (by l/omega))])]
          [(l/simp [ms/dyn-addressed? promotion])]]
         [(l/have synced := (nodes-synced universe init cap nodes history least inv))
          (l/apply (inv-later universe init cap _ history least))
@@ -1999,7 +2941,7 @@
          (l/simp :only [])
          (l/rw [events state])
          (l/have too (sent-too? (:sent m) (reduce c/sent-step (:sent m) (batch-events (:mem m) [command] (:asked step))))
-           := (fn [msg msg-in _] (sent-stays _ _ _ msg-in)))
+           := (fn [msg msg-in _] [msg (sent-stays _ _ _ msg-in) (round-equiv-refl msg)]))
          (l/unfold settled)
          (l/if [crashed (= (:crash step) true)]
            [(l/have positive (not= (:cut step) 0) := (by (l/have some := (wrote crashed)) l/omega))
@@ -2251,7 +3193,9 @@
     (l/when [promote (= (:kind step) :promote)]
       (l/if [can (= (ops/can-promote-learner? st (:learners step) (:peer step)) true)]
         [(l/rw [(if-fails transfer) (if-holds promote) (if-holds can)] :at e-in)
-         (l/exact (Or/left (step-sends-base _ _ e e-in send msg msg-in)))]
+         (l/obtain (or in-base in-sl) := (Iff/forward List/mem-append e-in))
+         [(l/exact (Or/left (step-sends-base _ _ e in-base send msg msg-in)))]
+         [(l/exact (Or/right ((And/right (sync-learners-events-side-sends _ _ _ 0 (by l/omega) e in-sl)) msg msg-in)))]]
         [(l/rw [(if-fails transfer) (if-holds promote) (if-fails can)] :at e-in)
          (l/simp :at e-in)]))
     (l/when [batch (= (:kind step) :submit-batch)]
@@ -2272,7 +3216,48 @@
     (l/rw [(if-fails transfer) (if-fails promote) (if-fails batch)] :at e-in)
     (l/if [starts (= (starts-election? st step) true)]
       [(l/rw [(if-holds starts)] :at e-in)
-       (l/exact (Or/left (step-sends-base _ _ e e-in send msg msg-in)))]
+       (l/if [tn (and (= (:kind step) :deliver) (= (:type (:msg step)) :timeout-now))]
+         [(l/rw [(if-holds tn)] :at e-in)
+          (l/unfold transfer-election-events :at e-in)
+          (l/simp :only [List/mem-cons] :at e-in)
+          (l/obtain (or write rest) := e-in)
+          [(l/rw [write] :at send) (l/simp :at send)]
+          [(l/if [ld (= (:role (ops/handle-timeout-now st (:msg step))) :leader)]
+             [(l/rw [(if-holds ld)] :at rest)
+              (l/obtain [p room _ sent] := (cs/append-sends-r-from _ _ _ _ _ _ rest))
+              (l/rw [sent] :at msg-in)
+              (l/simp [cs/send-event] :at msg-in)
+              (l/rw [msg-in])
+              (l/unfold node-msg? base-msg? cluster/replicate-msg)
+              (l/then l/split (l/simp [cluster/install-snapshot-msg core/install-snapshot-request
+                                       cluster/append-msg core/append-request]))]
+             [(l/rw [(if-fails ld)] :at rest)
+              (l/simp [transfer-vote-msgs cs/send-event] :at rest)
+              (l/obtain [p _ sent] := rest)
+              (l/rw [(<- sent)] :at msg-in)
+              (l/simp :at msg-in)
+              (l/rw [msg-in])
+              (l/exact (Or/left (by (l/simp [base-msg? cluster/request-vote-msg core/vote-request]))))])]]
+         [(l/rw [(if-fails tn)] :at e-in)
+          (l/if [tk (= (:kind step) :tick)]
+            [(l/rw [(if-holds tk)] :at e-in)
+             (l/unfold tick-election-events :at e-in)
+             (l/if [ld (= (:role (core/start-election st)) :leader)]
+               [(l/rw [(if-holds ld)] :at e-in)
+                (l/simp :only [List/mem-cons] :at e-in)
+                (l/obtain (or write rest) := e-in)
+                [(l/rw [write] :at send) (l/simp :at send)]
+                [(l/obtain [p room _ sent] := (cs/append-sends-r-from _ _ _ _ _ _ rest))
+                 (l/rw [sent] :at msg-in)
+                 (l/simp [cs/send-event] :at msg-in)
+                 (l/rw [msg-in])
+                 (l/unfold node-msg? base-msg? cluster/replicate-msg)
+                 (l/then l/split (l/simp [cluster/install-snapshot-msg core/install-snapshot-request
+                                          cluster/append-msg core/append-request]))]]
+               [(l/rw [(if-fails ld)] :at e-in)
+                (l/exact (Or/left (step-sends-base _ _ e e-in send msg msg-in)))])]
+            [(l/rw [(if-fails tk)] :at e-in)
+             (l/exact (Or/left (step-sends-base _ _ e e-in send msg msg-in)))])])]
       [(l/rw [(if-fails starts)] :at e-in)
        (l/if [up (= (steps-up? st step) true)]
          [(l/rw [(if-holds up)] :at e-in)
@@ -2281,7 +3266,9 @@
          [(l/rw [(if-fails up)] :at e-in)
           (l/if [beside (= (aside? st step) true)]
             [(l/rw [(if-holds beside)] :at e-in)
-             (l/exact (Or/right ((And/right (beside-is-quiet st step e e-in)) msg msg-in)))]
+             (l/obtain (or [_ side] [pers _]) := (beside-is-quiet st step e e-in))
+             [(l/exact (Or/right (side msg msg-in)))]
+             [(l/rw [pers] :at send) (l/simp :at send)]]
             [(l/rw [(if-fails beside)] :at e-in)
              (l/if [ends (= (gives-up? st step) true)]
                [(l/rw [(if-holds ends)] :at e-in)
@@ -2290,7 +3277,7 @@
                   [(l/rw [(if-holds rem)] :at e-in)
                    (l/simp :only [List/mem-append List/mem-singleton] :at e-in)
                    (l/obtain (or sends write) := e-in)
-                   [(l/obtain [p room _ sent] := (cs/append-sends-from _ _ _ _ e sends))
+                   [(l/obtain [p room _ sent] := (cs/append-sends-r-from _ _ _ _ _ _ sends))
                     (l/rw [sent] :at msg-in)
                     (l/simp [cs/send-event] :at msg-in)
                     (l/rw [msg-in])
@@ -2302,7 +3289,19 @@
                    (l/rw [(Iff/forward List/mem-singleton e-in)] :at send)
                    (l/simp :at send)])]
                [(l/rw [(if-fails ends)] :at e-in)
-                (l/exact (Or/left (step-sends-base _ _ e e-in send msg msg-in)))])])])])]})
+                (l/if [tick (= (:kind step) :tick)]
+                  [(l/rw [(if-holds tick)] :at e-in)
+                   (l/obtain (or in-app in-sl) := (Iff/forward List/mem-append e-in))
+                   [(l/obtain [p room _ sent] := (cs/append-sends-r-from _ _ _ _ _ _ in-app))
+                    (l/rw [sent] :at msg-in)
+                    (l/simp [cs/send-event] :at msg-in)
+                    (l/rw [msg-in])
+                    (l/unfold node-msg? base-msg? cluster/replicate-msg)
+                    (l/then l/split (l/simp [cluster/install-snapshot-msg core/install-snapshot-request
+                                             cluster/append-msg core/append-request]))]
+                   [(l/exact (Or/right ((And/right (sync-learners-events-side-sends _ _ _ 0 (by l/omega) e in-sl)) msg msg-in)))]]
+                  [(l/rw [(if-fails tick)] :at e-in)
+                   (l/exact (Or/left (step-sends-base _ _ e e-in send msg msg-in)))])])])])])]})
 
 (l/deflemma real-step-sends
   "So a node that has sent only those has sent only those after its step."
@@ -2378,15 +3377,48 @@
       (l/if [side (side-msg? (:msg step))]
         (l/exact (step-beside-inv w universe init cap nodes history least _ _ distinct valid small
                    (fn [_] known) (by (l/simp [deliver])) (by (l/simp [deliver])) (by (l/simp [deliver]))
-                   (fn [n _ _] (by (l/simp [aside? deliver]) (l/simp [side-msg?] :at side) (l/exact side)))
+                   (fn [n _ _] (by (l/simp [aside? deliver]) (l/obtain (or h h h h h h) := side)
+                                   [(l/simp [h])] [(l/simp [h])] [(l/simp [h])] [(l/simp [h])] [(l/simp [h])] [(l/simp [h])]))
                    inv))
-        (l/exact (acting-inv w universe init cap nodes history least _ _ _ distinct valid small
-                   (fn [_] known)
-                   (acts-as-itself nodes _ _ (by (l/simp [deliver])) (by (l/simp [deliver])) (by (l/simp [deliver]))
-                                   (fn [n _ _] (by (l/simp [side-msg?] :at side) (l/simp [aside? deliver]) (l/exact side)))
-                                   (fn [n _ _] (by (l/simp [gives-up? deliver]))))
-                   (fn [_ too] (Or/left [deliver (too _ msg-in side) addressed]))
-                   inv)))]}))
+        (l/if [refused (and (= (:type (:msg step)) :request-vote)
+                            (< 0 (:deadline (:waits step)))
+                            (= (:round (:msg step)) 0))]
+          (l/exact (step-beside-inv w universe init cap nodes history least _ _ distinct valid small
+                     (fn [_] known) (by (l/simp [deliver])) (by (l/simp [deliver])) (by (l/simp [deliver]))
+                     (fn [n _ _] (by (l/simp [aside? deliver refused])))
+                     inv))
+          [(l/obtain [ms near kept] := inv)
+           (l/obtain [m2 m2-in eq-r] := (sent-beside ms nodes near _ msg-in side))
+           (l/have not-beside (l/forall [n :in nodes]
+                                (l/implies (= (:id (:mem n)) target) (= (aside? (:mem n) step) false)))
+             := (fn [n _ _]
+                  (by (l/simp [aside? deliver])
+                      (l/simp [side-msg?] :at side)
+                      (l/obtain [nt [np [npr [nsl [nsla nvr]]]]] := side)
+                      (l/refine [nt np npr nsl nsla ?_ nvr])
+                      (l/intro rv hears rz)
+                      (l/exact (refused [rv hears rz])))))
+           (l/have as-self := (acts-as-itself nodes target step (by (l/simp [deliver])) (by (l/simp [deliver])) (by (l/simp [deliver]))
+                                not-beside (fn [n _ _] (by (l/simp [gives-up? deliver])))))
+           (l/have as2 (acts-as? nodes target step (assoc step :msg m2))
+             :by [(l/obtain [_ _ does] := as-self)
+                  (l/refine [rfl rfl (fn [n n-in mine] ?_)])
+                  (l/obtain [hev hst] := (does n n-in mine))
+                  (l/have heq-ev (= (real-events (:mem n) step) (cm/step-events (:mem n) step))
+                    :by [(l/have nb := (not-beside n n-in mine))
+                         (l/obtain [none no-up] := (elections-are-beside _ _ nb))
+                         (l/unfold real-events)
+                         (l/simp [deliver none no-up nb gives-up?])])
+                  (l/rw [heq-ev hst (handled-state-round-equiv (:mem n) step m2 deliver eq-r)])
+                  (l/exact [(events-beside-of-round _ _ (step-events-round-equiv (:mem n) step m2 deliver eq-r)) rfl])])
+           (l/have addr2 (ms/dyn-addressed? (s/network ms) target (assoc step :msg m2))
+             :by [(l/have hm := (round-equiv-as-assoc (:msg step) m2 eq-r))
+                  (l/exact (Or/left [(by (l/simp [deliver])) m2-in (by (l/rw [hm]) (l/simp [addressed]))]))])
+           (l/rw [(real-step-and-restart w nodes target step (fn [_] known))])
+           (l/exact [_ (all-beside-mapped ms nodes _ _ near
+                         (fn [m _ n n-in one] (acts-beside nodes m n target step (assoc step :msg m2) as2 n-in one)))
+                     (ordinary-step w universe init cap ms history least target (assoc step :msg m2) distinct valid small
+                       addr2 kept)])]))]}))
 
 (l/deflemma action-inv
   "Any other action keeps it too."
@@ -2895,12 +3927,19 @@
      [(l/obtain [ms near [G lid L [_ _ _ _ _ _ _ sent snap-sent _] _]] := inv)
       (l/refine [lid (fn [msg msg-in leads] ?_)])
       (l/simp [s/leader-msg?] :at leads)
-      (l/have there := (sent-beside ms nodes near msg msg-in
-                         (fn [side] (by (l/rcases side [is is is])
-                                        [(l/simp [is] :at leads)] [(l/simp [is] :at leads)] [(l/simp [is] :at leads)]))))
+      (l/obtain [m2 there eq-r] := (sent-beside ms nodes near msg msg-in
+                         (fn [side] (by (l/obtain (or is is is is is [is _]) := side)
+                                        [(l/simp [is] :at leads)] [(l/simp [is] :at leads)]
+                                        [(l/simp [is] :at leads)] [(l/simp [is] :at leads)]
+                                        [(l/simp [is] :at leads)] [(l/simp [is] :at leads)]))))
+      (l/have hm := (round-equiv-as-assoc msg m2 eq-r))
       (l/obtain (or entries snap) := leads)
-      [(l/obtain [_ _ from _] := (sent msg there entries)) (l/exact from)]
-      [(l/obtain [_ _ from _] := (snap-sent msg there snap)) (l/exact from)]]}))
+      [(l/obtain [_ _ from _] := (sent m2 there (by (l/rw [hm]) (l/exact entries))))
+       (l/rw [hm] :at from)
+       (l/exact from)]
+      [(l/obtain [_ _ from _] := (snap-sent m2 there (by (l/rw [hm]) (l/exact snap))))
+       (l/rw [hm] :at from)
+       (l/exact from)]]}))
 
 (l/deflemma one-sender-of
   "So what is sent in one term comes from one node."

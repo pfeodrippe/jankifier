@@ -16,7 +16,8 @@
   - Linear word/byte memory & stack frames (`LDR`, `STR`, `LDRB`, `STRB`,
     `LDRSW`, `LDP`, `STP`, `mov [base+disp]`, `add [base+disp]`, `push`, `pop`)
   - Modular function calls (`BL` / `CALL` + `RET` with call stack)."
-  (:require [jank2lean :as l]
+  (:require [jankifier.math :as math]
+            [jank2lean :as l]
             [jank2lean.runtime :as rt]
             [jank2lean.schema :as schema]
             [jank2lean.zig :as zig]))
@@ -33,8 +34,12 @@
 (l/defschema wrap64 [[x :i64]] :i64)
 
 (defn u32-mask [x]
-  (mod x 4294967296))
+  (mod x math/u32-mod))
 (l/defschema u32-mask [[x :i64]] :i64)
+
+(defn sext32 [u]
+  (if (>= u math/u31-mod) (-' u math/u32-mod) u))
+(l/defschema sext32 [[u :i64]] :i64)
 
 (defn u64-lt
   "Exact unsigned 64-bit `<` over two's-complement i64 values (no 65-bit literals)."
@@ -72,14 +77,13 @@
 
 (defn le-u32-i64 [bs off]
   (+' (b-at bs off)
-      (+' (*' (b-at bs (+' off 1)) 256)
-          (+' (*' (b-at bs (+' off 2)) 65536)
-              (*' (b-at bs (+' off 3)) 16777216)))))
+      (+' (*' (b-at bs (+' off 1)) math/u8-mod)
+          (+' (*' (b-at bs (+' off 2)) math/u16-mod)
+              (*' (b-at bs (+' off 3)) math/u24-mod)))))
 (l/defschema le-u32-i64 [[bs [:vec :u8]] [off :i64]] :i64)
 
 (defn le-i32-i64 [bs off]
-  (let [u (le-u32-i64 bs off)]
-    (if (>= u 2147483648) (-' u 4294967296) u)))
+  (sext32 (le-u32-i64 bs off)))
 (l/defschema le-i32-i64 [[bs [:vec :u8]] [off :i64]] :i64)
 
 ;; ---------------------------------------------------------------------------
@@ -189,10 +193,10 @@
       (assoc st :fn_ rn :fz rz :fc rc :fv rv))
     (let [ua (u32-mask a)
           ub (u32-mask b)
-          res (u32-mask (-' (+' 4294967296 ua) ub))
-          sa (if (>= ua 2147483648) (-' ua 4294967296) ua)
-          sb (if (>= ub 2147483648) (-' ub 4294967296) ub)
-          rn (>= res 2147483648)
+          res (u32-mask (-' (+' math/u32-mod ua) ub))
+          sa (sext32 ua)
+          sb (sext32 ub)
+          rn (>= res math/u31-mod)
           rz (= ua ub)
           rc (>= ua ub)
           rv (not= rn (< sa sb))]
@@ -211,10 +215,10 @@
           ub (u32-mask b)
           sum (+' ua ub)
           res (u32-mask sum)
-          rn (>= res 2147483648)
+          rn (>= res math/u31-mod)
           rz (= res 0)
-          rc (>= sum 4294967296)
-          rv (and (= (>= ua 2147483648) (>= ub 2147483648)) (not= (>= ua 2147483648) rn))]
+          rc (>= sum math/u32-mod)
+          rv (and (= (>= ua math/u31-mod) (>= ub math/u31-mod)) (not= (>= ua math/u31-mod) rn))]
       (assoc st :fn_ rn :fz rz :fc rc :fv rv))))
 (l/defschema a64-set-add-flags [[st A64State] [sf :bool] [a :i64] [b :i64]] A64State)
 
@@ -231,7 +235,7 @@
         (case sh-kind
           0 (u32-mask (bit-shift-left u sh))
           1 (unsigned-bit-shift-right u sh)
-          2 (u32-mask (bit-shift-right (if (>= u 2147483648) (-' u 4294967296) u) sh))
+          2 (u32-mask (bit-shift-right (sext32 u) sh))
           u)))))
 (l/defschema a64-apply-shift [[sf :bool] [v :i64] [sh-kind :i64] [sh :i64]] :i64)
 
@@ -242,7 +246,7 @@
     (let [s (mod imms 64)
           r (mod immr 64)
           ones (cond
-                 (= s 62) 9223372036854775807
+                 (= s 62) math/i64-max
                  (= s 63) -1
                  :else (-' (bit-shift-left 1 (+' s 1)) 1))]
       (if (= r 0)
@@ -265,19 +269,19 @@
                   (+' (quot ones pr) (*' (mod ones pr) p-er))))
           rep32 (case esize
                   32 rot
-                  16 (+' rot (*' rot 65536))
-                  8  (let [r16 (+' rot (*' rot 256))]
-                       (+' r16 (*' r16 65536)))
+                  16 (+' rot (*' rot math/u16-mod))
+                  8  (let [r16 (+' rot (*' rot math/u8-mod))]
+                       (+' r16 (*' r16 math/u16-mod)))
                   4  (let [r8 (+' rot (*' rot 16))
-                           r16 (+' r8 (*' r8 256))]
-                       (+' r16 (*' r16 65536)))
+                           r16 (+' r8 (*' r8 math/u8-mod))]
+                       (+' r16 (*' r16 math/u16-mod)))
                   (let [r4 (+' rot (*' rot 4))
                         r8 (+' r4 (*' r4 16))
-                        r16 (+' r8 (*' r8 256))]
-                    (+' r16 (*' r16 65536))))]
+                        r16 (+' r8 (*' r8 math/u8-mod))]
+                    (+' r16 (*' r16 math/u16-mod))))]
       (if sf
-        (let [hi (if (>= rep32 2147483648) (-' rep32 4294967296) rep32)]
-          (+' rep32 (*' hi 4294967296)))
+        (let [hi (sext32 rep32)]
+          (+' rep32 (*' hi math/u32-mod)))
         rep32))))
 (l/defschema a64-decode-bitmask [[sf :bool] [n-bit :i64] [immr :i64] [imms :i64]] :i64)
 
@@ -504,7 +508,7 @@
 
         [:a64-sub-imm [sf setf rd rn imm]
           (let [a (a64-get st rn true)
-                res (if sf (wrap64 (-' a imm)) (u32-mask (-' (+' 4294967296 (u32-mask a)) (u32-mask imm))))
+                res (if sf (wrap64 (-' a imm)) (u32-mask (-' (+' math/u32-mod (u32-mask a)) (u32-mask imm))))
                 st1 (if setf (a64-set-sub-flags st sf a imm) st)]
             (assoc (a64-set st1 rd res (not setf)) :pc next-pc))]
 
@@ -518,7 +522,7 @@
         [:a64-sub-reg [sf setf rd rn rm sh-k sh]
           (let [a (a64-get st rn false)
                 b (a64-apply-shift sf (a64-get st rm false) sh-k sh)
-                res (if sf (wrap64 (-' a b)) (u32-mask (-' (+' 4294967296 (u32-mask a)) (u32-mask b))))
+                res (if sf (wrap64 (-' a b)) (u32-mask (-' (+' math/u32-mod (u32-mask a)) (u32-mask b))))
                 st1 (if setf (a64-set-sub-flags st sf a b) st)]
             (assoc (a64-set st1 rd res false) :pc next-pc))]
 
@@ -556,7 +560,7 @@
                       (bit-and a imm))
                 res (if sf (wrap64 raw) (u32-mask raw))
                 st1 (if (= opc 3)
-                      (assoc st :fn_ (if sf (< res 0) (>= res 2147483648))
+                      (assoc st :fn_ (if sf (< res 0) (>= res math/u31-mod))
                                 :fz (= res 0) :fc false :fv false)
                       st)]
             (assoc (a64-set st1 rd res (not= opc 3)) :pc next-pc))]
@@ -568,7 +572,7 @@
 
         [:a64-movk [sf rd imm shift]
           (let [cur (a64-get st rd false)
-                mask (bit-not (bit-shift-left 65535 shift))
+                mask (bit-not (bit-shift-left math/u16-max shift))
                 v (bit-or (bit-and cur mask) (bit-shift-left imm shift))
                 res (if sf (wrap64 v) (u32-mask v))]
             (assoc (a64-set st rd res false) :pc next-pc))]
@@ -593,13 +597,13 @@
                 res (if sf
                       (bit-shift-right a sh)
                       (let [u (u32-mask a)
-                            s (if (>= u 2147483648) (-' u 4294967296) u)]
+                            s (sext32 u)]
                         (u32-mask (bit-shift-right s sh))))]
             (assoc (a64-set st rd res false) :pc next-pc))]
 
         [:a64-sbfx-b0 [sf rd rn]
           (let [b0 (= (mod (a64-get st rn false) 2) 1)
-                res (wrap64 (if b0 (if sf -1 4294967295) 0))]
+                res (wrap64 (if b0 (if sf -1 math/u32-max) 0))]
             (assoc (a64-set st rd res false) :pc next-pc))]
 
         [:a64-csel [sf op rd rn rm cc]
@@ -642,7 +646,7 @@
                 val (cond
                       (= sz 8) raw
                       (= sz 1) (mod raw 256)
-                      sext     (let [u (u32-mask raw)] (if (>= u 2147483648) (-' u 4294967296) u))
+                      sext     (sext32 (u32-mask raw))
                       :else    (u32-mask raw))]
             (assoc (a64-set st rt val false) :pc next-pc))]
 
@@ -831,10 +835,10 @@
       (assoc st :zf zf :sf sf :cf cf :of of))
     (let [ua (u32-mask a)
           ub (u32-mask b)
-          res (u32-mask (-' (+' 4294967296 ua) ub))
-          sa (if (>= ua 2147483648) (-' ua 4294967296) ua)
-          sb (if (>= ub 2147483648) (-' ub 4294967296) ub)
-          sf (>= res 2147483648)
+          res (u32-mask (-' (+' math/u32-mod ua) ub))
+          sa (sext32 ua)
+          sb (sext32 ub)
+          sf (>= res math/u31-mod)
           zf (= ua ub)
           cf (< ua ub)
           of (not= sf (< sa sb))]
@@ -845,7 +849,7 @@
   (if (= w 2)
     (assoc st :zf (= res 0) :sf (< res 0) :cf false :of false)
     (let [u (u32-mask res)]
-      (assoc st :zf (= u 0) :sf (>= u 2147483648) :cf false :of false))))
+      (assoc st :zf (= u 0) :sf (>= u math/u31-mod) :cf false :of false))))
 (l/defschema x64-set-logic-flags [[st X64State] [w :i64] [res :i64]] X64State)
 
 (defn decode-x64-one
@@ -1117,20 +1121,20 @@
           ub (u32-mask b)
           raw (+' ua ub)
           res (u32-mask raw)
-          sf (>= res 2147483648)
+          sf (>= res math/u31-mod)
           zf (= res 0)
-          cf (>= raw 4294967296)
-          sa (>= ua 2147483648)
-          sb (>= ub 2147483648)]
+          cf (>= raw math/u32-mod)
+          sa (>= ua math/u31-mod)
+          sb (>= ub math/u31-mod)]
       (assoc st :zf zf :sf sf :cf cf :of (and (= sa sb) (not= sa sf))))))
 (l/defschema x64-set-add-flags [[st X64State] [w :i64] [a :i64] [b :i64]] X64State)
 
 (defn x64-alu-eval [st w op dst-r a b]
   (let [res (case op
               0 (if (= w 2) (wrap64 (+' a b)) (u32-mask (+' (u32-mask a) (u32-mask b))))
-              1 (if (= w 2) (bit-or a b) (if (= w 0) (bit-or (mod a 256) (mod b 256)) (u32-mask (bit-or (u32-mask a) (u32-mask b)))))
-              4 (if (= w 2) (bit-and a b) (if (= w 0) (bit-and (mod a 256) (mod b 256)) (u32-mask (bit-and (u32-mask a) (u32-mask b)))))
-              5 (if (= w 2) (wrap64 (-' a b)) (u32-mask (-' (+' 4294967296 (u32-mask a)) (u32-mask b))))
+              1 (if (= w 2) (bit-or a b) (if (= w 0) (bit-or (mod a math/u8-mod) (mod b math/u8-mod)) (u32-mask (bit-or (u32-mask a) (u32-mask b)))))
+              4 (if (= w 2) (bit-and a b) (if (= w 0) (bit-and (mod a math/u8-mod) (mod b math/u8-mod)) (u32-mask (bit-and (u32-mask a) (u32-mask b)))))
+              5 (if (= w 2) (wrap64 (-' a b)) (u32-mask (-' (+' math/u32-mod (u32-mask a)) (u32-mask b))))
               6 (if (= w 2) (bit-xor a b) (u32-mask (bit-xor (u32-mask a) (u32-mask b))))
               7 a
               a)]
@@ -1212,7 +1216,7 @@
                         (case op
                           4 (u32-mask (bit-shift-left u sh))
                           5 (unsigned-bit-shift-right u sh)
-                          7 (u32-mask (bit-shift-right (if (>= u 2147483648) (-' u 4294967296) u) sh))
+                          7 (u32-mask (bit-shift-right (sext32 u) sh))
                           u)))]
             (assoc (x64-set st dst res) :rip nxt))]
 
@@ -1224,7 +1228,7 @@
 
         [:x64-neg [w64 dst]
           (let [a (x64-get st dst)
-                res (if w64 (wrap64 (-' 0 a)) (u32-mask (-' 4294967296 (u32-mask a))))]
+                res (if w64 (wrap64 (-' 0 a)) (u32-mask (-' math/u32-mod (u32-mask a))))]
             (assoc (x64-set st dst res) :rip nxt))]
 
         [:x64-setcc [cc dst]
@@ -1414,7 +1418,7 @@
                      (= ret :bool)
                        (list '= (list 'not= (list 'mod (list ret-fn '__st) 2) 0) orig-call)
                      (= ret :u32)
-                       (list '= (list 'mod (list ret-fn '__st) 4294967296) orig-call)
+                       (list '= (list 'mod (list ret-fn '__st) math/u32-mod) orig-call)
                      :else
                        (list '= (list ret-fn '__st) (list 'jank2lean.isa-64/wrap64 orig-call)))
             body-prop (list 'let ['__st (apply list exec-sym (list bytes-qsym) fuel (conj padded {}))]
@@ -1425,7 +1429,7 @@
             nat-givens (vec (mapcat (fn [p [_ t]]
                                       (when (= t :nat)
                                         [(symbol (str "__hnat_" (name p)))
-                                         [(list '<= p 9223372036854775807)
+                                         [(list '<= p math/i64-max)
                                           "64-bit machine register value fits in signed 64-bit range"]]))
                                     pnames params))
             nat-hyps (vec (keep identity (map (fn [p [_ t]] (when (= t :nat) (symbol (str "__hnat_" (name p)))))

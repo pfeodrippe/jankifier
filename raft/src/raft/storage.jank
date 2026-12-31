@@ -211,8 +211,8 @@
   "Write `state` down: once this returns, the node has it when it starts again,
   whatever happens. Returns whether there was anything to write.
 
-  Specular Raft D-6 fix: encode `frame` BEFORE clearing `:saved`, so a pure encoding
-  failure (e.g. non-encodable value) leaves `:saved` unpoisoned and performs zero disk I/O.
+  Encode `frame` BEFORE clearing `:saved`, so a pure encoding failure (e.g.
+  non-encodable value) leaves `:saved` unpoisoned and performs zero disk I/O.
   Where disk I/O throws, nobody knows what the file holds, and `store` takes no more."
   [{:store/keys [saved path] :as store} state]
   (let [old (deref saved)]
@@ -260,6 +260,64 @@
                         {:path path :id id :found (:id state)})))
       (reset! files {:bytes (:bytes found) :whole 0 :written 0 :next nil :next-bytes 0})
       (reset! saved state))))
+
+(defn learners-path
+  "Sidecar durable file beside `store`'s WAL holding the node's non-voting learners."
+  [store]
+  (str (durable/parent-dir (:store/path store)) "/raft.learners"))
+
+(defn save-learners!
+  "Atomically persist versioned learner state `{:ver-term :ver-seq :learners}` beside
+  `store`'s WAL via `durable/replace!`."
+  ([store learners]
+   (save-learners! store learners nil))
+  ([{:store/keys [disk] :as store} learners meta]
+   (let [payload {:ver-term (if meta (:ver-term meta) 0)
+                  :ver-seq  (if meta (:ver-seq meta) 0)
+                  :learners (vec learners)}]
+     (durable/replace! disk (learners-path store) (bin/encode-frame payload))
+     nil)))
+
+(defn extract-learner-ids
+  "Extract positive integer learner IDs from a decoded vector `xs`."
+  [xs]
+  (reduce (fn [acc i]
+            (let [p (nth xs i)]
+              (if (and (int? p) (> p 0))
+                (conj acc p)
+                acc)))
+          []
+          (range (count xs))))
+
+(defn load-learners-record
+  "Read durably persisted `{:ver-term :ver-seq :learners}` beside `store`'s WAL.
+  Normalizes legacy plain-vector files and absent files cleanly."
+  [store]
+  (if (some? store)
+    (if (and (not (empty? (:store/path store)))
+             (durable/file-exists? (:store/disk store) (learners-path store)))
+      (let [raw (durable/read-file (:store/disk store) (learners-path store))
+            dec (bin/decode-frame-checked raw)
+            v (:val dec)]
+        (cond
+          (and (:ok dec) (map? v) (vector? (:learners v)))
+          {:ver-term (if (and (int? (:ver-term v)) (>= (:ver-term v) 0)) (:ver-term v) 0)
+           :ver-seq  (if (and (int? (:ver-seq v)) (>= (:ver-seq v) 0)) (:ver-seq v) 0)
+           :learners (extract-learner-ids (:learners v))}
+
+          (and (:ok dec) (vector? v))
+          {:ver-term 0
+           :ver-seq  0
+           :learners (extract-learner-ids v)}
+
+          :else {:ver-term 0 :ver-seq 0 :learners []}))
+      {:ver-term 0 :ver-seq 0 :learners []})
+    {:ver-term 0 :ver-seq 0 :learners []}))
+
+(defn load-learners
+  "Read durably persisted learner IDs beside `store`'s WAL, or `[]` when absent."
+  [store]
+  (:learners (load-learners-record store)))
 
 (defn open!
   "The store in the directory `dir`, which is made if there is none. It holds what the

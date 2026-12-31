@@ -23,16 +23,22 @@
      (`jank2lean.bin-verify`), and verify it through `jank2lean.bin-ingest`'s
      Lean-proved ISA decoders."
   (:require [clojure.string :as str]
+            [jankifier.math :as math]
             [jank2lean :as l]
             [jank2lean.bin-ingest :as bi]
             [jank2lean.bin-verify :as bv]
             [jank2lean.host :as host]
+            [jank2lean.lean-core :as lc]
             [jank2lean.ir-common :as irc]
             [jank2lean.isa-64 :as isa64]
             [jank2lean.llvm-verify :as lv]
             [jank2lean.runtime :as rt]
             [jank2lean.schema :as schema]
-            [jank2lean.zig :as zig]))
+            [jank2lean.zig :as zig]
+            [lean.char :as Char]
+            [lean.core :as lean :refer [Int]]
+            [lean.int :as Int]
+            [lean.uint32 :as UInt32]))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Independent Zig-Subset Lexer
@@ -1070,11 +1076,107 @@
 (defn wrap-i64
   "Exact signed 64-bit two's-complement wrapping for Zig i64 `+%`/`-%`/`*%` (P5-06 fix)."
   [x]
-  (let [w (*' 4294967296 4294967296)
-        h (*' 2147483648 4294967296)
+  (let [w (*' math/u32-mod math/u32-mod)
+        h (*' math/u31-mod math/u32-mod)
         m (mod x w)]
     (if (>= m h) (-' m w) m)))
 (l/defschema wrap-i64 [[x :i64]] :i64)
+
+(l/deflemma wrap-i64-eq-self
+  "Signed 64-bit wrapping is the identity on any value already within `[-2^63, 2^63 - 1]`."
+  [[x Int]]
+  (l/given [hlo [(<= math/i64-min x) "value does not underflow signed 64-bit minimum"]
+            hhi [(<= x math/i64-max) "value does not overflow signed 64-bit maximum"]]
+    (= (wrap-i64 x) x))
+  {:proof
+   [(l/unfold wrap-i64)
+    (l/simp [l/mod-eq-emod-of-pos])
+    (l/split)
+    [l/omega]
+    [l/omega]]})
+
+(l/deflemma wrap-i64-emod-64
+  "Because `64` divides `2^64`, signed 64-bit wrapping preserves residues modulo `64`."
+  [[x Int]]
+  (= (Int/emod (wrap-i64 x) 64) (Int/emod x 64))
+  {:proof
+   [(l/unfold wrap-i64)
+    (l/simp [l/mod-eq-emod-of-pos])
+    (l/split)
+    [l/omega]
+    [l/omega]]})
+
+(l/deflemma wrap-i64-add-emod-64-r
+  "Because `64` divides `2^64`, wrapping the right summand preserves `(a + b) % 64`."
+  [[a Int] [b Int]]
+  (= (Int/emod (+' a (wrap-i64 b)) 64) (Int/emod (+' a b) 64))
+  {:proof
+   [(l/unfold wrap-i64)
+    (l/simp [l/mod-eq-emod-of-pos])
+    (l/split)
+    [l/omega]
+    [l/omega]]})
+
+(l/deflemma wrap-i64-add-emod-64-l
+  "Because `64` divides `2^64`, wrapping the left summand preserves `(a + b) % 64`."
+  [[a Int] [b Int]]
+  (= (Int/emod (+' (wrap-i64 a) b) 64) (Int/emod (+' a b) 64))
+  {:proof
+   [(l/unfold wrap-i64)
+    (l/simp [l/mod-eq-emod-of-pos])
+    (l/split)
+    [l/omega]
+    [l/omega]]})
+
+(l/deflemma wrap-i64-mul-lt31
+  "Product of two non-negative integers strictly below `2^31` fits in signed 64-bit range."
+  [[a Int] [b Int]]
+  (l/given [ha [(math/u31? a) "first factor fits in 31 unsigned bits so a * b fits in i64"]
+            hb [(math/u31? b) "second factor fits in 31 unsigned bits so a * b fits in i64"]]
+    (= (wrap-i64 (*' a b)) (*' a b)))
+  {:proof
+   [(l/have hnn (<= 0 (*' a b)) := (Int/mul-nonneg (l/by l/omega) (l/by l/omega)))
+    (l/have hdiff (<= 0 (*' (-' math/i32-max a) b)) := (Int/mul-nonneg (l/by l/omega) (l/by l/omega)))
+    (l/rw [Int/sub-mul] :at hdiff)
+    (l/exact (wrap-i64-eq-self (*' a b) (l/by l/omega) (l/by l/omega)))]})
+
+(l/deflemma wrap-i64-mul-add-lt31
+  "Product of two `< 2^31` non-negative integers plus a `< 2^32` non-negative addend fits in signed 64-bit range."
+  [[a Int] [b Int] [c Int]]
+  (l/given [ha [(math/u31? a) "first factor fits in 31 unsigned bits so a * b + c fits in i64"]
+            hb [(math/u31? b) "second factor fits in 31 unsigned bits so a * b + c fits in i64"]
+            hc [(math/u32? c) "addend fits in 32 unsigned bits so a * b + c fits in i64"]]
+    (= (wrap-i64 (+' (*' a b) c)) (+' (*' a b) c)))
+  {:proof
+   [(l/have hnn (<= 0 (*' a b)) := (Int/mul-nonneg (l/by l/omega) (l/by l/omega)))
+    (l/have hdiff (<= 0 (*' (-' math/i32-max a) b)) := (Int/mul-nonneg (l/by l/omega) (l/by l/omega)))
+    (l/rw [Int/sub-mul] :at hdiff)
+    (l/exact (wrap-i64-eq-self (+' (*' a b) c) (l/by l/omega) (l/by l/omega)))]})
+
+(l/deflemma wrap-i64-add-mul-lt31
+  "A `< 2^32` non-negative addend plus product of two `< 2^31` non-negative integers fits in signed 64-bit range."
+  [[c Int] [a Int] [b Int]]
+  (l/given [hc [(math/u32? c) "addend fits in 32 unsigned bits so c + a * b fits in i64"]
+            ha [(math/u31? a) "first factor fits in 31 unsigned bits so c + a * b fits in i64"]
+            hb [(math/u31? b) "second factor fits in 31 unsigned bits so c + a * b fits in i64"]]
+    (= (wrap-i64 (+' c (*' a b))) (+' c (*' a b))))
+  {:proof
+   [(l/have hnn (<= 0 (*' a b)) := (Int/mul-nonneg (l/by l/omega) (l/by l/omega)))
+    (l/have hdiff (<= 0 (*' (-' math/i32-max a) b)) := (Int/mul-nonneg (l/by l/omega) (l/by l/omega)))
+    (l/rw [Int/sub-mul] :at hdiff)
+    (l/exact (wrap-i64-eq-self (+' c (*' a b)) (l/by l/omega) (l/by l/omega)))]})
+
+(l/deflemma wrap-i64-mul-add-char-lt31
+  "Product of two `< 2^31` non-negative integers plus any character codepoint fits in signed 64-bit range."
+  [[a Int] [b Int] [c :char]]
+  (l/given [ha [(math/u31? a) "first factor fits in 31 unsigned bits so a * b + char fits in i64"]
+            hb [(math/u31? b) "second factor fits in 31 unsigned bits so a * b + char fits in i64"]]
+    (= (wrap-i64 (+' (*' a b) (int c))) (+' (*' a b) (int c))))
+  {:proof
+   [(l/have hclt := (UInt32/toNat-lt (Char/val c)))
+    (l/simp :at hclt)
+    (l/have hc (math/u32? (int c)) :by [l/omega])
+    (l/exact (wrap-i64-mul-add-lt31 a b (int c) ha hb hc))]})
 
 (defn- zbin->jank [bop lhs rhs ctx expect]
   (let [lt (or (zexpr-schema-hint lhs ctx) expect)
@@ -2237,7 +2339,12 @@
         :root-ret (:ret root-mi)
         :root-zfn root-zfn
         :all-mirror-syms (mapv (fn [zn] (:sym (get mirror-info zn))) (:fn-order parsed))
-        :all-orig-syms (vec (distinct (map (fn [f] (symbol (or (:base-key f) (:key f)))) fn-order)))
+        :all-orig-syms (vec (distinct (keep (fn [f]
+                                              (let [bk (or (:base-key f) (:key f))]
+                                                (when-not (or (= (:kind f) :global-atom)
+                                                              (lc/plain-int-def? bk))
+                                                  (symbol bk))))
+                                            fn-order)))
         :mirrors mirror-info
         :parsed parsed}))))
 
@@ -2313,10 +2420,14 @@
                     :else
                       (list '= lhs rhs))
          all-simp-syms (vec (distinct (concat (:all-mirror-syms info) (:all-orig-syms info)
-                                              ['jank2lean.zig-verify/wrap-i64
-                                               'jank2lean/mod-eq-emod-of-pos])))
+                                              ['jank2lean/mod-eq-emod-of-pos])))
          base-simp (list 'jank2lean/simp all-simp-syms)
          default-proof [base-simp
+                        (list 'jank2lean/try-step (list 'jank2lean/simp-omega :only ['jank2lean.zig-verify/wrap-i64-eq-self
+                                                                                     'jank2lean.zig-verify/wrap-i64-emod-64]))
+                        (list 'jank2lean/try-step (list 'jank2lean/simp-omega :only ['jank2lean.zig-verify/wrap-i64-eq-self
+                                                                                     'jank2lean.zig-verify/wrap-i64-emod-64]))
+                        (list 'jank2lean/try-step (list 'jank2lean/simp ['jank2lean/mod-eq-emod-of-pos]))
                         (list 'jank2lean/try-step 'jank2lean/rfl)
                         (list 'jank2lean/try-step 'jank2lean/omega)
                         (list 'jank2lean/try-step 'jank2lean/grind)]
@@ -2324,9 +2435,13 @@
                     throws?
                     (update :effects (fn [es] (into #{:throw :uncaught} (or es #{}))))
                     (:after-simp opts)
-                    (assoc :proof (into [base-simp] (:after-simp opts)))
+                    (assoc :proof (into [base-simp
+                                         (list 'jank2lean/try-step (list 'jank2lean/simp-omega :only ['jank2lean.zig-verify/wrap-i64-eq-self]))]
+                                        (:after-simp opts)))
                     (and (not (contains? opts :proof)) (not (:after-simp opts)))
-                    (assoc :proof default-proof))]
+                    (assoc :proof default-proof)
+                    true
+                    (update :uses (fn [us] (vec (distinct (conj (vec (or us [])) 'jank2lean.zig-verify/wrap-i64-eq-self))))))]
      `(jank2lean/defthm ~thm-name
         ~doc
         ~thm-sig
@@ -2687,17 +2802,28 @@
                                                      (get (deref proved-pure-thms) (:key sf))))
                                                  f-sub-order))
                      f-orig-syms (vec (distinct (keep (fn [sf]
-                                                        (when-not (contains? #{:global-atom :def-const} (:kind sf))
-                                                          (symbol (or (:base-key sf) (:key sf)))))
+                                                        (let [bk (or (:base-key sf) (:key sf))]
+                                                          (when-not (or (= (:kind sf) :global-atom)
+                                                                        (lc/plain-int-def? bk))
+                                                            (symbol bk))))
                                                       f-sub-order)))
                      f-mirror-syms (vec (distinct (keep (fn [sf]
-                                                          (when-not (contains? #{:global-atom :def-const} (:kind sf))
+                                                          (when-not (= (:kind sf) :global-atom)
                                                             (let [sb (or (:base-key sf) (:key sf))
                                                                   sz (zig/zig-fn-name sb (:argc sf) (:multi? sf))]
                                                               (:sym (get mirrors sz)))))
                                                         f-sub-order)))
-                     generic-lemmas ['jank2lean.zig-verify/wrap-i64
-                                     'jank2lean/mod-eq-emod-of-pos
+                     f-const-syms (vec (distinct (keep (fn [sf]
+                                                         (when (= (:kind sf) :def-const)
+                                                           (let [sb (or (:base-key sf) (:key sf))
+                                                                 sz (zig/zig-fn-name sb (:argc sf) (:multi? sf))]
+                                                             (:sym (get mirrors sz)))))
+                                                       f-sub-order)))
+                     generic-lemmas ['jank2lean/mod-eq-emod-of-pos
+                                     'jank2lean/nat-ite-toInt
+                                     'jank2lean.zig-verify/wrap-i64-emod-64
+                                     'jank2lean.zig-verify/wrap-i64-add-emod-64-r
+                                     'jank2lean.zig-verify/wrap-i64-add-emod-64-l
                                      'jank2lean/jank-quot
                                      'jank2lean/int-tdiv-eq-ediv
                                      'jank2lean/fold-or-eq-filter-pos
@@ -2706,18 +2832,45 @@
                                      'jank2lean/fold-or-if-eq-mem
                                      'jank2lean/add-foldl-mod-eq]
                      ;; First try compositional proof (unfolding only f itself + proved callee theorems),
-                     ;; then fall back to full callee unfolding + generic lemmas + grind!
-                     self-simp-syms (vec (distinct (concat [msym target-q] callee-pure-thms generic-lemmas)))
+                     ;; discharging in-range `wrap-i64` in O(N) via `simp-omega [wrap-i64-eq-self]`
+                     ;; so `omega` never splits exponential nested wrap disjunctions!
+                     self-simp-syms (vec (distinct (concat [msym target-q] f-const-syms callee-pure-thms generic-lemmas)))
                      all-simp-syms (vec (distinct (concat f-mirror-syms f-orig-syms callee-pure-thms generic-lemmas)))
-                     proof-steps [(list 'jank2lean/try-step (list 'jank2lean/simp self-simp-syms))
+                     wrap-elim (list 'jank2lean/try-step (list 'jank2lean/simp-omega :only ['jank2lean/decide-and-eq-ite
+                                                                                           'jank2lean/decide-or-eq-ite
+                                                                                           'jank2lean.zig-verify/wrap-i64-eq-self
+                                                                                           'jank2lean.zig-verify/wrap-i64-emod-64
+                                                                                           'jank2lean.zig-verify/wrap-i64-add-emod-64-r
+                                                                                           'jank2lean.zig-verify/wrap-i64-add-emod-64-l
+                                                                                           'jank2lean.zig-verify/wrap-i64-mul-lt31
+                                                                                           'jank2lean.zig-verify/wrap-i64-mul-add-lt31
+                                                                                           'jank2lean.zig-verify/wrap-i64-add-mul-lt31
+                                                                                           'jank2lean.zig-verify/wrap-i64-mul-add-char-lt31]))
+                     post-wrap-simp (list 'jank2lean/try-step (list 'jank2lean/simp ['jank2lean/mod-eq-emod-of-pos]))
+                     proof-steps [(list 'jank2lean/try-step (list 'jank2lean/simp ['lean.int/ofNat-eq-natCast] :at ['jank2lean.zig-verify/wrap-i64-mul-add-char-lt31]))
+                                  (list 'jank2lean/try-step (list 'jank2lean/simp self-simp-syms))
+                                  wrap-elim
+                                  post-wrap-simp
+                                  wrap-elim
                                   (list 'jank2lean/try-step 'jank2lean/rfl)
                                   (list 'jank2lean/try-step (list 'jank2lean/simp all-simp-syms))
+                                  wrap-elim
+                                  post-wrap-simp
+                                  wrap-elim
                                   (list 'jank2lean/try-step 'jank2lean/rfl)
                                   (list 'jank2lean/try-step 'jank2lean/omega)
                                   (list 'jank2lean/try-step 'jank2lean/grind)]
                      thm-sym (symbol (str prefix "__thm_" zfn))
-                     thm-opts (cond-> {:proof proof-steps}
-                                (seq callee-pure-thms) (assoc :uses callee-pure-thms)
+                     thm-uses (vec (distinct (into (vec callee-pure-thms)
+                                                   ['jank2lean.zig-verify/wrap-i64-eq-self
+                                                    'jank2lean.zig-verify/wrap-i64-emod-64
+                                                    'jank2lean.zig-verify/wrap-i64-add-emod-64-r
+                                                    'jank2lean.zig-verify/wrap-i64-add-emod-64-l
+                                                    'jank2lean.zig-verify/wrap-i64-mul-lt31
+                                                    'jank2lean.zig-verify/wrap-i64-mul-add-lt31
+                                                    'jank2lean.zig-verify/wrap-i64-add-mul-lt31
+                                                    'jank2lean.zig-verify/wrap-i64-mul-add-char-lt31])))
+                     thm-opts (cond-> {:proof proof-steps :uses thm-uses}
                                 throws? (assoc :effects #{:throw :uncaught}))
                      thm-val (binding [*ns* (find-ns (symbol target-ns))]
                                (eval (list 'jank2lean/defthm thm-sym

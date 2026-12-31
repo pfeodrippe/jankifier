@@ -10,10 +10,10 @@
 
 (set! *warn-on-reflection* true)
 
-(def ^:const magic 0x52414654) ;; "RAFT"
-(def ^:const version 3)
-(def ^:const head-size 13) ;; 4 magic + 1 ver + 4 len + 4 header-crc
-(def ^:const crc-size 4)
+(def magic 0x52414654) ;; "RAFT"
+(def version 3)
+(def head-size 13) ;; 4 magic + 1 ver + 4 len + 4 header-crc
+(def crc-size 4)
 
 (defn- crc32-bytes ^long [^bytes bs ^long off ^long len]
   (let [c (CRC32.)]

@@ -204,6 +204,15 @@
     (l/rw [sent])
     (l/simp [cs/send-event])]})
 
+(l/deflemma leaders-only-send-r
+  [[srv Server] [st RaftState] [learners [:vec :i32]] [asked [:map :i32 w/Asked]] [round :nat]]
+  (l/forall [e :in (cs/append-sends-r srv st learners asked round)] (= (:kind e) :send))
+  {:proof
+   [(l/intro e e-in)
+    (l/obtain [_ _ _ sent] := (cs/append-sends-r-from srv st learners asked round e e-in))
+    (l/rw [sent])
+    (l/simp [cs/send-event])]})
+
 (l/deflemma step-goes-on
   "A step of raft.proof.crash."
   [[st RaftState] [step Step]]
@@ -234,7 +243,13 @@
     (l/when [promote (= (:kind step) :promote)]
       [(l/rw [(if-holds promote) (if-holds promote)])
        (l/if [can (= (ops/can-promote-learner? st (:learners step) (:peer step)) true)]
-         [(l/rw [(if-holds can) (if-holds can)]) (l/exact (step-goes-on st _))]
+         [(l/rw [(if-holds can) (if-holds can)])
+          (l/obtain [w-base g-base] := (step-goes-on st (ns/promotion step)))
+          (l/refine [(fn [e e-in persist] ?_) g-base])
+          (l/obtain (or in-b in-sl) := (Iff/forward List/mem-append e-in))
+          [(l/exact (w-base e in-b persist))]
+          [(l/have sd := (And/left (ns/sync-learners-events-side-sends _ _ _ 0 (by l/omega) e in-sl)))
+           (l/rw [persist] :at sd) (l/simp :at sd)]]
          [(l/rw [(if-fails can) (if-fails can)]) (l/exact nothing)])])
     (l/rw [(if-fails promote) (if-fails promote)])
     (l/when [batch (= (:kind step) :submit-batch)]
@@ -245,19 +260,66 @@
          [(l/rw [(if-fails takes) (if-fails takes)]) (l/exact nothing)])])
     (l/rw [(if-fails batch) (if-fails batch)])
     (l/when [starts (= (ns/starts-election? st step) true)]
-      [(l/rw [(if-holds starts) (if-holds starts)]) (l/exact (step-goes-on st _))])
+      [(l/rw [(if-holds starts) (if-holds starts)])
+       (l/if [tn (and (= (:kind step) :deliver) (= (:type (:msg step)) :timeout-now))]
+         [(l/obtain [del now] := tn)
+          (l/have acc (= (ops/timeout-now-accepted? st (:msg step)) true)
+            :by [(l/simp [ns/starts-election? del now] :at starts) (l/exact starts)])
+          (l/have checked := acc)
+          (l/unfold ops/timeout-now-accepted? :at checked)
+          (l/simp :at checked)
+          (l/obtain [_ _ follower member _] := checked)
+          (l/have hst (= (ops/handle-timeout-now st (:msg step))
+                         (es/handled-state st (ns/timer (:crash step) (:cut step) (:asked step))))
+            :by [(l/simp [ops/handle-timeout-now es/handled-state ns/timer acc follower member])])
+          (l/have hgoes := (handled-goes-on st (ns/timer (:crash step) (:cut step) (:asked step))))
+          (l/simp [del now ns/transfer-election-events hst])
+          (l/if [ld (= (:role (es/handled-state st (ns/timer (:crash step) (:cut step) (:asked step)))) :leader)]
+            [(l/simp [ld])
+             (l/exact [(one-write-then-sends st _ _ _ hgoes (leaders-only-send-r _ _ _ _ _)) hgoes])]
+            [(l/simp [ld])
+             (l/refine [(one-write-then-sends st _ _ _ hgoes (fn [e e-in] ?_)) hgoes])
+             (l/obtain [m _ eqm] := (Iff/forward List/mem-map e-in))
+             (l/rw [(<- eqm)])
+             (l/simp [cs/send-event])])]
+         [(l/if [tk (= (:kind step) :tick)]
+            [(l/have hnot (not (= (:role st) :leader))
+               :by [(l/simp [ns/starts-election? tk] :at starts) (l/exact (And/left starts))])
+             (l/have hmem (= (core/member? (:peers st) (:id st)) true)
+               :by [(l/simp [ns/starts-election? tk hnot protocol/pre-vote-won? protocol/start-pre-vote protocol/start-pre-vote-round] :at starts)
+                    (l/if [hm (= (core/member? (:peers st) (:id st)) true)]
+                      [(l/exact hm)]
+                      [(l/simp :at hm) (l/simp [hm] :at starts)])])
+             (l/have hst (= (core/start-election st)
+                            (es/handled-state st (ns/timer (:crash step) (:cut step) (:asked step))))
+               :by [(l/simp [es/handled-state ns/timer hnot hmem])])
+             (l/have hgoes := (handled-goes-on st (ns/timer (:crash step) (:cut step) (:asked step))))
+             (l/simp [tk ns/tick-election-events])
+             (l/if [ld (= (:role (core/start-election st)) :leader)]
+               [(l/simp [ld])
+                (l/rw [hst])
+                (l/exact [(one-write-then-sends st _ _ _ hgoes (leaders-only-send-r _ _ _ _ _)) hgoes])]
+               [(l/simp [ld])
+                (l/exact (step-goes-on st _))])]
+            [(l/simp [tn tk])
+             (l/exact (step-goes-on st _))])])])
     (l/rw [(if-fails starts) (if-fails starts)])
     (l/when [up (= (ns/steps-up? st step) true)]
       [(l/rw [(if-holds up) (if-holds up)])
        (l/have hi (< (:current-term st) (:term (:msg step)))
-         :by [(l/simp [ns/steps-up?] :at up) (l/exact (And/left (And/right (And/right (And/right (And/right up))))))])
+         :by [(l/if [h (< (:current-term st) (:term (:msg step)))]
+                [(l/exact h)]
+                [(l/simp [ns/steps-up? h] :at up)])])
        (l/have goes (goes-on? st (core/step-down st (:term (:msg step))))
          :by [(l/simp [goes-on? core/step-down]) l/omega])
        (l/exact [(one-write-then-sends st _ _ _ goes (fn [e e-in] (by (l/simp :at e-in)))) goes])])
     (l/rw [(if-fails up) (if-fails up)])
     (l/when [beside (= (ns/aside? st step) true)]
       [(l/rw [(if-holds beside) (if-holds beside)])
-       (l/exact [(sends-write-nothing st _ (fn [e e-in] (And/left (ns/beside-is-quiet _ _ e e-in)))) (goes-on-refl st)])])
+       (l/refine [(fn [e e-in persist] ?_) (goes-on-refl st)])
+       (l/obtain (or [sd _] [_ eqst]) := (ns/beside-is-quiet st step e e-in))
+       [(l/rw [persist] :at sd) (l/simp :at sd)]
+       [(l/rw [eqst]) (l/exact (goes-on-refl st))]])
     (l/rw [(if-fails beside) (if-fails beside)])
     (l/when [ends (= (ns/gives-up? st step) true)]
       [(l/rw [(if-holds ends) (if-holds ends)])
@@ -268,12 +330,21 @@
        (l/if [rem (= (protocol/should-step-down-removed? st) true)]
          [(l/rw [(if-holds rem)] :at e-in)
           (l/obtain (or in-s in-p) := (Iff/forward List/mem-append e-in))
-          [(l/have sd := (ns/append-sends-only-send (w/model-server st) st (:asked step) e in-s))
+          [(l/have sd := (ns/append-sends-r-only-send (w/model-server st) st (:asked step) (:round (:heard (:waits step))) e in-s))
            (l/rw [persist] :at sd) (l/simp :at sd)]
           [(l/rw [(Iff/forward List/mem-singleton in-p)]) (l/exact goes)]]
          [(l/rw [(if-fails rem)] :at e-in)
           (l/rw [(Iff/forward List/mem-singleton e-in)]) (l/exact goes)])])
     (l/rw [(if-fails ends) (if-fails ends)])
+    (l/when [tk (= (:kind step) :tick)]
+      [(l/rw [(if-holds tk)])
+       (l/refine [(fn [e e-in persist] ?_) (handled-goes-on st step)])
+       (l/obtain (or in-a in-sl) := (Iff/forward List/mem-append e-in))
+       [(l/have sd := (leaders-only-send-r _ _ _ _ _ e in-a))
+        (l/rw [persist] :at sd) (l/simp :at sd)]
+       [(l/have sd := (And/left (ns/sync-learners-events-side-sends _ _ _ 0 (by l/omega) e in-sl)))
+        (l/rw [persist] :at sd) (l/simp :at sd)]])
+    (l/rw [(if-fails tk)])
     (l/exact (step-goes-on st step))]})
 
 (l/deflemma restarted-node-goes-on
@@ -778,7 +849,7 @@
   "A leader that confirms a read committed an entry of its term, reads at its commit index, and
   a majority of its members answered or is itself."
   [[st RaftState] [acks [:vec :i32]]]
-  (l/given [ok [(= (:ok (protocol/confirm-read-index st acks)) true) "(protocol/confirm-read-index st acks).ok holds"]]
+  (l/given [ok [(= (:ok (protocol/confirm-read-index st acks)) true) "only confirmed reads are guaranteed to have a committed current-term entry and a majority of member acks"]]
     (and (= (:role st) :leader)
          (<= 1 (:commit-index st))
          (= (:term (core/entry-at (:log st) (:commit-index st))) (:current-term st))
@@ -820,12 +891,12 @@
    [history [:vec Entry]] [least [:fn :nat :nat]] [acks [:vec :i32]] [y Node] [x Node]]
   (l/given [inv (ns/inv? universe init cap nodes history least)
             stays [(l/forall [history [:vec Entry] least [:fn :nat :nat]]
-                    (l/implies (ns/inv? universe init cap nodes history least) (ns/inv? universe init cap2 nodes2 history least))) "universally quantified invariant holds for all history"]
+                    (l/implies (ns/inv? universe init cap nodes history least) (ns/inv? universe init cap2 nodes2 history least))) "cluster transitions from nodes to nodes2 must preserve the safety invariant for any ghost history"]
             came (came-from? nodes nodes2)
             y-in (cs/in-cluster? y nodes2)
-            ok [(= (:ok (protocol/confirm-read-index (:mem y) acks)) true) "(protocol/confirm-read-index (:mem y) acks).ok holds"]
+            ok [(= (:ok (protocol/confirm-read-index (:mem y) acks)) true) "only a leader that confirms ReadIndex with a quorum of acks is guaranteed to be up to date with prior commits"]
             told [(l/forall [id :in acks]
-                   (l/exists [v :in nodes] (and (= (:id (:mem v)) id) (<= (:current-term (:mem v)) (:current-term (:mem y)))))) "every id in acks satisfies (l/exists [v :in nodes] (and (= (:id (:mem v)) id) (<= (:..."]
+                   (l/exists [v :in nodes] (and (= (:id (:mem v)) id) (<= (:current-term (:mem v)) (:current-term (:mem y)))))) "each peer acknowledging the read must not have been past the leader's term before the read began, blocking stale leaders"]
             x-in (cs/in-cluster? x nodes)]
     (<= (:commit-index (:mem x)) (:commit-index (:mem y)))
     {:proof
@@ -1080,3 +1151,155 @@
   rpc/read-check-answer?
   {(= (:term msg) (:current-term state)) true}
   {:noticed-by [search-reads-the-newest read-check-answer-requires-matching-term]})
+
+;; ---------------------------------------------------------------------------
+;; Phase P.6 C-2: End-to-end ReadIndex ack-provenance closure
+;;   Proves that when a fresh ReadWait (`:acks []`) accumulates acks strictly
+;;   through production `rpc/add-read-ack` from real `rpc/read-check-answer?`
+;;   replies produced by cluster nodes during `later`, EVERY ack in `(:acks w)`
+;;   automatically satisfies `was-in-term?` — eliminating any unproved premise!
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model ReadCheckReply
+  [[:so-far [:vec SysAction]]
+   [:leader-id :i32]
+   [:msg ReadCheckMsg]])
+
+(l/defprop valid-read-check-reply?
+  "A real read-check reply emitted during `later` (after `before`) by a node whose
+  live state answered `rpc/read-check-answer?` positively for the leader's check."
+  [[w :world] [token [:maybe :string]] [universe [:vec :i32]] [init [:vec :i32]]
+   [before [:vec SysAction]] [later [:vec SysAction]] [rep ReadCheckReply]]
+  (and (l/exists [others [:vec SysAction]] (= later (concat (:so-far rep) others)))
+       (l/exists [node :in (l/result w (sys/sys-run-cluster universe init token (concat before (:so-far rep))))]
+         (and (= (:id (:mem node)) (:from (:msg rep)))
+              (= (rpc/read-check-answer? (:mem node)
+                                         {:from (:leader-id rep)
+                                          :term (:term (:msg rep))
+                                          :seq (:seq (:msg rep))})
+                 true)))))
+
+(l/defspec apply-read-replies
+  "Fold real read-check replies into a `ReadWait` using production `rpc/add-read-ack`."
+  [[wait ReadWait] [replies [:vec ReadCheckReply]]] ReadWait
+  (reduce (fn [w0 rep] (rpc/add-read-ack w0 (:msg rep))) wait replies))
+
+(l/deflemma rpc-add-read-ack-preserves-provenance
+  "One production `rpc/add-read-ack` step preserves `:op`, `:term`, and the
+  `was-in-term?` provenance of every recorded ack."
+  [[w :world] [token [:maybe :string]] [universe [:vec :i32]] [init [:vec :i32]]
+   [before [:vec SysAction]] [later [:vec SysAction]] [wait ReadWait] [rep ReadCheckReply]]
+  (l/given [hprev [(l/forall [id :in (:acks wait)]
+                     (was-in-term? w token universe init before later id (:term wait)))
+                   "every ack already recorded in wait came from a node in wait.term during later"]
+            hrep (valid-read-check-reply? w token universe init before later rep)]
+    (and (= (:op (rpc/add-read-ack wait (:msg rep))) (:op wait))
+         (= (:term (rpc/add-read-ack wait (:msg rep))) (:term wait))
+         (l/forall [id :in (:acks (rpc/add-read-ack wait (:msg rep)))]
+           (was-in-term? w token universe init before later id (:term wait)))))
+  {:proof
+   [(l/unfold rpc/add-read-ack)
+    (l/if [hc (and (= (:op wait) :read-index)
+                   (= (:term wait) (:term (:msg rep)))
+                   (= (:seq wait) (:seq (:msg rep))))]
+      [(l/simp [hc])
+       (l/intro id id-in)
+       (l/have hmem := (Iff/forward (con/add-vote-mem (:acks wait) (:from (:msg rep)) id) id-in))
+       (l/rcases hmem [old fresh])
+       [(l/rw [(<- (And/left (And/right hc)))])
+        (l/exact (hprev id old))]
+       [(l/obtain [[others hsplit] [node node-in [hid hans]]] := hrep)
+        (l/have hterm := (read-check-answer-requires-matching-term (:mem node) _ hans))
+        (l/simp :at hterm)
+        (l/unfold was-in-term?)
+        (l/refine [(:so-far rep) others hsplit node node-in ?_ ?_])
+        [(l/rw [fresh hid])]
+        [(l/rw [(<- hterm) (<- (And/left (And/right hc)))])]]]
+      [(l/simp [hc])
+       (l/exact hprev)])]})
+
+(l/defthm rpc-read-acks-satisfy-was-in-term
+  "End-to-end ack provenance (Phase P.6 C-2): starting from a fresh ReadWait
+  (`:acks []`) and folding ANY sequence of real `rpc/read-check-answer?` replies
+  via production `rpc/add-read-ack`, EVERY ack in the resulting wait is guaranteed
+  to satisfy `was-in-term?` (zero unproved provenance premise)."
+  [[w :world] [token [:maybe :string]] [universe [:vec :i32]] [init [:vec :i32]]
+   [before [:vec SysAction]] [later [:vec SysAction]] [wait ReadWait] [replies [:vec ReadCheckReply]]]
+  (l/given [hempty [(= (:acks wait) []) "ensures no unverified pre-existing acks can slip into the fold before real replies arrive"]
+            hvalid [(l/forall [rep :in replies]
+                      (valid-read-check-reply? w token universe init before later rep))
+                    "prevents forged replies by requiring each ack to originate from a live cluster node answering read-check-answer?"]]
+    (and (= (:op (apply-read-replies wait replies)) (:op wait))
+         (= (:term (apply-read-replies wait replies)) (:term wait))
+         (l/forall [id :in (:acks (apply-read-replies wait replies))]
+           (was-in-term? w token universe init before later id (:term wait)))))
+  {:proof
+   [(l/unfold apply-read-replies)
+    (l/have hgen
+      (l/forall [w0 ReadWait]
+        (l/implies
+          (l/forall [id :in (:acks w0)]
+            (was-in-term? w token universe init before later id (:term w0)))
+          (and (= (:op (reduce (fn [acc rep] (rpc/add-read-ack acc (:msg rep))) w0 replies)) (:op w0))
+               (= (:term (reduce (fn [acc rep] (rpc/add-read-ack acc (:msg rep))) w0 replies)) (:term w0))
+               (l/forall [id :in (:acks (reduce (fn [acc rep] (rpc/add-read-ack acc (:msg rep))) w0 replies))]
+                 (was-in-term? w token universe init before later id (:term w0))))))
+      :by [(l/induction replies :ih ih
+             [] [(l/intro w0 hp) (l/simp) (l/exact hp)]
+             [r & rs]
+             [(l/intro w0 hp)
+              (l/simp :only [List/foldl])
+              (l/obtain [hop htm hnext] :=
+                (rpc-add-read-ack-preserves-provenance w token universe init before later w0 r hp
+                  (hvalid r (by l/simp))))
+              (l/have hnext2
+                (l/forall [id :in (:acks (rpc/add-read-ack w0 (:msg r)))]
+                  (was-in-term? w token universe init before later id (:term (rpc/add-read-ack w0 (:msg r)))))
+                := (fn [id hid] (by (l/rw [htm]) (l/exact (hnext id hid)))))
+              (l/obtain [hop2 htm2 hfin] := (ih (fn [x hx] (hvalid x (List/in-rest _ hx))) _ hnext2))
+              (l/rw [hop] :at hop2)
+              (l/rw [htm] :at [htm2 hfin])
+              (l/exact [hop2 htm2 hfin])])])
+    (l/exact (hgen wait (fn [id hid] (by (l/rw [hempty] :at hid) (l/simp :at hid)))))]})
+
+(l/defthm a-clients-rpc-read-misses-nothing
+  "End-to-end linearizable ReadIndex safety with ZERO unproved ack-provenance premise
+  (Phase P.6 C-2): when a fresh client ReadWait (`:op :read-index`, `:acks []`)
+  accumulates acks exclusively via production `rpc/add-read-ack` from real
+  `rpc/read-check-answer?` replies during `later` and `rpc/wait-outcome` returns
+  `:ok`, the leader's `:commit-index` is at least every node's `:commit-index`
+  before the read was asked."
+  [[w :world] [token [:maybe :string]] [universe [:vec :i32]] [init [:vec :i32]]
+   [before [:vec SysAction]] [since [:vec SysAction]] [later [:vec SysAction]]
+   [wait ReadWait] [replies [:vec ReadCheckReply]] [now :i64]]
+  (l/given [ok (m/valid-dyn-cluster? universe init)
+            short (sys/short-sys-work? (concat before (concat since later)))
+            read [(= (:op wait) :read-index) "wait-outcome only confirms a linearizable read via quorum acks when the wait is a :read-index request"]
+            hempty [(= (:acks wait) []) "prevents unverified pre-existing acks from satisfying quorum before real cluster replies are folded"]
+            hvalid [(l/forall [rep :in replies]
+                      (valid-read-check-reply? w token universe init (concat before since) later rep))
+                    "prevents forged replies by requiring each ack to originate from a live cluster node answering read-check-answer?"]]
+    (l/forall [leader :in (l/result w (sys/sys-run-cluster universe init token (concat before (concat since later))))]
+      (l/implies
+        (= (rpc/wait-outcome (:mem leader) (apply-read-replies wait replies) now) :ok)
+        (l/forall [node :in (l/result w (sys/sys-run-cluster universe init token before))]
+          (<= (:commit-index (:mem node)) (:commit-index (:mem leader)))))))
+  {:uses [a-clients-read-misses-nothing rpc-read-acks-satisfy-was-in-term]
+   :proof
+   [(l/intro leader leader-in answered node node-in)
+    (l/obtain [hop htm hprov] :=
+      (rpc-read-acks-satisfy-was-in-term w token universe init (concat before since) later wait replies hempty hvalid))
+    (l/have hop2 (= (:op (apply-read-replies wait replies)) :read-index) :by [(l/rw [hop read])])
+    (l/have hprov2
+      (l/forall [id :in (:acks (apply-read-replies wait replies))]
+        (was-in-term? w token universe init (concat before since) later id (:term (apply-read-replies wait replies))))
+      := (fn [id hid] (by (l/rw [htm]) (l/exact (hprov id hid)))))
+    (l/exact (a-clients-read-misses-nothing w token universe init before since later
+               (apply-read-replies wait replies) now (by l/omega) ok short hop2 leader leader-in answered hprov2 node node-in))]})
+
+(l/defmutant add-read-ack-ignores-term
+  "Production mutant (Phase P.6 C-2): dropping the `:term` check in `rpc/add-read-ack`
+  breaks ReadIndex provenance and MUST be caught."
+  rpc/add-read-ack
+  {(= (:term w) (:term msg)) true}
+  {:noticed-by [rpc-read-acks-satisfy-was-in-term]})

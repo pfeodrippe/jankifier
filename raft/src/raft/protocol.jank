@@ -6,7 +6,8 @@
   - ReadIndex (Ongaro PhD §6.4): linearizable reads served directly from the
     leader's commit-index after confirming leadership with a quorum and a
     current-term commit, without appending log entries."
-  (:require [raft.core :as core]))
+  (:require [jankifier.math :as math]
+            [raft.core :as core]))
 
 ;; ---------------------------------------------------------------------------
 ;; PreVote (Ongaro PhD §9.6)
@@ -37,7 +38,7 @@
     :round round}))
 
 (defn pre-vote-grant-condition? [state msg]
-  ;; Ongaro PhD §9.6 (Bug #38) & §4.2.3: an active leader NEVER grants a PreVote
+  ;; Ongaro PhD §9.6 & §4.2.3: an active leader NEVER grants a PreVote
   ;; to disrupt itself, and newly joining or lagging servers whose `:peers`
   ;; does not yet list the candidate MUST still grant PreVotes to up-to-date
   ;; candidates so dynamic membership changes cannot deadlock elections.
@@ -49,8 +50,8 @@
 
 ;; PreVote NEVER advances :current-term, NEVER mutates :voted-for, and NEVER
 ;; forces a receiver to step down. When granted, echo the candidate's requested
-;; pre-vote term and `:round` (Ongaro PhD §9.6 / Specular Raft D-1) so delayed
-;; responses from an earlier cleared PreVote attempt cannot match a later one.
+;; pre-vote term and `:round` (Ongaro PhD §9.6) so delayed responses from an
+;; earlier cleared PreVote attempt cannot match a later one.
 (defn handle-pre-vote [state msg]
   (let [granted (pre-vote-grant-condition? state msg)]
     {:state state
@@ -63,9 +64,9 @@
   {:active false :next-term 0 :round 0 :votes []})
 
 (defn clear-pre-vote
-  "Specular Raft D-1 fix: clear active PreVote state and bump `:round` monotonically
-  so delayed same-term PreVote grants from before a leader heartbeat can never be
-  accepted by a later PreVote attempt."
+  "Clear active PreVote state and bump `:round` monotonically so delayed same-term
+  PreVote grants from before a leader heartbeat can never be accepted by a later
+  PreVote attempt."
   [pv]
   {:active false :next-term 0 :round (inc (:round pv)) :votes []})
 
@@ -81,10 +82,10 @@
   (start-pre-vote-round state 0))
 
 (defn record-pre-vote [state pv msg]
-  ;; Bug #38 + Specular D-2 + Raft D-1 fix: only a non-leader running an active
-  ;; pre-vote whose :next-term STILL equals (inc (:current-term state)) and whose
-  ;; :round matches the response's :round may record granted responses, so stale
-  ;; same-term pre-vote grants from before a heartbeat clear never depose a leader.
+  ;; Only a non-leader running an active pre-vote whose :next-term STILL equals
+  ;; (inc (:current-term state)) and whose :round matches the response's :round
+  ;; may record granted responses, so stale same-term pre-vote grants from before
+  ;; a heartbeat clear never depose a leader.
   (if (and (not= (:role state) :leader)
            (:active pv)
            (= (:next-term pv) (inc (:current-term state)))
@@ -103,10 +104,10 @@
        (core/majority? (:peers state) (:votes pv))))
 
 (defn step-up-from-pre-vote-reject
-  "Specular D-1 fix (Ongaro §9.6 / etcd-raft): when a rejected `:pre-vote-response`
-  carries a strictly higher term from a peer while we don't hear a leader, adopt
-  that term as a follower so a lower-term node with a newer log cannot permanently
-  deadlock against a higher-term peer with an older log."
+  "Ongaro §9.6 / etcd-raft: when a rejected `:pre-vote-response` carries a strictly
+  higher term from a peer while we don't hear a leader, adopt that term as a
+  follower so a lower-term node with a newer log cannot permanently deadlock
+  against a higher-term peer with an older log."
   [state msg]
   (if (and (not= (:role state) :leader)
            (= (:type msg) :pre-vote-response)
@@ -129,33 +130,46 @@
   PreVote. Staggering retries off the fixed 50 ms heartbeat grid using the
   node's timeout and id prevents staggered 50 ms-multiple timeouts (such as
   450/600 ms or cli.jank's 300 ms steps) from phase-locking into repeated
-  split votes."
+  split votes. Reduces operands modulo 37 before addition so 64-bit signed
+  arithmetic in native targets can never overflow."
   [election-timeout id]
-  (+' 43 (mod (+' election-timeout (*' 17 id)) 37)))
+  (+' 43 (mod (+' (mod election-timeout 37) (*' 17 (mod id 37))) 37)))
 
 (defn id-digit64
   "Extract base-64 digit `slot` (0..5) of non-negative 32-bit node ID `id`.
   Because `64^6 > 2^31 - 1`, every distinct pair of non-negative `Int32` IDs
-  differs in at least one digit `slot` in `0..5` (Specular Raft D-2 fix)."
+  differs in at least one digit `slot` in `0..5`."
   [id slot]
   (case slot
     0 (mod id 64)
     1 (mod (quot id 64) 64)
     2 (mod (quot id 4096) 64)
     3 (mod (quot id 262144) 64)
-    4 (mod (quot id 16777216) 64)
-    (mod (quot id 1073741824) 64)))
+    4 (mod (quot id math/u24-mod) 64)
+    (mod (quot id math/u30-mod) 64)))
+
+(defn saturating-add-i64
+  "Add non-negative 64-bit values `a` and `b`, saturating at `INT64_MAX`
+  so election deadlines never wrap negative."
+  [a b]
+  (let [x (max 0 a)
+        y (max 0 b)]
+    (if (> y (-' math/i64-max x))
+      math/i64-max
+      (+' x y))))
 
 (defn next-election-deadline-for-term
-  "Raft §5.2 (Specular Raft D-2 fix): compute the next election deadline when
-  starting a real election at `now` in `term`, adding per-(now, term, id)
-  base-64 radix jitter in `[0, 64)`. Across any 6 consecutive terms, ANY two
-  distinct non-negative 32-bit IDs (including mod-71 collisions such as 1 and 72)
-  are guaranteed to receive strictly distinct deadlines."
+  "Raft §5.2: compute the next election deadline when starting a real election at
+  `now` in `term`, adding per-(now, term, id) base-64 radix jitter in `[0, 64)`.
+  Across any 6 consecutive terms, any two distinct non-negative 32-bit IDs
+  (including mod-71 collisions such as 1 and 72) are guaranteed to receive
+  strictly distinct deadlines. Reduces `term` and `now` before arithmetic
+  and saturates at `INT64_MAX` so native 64-bit targets never wrap."
   [now election-timeout id term]
-  (let [slot (mod (max 0 (-' term 1)) 6)
-        digit (id-digit64 id slot)]
-    (+' now (+' election-timeout (mod (+' now (*' 29 digit)) 64)))))
+  (let [slot (if (> term 0) (mod (+' (mod term 6) 5) 6) 0)
+        digit (id-digit64 id slot)
+        jitter (mod (+' (mod now 64) (*' 29 digit)) 64)]
+    (saturating-add-i64 (saturating-add-i64 now election-timeout) jitter)))
 
 (defn next-election-deadline
   "Raft §5.2: compute the next election deadline when starting a real election
@@ -174,7 +188,7 @@
 
 (defn heard-from
   "`heard`, recording that `peer` answered in `term` and CheckQuorum `round`
-  (Specular D-8 fix: rejects delayed/duplicated responses from prior windows)."
+  (rejecting delayed/duplicated responses from prior windows)."
   ([heard peer term]
    (heard-from heard peer term (:round heard)))
   ([heard peer term round]
@@ -189,8 +203,8 @@
     (core/majority? peers (filterv (fn [id] (core/member? peers id)) there))))
 
 (defn should-step-down-removed?
-  "Raft §4.2.2 (Specular D-3 fix): a leader that committed a configuration
-  removing itself from `:peers` must step down to `:follower`."
+  "Raft §4.2.2: a leader that committed a configuration removing itself from
+  `:peers` must step down to `:follower`."
   [state]
   (and (= (:role state) :leader)
        (not (core/member? (:peers state) (:id state)))
@@ -198,7 +212,7 @@
 
 (defn step-down-live
   "Transition a live leader down to `:follower` while preserving `:commit-index`,
-  `:current-term`, `:voted-for`, and `:log` (Specular D-3 & D-7 fix)."
+  `:current-term`, `:voted-for`, and `:log`."
   [state]
   (assoc state
          :role :follower
@@ -232,9 +246,8 @@
   (reduce (fn [ok id] (and ok (core/member? peers id))) true ids))
 
 (defn member-acks
-  "Filter `acks` to peers currently in `peers` (Specular D-5 / DB D-9 fix: a
-  concurrently removed peer's ack must neither count toward quorum nor poison
-  an in-flight ReadIndex wait)."
+  "Filter `acks` to peers currently in `peers` so a concurrently removed peer's
+  ack neither counts toward quorum nor poisons an in-flight ReadIndex wait."
   [peers acks]
   (filterv (fn [id] (core/member? peers id)) acks))
 

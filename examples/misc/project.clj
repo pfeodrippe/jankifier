@@ -12,5 +12,5 @@
                    :source-paths ["proofs"]}}
   :aliases {;; CIDER / Calva jack-in and terminal REPL with jank2lean loaded.
             "repl"  ["run" "-m" "jank2lean.repl" "--"]
-            ;; lein prove proofs/misc/proof/core.jank '@check misc.proof.core'
+            ;; Whole-suite manifest check: lein prove --manifest tools/manifest.txt (use `lein repl` for iteration)
             "prove" ["run" "-m" "jank2lean.main" "--"]})

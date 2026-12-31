@@ -126,7 +126,7 @@ uses Raft needs only `src`.
 
 ## Proofs and tests
 
-- One suite: `lein prove proofs/raft/proof/crash_safety.jank '@check raft.proof.crash-safety'`
+- Interactive / one suite: `lein repl` (then `(require 'raft.proof.crash-safety :reload)` and `(jank2lean/check-ns! 'raft.proof.crash-safety)`)
 - Everything: `../jank2lean/tools/prove-all.sh --jobs 6` (writes [AUDIT_REPORT.md](AUDIT_REPORT.md))
 - Deterministic fault simulator (`raft.sim`, zero `with-redefs`, in-memory C++ `SimFs` + discrete-event scheduler, ~54× real time single-core / ~77× across 6 cores): `lein compile-simulator`, then:
   - `./target/raft-simulator 1 200 5000` (200 seeded runs of 5 s simulated time each, under packet loss/duplication/delay, single-node & `:split` partitions, crashes, power loss with torn writes and POSIX `rename(2)` unsynced-name reversion, long freezes, disk errors, clock skew, and membership changes)

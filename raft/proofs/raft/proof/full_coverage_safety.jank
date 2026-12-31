@@ -5,6 +5,7 @@
   network & server lifecycle). ZERO defmodel on jank code; ONLY defcpp-model at
   thin OS/C++ syscalls. Uses canonical (l/given ...) zero-l/intro syntax."
   (:require [jank2lean :as l]
+            [lean.string :as String]
             [raft.core :as core]
             [raft.cluster :as cluster]
             [raft.sm :as sm]
@@ -115,11 +116,14 @@
              :snapshot-config [] :seq 0 :round 0}
         d-blocked (transport/memory-send! net 1 3 msg)
         d-ok (transport/memory-send! net 1 2 msg)
+        q2 (get (deref qs) 2 [])
         ready-2 (transport/backoff-ready? net [1 2])
         ready-3 (transport/backoff-ready? net [1 3])]
     (and (= d-blocked false)
          (= d-ok true)
-         (= (count (get (deref qs) 2 [])) 2)
+         (= (count q2) 2)
+         (= (:auth (nth q2 0)) "tok")
+         (= (:auth (nth q2 1)) "tok")
          (= (count (get (deref qs) 3 [])) 0)
          (= ready-3 true)
          (= ready-2 (>= now-ms next-try)))))
@@ -212,13 +216,18 @@
 (l/defschema fc-clock [] :i64)
 (defn fc-apply [kv cmd] (or kv {}))
 (l/defschema fc-apply [[kv [:maybe [:map :i32 :i32]]] [cmd :i32]] [:map :i32 :i32])
+(defn fc-state [srv] (deref (:state srv)))
+(l/defschema fc-state [[srv NodeServer]] NodeState)
+(defn fc-mk-state [term commit-idx]
+  {:id 1 :peers [1 2 3] :current-term term :voted-for 1
+   :log [] :commit-index commit-idx
+   :snapshot-index 0 :snapshot-term 0
+   :snapshot-store {:contents nil :done {}} :snapshot-config []
+   :role :leader :leader 1 :votes [1] :match {} :next {}})
+(l/defschema fc-mk-state [[term :i32] [commit-idx :i32]] NodeState)
 
 (defn run-fc-metrics-and-log! [term commit-idx]
-  (let [st (atom {:id 1 :peers [1 2 3] :current-term term :voted-for 1
-                  :log [] :commit-index commit-idx
-                  :snapshot-index 0 :snapshot-term 0
-                  :snapshot-store {:contents nil :done {}} :snapshot-config []
-                  :role :leader :leader 1 :votes [1] :match {} :next {}})
+  (let [st (atom (fc-mk-state term commit-idx))
         ms (atom {:node-id 1 :term 0 :role-code 0 :commit-index 0 :snapshot-index 0
                   :log-length 0 :peer-count 0 :learner-count 0
                   :rpcs-sent 7 :rpcs-received 5 :wal-fsyncs 3
@@ -235,22 +244,46 @@
                    :token nil :partition (atom #{})}
              :clock fc-clock :apply fc-apply :store nil :alive (atom true)
              :state st :pre-vote (atom {:active false :next-term 0 :round 0 :votes []})
-             :learners lr :asked (atom {})
+             :learners lr
+             :learner-meta (atom {:ver-term 0 :ver-seq 0 :synced-term 0 :probe-term 0 :probe-acks [] :write-acks []})
+             :asked (atom {})
              :heard (atom {:term 0 :until 0 :round 0 :from []})
              :metrics ms :election-deadline (atom 0) :election-timeout 200
              :next-heartbeat (atom 0) :raft.limits/max-room 1048576
              :raft.io/observer metrics/stdout-observer
              :raft.io/io server/live-server-io}
         snap (metrics/snapshot-metrics srv)
-        _ (server/metrics-prometheus srv)]
-    (metrics/log-event! :info 1 :node-start {:peers [1 2 3] :term term})
+        prom (server/metrics-prometheus srv)
+        _ (metrics/log-event! :info 1 :node-start {:peers [1 2 3] :term term})
+        st-after (fc-state srv)]
     (and (= (get snap :node-id 0) 1)
          (= (get snap :term 0) term)
          (= (get snap :role-code 0) 2)
          (= (get snap :commit-index 0) commit-idx)
          (= (get snap :peer-count 0) 3)
-         (= (get snap :learner-count 0) 2))))
+         (= (get snap :learner-count 0) 2)
+         (> (count prom) 0)
+         (= (:current-term st-after) term)
+         (= (:voted-for st-after) 1)
+         (= (:role st-after) :leader)
+         (= (:commit-index st-after) commit-idx))))
 (l/defschema run-fc-metrics-and-log! [[term :i32] [commit-idx :i32]] :bool)
+
+(l/deflemma fc-render-prometheus-nonempty
+  "render-prometheus always emits a non-empty exposition payload starting with raft_term."
+  [[w :world] [srv NodeServer]]
+  (< 0 (count (l/result w (metrics/render-prometheus srv))))
+  {:proof
+   [(l/unfold metrics/render-prometheus)
+    (l/simp [String/length-append])]})
+
+(l/deflemma fc-render-prometheus-keeps-world
+  "render-prometheus is read-only and never mutates the world."
+  [[w :world] [srv NodeServer]]
+  (= (l/after w (metrics/render-prometheus srv)) w)
+  {:proof
+   [(l/unfold metrics/render-prometheus metrics/snapshot-metrics)
+    (l/simp)]})
 
 (l/defthm fc-real-metrics-prometheus-and-log-safety
   "WHOLE-STACK PROOF on REAL raft.metrics/snapshot-metrics, render-prometheus,
@@ -262,8 +295,14 @@
   (= (run-fc-metrics-and-log! term commit-idx) true)
   {:effects #{:println}
    :proof
-   [(l/simp [run-fc-metrics-and-log! metrics/snapshot-metrics
-             metrics/role->code get assoc])]})
+   [(l/simp [run-fc-metrics-and-log! fc-mk-state fc-state metrics/snapshot-metrics
+             metrics/role->code server/metrics-prometheus fc-render-prometheus-nonempty
+             fc-render-prometheus-keeps-world
+             metrics/log-event! metrics/emit-event! metrics/stdout-observer
+             raft.proof.common-schema/cproto-ObserverHandle-Observer-on-event!
+             metrics/StdoutObserver-Observer-on-event!
+             raft.proof.ffi-models/current-time get assoc])
+    (l/try-step l/omega)]})
 
 (l/defstruct-model FcLinOp
   [[:op :keyword]

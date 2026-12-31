@@ -2313,7 +2313,19 @@ namespace lean_kernel {
         "typedef long long int64_t;\n"
         "typedef unsigned long long uint64_t;\n"
         "typedef unsigned long size_t;\n"
-        "typedef long ssize_t;\n";
+        "typedef long ssize_t;\n"
+        "#define INT8_MIN (-128)\n"
+        "#define INT8_MAX 127\n"
+        "#define UINT8_MAX 255\n"
+        "#define INT16_MIN (-32768)\n"
+        "#define INT16_MAX 32767\n"
+        "#define UINT16_MAX 65535\n"
+        "#define INT32_MIN (-2147483647 - 1)\n"
+        "#define INT32_MAX 2147483647\n"
+        "#define UINT32_MAX 4294967295U\n"
+        "#define INT64_MIN (-9223372036854775807LL - 1)\n"
+        "#define INT64_MAX 9223372036854775807LL\n"
+        "#define UINT64_MAX 18446744073709551615ULL\n";
       for(auto const &r : g_cpp_raw) {
         code += strip_includes_for_shadow_parse(r);
         code += "\n";
@@ -2470,6 +2482,18 @@ namespace lean_kernel {
         "typedef unsigned long long uint64_t;\n"
         "typedef unsigned long size_t;\n"
         "typedef long ssize_t;\n"
+        "#define INT8_MIN (-128)\n"
+        "#define INT8_MAX 127\n"
+        "#define UINT8_MAX 255\n"
+        "#define INT16_MIN (-32768)\n"
+        "#define INT16_MAX 32767\n"
+        "#define UINT16_MAX 65535\n"
+        "#define INT32_MIN (-2147483647 - 1)\n"
+        "#define INT32_MAX 2147483647\n"
+        "#define UINT32_MAX 4294967295U\n"
+        "#define INT64_MIN (-9223372036854775807LL - 1)\n"
+        "#define INT64_MAX 9223372036854775807LL\n"
+        "#define UINT64_MAX 18446744073709551615ULL\n"
         "typedef long off_t;\n"
         "typedef unsigned int mode_t;\n"
         "typedef int clockid_t;\n"
@@ -2679,7 +2703,19 @@ namespace lean_kernel {
         "typedef long long int64_t;\n"
         "typedef unsigned long long uint64_t;\n"
         "typedef unsigned long size_t;\n"
-        "typedef long ssize_t;\n";
+        "typedef long ssize_t;\n"
+        "#define INT8_MIN (-128)\n"
+        "#define INT8_MAX 127\n"
+        "#define UINT8_MAX 255\n"
+        "#define INT16_MIN (-32768)\n"
+        "#define INT16_MAX 32767\n"
+        "#define UINT16_MAX 65535\n"
+        "#define INT32_MIN (-2147483647 - 1)\n"
+        "#define INT32_MAX 2147483647\n"
+        "#define UINT32_MAX 4294967295U\n"
+        "#define INT64_MIN (-9223372036854775807LL - 1)\n"
+        "#define INT64_MAX 9223372036854775807LL\n"
+        "#define UINT64_MAX 18446744073709551615ULL\n";
       for(auto const &r : g_cpp_raw) {
         code += strip_includes_for_shadow_parse(r);
         code += "\n";

@@ -377,19 +377,20 @@ The proof couldn't be finished until these were fixed in the server
 
 ## Check it yourself
 
-From the `raft` folder. It can take a few minutes the first time:
+From the `raft` folder, start a REPL (`lein repl`, or your editor) and check the namespace:
 
-```sh
-lein prove proofs/raft/proof/node_safety.jank '@check raft.proof.node-safety'
+```clojure
+(require '[jank2lean :as l] '[raft.proof.node-safety :as ns])
+(l/check-ns! 'raft.proof.node-safety)
 ```
 
-This checks six theorems that come from the same 17 facts. Each prints a line like this one:
+Or verify the full project manifest (`../jank2lean/tools/prove-all.sh --jobs 6` or `lein prove --manifest tools/manifest.txt`). Each theorem prints a line like this one:
 
 ```
 [check] raft.proof.node-safety/state-machine-safety :ok as expected
 ```
 
-Or from a REPL (`lein repl`, or your editor):
+You can also inspect any single theorem interactively:
 
 ```clojure
 (require '[jank2lean :as l]
