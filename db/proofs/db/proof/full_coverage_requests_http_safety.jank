@@ -88,6 +88,8 @@
 (l/defschema raft.server/broadcast-append! [[srv DbServer]] :nil)
 (l/defschema raft.server/handle! [[srv DbServer] [msg Message]] :nil)
 (l/defschema raft.server/broadcast-vote! [[srv DbServer]] :nil)
+(l/defschema raft.server/broadcast-transfer-vote! [[srv DbServer]] :nil)
+(l/defschema raft.server/clean-learners [[state RaftState] [learners [:vec :i32]]] [:vec :i32])
 (l/defschema raft.server/hears-leader? [[srv DbServer]] :bool)
 (l/defschema raft.server/start-election! [[srv DbServer] [now :i64]] :nil)
 (l/defschema raft.server/answer-pre-vote! [[srv DbServer] [msg Message]] :nil)
@@ -101,13 +103,24 @@
 (l/defschema raft.server/tick! [[srv DbServer]] :nil)
 (l/defschema raft.server/submit-batch! [[srv DbServer] [commands [:vec :any]]] :bool)
 (l/defschema raft.server/submit! [[srv DbServer] [command :any]] :bool)
-(l/defschema raft.server/add-learner! [[srv DbServer] [peer :i32]] [:vec :i32])
+(l/defschema raft.server/persist-learners! [[srv DbServer]] :nil)
+(l/defschema raft.server/apply-learner-sync! [[srv DbServer] [msg Message]] :nil)
+(l/defschema raft.server/apply-learner-ack! [[srv DbServer] [msg Message]] :nil)
+(l/defschema raft.server/sync-learners-to-peers!
+  ([[srv DbServer]] :nil)
+  ([[srv DbServer] [seq :i64]] :nil))
+(l/defschema raft.server/sync-learners-to-peer! [[srv DbServer] [peer :i32]] :nil)
+(l/defschema raft.server/learners-reconfig-safe? [[srv DbServer] [new-peers [:vec :i32]]] :bool)
+(l/defschema raft.server/add-learner!
+  ([[srv DbServer] [peer :i32]] [:vec :i32])
+  ([[srv DbServer] [peer :i32] [seq :i64]] [:vec :i32]))
 (l/defschema raft.server/promote-learner! [[srv DbServer] [peer :i32]] :bool)
 (l/defschema raft.server/transfer-leadership! [[srv DbServer] [target :i32]] :bool)
+(l/defschema raft.server/add-peer! [[srv DbServer] [peer :i32]] :bool)
 (l/defschema raft.server/remove-peer! [[srv DbServer] [peer :i32]] :bool)
 (l/defschema raft.server/compact! [[srv DbServer] [index :i64]] :nil)
 (l/defschema raft.rpc/make-wait
-  [[fd :i32] [op :keyword] [term :nat] [index :i32] [cid :i32] [rid :i32] [seq :i64] [deadline :i64]]
+  [[fd :i32] [op :keyword] [term :nat] [index :i64] [cid :i32] [rid :i32] [seq :i64] [deadline :i64]]
   ReqReadWait)
 (l/defschema raft.server/contents [[srv DbServer]] [:maybe [:map :any :any]])
 (l/defschema raft.durable/os-free-bytes [[path :string]] :i64)
@@ -115,7 +128,7 @@
 (l/defschema db.requests/patience [] :i64)
 (l/defschema db.requests/failed [[error :keyword]] ReqFailReply)
 (l/defschema db.requests/leader? [[node LiveNode]] :bool)
-(l/defschema db.requests/not-leader [[node LiveNode]] [:maybe ReqFailReply])
+(l/defschema db.requests/not-leader [[node LiveNode]] ReqFailReply)
 (l/defschema db.requests/begin! [[node LiveNode] [fd :i32]] [:maybe ReqFailReply])
 (l/defschema db.requests/has-all-rows? [[state RaftState] [engine Engine]] :bool)
 (l/defschema db.requests/peer-has-rows? [[state RaftState] [peer-applied [:map :i32 :i64]] [id :i32]] :bool)
@@ -191,14 +204,17 @@
   {:proof [(l/simp [requests/max-waiting requests/max-files])]})
 
 (l/defthm requests-token-auth-enforced
-  "`token-ok?` allows any request when node `:token` is `nil`, and rejects any request
-  whose `:token` differs from a non-nil node token."
-  [[node LiveNode] [tok :string] [bad :string]]
-  (l/given [hset [(= (:token node) tok) "node requires shared secret token"]
-            hdiff [(not= tok bad) "client supplied a wrong token"]]
-    (and (= (requests/token-ok? node {:token tok}) true)
+  "`token-ok?` allows ANY request when node `:token` is `nil`, and allows iff
+  `(:token request) = (:token node)` when node `:token` is non-nil (Phase P.6 H-5)."
+  [[node LiveNode] [node-open LiveNode] [tok :string] [bad :string]]
+  (l/given [hopen [(= (:token node-open) nil) "specifies the unauthenticated node configuration whose requests should always pass"]
+            hset [(= (:token node) tok) "specifies the token-protected node configuration whose requests must match tok"]
+            hdiff [(not= tok bad) "ensures the rejected probe actually differs from the configured secret"]]
+    (and (= (requests/token-ok? node-open {:token bad}) true)
+         (= (requests/token-ok? node-open {:token nil}) true)
+         (= (requests/token-ok? node {:token tok}) true)
          (= (requests/token-ok? node {:token bad}) false)))
-  {:proof [(l/simp [requests/token-ok? l/get-def hset hdiff])]})
+  {:proof [(l/simp [requests/token-ok? l/get-def hopen hset hdiff])]})
 
 (l/defthm requests-handle-rejects-wrong-token-and-non-map
   "`requests/handle!` rejects non-maps and wrong tokens with `:bad-request`
@@ -225,13 +241,15 @@
            (l/simp [requests/lookup-node hlive hreg])]})
 
 (l/defthm requests-register-node-addr-ignores-invalid
-  "`register-node-addr!` leaves world `w` untouched when `id <= 0` or `addr` is invalid."
-  [[w :world] [node LiveNode] [id :i32] [addr :any]]
-  (l/given [hbad [(<= id 0) "non-positive node ID is rejected"]]
-    (= (l/after w (requests/register-node-addr! node id addr)) w))
-  {:proof [(l/simp [requests/register-node-addr!])
-           (l/have hnotpos (not (< 0 id)) :by [l/grind])
-           (l/simp [hnotpos])]})
+  "`register-node-addr!` leaves world `w` untouched when `id <= 0` OR when `addr` is invalid
+  (even for positive `id > 0`, Phase P.6 H-5)."
+  [[w :world] [node LiveNode] [bad-id :i32] [good-id :i32] [addr :any]]
+  (l/given [hbad [(<= bad-id 0) "tests the invalid-ID rejection branch since Raft node IDs must be strictly positive"]
+            hpos [(> good-id 0) "ensures rejection of nil addr happens because of address validation, not ID rejection"]]
+    (and (= (l/after w (requests/register-node-addr! node bad-id addr)) w)
+         (= (l/after w (requests/register-node-addr! node good-id nil)) w)))
+  {:proof [(l/have hnotpos (not (< 0 bad-id)) :by [l/grind])
+           (l/simp [requests/register-node-addr! requests/valid-node-addr? hnotpos])]})
 
 (l/defthm requests-read-with-rejects-out-of-window-versions
   "`read-with` rejects non-integer versions with `:bad-request`, versions `< oldest` with `:too-old`,
@@ -282,15 +300,18 @@
   {:proof [(l/simp [requests/status engine/applied engine/flushed engine/oldest l/get-def List/getD-eq-getElem?-getD])]})
 
 (l/defthm requests-crowded-triggers-on-wait-or-file-cap
-  "`crowded?` returns `true` whenever waiting commits reach `max-waiting` (4096) or SST runs exceed `max-files` (40)."
+  "`crowded?` returns `true` whenever waiting commits reach `max-waiting` (4096) OR SST runs
+  exceed `max-files` (40) (covering BOTH backpressure triggers, Phase P.6 H-5)."
   [[w :world] [node LiveNode]]
-  (l/given [hwait [(>= (count (l/deref-in w (:commits (:requests node)))) 4096)
-                   "pending commits reached the backpressure cap"]]
+  (l/given [hcap [(or (>= (count (l/deref-in w (:commits (:requests node)))) 4096)
+                      (> (count (:runs (l/deref-in w (:state (l/deref-in w (:engine node)))))) 40))
+                  "backpressure only activates once at least one of the two queue/SST caps is hit"]]
     (= (l/result w (requests/crowded? node)) true))
-  {:proof [(l/simp [List/getD-eq-getElem?-getD] :at hwait)
-           (l/simp [requests/crowded? requests/max-waiting])
-           (l/apply Or/inl)
-           l/omega]})
+  {:proof [(l/simp [List/getD-eq-getElem?-getD] :at hcap)
+           (l/simp [requests/crowded? requests/max-waiting requests/max-files])
+           (l/obtain (or hwait hfiles) := hcap)
+           [(l/apply Or/inl) l/omega]
+           [(l/apply Or/inr) l/omega]]})
 
 (l/defthm requests-commit-reply-expires-to-unknown
   "When a commit wait reaches its deadline before `applied >= index`, `commit-reply` returns `:unknown`."
@@ -321,14 +342,21 @@
 (l/deflean list-eq-nil-of-length "List.eq_nil_of_length_eq_zero")
 
 (l/defthm requests-nodes-reply-waits-until-config-committed
-  "`nodes-reply` returns `{:ok true :nodes peers}` iff `latest-config-index <= commit-index`, else `:not-yet`."
+  "`nodes-reply` returns `{:ok true :nodes peers}` iff `latest-config-index <= commit-index`,
+  and `{:ok false :error :not-yet}` whenever `latest-config-index > commit-index` (BOTH branches,
+  Phase P.6 H-5)."
   [[s RaftState]]
-  (l/given [hlog [(= (count (:log s)) 0) "empty log has latest-config-index 0"]
-            hcom [(>= (:commit-index s) 0) "commit-index is non-negative"]]
-    (and (= (:ok (requests/nodes-reply s)) true)
-         (= (:nodes (requests/nodes-reply s)) (:peers s))))
-  {:proof [(l/have hnil := (list-eq-nil-of-length hlog))
-           (l/simp [requests/nodes-reply core/latest-config-index l/get-def hnil hcom])]})
+  (and (l/=> (<= (core/latest-config-index s) (:commit-index s))
+             (and (= (:ok (requests/nodes-reply s)) true)
+                  (= (:nodes (requests/nodes-reply s)) (:peers s))))
+       (l/=> (> (core/latest-config-index s) (:commit-index s))
+             (and (= (:ok (requests/nodes-reply s)) false)
+                  (= (:error (requests/nodes-reply s)) :not-yet))))
+  {:proof [(l/refine
+             [(by (l/intro hle) (l/simp [requests/nodes-reply l/get-def hle]))
+              (by (l/intro hgt)
+                  (l/have hnot (not (<= (core/latest-config-index s) (:commit-index s))) :by [l/omega])
+                  (l/simp [requests/nodes-reply requests/failed l/get-def hnot]))])]})
 
 (l/defthm requests-remove-node-refuses-last-node
   "A leader strictly refuses to remove the sole remaining member of the cluster (`:last-node`)."
@@ -439,20 +467,30 @@
 
 (l/defthm http-kv-start-write-rejects-missing-key-and-non-leader
   "`start-http-write!` rejects empty/missing key with 400 without mutating `:new` or `:http-waits`,
-  and rejects non-leader writes with 503."
+  and rejects non-leader writes with an HTTP 503 Service Unavailable response without mutating
+  world `w` (Phase P.6 H-5)."
   [[w :world] [node LiveNode] [hs HttpKvSrv] [cfd :i32] [val :string]]
   (l/given [hnotldr [(not= (:role (l/deref-in w (:state (:server node)))) :leader)
                      "node is not the Raft leader"]]
     (and (= (l/result w (http-kv/start-http-write! node hs cfd nil val))
             (http-kv/json-response 400 "Bad Request" "{\"ok\":false,\"error\":\"missing-key\"}"))
          (= (l/after w (http-kv/start-http-write! node hs cfd nil val)) w)
-         (= (l/after w (http-kv/start-http-write! node hs cfd "k" val)) w)))
+         (= (l/after w (http-kv/start-http-write! node hs cfd "k" val)) w)
+         (l/=> (= (:leader (l/result w (requests/not-leader node))) nil)
+               (= (l/result w (http-kv/start-http-write! node hs cfd "k" val))
+                  (http-kv/json-response 503 "Service Unavailable" "{\"ok\":false,\"error\":\"not-leader\"}")))))
   {:effects #{:throw :uncaught :try}
    :proof [(l/simp [List/getD-eq-getElem?-getD] :at hnotldr)
-           (l/simp [http-kv/start-http-write! requests/leader? server/leader? requests/not-leader hnotldr])
-           (l/rcases (Option/nothing-or-something (:live-nodes node)) [hnone [live hsome]])
-           [(l/simp [hnone]) (l/split) [(l/simp)] [(l/simp)]]
-           [(l/simp [hsome]) (l/split) [(l/split) [(l/simp)] [(l/simp)]] [(l/split) [(l/simp)] [(l/simp)]]]]})
+           (l/refine
+             [(by (l/simp [http-kv/start-http-write!]))
+              (by (l/simp [http-kv/start-http-write!]))
+              (by (l/simp [http-kv/start-http-write! requests/leader? server/leader? requests/not-leader hnotldr])
+                  (l/rcases (Option/nothing-or-something (:live-nodes node)) [hnone [live hsome]])
+                  [(l/simp [hnone]) (l/split) [(l/simp)] [(l/simp)]]
+                  [(l/simp [hsome]) (l/split) [(l/split) [(l/simp)] [(l/simp)]] [(l/split) [(l/simp)] [(l/simp)]]])
+              (by (l/intro hnl)
+                  (l/simp [http-kv/start-http-write! requests/leader? server/leader? hnotldr])
+                  (l/simp [hnl]))])]})
 
 (l/defthm http-kv-answer-writes-noop-when-empty
   "When `:http-waits` is empty, `answer-http-writes!` performs zero side effects."
@@ -474,8 +512,29 @@
   {(= (:token node) (:token request)) true}
   {:noticed-by [requests-token-auth-enforced]})
 
+(l/defmutant requests-token-mutant-rejects-nil
+  "Rejecting nil-token nodes in `token-ok?` MUST be caught (Phase P.6 H-5)."
+  requests/token-ok?
+  {(nil? (:token node)) false}
+  {:noticed-by [requests-token-auth-enforced]})
+
+(l/defmutant requests-crowded-mutant-drops-max-files
+  "Dropping the `max-files` backpressure check in `crowded?` MUST be caught (Phase P.6 H-5)."
+  requests/crowded?
+  {(> (count (:runs (deref (:state (deref (:engine node)))))) (max-files)) false}
+  {:noticed-by [requests-crowded-triggers-on-wait-or-file-cap]})
+
+(l/defmutant requests-nodes-reply-mutant-skips-commit-wait
+  "Always returning `{:ok true :nodes (:peers state)}` in `nodes-reply` MUST be caught (Phase P.6 H-5)."
+  requests/nodes-reply
+  {(<= (core/latest-config-index state) (:commit-index state)) true}
+  {:noticed-by [requests-nodes-reply-waits-until-config-committed]})
+
 (l/defmutant http-kv-header-cap-mutant
   "Allowing oversized headers without CRLFCRLF to remain `:incomplete` must be caught."
   http-kv/frame-http-request
-  {:too-large :incomplete}
+  {(if (> (count buf) 16384)
+     {:status :too-large :head "" :body ""}
+     {:status :incomplete :head "" :body ""})
+   {:status :incomplete :head "" :body ""}}
   {:noticed-by [http-kv-frame-request-rejects-oversized-headers]})

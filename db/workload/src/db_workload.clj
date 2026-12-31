@@ -34,15 +34,15 @@
 
 ;; Constants ----------------------------------------------------------------------------------
 
-(def ^:const peer-port 9601)
-(def ^:const client-port 9701)
-(def ^:const http-port 8080)
-(def ^:const nrepl-port 7888)
-(def ^:const max-frame-bytes (* 8 1024 1024))
-(def ^:const node-count 3)
-(def ^:const list-count 5)
-(def ^:const lists-last-ns (* 6 1000000000))
-(def ^:const cluster-token "a-cluster-token")
+(def peer-port 9601)
+(def client-port 9701)
+(def http-port 8080)
+(def nrepl-port 7888)
+(def max-frame-bytes (* 8 1024 1024))
+(def node-count 3)
+(def list-count 5)
+(def lists-last-ns (* 6 1000000000))
+(def cluster-token "a-cluster-token")
 
 (def node-kws [:db-1 :db-2 :db-3])
 

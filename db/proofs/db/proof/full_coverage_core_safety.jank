@@ -33,10 +33,11 @@
             [db.proof.rows :as prows :refer [Row]]
             [jank2lean :as l :refer [by ?_]]
             [lean.and :as And]
-            [lean.core :as lean]
+            [lean.core :as lean :refer [absurd rfl]]
             [lean.int :as Int]
             [lean.list :as List]
             [lean.option :as Option]
+            [lean.or :as Or]
             [raft.bin :as bin]
             [raft.durable :as durable]
             [raft.lz4 :as lz4]
@@ -227,15 +228,19 @@
    :proof [l/decide-kernel]})
 
 (l/defthm tuple-subspace-unpack-rejects-foreign-key
-  "`subspace-unpack` throws whenever `key` does not begin with `(:prefix sub)`."
+  "`subspace-unpack` throws whenever `key` does not begin with `(:prefix sub)` — covering
+  BOTH short keys (`count key < count prefix`) AND equal/longer keys with a wrong prefix (Phase P.6 H-6)."
   [[sub Subspace] [key :string]]
-  (l/given [hshort [(< (count key) (count (:prefix sub)))
-                    "a key shorter than the subspace prefix cannot belong to the subspace"]]
+  (l/given [hforeign [(or (< (count key) (count (:prefix sub)))
+                          (not= (subs key 0 (count (:prefix sub))) (:prefix sub)))
+                      "subspace-unpack only throws on keys outside the subspace's prefix domain"]]
     (l/exception-is-error (tuple/subspace-unpack sub key)))
   {:effects #{:throw :uncaught}
-   :proof [(l/simp [tuple/subspace-unpack])
-           (l/have hnot (not (<= (count (:prefix sub)) (count key))) :by [l/omega])
-           (l/simp [hnot])]})
+   :proof [(l/obtain (or hshort hdiff) := hforeign)
+           [(l/simp [tuple/subspace-unpack])
+            (l/have hnot (not (<= (count (:prefix sub)) (count key))) :by [l/omega])
+            (l/simp [hnot])]
+           [(l/simp [tuple/subspace-unpack hdiff])]]})
 
 ;; ---------------------------------------------------------------------------
 ;; 3. `db.file` Compressed Block Theorems (3 functions)
@@ -262,17 +267,18 @@
   {:proof [l/decide-kernel]})
 
 (l/defthm file-read-block-compressed-throws-on-empty-disk-read
-  "`read-block-compressed!` throws when a positive-size block read returns fewer bytes than requested."
+  "`read-block-compressed!` throws whenever a positive-size block read returns ANY short read
+  (`0 <= count < size`, covering both empty and partial truncated reads, Phase P.6 H-6)."
   [[w :world] [d DbDiskHandle] [path :string] [at :i64] [size :i64]]
-  (l/given [hpos [(> size 0) "block size is strictly positive"]
-            hshort [(= (count (l/result w (file/read-part! d path at size))) 0)
-                    "truncated or missing disk read returns 0 bytes"]
+  (l/given [hpos [(> size 0) "zero-byte reads succeed trivially; corruption detection applies to non-empty blocks"]
+            hshort [(< (l/int (count (l/result w (file/read-part! d path at size)))) size)
+                    "only a truncated or missing read triggers the short-read corruption guard"]
             hok [(l/returns? w (file/read-part! d path at size))
                  "underlying read-part! completes before corruption validation"]]
     (= (l/returns? w (file/read-block-compressed! d path at size)) false))
   {:effects #{:throw :uncaught}
-   :proof [(l/simp [file/read-block-compressed! hok hshort])
-           (l/have hne (not (= 0 size)) :by [l/omega])
+   :proof [(l/simp [file/read-block-compressed! hok])
+           (l/have hne (not (= (l/int (count (l/result w (file/read-part! d path at size)))) size)) :by [l/omega])
            (l/simp [hne])]})
 
 ;; ---------------------------------------------------------------------------
@@ -286,25 +292,23 @@
   {:proof [(l/simp [lease/expired-client-ids])]})
 
 (l/defthm lease-expired-client-ids-keeps-unexpired
-  "`expired-client-ids` never evicts a client whose committed version is within the safe retention window."
+  "`expired-client-ids` never evicts a client whose committed version is within the safe retention window
+  (for ALL non-negative `i64` versions with ZERO artificial `10^12` cap, Phase P.6 H-6)."
   [[cid :string] [v :i64] [cur :i64] [ret :i64] [mk :i64]]
-  (l/given [hcur [(and (<= 0 v) (<= v 1000000000000) (<= 0 cur) (<= cur 1000000000000)
-                       (<= 0 ret) (<= ret 1000000000000) (<= 0 mk) (<= mk 1000000000000))
-                  "versions and retention bounds avoid 64-bit signed wraparound"]
-            hfresh [(> (+' v (lease/safe-retention ret mk)) cur)
-                    "client row is still within the safe retention window"]]
+  (l/given [hcur [(and (<= 0 v) (<= 0 cur)) "Raft log indices are non-negative, preventing negative subtraction wraparound"]
+            hfresh [(or (< cur v) (< (-' cur v) (lease/safe-retention ret mk)))
+                    "only rows still inside the retention window are supposed to be kept by GC"]]
     (= (lease/expired-client-ids [[cid v]] cur ret mk) []))
   {:proof [(l/simp [lease/expired-client-ids lease/client-row-expired? lease/safe-retention] :at *)
            l/omega]})
 
 (l/defthm lease-expired-client-ids-evicts-expired
-  "`expired-client-ids` returns `[cid]` for a positive-version row strictly past safe retention."
+  "`expired-client-ids` returns `[cid]` for ANY positive-version row at or past safe retention
+  (for ALL `i64` versions up to `INT64_MAX`, ZERO `10^12` cap, Phase P.6 H-6)."
   [[cid :string] [v :i64] [cur :i64] [ret :i64] [mk :i64]]
-  (l/given [hpos [(and (< 0 v) (<= v 1000000000000) (<= 0 cur) (<= cur 1000000000000)
-                       (<= 0 ret) (<= ret 1000000000000) (<= 0 mk) (<= mk 1000000000000))
-                  "positive committed version and bounded retention avoid signed wraparound"]
-            hexp [(<= (+' v (lease/safe-retention ret mk)) cur)
-                  "client row has passed the safe retention window"]]
+  (l/given [hpos [(and (< 0 v) (<= v cur)) "zero/uncommitted rows are never GC'd, and cur must reach v for elapsed time cur - v to be non-negative"]
+            hexp [(<= (lease/safe-retention ret mk) (-' cur v))
+                  "GC only evicts rows once at least safe-retention versions have elapsed since commit"]]
     (= (lease/expired-client-ids [[cid v]] cur ret mk) [cid]))
   {:proof [(l/simp [lease/expired-client-ids lease/client-row-expired? lease/safe-retention] :at *)
            (l/have h1 (< 0 v) :by [l/omega])
@@ -411,15 +415,90 @@
    :proof [(l/simp :at hcached)
            (l/simp [engine/warm-run-bloom! hcached])]})
 
+(defn drop-one-bloom! [eng id]
+  (swap! (:blocks eng) engine/drop-bloom id)
+  nil)
+(l/defschema drop-one-bloom! [[eng Engine] [id :i64]] :nil)
+
+(defn prune-blooms-step! [eng ids]
+  (doseq [id ids]
+    (drop-one-bloom! eng id))
+  nil)
+(l/defschema prune-blooms-step! [[eng Engine] [ids [:vec :i64]]] :nil)
+
+(defn dissoc-all [bs ks]
+  (reduce (fn [m k] (dissoc m k)) bs ks))
+(l/defschema dissoc-all [[bs [:map :i64 Bloom]] [ks [:vec :i64]]] [:map :i64 Bloom])
+
+(l/deflemma dissoc-all-removes-every-listed-key
+  "Dissociating every key in `ks` removes every entry whose key appears in `ks`."
+  [[ks [:vec :i64]] [bs [:map :i64 Bloom]]]
+  (l/given [hsub [(l/forall [p :in bs] (l/in? (first p) ks))
+                  "every key currently in bs is listed for removal in ks"]]
+    (= (dissoc-all bs ks) {}))
+  {:proof [(l/induction ks :generalizing [bs] :ih [ih]
+             []
+             [(l/cases bs
+                [] [(l/simp [dissoc-all])]
+                [p & rest]
+                [(l/have hm := (hsub p (by (l/simp))))
+                 (l/simp :at hm)])]
+             [k & more]
+             [(l/simp [dissoc-all])
+              (l/have h1 := (ih (dissoc bs k)
+                                (by (l/intro p hp)
+                                    (l/simp [dissoc] :at hp)
+                                    (l/obtain [hmem hne] := hp)
+                                    (l/have hin := (hsub p hmem))
+                                    (l/simp :at hin)
+                                    (l/rcases hin [h1 h2])
+                                    [(l/exact (absurd h1 hne))]
+                                    [(l/exact h2)])))
+              (l/simp [dissoc-all] :at h1)
+              (l/exact h1)])]})
+
+(l/deflemma prune-blooms-step-effect
+  "Pruning a vector of `ids` from `(:blocks eng)` leaves `(:state eng)` untouched and
+  reduces `(:blooms (:blocks eng))` by `(dissoc-all ... ids)`."
+  [[w :world] [eng Engine] [ids [:vec :i64]]]
+  (l/given [hblks [(l/in-world? w (:blocks eng)) "engine blocks atom is allocated in world w"]]
+    (let [w1 (l/after w (prune-blooms-step! eng ids))]
+      (and (= (l/deref-in w1 (:state eng)) (l/deref-in w (:state eng)))
+           (= (:blooms (l/deref-in w1 (:blocks eng)))
+              (dissoc-all (:blooms (l/deref-in w (:blocks eng))) ids)))))
+  {:proof [(l/induction ids :generalizing [w] :ih [ih]
+             []
+             [(l/simp [prune-blooms-step! dissoc-all])]
+             [id & more]
+             [(l/simp [prune-blooms-step! dissoc-all])
+              (l/have h1 := (ih (l/after w (drop-one-bloom! eng id))
+                                (by (l/simp [drop-one-bloom! hblks]))))
+              (l/simp [prune-blooms-step! drop-one-bloom! dissoc-all engine/drop-bloom hblks List/getD-eq-getElem?-getD] :at h1)
+              (l/simp [drop-one-bloom! engine/drop-bloom hblks List/getD-eq-getElem?-getD h1])])]})
+
 (l/defthm engine-warm-blooms-empty-runs-clears-stale
-  "When an engine has no live runs, `warm-blooms!` succeeds without failing or modifying `:state`."
+  "When an engine has no live runs, `warm-blooms!` succeeds, leaves `:state` unchanged,
+  and clears stale `:blooms` to `{}` (Phase P.6 H-6)."
   [[w :world] [eng Engine]]
   (l/given [hruns [(= (:runs (l/deref-in w (:state eng))) [])
-                   "engine has no live SST runs"]]
-    (= (l/returns? w (engine/warm-blooms! eng)) true))
+                   "this theorem verifies the empty-runs pruning branch that clears stale cached blooms"]
+            hblks [(l/in-world? w (:blocks eng)) "reset! updates the heap entry in-place only when the atom address is live in world w"]]
+    (let [w1 (l/after w (engine/warm-blooms! eng))]
+      (and (= (l/returns? w (engine/warm-blooms! eng)) true)
+           (= (l/deref-in w1 (:state eng)) (l/deref-in w (:state eng)))
+           (= (:blooms (l/deref-in w1 (:blocks eng))) {}))))
   {:effects #{:throw :uncaught}
+   :uses [prune-blooms-step-effect dissoc-all-removes-every-listed-key]
    :proof [(l/simp [List/getD-eq-getElem?-getD] :at hruns)
-           (l/simp [engine/warm-blooms! hruns])]})
+           (l/simp [engine/warm-blooms! hruns hblks List/getD-eq-getElem?-getD])
+           (l/have hp := (prune-blooms-step-effect w eng (keys (:blooms (l/deref-in w (:blocks eng)))) hblks))
+           (l/simp [prune-blooms-step! drop-one-bloom! hblks List/getD-eq-getElem?-getD] :at hp)
+           (l/have hcl := (dissoc-all-removes-every-listed-key
+                            (keys (:blooms (l/deref-in w (:blocks eng))))
+                            (:blooms (l/deref-in w (:blocks eng)))
+                            (by (l/intro p hp1) (l/obtain [pk pv] := p) (l/simp [List/mem-map]) (l/refine [pv hp1]))))
+           (l/simp [hblks List/getD-eq-getElem?-getD] :at hcl)
+           (l/simp [hp hcl])]})
 
 ;; ---------------------------------------------------------------------------
 ;; 7. `db.copy` Full-Coverage Theorems (13 functions)
@@ -513,23 +592,45 @@
             (l/simp [hsome hcopy])]]})
 
 (l/defthm copy-open-and-use-new-dir-advance-directory
-  "`copy/use-new-dir!` increments the persisted rows directory number and calls `copy/open!`."
-  [[w :world] [d DbDiskHandle] [dir :string] [opts EngineOpts]]
-  (l/given [hfail [(not (l/returns? w (copy/number! d dir)))
-                   "when reading the rows pointer file fails, use-new-dir! aborts before rotating"]
-            hdisk [(= (:db.io/disk opts) d) "opts selects disk handle d"]]
-    (not (l/returns? w (copy/use-new-dir! dir opts))))
+  "`copy/use-new-dir!` propagates failure if `number!` fails, AND on success saves `(inc n)`
+  via `save-number!` and opens the advanced directory via `copy/open!` (Phase P.6 H-6)."
+  [[w :world] [d DbDiskHandle] [dir :string] [opts EngineOpts] [n :i64]]
+  (l/given [hdisk [(= (:db.io/disk opts) d) "binds the injected disk handle used by copy/use-new-dir! so post-state refers to the same disk"]]
+    (and (l/=> (not (l/returns? w (copy/number! d dir)))
+               (and (not (l/returns? w (copy/use-new-dir! dir opts)))
+                    (= (l/after w (copy/use-new-dir! dir opts))
+                       (l/after w (copy/number! d dir)))))
+         (l/=> (and (l/returns? w (copy/number! d dir))
+                    (= (l/result w (copy/number! d dir)) n)
+                    (l/returns? (l/after w (copy/number! d dir)) (copy/save-number! d dir (inc n))))
+               (let [w1 (l/after w (copy/number! d dir))
+                     w2 (l/after w1 (copy/save-number! d dir (inc n)))]
+                 (and (= (l/returns? w (copy/use-new-dir! dir opts))
+                         (l/returns? w2 (copy/open! dir opts)))
+                      (= (l/after w (copy/use-new-dir! dir opts))
+                         (l/after w2 (copy/open! dir opts))))))))
   {:effects #{:throw :uncaught :try}
-   :proof [(l/obtain [e w1 is1] := (l/threw hfail))
-           (l/simp [copy/use-new-dir! hdisk is1])]})
+   :proof [(l/refine
+             [(by (l/intro hfail)
+                  (l/obtain [e w1 is1] := (l/threw hfail))
+                  (l/simp [copy/use-new-dir! hdisk is1]))
+              (by (l/intro [hok1 hval hok2])
+                  (l/obtain [r1 w1 is1 _] := (l/returned hok1))
+                  (l/simp [is1] :at [hval hok2])
+                  (l/subst hval)
+                  (l/obtain [r2 w2 is2 _] := (l/returned hok2))
+                  (l/simp [copy/use-new-dir! hdisk is1 is2]))])]})
 
 (l/defthm copy-open-fails-cleanly-if-make-dir-fails
-  "`copy/open!` propagates directory creation failure before modifying or deleting sibling rows directories."
+  "`copy/open!` propagates directory creation failure with world unchanged after `make-dir!`
+  (before modifying or deleting any sibling rows directories, Phase P.6 H-6)."
   [[w :world] [d DbDiskHandle] [dir :string] [opts EngineOpts]]
-  (l/given [hdisk [(= (:db.io/disk opts) d) "opts selects disk handle d"]
+  (l/given [hdisk [(= (:db.io/disk opts) d) "binds the injected disk handle used by copy/open! so failure propagation refers to the same disk"]
             hfail [(not (l/returns? w (durable/make-dir! d dir)))
-                   "directory creation fails on disk"]]
-    (not (l/returns? w (copy/open! dir opts))))
+                   "models the failure path where initial directory creation fails on disk"]]
+    (and (not (l/returns? w (copy/open! dir opts)))
+         (= (l/after w (copy/open! dir opts))
+            (l/after w (durable/make-dir! d dir)))))
   {:effects #{:throw :uncaught :try}
    :proof [(l/obtain [e w1 is1] := (l/threw hfail))
            (l/simp [copy/open! hdisk is1])]})
@@ -537,6 +638,24 @@
 ;; ---------------------------------------------------------------------------
 ;; 8. Non-Vacuity Mutation Tests
 ;; ---------------------------------------------------------------------------
+
+(l/defmutant tuple-subspace-unpack-skips-prefix-eq
+  "Checking only length without comparing prefix bytes in `subspace-unpack` MUST be caught (Phase P.6 H-6)."
+  tuple/subspace-unpack
+  {(= (subs key 0 plen) p) true}
+  {:noticed-by [tuple-subspace-unpack-rejects-foreign-key]})
+
+(l/defmutant file-read-block-compressed-accepts-short-read
+  "Accepting any non-empty short read in `read-block-compressed!` MUST be caught (Phase P.6 H-6)."
+  file/read-block-compressed!
+  {(= (count raw) size) (> (count raw) 0)}
+  {:noticed-by [file-read-block-compressed-throws-on-empty-disk-read]})
+
+(l/defmutant copy-use-new-dir-skips-increment
+  "Saving `n` instead of `(inc n)` in `copy/use-new-dir!` MUST be caught (Phase P.6 H-6)."
+  copy/use-new-dir!
+  {(inc (number! d dir)) (number! d dir)}
+  {:noticed-by [copy-open-and-use-new-dir-advance-directory]})
 
 (l/defmutant copy-patience-mutant-zero
   "Mutating `copy/patience` to `0` must be caught by `copy-patience-and-new-copy-defaults`."

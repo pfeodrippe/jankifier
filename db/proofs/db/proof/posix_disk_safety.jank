@@ -12,25 +12,31 @@
 (l/defschema real-db-delete-file! [[path :string]] :i64)
 
 (l/defthm db-delete-file-frames-other-paths-and-classifies-errno
-  "Real `db_delete_file` (`unlink` + `db_cpp::PreadStep::classify_unlink`):
+  "Real `db_delete_file` (`unlink` + `db_cpp::PreadStep::classify_unlink`, Phase P.6 H-11):
   1. Always returns `0` (success or `ENOENT`) or `< 0` (`-errno`).
-  2. Never modifies the live or durable content of any other path `other != path`."
+  2. When the OS syscall is not aborted by a transient fault (`(:ok? (os/next-fate ...)) = true`),
+     `db_delete_file` returns `0` AND deletes `path` live (`os/file-live w1 path = os/no-file`).
+  3. Never modifies the live or durable content of any other path `other != path`."
   [[w :world] [path :string] [other :string]]
   (l/given [hdiff [(not= path other) "unrelated file path distinct from deleted path"]]
     (let [w1 (l/after w (real-db-delete-file! path))
           rc (l/result w (real-db-delete-file! path))]
       (and (<= rc 0)
+           (l/=> (= (:ok? (os/next-fate (l/deref-in w os/os-disk))) true)
+                 (and (= rc 0)
+                      (= (:there (os/file-live w1 path)) false)))
            (= (os/file-live w1 other) (os/file-live w other))
            (= (os/file-durable w1 other) (os/file-durable w other)))))
   {:cpp-profile :linux
    :proof [(l/have hne (not= other path) :by [l/grind])
            (l/simp [real-db-delete-file! os/posix-unlink os/posix-errno os/pos-errno
                     os/file-live os/file-durable os/host-disk-of os/put-host-disk os/pop-fate
-                    os/cpp-wrap-i32 os/cpp-wrap-i64 mod])
+                    os/no-file os/cpp-wrap-i32 os/cpp-wrap-i64 mod])
            (l/split)
            (l/all-goals (l/try-step (l/split)))
            (l/all-goals (l/simp [os/host-disk-map-get-assoc-same
-                                 (os/file-map-get-assoc-other _ path _ other _ hne)]))
+                                 (os/file-map-get-assoc-other _ path _ other _ hne)
+                                 os/file-map-get-assoc-same]))
            (l/all-goals (l/try-step l/omega))
            (l/all-goals (l/try-step l/grind))]})
 
@@ -38,4 +44,11 @@
   "Non-vacuity mutant: returning `+1` instead of calling real `db_delete_file` MUST be caught."
   real-db-delete-file!
   {(cpp/db_delete_file path) 1}
+  {:noticed-by [db-delete-file-frames-other-paths-and-classifies-errno]})
+
+(l/defmutant db-delete-file-mutant-skips-unlink
+  "Non-vacuity mutant (Phase P.6 H-11): returning `0` without calling `db_delete_file`
+  leaves `path` undeleted on disk and MUST be caught."
+  real-db-delete-file!
+  {(cpp/db_delete_file path) 0}
   {:noticed-by [db-delete-file-frames-other-paths-and-classifies-errno]})

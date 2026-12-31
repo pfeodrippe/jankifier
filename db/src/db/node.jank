@@ -42,8 +42,8 @@
     (txn/apply! engine (:index entry) (txn/in-command (:command entry)))))
 
 (defn persisted-node-addrs
-  "Specular DB D-1 fix: reconstruct all persisted dynamic peer addresses from BOTH
-  `:snapshot-store` (`:contents`) AND all post-snapshot non-config entries in `(:log state)`.
+  "Reconstruct all persisted dynamic peer addresses from both `:snapshot-store` (`:contents`)
+  and all post-snapshot non-config entries in `(:log state)`.
   Because `core/restarted` resets `:commit-index` to `:snapshot-index` on crash/restart,
   folding the persisted log recovers committed dynamic peer addresses before compaction so
   restarted nodes can reach active `:peers` and elect a leader."
@@ -58,12 +58,15 @@
             post)))
 
 (defn sync-committed-node-addrs!
-  "Specular D-2a & DB D-1 fix: sync all durably persisted dynamic peer addresses from
-  Raft's `:snapshot-store` + persisted log (`persisted-node-addrs`) into `live-nodes` and
-  `transport`, surviving log compaction, process restarts (even before compaction), and
-  `InstallSnapshot`."
+  "Sync all durably persisted dynamic peer addresses from Raft's `:snapshot-store` plus
+  persisted log (`persisted-node-addrs`) into `live-nodes` and `transport`, pruning any
+  stale uncommitted/truncated entries from `live-nodes` so they never persist after
+  leader truncation."
   [node]
-  (let [addrs (persisted-node-addrs (deref (:state (:server node))))]
+  (let [addrs (persisted-node-addrs (deref (:state (:server node))))
+        live (:live-nodes node)]
+    (when (some? live)
+      (reset! live {}))
     (doseq [[nid addr] addrs]
       (requests/register-node-addr! node nid addr)))
   nil)
@@ -165,9 +168,9 @@
 
 (defn has-rows-up-to
   "The version up to which this node durably holds all database rows on disk without
-  needing to copy from another node (Specular D-1 fix: always reports durable `flushed`,
-  never volatile in-memory `applied`, so a crash + `InstallSnapshot` cannot promote or
-  hand over to a `server/behind?` peer)."
+  needing to copy from another node: always reports durable `flushed` (never volatile
+  in-memory `applied`), so a crash + `InstallSnapshot` cannot promote or hand over to
+  a `server/behind?` peer."
   [_state engine]
   (engine/flushed engine))
 
@@ -191,9 +194,9 @@
   nil)
 
 (defn record-applied!
-  "Remember the latest durable row version reported by another node (Specular D-1 fix:
-  overwrites instead of latching `max`, so a restarted node reporting a lower version
-  immediately clears stale pre-crash `peer-applied`)."
+  "Remember the latest durable row version reported by another node: overwrites instead
+  of latching `max`, so a restarted node reporting a lower version immediately clears
+  stale pre-crash `peer-applied`."
   [peer-applied msg]
   (when (and (= (:type msg) :app) (= (:say msg) :applied) (int? (:version msg)) (>= (:version msg) 0))
     (swap! peer-applied assoc (:from msg) (:version msg)))
@@ -257,16 +260,16 @@
     (doseq [msg (transport/take! net (:id server))]
       (handle! node msg))
     (server/tick! server)
-    ;; Specular D-8a fix: poll HTTP KV BEFORE `requests/take!` so queued HTTP writes
-    ;; are submitted to Raft in the same tick by `requests/log-new!`.
+    ;; Poll HTTP KV before `requests/take!` so queued HTTP writes are submitted to Raft
+    ;; in the same tick by `requests/log-new!`.
     (when (some? http-server)
       (http-kv/poll-http-kv-server! http-server node (db-metrics-text node)))
     (requests/take! node)
     (begin-term! node)
     (apply-committed! node)
     (sync-committed-node-addrs! node)
-    ;; Specular D-1 liveness companion: flush non-voter learners' applied rows promptly so
-    ;; their durable `flushed` version advances and allows safe promotion.
+    ;; Flush non-voter learners' applied rows promptly so their durable `flushed` version
+    ;; advances and allows safe promotion.
     (let [s (deref (:state server))
           eng (deref (:engine node))]
       (when (and (not (core/member? (:peers s) (:id server)))

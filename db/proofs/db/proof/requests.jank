@@ -76,14 +76,14 @@
 (l/defschema core/member? [[xs [:vec :i32]] [x :i32]] :bool)
 (l/defschema core/add-vote [[votes [:vec :i32]] [voter :i32]] [:vec :i32])
 (l/defschema rpc/make-wait
-  [[fd :i32] [op :keyword] [term :nat] [index :i32] [cid :i32] [rid :i32] [seq :i64] [deadline :i64]]
+  [[fd :i32] [op :keyword] [term :nat] [index :i64] [cid :i32] [rid :i32] [seq :i64] [deadline :i64]]
   ReqReadWait)
 (l/defschema rpc/add-read-ack [[w ReqReadWait] [msg ReadAckMsg]] ReqReadWait)
 (l/defschema requests/patience [] :i64)
 (l/defschema requests/failed [[error :keyword]] ReqFailReply)
 (l/defschema server/leader? [[srv DbServer]] :bool)
 (l/defschema requests/leader? [[node LiveNode]] :bool)
-(l/defschema requests/not-leader [[node LiveNode]] [:maybe ReqFailReply])
+(l/defschema requests/not-leader [[node LiveNode]] ReqFailReply)
 (l/defschema requests/begin! [[node LiveNode] [fd :i32]] [:maybe ReqFailReply])
 
 (l/defthm earlier-read-ack-never-counts
@@ -545,13 +545,13 @@
 (l/defmutant valid-node-addr-allows-zero-port
   "Skipping the lower port bound allows invalid port 0 into live cluster membership."
   requests/valid-node-addr?
-  {(>= (nth addr 1) 1) true}
+  {(<= 1 (nth addr 1) math/u16-max) (<= (nth addr 1) math/u16-max)}
   {:noticed-by [valid-node-addr-checks-host-and-ports]})
 
 (l/defmutant valid-node-addr-allows-pport-over-65535
   "Proofs D-5 mutant: skipping the upper peer-port bound allows out-of-range ports (> 65535)."
   requests/valid-node-addr?
-  {(<= (nth addr 1) 65535) true}
+  {(<= 1 (nth addr 1) math/u16-max) (>= (nth addr 1) 1)}
   {:noticed-by [valid-node-addr-checks-host-and-ports]})
 
 ;; ---------------------------------------------------------------------------
@@ -647,26 +647,34 @@
 (l/defschema node/persisted-node-addrs [[state AddrRaftState]] [:map :any :any])
 
 (l/defthm persisted-node-addrs-survives-restart-before-compaction
-  "Specular DB D-1: `node/persisted-node-addrs` folds BOTH `:snapshot-store` and post-snapshot
-  persisted `:log` entries independently of volatile `:commit-index`. Thus a restarted node
-  (whose `:commit-index` resets to `:snapshot-index` before log compaction) still recovers every
-  persisted `{:sys :node-addr}` entry!"
-  [[snap-idx :i64] [commit-idx :i64] [entry-idx :i64] [id :i64]
+  "Specular DB D-1 & Phase P.6 M-3: `node/persisted-node-addrs` folds BOTH arbitrary
+  `:snapshot-store` contents `snap-map` and post-snapshot persisted `:log` entries
+  independently of volatile `:commit-index`, preserving snapshot entries while letting
+  newer log entries override/augment them on pre-compaction restart!"
+  [[snap-idx :i64] [commit-idx :i64] [entry-idx :i64] [snap-map [:map :any :any]] [id0 :i64] [id :i64]
    [host :string] [pport :i64] [cport :i64]]
-  (l/given [after-snap [(< snap-idx entry-idx) "dynamic node-addr entry lies in persisted post-snapshot log"]
-            pos-id [(<= 1 id) "dynamic Raft node ID is positive"]
+  (l/given [after-snap [(< snap-idx entry-idx) "persisted-node-addrs only folds log entries strictly after :snapshot-index"]
+            pos-id [(<= 1 id) "apply-node-addr-cmd ignores non-positive sentinel node IDs"]
+            hne [(not= id0 id) "distinct keys ensure the post-snapshot entry augments rather than overwrites the snapshot entry at id0"]
             addr-ok (valid-addr-tuple? host pport cport)]
     (let [entry {:term 1 :index entry-idx :command {:sys :node-addr :id id :addr [host pport cport]} :kind :client :config []}
-          live-st {:snapshot-index snap-idx :commit-index commit-idx :snapshot-store {:contents nil} :log [entry]}
-          restarted-st {:snapshot-index snap-idx :commit-index snap-idx :snapshot-store {:contents nil} :log [entry]}]
+          live-st {:snapshot-index snap-idx :commit-index commit-idx :snapshot-store {:contents snap-map} :log [entry]}
+          restarted-st {:snapshot-index snap-idx :commit-index snap-idx :snapshot-store {:contents snap-map} :log [entry]}]
       (and (= (node/persisted-node-addrs restarted-st) (node/persisted-node-addrs live-st))
+           (= (get (node/persisted-node-addrs restarted-st) id0) (get snap-map id0))
            (= (get (node/persisted-node-addrs restarted-st) id) [host pport cport]))))
   {:proof [(l/have hvalid (= (requests/valid-node-addr? [host pport cport]) true)
              :by [(l/exact (Iff/mpr (valid-node-addr-checks-host-and-ports host pport (by l/omega) cport (by l/omega)) addr-ok))])
+           (l/have hne-sym (not= id id0) :by [(l/intro h) (l/exact (hne (Eq/symm h)))])
            (l/refine
              [(by (l/simp [node/persisted-node-addrs]))
               (by (l/simp [node/persisted-node-addrs core/config-entry? requests/apply-node-addr-cmd
-                           after-snap pos-id hvalid get])
+                           get after-snap pos-id hvalid])
+                  (l/split)
+                  [(l/simp [l/get-after-assoc hne hne-sym])]
+                  [l/omega])
+              (by (l/simp [node/persisted-node-addrs core/config-entry? requests/apply-node-addr-cmd
+                           get after-snap pos-id hvalid])
                   (l/split) [(l/simp [l/get-after-assoc])] [l/omega])])]} )
 
 (l/defmutant persisted-node-addrs-ignores-log
@@ -676,6 +684,12 @@
            (or base {})
            post)
    (or base {})}
+  {:noticed-by [persisted-node-addrs-survives-restart-before-compaction]})
+
+(l/defmutant persisted-node-addrs-drops-snapshot-store
+  "Phase P.6 M-3 mutant: dropping `:snapshot-store` base loses compacted dynamic peer addresses."
+  node/persisted-node-addrs
+  {(or base {}) {}}
   {:noticed-by [persisted-node-addrs-survives-restart-before-compaction]})
 
 ;; Proofs D-10: Wrapper theorem over `requests/watch!` validating bad params & `:too-old` without throwing

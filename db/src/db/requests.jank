@@ -20,8 +20,10 @@
   A reply has :ok true, or false with an :error. After :unknown nobody knows whether the
   transaction is in the log: the client asks again, with the same request number."
   (:require [clojure.string :as str]
+            [jankifier.math :as math]
             [db.copy :as copy]
             [db.engine :as engine]
+            [db.lease :as lease]
             [db.ranges :as ranges]
             [db.txn :as txn]
             [db.watch :as watch]
@@ -77,8 +79,8 @@
        (not (empty? (nth addr 0)))
        (int? (nth addr 1))
        (int? (nth addr 2))
-       (>= (nth addr 1) 1) (<= (nth addr 1) 65535)
-       (>= (nth addr 2) 1) (<= (nth addr 2) 65535)))
+       (<= 1 (nth addr 1) math/u16-max)
+       (<= 1 (nth addr 2) math/u16-max)))
 
 (defn lookup-node
   "Look up `[host peer-port client-port]` for node `id`, preferring dynamic `:live-nodes`."
@@ -138,9 +140,12 @@
                (fn [engine]
                  (if (or (some? limit) reverse? keys-only?)
                    (let [all-raw (ranges/scan-all! engine (txn/user-key from) (txn/end-key end) version)
-                         all-user (mapv (fn [[k v]] [(subs k 1) v]) all-raw)]
+                         all-user (lease/project-visible-pairs
+                                    (mapv (fn [[k v]] [(subs k 1) v]) all-raw)
+                                    version)]
                      (ranges/shape-scan-page all-user limit (boolean reverse?) (boolean keys-only?)))
-                   (txn/scan! engine from end version))))
+                   (let [res (txn/scan! engine from end version)]
+                     (assoc res :found (lease/project-visible-pairs (:found res) version))))))
     (failed :bad-request)))
 
 (defn watch!
@@ -173,8 +178,8 @@
 
 (defn copy!
   "What somebody who copies the files of this node asks for.
-  Specular DB D-3 fix: attaches the source directory's unique `:incarnation` token to
-  `:files` replies so incremental backups never reuse SSTs across recreated databases."
+  Attaches the source directory's unique `:incarnation` token to `:files` replies so
+  incremental backups never reuse SSTs across recreated databases."
   [node question]
   (if (copy/question? question)
     (let [engine (deref (:engine node))]
@@ -271,8 +276,8 @@
                 nil))))
 
 (defn apply-node-addr-cmd
-  "Specular D-2a fix: Raft state-machine reducer persisting `{:sys :node-addr}` entries inside
-  Raft's `:snapshot-store`, so dynamic peer addresses survive log compaction, process restarts,
+  "Raft state-machine reducer persisting `{:sys :node-addr}` entries inside Raft's
+  `:snapshot-store`, so dynamic peer addresses survive log compaction, process restarts,
   and `InstallSnapshot` replication while keeping `db.engine` purely user/client rows."
   [contents command]
   (let [m (or contents {})]
@@ -286,15 +291,15 @@
 
 (defn node-addr-committed?
   "Whether `id`'s `addr` is already durably committed in Raft's committed address store
-  (Specular D-2b fix: never satisfied by volatile `:live-nodes` alone)."
+  (never satisfied by volatile `:live-nodes` alone)."
   [committed-addrs id addr]
   (and (map? committed-addrs)
        (= (get committed-addrs id) addr)))
 
 (defn log-new!
   "Write all new transactions into the log, as many at once as one write takes. Each waits for
-  its place in it. Specular D-8a fix: checks `server/submit-batch!` return value so stepping
-  down mid-tick never inserts phantom `:commits` waits."
+  its place in it. Checks `server/submit-batch!` return value so stepping down mid-tick never
+  inserts phantom `:commits` waits."
   [node]
   (let [{:keys [server requests]} node
         new (deref (:new requests))
@@ -362,8 +367,8 @@
        (doseq [p (concat (:peers state) (deref (:learners server)))]
          (when (not= p (:id server))
            (server/send! server p {:type :app :say :node-addr :term (:current-term state) :id id :addr addr})))
-       ;; Specular D-2b fix: gate Raft replication on whether the address is COMMITTED in
-       ;; Raft's state machine (not volatile `live-nodes`), so stale-leader gossip cannot suppress it.
+       ;; Gate Raft replication on whether the address is committed in Raft's state machine
+       ;; (not volatile `live-nodes`), so stale-leader gossip cannot suppress it.
        (when-not (node-addr-committed? (server/contents server) id addr)
          (server/submit! server {:sys :node-addr :id id :addr addr})))
      (cond
@@ -372,9 +377,11 @@
        (core/member? (:peers state) id) (nodes-reply state)
        :else (do
                (server/add-learner! server id)
-               (when (and (peer-has-rows? state (deref peer-applied) id)
-                          (server/promote-learner! server id))
-                 (metrics/emit-event! observer :info (:id server) :adds {:id id}))
+               (if (server/learners-reconfig-safe? server (conj (:peers state) id))
+                 (when (and (peer-has-rows? state (deref peer-applied) id)
+                            (server/promote-learner! server id))
+                   (metrics/emit-event! observer :info (:id server) :adds {:id id}))
+                 (server/sync-learners-to-peer! server id))
                (failed :not-yet))))))
 
 (defn hand-over!
@@ -396,14 +403,22 @@
   (let [state (deref (:state server))]
     (cond
       (not (leader? node)) (not-leader node)
-      (not (core/member? (:peers state) id)) (nodes-reply state)
+      (not (core/member? (:peers state) id))
+      (do
+        (when-let [lr (:learners server)]
+          (swap! lr ops/remove-learner id)
+          (server/sync-learners-to-peers! server 0))
+        (nodes-reply state))
       (= [id] (:peers state)) (failed :last-node)
       (not (has-all-rows? state (deref engine))) (failed :not-yet)
       :else (do
               (if (= id (:id state))
                 (hand-over! server peer-applied)
-                (when (server/remove-peer! server id)
-                  (metrics/emit-event! observer :info (:id server) :removes {:id id})))
+                (if (server/learners-reconfig-safe? server (core/remove-from-vec (:peers state) id))
+                  (when (server/remove-peer! server id)
+                    (server/sync-learners-to-peers! server 0)
+                    (metrics/emit-event! observer :info (:id server) :removes {:id id}))
+                  (server/sync-learners-to-peers! server 0)))
               (failed :not-yet)))))
 
 ;; ---------------------------------------------------------------------------

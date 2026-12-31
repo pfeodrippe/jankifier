@@ -5,7 +5,7 @@
   replica deterministically agrees on whether a lease or client idempotency row is alive or
   expired at any version.
 
-  Stored value envelopes (Specular DB D-2 & D-5):
+  Stored value envelopes:
   - Resolved lease:  [magic \"L1:\" (3 bytes)][expires-at (8-byte big-endian i64)][value bytes]
   - Pending lease:   [magic \"L2:\" (3 bytes)][min-expiry (8-byte i64)][ttl (8-byte i64)][value]
                      Resolved deterministically by `txn/apply!` at the ACTUAL commit `version`
@@ -13,7 +13,8 @@
   - Escaped plain:   [magic \"P1:\" (3 bytes)][plain value bytes]
                      Used whenever a plain user value begins with `\"L1:\"`, `\"L2:\"`, or `\"P1:\"`
                      so arbitrary user strings can never collide with or be rewritten as leases."
-  (:require [raft.bin :as bin]))
+  (:require [jankifier.math :as math]
+            [raft.bin :as bin]))
 
 (defn magic
   "3-byte prefix distinguishing resolved lease-enveloped values from plain values."
@@ -50,8 +51,8 @@
              (= p (plain-magic))))))
 
 (defn escape-plain
-  "Specular DB D-5 fix: escape any plain user value beginning with a reserved internal prefix
-  as `\"P1:\" + value` so arbitrary user strings can never collide with lease envelopes."
+  "Escape any plain user value beginning with a reserved internal prefix as `\"P1:\" + value`
+  so arbitrary user strings can never collide with lease envelopes."
   [value]
   (if (reserved-prefix? value)
     (str (plain-magic) value)
@@ -70,29 +71,41 @@
     (subs raw 3)
     raw))
 
+(defn saturating-add-version
+  "Add non-negative version `base` and positive `delta`, saturating at `INT64_MAX`
+  so commit-time lease resolution and `bin/i64-bytes` can
+  never overflow signed 64-bit integers."
+  [base delta]
+  (let [b (max 0 base)
+        d (max 1 delta)]
+    (if (> d (-' math/i64-max b))
+      math/i64-max
+      (+' b d))))
+
 (defn grant-expiry
   "Compute deterministic expiration version from `current-version` and `ttl-versions`
-  (clamped to at least 1 version so a newly granted lease is alive at `current-version`)."
+  (clamped to at least 1 version and saturated at `INT64_MAX`)."
   [current-version ttl-versions]
-  (+' current-version (max 1 ttl-versions)))
+  (saturating-add-version current-version ttl-versions))
 
 (defn grant-expiry-for-tx
   "Compute minimum expiration version for a lease written inside a transaction reading at
-  `read-version` (actual commit version is `>= (inc read-version)`)."
+  `read-version` (actual commit version is `>= (saturating-add-version read-version 1)`),
+  saturated at `INT64_MAX`."
   [read-version ttl-versions]
-  (grant-expiry (inc read-version) ttl-versions))
+  (grant-expiry (saturating-add-version read-version 1) ttl-versions))
 
 (defn renew-expiry
-  "Extend an existing lease without ever shortening it: returns
-  `(max old-expiry (+ current-version (max 1 ttl-versions)))`."
+  "Extend an existing lease without ever shortening it and without overflowing `i64`:
+  returns `(max old-expiry (saturating-add-version current-version ttl-versions))`."
   [old-expiry current-version ttl-versions]
-  (max old-expiry (+' current-version (max 1 ttl-versions))))
+  (max old-expiry (saturating-add-version current-version ttl-versions)))
 
 (defn renew-expiry-for-tx
   "Compute minimum renewed expiration version for a transaction reading at `read-version`
-  without shortening `old-expiry`."
+  without shortening `old-expiry` or overflowing `i64`."
   [old-expiry read-version ttl-versions]
-  (renew-expiry old-expiry (inc read-version) ttl-versions))
+  (renew-expiry old-expiry (saturating-add-version read-version 1) ttl-versions))
 
 (defn expired?
   "Whether a lease expiring at `expires-at` is expired at committed log version `version`."
@@ -126,14 +139,14 @@
   (subs raw (header-len)))
 
 (defn encode-pending-grant
-  "Specular DB D-2 fix: encode a lease grant to be anchored to the transaction's ACTUAL
-  commit version during deterministic `txn/apply!` (`expires-at = commit-v + max(1, ttl)`)."
+  "Encode a lease grant to be anchored to the transaction's actual commit version during
+  deterministic `txn/apply!` (`expires-at = commit-v + max(1, ttl)`)."
   [ttl-versions value]
   (str (pending-magic) (bin/i64-bytes 0) (bin/i64-bytes (max 1 ttl-versions)) value))
 
 (defn encode-pending-renew
-  "Specular DB D-2 fix: encode a lease renewal to be anchored to the transaction's ACTUAL
-  commit version during deterministic `txn/apply!` (`expires-at = max(old-expiry, commit-v + max(1, ttl))`)."
+  "Encode a lease renewal to be anchored to the transaction's actual commit version during
+  deterministic `txn/apply!` (`expires-at = max(old-expiry, commit-v + max(1, ttl))`)."
   [old-expiry ttl-versions value]
   (str (pending-magic) (bin/i64-bytes old-expiry) (bin/i64-bytes (max 1 ttl-versions)) value))
 
@@ -159,9 +172,8 @@
   (subs raw (pending-header-len)))
 
 (defn resolve-write
-  "Specular DB D-2 fix: resolve any pending `\"L2:\"` lease write at its ACTUAL committed
-  Raft log `commit-version` into a deterministic `\"L1:\"` lease envelope; leave every other
-  value unchanged."
+  "Resolve any pending `\"L2:\"` lease write at its actual committed Raft log `commit-version`
+  into a deterministic `\"L1:\"` lease envelope; leave every other value unchanged."
   [value commit-version]
   (if (pending-bytes? value)
     (let [min-exp (decode-pending-min-expiry value)
@@ -185,6 +197,19 @@
     (pending-bytes? raw) (decode-pending-value raw)
     (escaped-plain? raw) (unescape-plain raw)
     :else raw))
+
+(defn project-visible-pairs
+  "Resolve stored `[[k raw] ...]` pairs at `version` through `visible-value`, unwrapping
+  plain `\"P1:\"` escapes and active `\"L1:\"` leases while omitting expired leases (`nil`)."
+  [pairs version]
+  (reduce (fn [acc kv]
+            (let [k (nth kv 0)
+                  vis (visible-value (nth kv 1) version)]
+              (if (nil? vis)
+                acc
+                (conj acc [k vis]))))
+          []
+          pairs))
 
 (defn client-row-expired?
   "Whether a client idempotency row (`\"c<uuid>\"`) committed at `row-version` is safe to

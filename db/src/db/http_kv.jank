@@ -18,6 +18,7 @@
             [db.requests :as requests]
             [db.txn :as txn]
             [db.watch :as watch]
+            [raft.bin :as bin]
             [raft.guests :as guests]
             [raft.http-obs :as http-obs]
             [raft.tcp :as tcp]))
@@ -35,9 +36,14 @@ extern \"C\" long raft_tcp_raw_recv_status();")
   [n]
   (nth (vec "0123456789abcdef") n))
 
+(defn hex-digit-str
+  "Single lowercase ASCII hex digit string for `n` in `[0, 15]` (byte-safe)."
+  [n]
+  (subs "0123456789abcdef" n (+' n 1)))
+
 (defn json-escape-char
-  "Specular DB D-7 fix: escape quotes, backslashes, and ALL C0 control bytes (`< 32`)
-  as valid RFC 8259 JSON escape sequences (`\\b`, `\\f`, `\\n`, `\\r`, `\\t`, `\\u00XX`)."
+  "Escape quotes, backslashes, and all C0 control bytes (`< 32`) as valid RFC 8259
+  JSON escape sequences (`\\b`, `\\f`, `\\n`, `\\r`, `\\t`, `\\u00XX`)."
   [c]
   (let [code (int c)]
     (cond
@@ -48,51 +54,126 @@ extern \"C\" long raft_tcp_raw_recv_status();")
       (= c \tab) "\\t"
       (= code 8) "\\b"
       (= code 12) "\\f"
-      (< code 32) (let [hi (str (hex-char (quot code 16)))
-                        lo (str (hex-char (mod code 16)))]
+      (< code 32) (let [hi (hex-digit-str (quot code 16))
+                        lo (hex-digit-str (mod code 16))]
                     (str "\\u00" hi lo))
       :else (str c))))
 
+(defn json-escape-byte
+  "Byte-safe JSON escaper for a single byte `b` in `[0, 255]`: escapes quotes,
+  backslashes, C0 controls `< 32`, DEL `127`, and raw non-UTF-8 bytes `>= 128`
+  as `\\u00XX` without ever invoking UTF-8 codepoint decoding."
+  [b]
+  (cond
+    (= b 34) "\\\""
+    (= b 92) "\\\\"
+    (= b 10) "\\n"
+    (= b 13) "\\r"
+    (= b 9)  "\\t"
+    (= b 8)  "\\b"
+    (= b 12) "\\f"
+    (or (< b 32) (>= b 127))
+    (str "\\u00" (hex-digit-str (quot b 16)) (hex-digit-str (mod b 16)))
+    :else (bin/byte-str b)))
+
+(defn utf8-cont-byte?
+  "Whether byte `b` is a valid UTF-8 continuation byte (`0x80..0xBF`)."
+  [b]
+  (and (>= b 128) (<= b 191)))
+
+(defn utf8-seq-len-at
+  "If `s` starts a valid multi-byte UTF-8 sequence at byte offset `i`, return its byte
+  length (`2`, `3`, or `4`); otherwise return `0`."
+  [s i n]
+  (let [b0 (bin/byte-at s i)]
+    (cond
+      (and (>= b0 194) (<= b0 223) (< (+' i 1) n)
+           (utf8-cont-byte? (bin/byte-at s (+' i 1))))
+      2
+
+      (and (>= b0 224) (<= b0 239) (< (+' i 2) n))
+      (let [b1 (bin/byte-at s (+' i 1))
+            b2 (bin/byte-at s (+' i 2))]
+        (if (and (utf8-cont-byte? b1) (utf8-cont-byte? b2)
+                 (or (not= b0 224) (>= b1 160))
+                 (or (not= b0 237) (<= b1 159)))
+          3
+          0))
+
+      (and (>= b0 240) (<= b0 244) (< (+' i 3) n))
+      (let [b1 (bin/byte-at s (+' i 1))
+            b2 (bin/byte-at s (+' i 2))
+            b3 (bin/byte-at s (+' i 3))]
+        (if (and (utf8-cont-byte? b1) (utf8-cont-byte? b2) (utf8-cont-byte? b3)
+                 (or (not= b0 240) (>= b1 144))
+                 (or (not= b0 244) (<= b1 143)))
+          4
+          0))
+
+      :else 0)))
+
+(defn json-str-at
+  "Byte-safe JSON string body builder from byte offset `i`: preserves valid UTF-8
+  sequences and escapes C0 controls / invalid non-UTF-8 bytes as `\\u00XX`, never
+  throwing on arbitrary binary payloads."
+  [s i acc]
+  (let [n (count s)]
+    (if (>= i n)
+      acc
+      (let [b (bin/byte-at s i)]
+        (if (< b 128)
+          (json-str-at s (+' i 1) (str acc (json-escape-byte b)))
+          (let [slen (utf8-seq-len-at s i n)]
+            (if (> slen 0)
+              (json-str-at s (+' i slen) (str acc (subs s i (+' i slen))))
+              (json-str-at s (+' i 1) (str acc (json-escape-byte b))))))))))
+
 (defn json-str
-  "Encode string `s` as a safely escaped JSON string literal."
+  "Encode string `s` (including arbitrary non-UTF-8 bytes) as a valid RFC 8259 JSON string."
   [s]
-  (str "\"" (reduce (fn [acc c] (str acc (json-escape-char c))) "" (vec s)) "\""))
+  (str "\"" (json-str-at s 0 "") "\""))
+
+(defn hex-byte-digit
+  "Value of hexadecimal ASCII byte `code` in `[0, 15]`, or `-1` if not a hex digit."
+  [code]
+  (cond
+    (and (>= code 48) (<= code 57)) (- code 48)
+    (and (>= code 65) (<= code 70)) (+ 10 (- code 65))
+    (and (>= code 97) (<= code 102)) (+ 10 (- code 97))
+    :else -1))
 
 (defn hex-digit
   "Value of hexadecimal ASCII char `c` in `[0, 15]`, or `-1` if not a hex digit."
   [c]
-  (let [code (int c)]
-    (cond
-      (and (>= code 48) (<= code 57)) (- code 48)
-      (and (>= code 65) (<= code 70)) (+ 10 (- code 65))
-      (and (>= code 97) (<= code 102)) (+ 10 (- code 97))
-      :else -1)))
+  (hex-byte-digit (int c)))
 
 (defn percent-decode-at
-  "Pure recursive helper for `percent-decode` over character vector `cs`."
-  [cs i acc]
-  (let [n (count cs)]
+  "Byte-safe recursive helper for `percent-decode` over raw string `s` at byte offset `i`:
+  emits raw bytes via `bin/byte-str` instead of `(char b)` so `%C3%A9` decodes to exact
+  UTF-8 `\"é\"` rather than double-encoded `\"Ã©\"`."
+  [s i acc]
+  (let [n (count s)]
     (if (>= i n)
       acc
-      (let [c (nth cs i)]
+      (let [b (bin/byte-at s i)]
         (cond
-          (= c \+)
-          (percent-decode-at cs (+ i 1) (str acc " "))
+          (= b 43)
+          (percent-decode-at s (+' i 1) (str acc " "))
 
-          (and (= c \%) (< (+ i 2) n))
-          (let [hi (hex-digit (nth cs (+ i 1)))
-                lo (hex-digit (nth cs (+ i 2)))]
+          (and (= b 37) (< (+' i 2) n))
+          (let [hi (hex-byte-digit (bin/byte-at s (+' i 1)))
+                lo (hex-byte-digit (bin/byte-at s (+' i 2)))]
             (if (and (>= hi 0) (>= lo 0))
-              (percent-decode-at cs (+ i 3) (str acc (str (char (+' (*' 16 hi) lo)))))
-              (percent-decode-at cs (+ i 1) (str acc (str c)))))
+              (percent-decode-at s (+' i 3) (str acc (bin/byte-str (+' (*' 16 hi) lo))))
+              (percent-decode-at s (+' i 1) (str acc (bin/byte-str b)))))
 
           :else
-          (percent-decode-at cs (+ i 1) (str acc (str c))))))))
+          (percent-decode-at s (+' i 1) (str acc (bin/byte-str b))))))))
 
 (defn percent-decode
-  "Specular DB D-6 fix: decode URL query percent-escapes (`%XX`) and `+` -> space."
+  "Byte-safe URL query percent-decoder (`%XX` -> raw byte, `+` -> space)."
   [s]
-  (percent-decode-at (vec s) 0 ""))
+  (percent-decode-at s 0 ""))
 
 (defn split-path-query
   "Split `target` (e.g. `\"/kv?key=a&limit=5\"`) into `{:path \"/kv\" :query \"key=a&limit=5\"}`."
@@ -103,7 +184,7 @@ extern \"C\" long raft_tcp_raw_recv_status();")
       {:path (subs target 0 idx) :query (subs target (inc idx))})))
 
 (defn parse-query
-  "Parse `\"k1=v1&k2=v2\"` into a percent-decoded string map (Specular DB D-6 fix)."
+  "Parse `\"k1=v1&k2=v2\"` into a percent-decoded string map."
   [q]
   (if (empty? q)
     {}
@@ -122,98 +203,114 @@ extern \"C\" long raft_tcp_raw_recv_status();")
   921600)
 
 (defn parse-nonneg-digits
-  "Parse a non-empty ASCII decimal string into a non-negative integer, or `-1` if invalid."
+  "Byte-safe parser for a non-empty ASCII decimal string into a non-negative integer,
+  or `-1` if empty, non-ASCII, non-digit, or out of range."
   [s]
-  (if (empty? s)
-    -1
-    (reduce (fn [acc c]
-              (let [code (int c)]
-                (if (or (< acc 0) (< code 48) (> code 57) (> acc 922337203685477580))
-                  -1
-                  (+' (*' acc 10) (- code 48)))))
-            0
-            (vec s))))
+  (let [n (count s)]
+    (if (= n 0)
+      -1
+      (reduce (fn [acc i]
+                (let [code (bin/byte-at s i)]
+                  (if (or (< acc 0) (< code 48) (> code 57) (> acc 922337203685477580))
+                    -1
+                    (+' (*' acc 10) (- code 48)))))
+              0
+              (range n)))))
 
-(defn index-of-char-at
-  "Index of first occurrence of character `target` in `cs` starting at `i`, or `nil`."
-  [cs target i]
+(defn index-of-byte-at
+  "Byte index of first occurrence of byte `target-byte` in `s` starting at `i`, or `nil`."
+  [s target-byte i]
   (cond
-    (>= i (count cs)) nil
-    (= (nth cs i) target) i
-    :else (index-of-char-at cs target (+ i 1))))
+    (>= i (count s)) nil
+    (= (bin/byte-at s i) target-byte) i
+    :else (index-of-byte-at s target-byte (+' i 1))))
 
 (defn index-of-char
-  "Index of first occurrence of character `target` in string `s`, or `nil`."
+  "Byte index of first occurrence of ASCII char `target` in string `s`, or `nil`
+  (byte-indexed so `(subs s 0 idx)` never slices mid-UTF-8)."
   [s target]
-  (index-of-char-at (vec s) target 0))
+  (index-of-byte-at s (int target) 0))
 
-(defn ascii-lower-char
-  "Lowercase an ASCII letter character, leaving all other characters unchanged."
-  [c]
-  (let [code (int c)]
-    (if (and (>= code 65) (<= code 90))
-      (char (+' code 32))
-      c)))
+(defn ascii-lower-byte
+  "Lowercase an ASCII uppercase letter byte (`65..90`), leaving all other bytes unchanged."
+  [code]
+  (if (and (>= code 65) (<= code 90))
+    (+' code 32)
+    code))
 
 (defn ascii-lower
-  "Lowercase ASCII characters in string `s`."
+  "Byte-safe ASCII lowercasing (operates on raw bytes, never invokes `(vec s)`)."
   [s]
-  (reduce (fn [acc c] (str acc (str (ascii-lower-char c)))) "" (vec s)))
+  (reduce (fn [acc i] (str acc (bin/byte-str (ascii-lower-byte (bin/byte-at s i)))))
+          ""
+          (range (count s))))
 
-(defn ascii-ws?
-  "Whether character `c` is HTTP optional whitespace (SP or HTAB)."
-  [c]
-  (or (= c \space) (= c \tab)))
+(defn ascii-ws-byte?
+  "Whether byte `b` is HTTP optional whitespace (SP=32 or HTAB=9)."
+  [b]
+  (or (= b 32) (= b 9)))
 
-(defn trim-start-idx
-  "First non-whitespace index in `cs` starting from `i`."
-  [cs i]
-  (if (and (< i (count cs)) (ascii-ws? (nth cs i)))
-    (trim-start-idx cs (+ i 1))
+(defn trim-start-byte
+  "First non-whitespace byte index in `s` starting from `i`."
+  [s i]
+  (if (and (< i (count s)) (ascii-ws-byte? (bin/byte-at s i)))
+    (trim-start-byte s (+' i 1))
     i))
 
-(defn trim-end-idx
-  "Exclusive end index after dropping trailing whitespace from `cs` down to `start`."
-  [cs start end]
-  (if (and (> end start) (ascii-ws? (nth cs (- end 1))))
-    (trim-end-idx cs start (- end 1))
+(defn trim-end-byte
+  "Exclusive end byte index after dropping trailing HTTP whitespace from `s` down to `start`."
+  [s start end]
+  (if (and (> end start) (ascii-ws-byte? (bin/byte-at s (-' end 1))))
+    (trim-end-byte s start (-' end 1))
     end))
 
 (defn ascii-trim
-  "Trim leading and trailing HTTP whitespace (SP/HTAB) from string `s`."
+  "Byte-safe trim of leading and trailing HTTP whitespace (SP/HTAB) from string `s`
+  (never mixes codepoint indices with byte `subs`)."
   [s]
-  (let [cs (vec s)
-        start (trim-start-idx cs 0)
-        end (trim-end-idx cs start (count cs))]
+  (let [start (trim-start-byte s 0)
+        end (trim-end-byte s start (count s))]
     (subs s start end)))
 
+(defn valid-header-name?
+  "Whether non-empty HTTP header name `s` consists solely of visible ASCII token bytes (`33..126`)."
+  [s]
+  (let [n (count s)]
+    (and (> n 0)
+         (reduce (fn [ok i]
+                   (let [b (bin/byte-at s i)]
+                     (and ok (>= b 33) (<= b 126))))
+                 true
+                 (range n)))))
+
 (defn parse-content-length-lines
-  "Specular DB D-4 & D-9 fix: parse HTTP framing headers from header lines (excluding
-  the request line). Uses `nil` (never `0`) to track absence of `Content-Length`:
-  - Returns `-2` whenever ANY `Transfer-Encoding` header is present (unsupported chunked
-    encoding must be rejected with 501, NEVER treated as an empty-body delete!).
-  - Returns `-1` on malformed or duplicate `Content-Length` headers (even when the first
-    was `Content-Length: 0`).
+  "Byte-safe HTTP framing header parser.
+  Uses `nil` (never `0`) to track absence of `Content-Length`:
+  - Returns `-2` whenever ANY `Transfer-Encoding` header is present (501).
+  - Returns `-1` on non-ASCII/malformed header names or malformed/duplicate `Content-Length` (400).
   - Returns `>= 0` for a single valid `Content-Length`, or `0` when absent."
   [lines]
   (let [res (reduce (fn [acc line]
-                      (let [colon (index-of-char line \:)]
+                      (let [colon (index-of-byte-at line 58 0)]
                         (if (nil? colon)
-                          acc
-                          (let [hname (ascii-lower (ascii-trim (subs line 0 colon)))]
-                            (cond
-                              (= hname "transfer-encoding")
-                              (assoc acc :te? true)
+                          (if (empty? line) acc (assoc acc :bad? true))
+                          (let [raw-name (ascii-trim (subs line 0 colon))]
+                            (if (not (valid-header-name? raw-name))
+                              (assoc acc :bad? true)
+                              (let [hname (ascii-lower raw-name)]
+                                (cond
+                                  (= hname "transfer-encoding")
+                                  (assoc acc :te? true)
 
-                              (= hname "content-length")
-                              (if (some? (:cl acc))
-                                (assoc acc :bad? true)
-                                (let [n (parse-nonneg-digits (ascii-trim (subs line (+ colon 1))))]
-                                  (if (>= n 0)
-                                    (assoc acc :cl n)
-                                    (assoc acc :bad? true))))
+                                  (= hname "content-length")
+                                  (if (some? (:cl acc))
+                                    (assoc acc :bad? true)
+                                    (let [n (parse-nonneg-digits (ascii-trim (subs line (+' colon 1))))]
+                                      (if (>= n 0)
+                                        (assoc acc :cl n)
+                                        (assoc acc :bad? true))))
 
-                              :else acc)))))
+                                  :else acc)))))))
                     {:cl nil :te? false :bad? false}
                     lines)]
     (cond
@@ -224,13 +321,13 @@ extern \"C\" long raft_tcp_raw_recv_status();")
 
 (defn parse-content-length
   "Parse `Content-Length` and reject `Transfer-Encoding` / duplicate `Content-Length`
-  from HTTP header block `head` (Specular DB D-4 & D-9 fix)."
+  from HTTP header block `head`."
   [head]
   (parse-content-length-lines (vec (rest (str/split head #"\r\n")))))
 
 (defn frame-http-body
   "Pure HTTP/1.1 body framing decision given accumulated `buf`, parsed `head`,
-  `body-start` offset, and parsed Content-Length `cl` (Specular D-8b & DB D-4/D-9 fix).
+  `body-start` offset, and parsed Content-Length `cl`.
   Never dispatches until full `cl` bytes have arrived."
   [buf head body-start cl]
   (cond
@@ -250,7 +347,7 @@ extern \"C\" long raft_tcp_raw_recv_status();")
     {:status :complete :head head :body (subs buf body-start (+' body-start cl))}))
 
 (defn parse-opt-pos-int
-  "Specular DB D-8 fix: parse an optional positive-integer query parameter.
+  "Parse an optional positive-integer query parameter.
   Returns `{:ok true :val nil}` when absent/empty, `{:ok true :val n}` when valid `n > 0`,
   or `{:ok false :val nil}` when present and malformed/non-positive."
   [raw]
@@ -262,8 +359,8 @@ extern \"C\" long raft_tcp_raw_recv_status();")
         {:ok false :val nil}))))
 
 (defn parse-opt-nonneg-int
-  "Specular DB D-8 fix: parse an optional non-negative-integer query parameter,
-  defaulting to `default-val` when absent/empty and rejecting malformed strings."
+  "Parse an optional non-negative-integer query parameter, defaulting to `default-val`
+  when absent/empty and rejecting malformed strings."
   [raw default-val]
   (if (or (nil? raw) (empty? raw))
     {:ok true :val default-val}
@@ -273,8 +370,10 @@ extern \"C\" long raft_tcp_raw_recv_status();")
         {:ok false :val nil}))))
 
 (defn frame-http-request
-  "Pure HTTP/1.1 request framing over accumulated buffer `buf` (Specular D-8b fix).
-  Returns `{:status :incomplete | :complete | :too-large | :bad-request :head ... :body ...}`:
+  "Pure HTTP/1.1 request framing over accumulated buffer `buf`.
+  Returns `{:status :incomplete | :complete | :too-large | :not-implemented | :bad-request :head ... :body ...}`:
+  - Enforces a strict 16 KiB header cap whether or not `\\r\\n\\r\\n` has arrived (preventing
+    large-header + near-max-body requests from hitting the drain cap and stalling).
   - Never dispatches until `\\r\\n\\r\\n` AND full `Content-Length` bytes have arrived.
   - Rejects payloads exceeding `max-http-body-bytes` with `:too-large`."
   [buf]
@@ -283,10 +382,12 @@ extern \"C\" long raft_tcp_raw_recv_status();")
       (if (> (count buf) 16384)
         {:status :too-large :head "" :body ""}
         {:status :incomplete :head "" :body ""})
-      (let [head (subs buf 0 sep)
-            body-start (+' sep 4)
-            cl (parse-content-length head)]
-        (frame-http-body buf head body-start cl)))))
+      (if (> sep 16384)
+        {:status :too-large :head "" :body ""}
+        (let [head (subs buf 0 sep)
+              body-start (+' sep 4)
+              cl (parse-content-length head)]
+          (frame-http-body buf head body-start cl))))))
 
 (defn http-body-of
   "Extract the body portion after `\\r\\n\\r\\n` from raw HTTP/1.1 request `raw`."
@@ -321,14 +422,15 @@ extern \"C\" long raft_tcp_raw_recv_status();")
       (json-response 400 "Bad Request" "{\"ok\":false,\"error\":\"missing-key\"}")
       (let [eng (deref (:engine node))
             ver (engine/applied eng)
-            raw (txn/read! eng k ver)]
-        (if (nil? raw)
+            raw (txn/read! eng k ver)
+            vis (lease/visible-value raw ver)]
+        (if (nil? vis)
           (json-response 404 "Not Found"
                          (str "{\"ok\":false,\"error\":\"not-found\",\"key\":" (json-str k)
                               ",\"version\":" ver "}"))
           (json-response 200 "OK"
                          (str "{\"ok\":true,\"key\":" (json-str k)
-                              ",\"value\":" (json-str (lease/unescape-plain raw))
+                              ",\"value\":" (json-str vis)
                               ",\"version\":" ver "}")))))))
 
 (defn render-kv-pairs-json [pairs]
@@ -352,9 +454,7 @@ extern \"C\" long raft_tcp_raw_recv_status();")
             res (requests/scan! node {:version ver :from from :end end
                                       :limit limit :reverse? reverse? :keys-only? keys-only?})]
         (if (:ok res)
-          (let [pairs (if keys-only?
-                        (:found res)
-                        (mapv (fn [[k v]] [k (lease/unescape-plain v)]) (:found res)))]
+          (let [pairs (:found res)]
             (json-response 200 "OK"
                            (str "{\"ok\":true,\"version\":" ver
                                 ",\"found\":" (render-kv-pairs-json pairs)
@@ -391,8 +491,8 @@ extern \"C\" long raft_tcp_raw_recv_status();")
                          (str "{\"ok\":false,\"error\":" (json-str (name (:error res))) "}")))))))
 
 (defn http-boot-prefix
-  "Specular D-3 fix: per-startup client-id prefix incorporating `:http-boot` so restarting
-  a node never collides with persisted `c<client>` rows from prior runs."
+  "Per-startup client-id prefix incorporating `:http-boot` so restarting a node never
+  collides with persisted `c<client>` rows from prior runs."
   [boot-id]
   (str "http-" boot-id "-"))
 
@@ -531,7 +631,7 @@ extern \"C\" long raft_tcp_raw_recv_status();")
 
 (defn poll-http-kv-server!
   "Poll HTTP/1.1 observability + JSON KV server non-blockingly on `node`
-  with full `Content-Length` buffering across TCP packets (Specular D-8b fix)."
+  with full `Content-Length` buffering across TCP packets."
   [http-srv node extra-metrics]
   (let [c-atom (:clients http-srv)
         b-atom (:http-bufs http-srv)
@@ -547,6 +647,9 @@ extern \"C\" long raft_tcp_raw_recv_status();")
                              :complete
                              (do
                                (swap! b-atom dissoc cfd)
+                               ;; Release listener guest slot once request is framed/dispatched
+                               ;; (matching binary `links/known!`).
+                               (guests/known! cfd)
                                (dispatch-http-request! http-srv node extra-metrics cfd (:head framed) (:body framed))
                                acc)
 

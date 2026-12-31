@@ -5,7 +5,8 @@
   into a sparse bit-map `{:m m :bits {pos true ...}}`. Every bit position is strictly
   monotone under insertion (`add`), so `may-contain?` can never return false for any key
   inserted into the SST."
-  (:require [raft.bin :as bin]))
+  (:require [jankifier.math :as math]
+            [raft.bin :as bin]))
 
 (defn default-bits
   "Default Bloom filter bit-space per SST run."
@@ -13,9 +14,11 @@
   4096)
 
 (defn hash-step
-  "One polynomial rolling hash step modulo `2^31 - 1` (always in `[0, 2147483646]`)."
+  "One polynomial rolling hash step modulo `2^31 - 1` (always in `[0, i32-max - 1]`).
+  Reduces operands modulo `2^31 - 1` before multiplying so `(h mod M) * (mul mod M) + (int c)`
+  never overflows signed 64-bit integers in jank or Zig."
   [h c mul]
-  (mod (+' (*' h mul) (int c)) 2147483647))
+  (mod (+' (*' (mod h math/i32-max) (mod mul math/i32-max)) (int c)) math/i32-max))
 
 (defn hash1
   "First non-negative hash of string `key`."
@@ -25,15 +28,18 @@
 (defn hash2
   "Second strictly positive hash step of string `key` (for double hashing)."
   [key]
-  (inc (reduce (fn [h c] (hash-step h c 131)) 17 (vec key))))
+  (+' 1 (mod (reduce (fn [h c] (hash-step h c 131)) (+' 0 17) (vec key)) (-' math/i32-max 1))))
 
 (defn bit-pos
-  "The `i`-th double-hashed bit position for `key` in `[0, (max 1 m))`."
+  "The `i`-th double-hashed bit position for `key` in `[0, (max 1 m))`.
+  Reduces operands modulo `2^31 - 1` before multiplying so `h1 + ii * h2` never
+  overflows signed 64-bit integers in jank or Zig for any `i`."
   [m key i]
   (let [sz (max 1 m)
-        h1 (hash1 key)
-        h2 (hash2 key)]
-    (mod (+' h1 (*' i h2)) sz)))
+        h1 (mod (hash1 key) math/i32-max)
+        h2 (mod (hash2 key) math/i32-max)
+        ii (mod i math/i32-max)]
+    (mod (+' h1 (*' ii h2)) sz)))
 
 (defn empty-filter
   "An empty Bloom filter with `m` bits (at least 1)."

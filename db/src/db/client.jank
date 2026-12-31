@@ -264,10 +264,10 @@
         (:value (told! (ask-read! (:conn tx) {:ask :read :version (:version tx) :key key})))))))
 
 (defn get
-  "The value of `key`, or nil."
+  "The value of `key`, or nil: resolves active leases and hides expired leases via
+  `lease/visible-value` so raw `\"L1:\"`/`\"L2:\"` envelopes never leak."
   [tx key]
-  (when-let [raw (raw-get tx key)]
-    (lease/unescape-plain raw)))
+  (lease/visible-value (raw-get tx key) (:version tx)))
 
 (defn put-raw!
   "Write raw stored bytes directly into `tx`'s write-set (used by lease encoders)."
@@ -277,7 +277,7 @@
 
 (defn put!
   "Give `key` the value `value`, when the transaction is done. Plain values starting with
-  reserved lease prefixes are escaped transparently (Specular DB D-5 fix)."
+  reserved lease prefixes are escaped transparently so they never collide with envelopes."
   [tx key value]
   (put-raw! tx key (if (= value "") "" (lease/escape-plain value))))
 
@@ -304,14 +304,19 @@
    (let [in-range? (fn [key] (and (<= 0 (compare key from))
                                   (or (nil? end) (neg? (compare key end)))))
          found (scan-parts! tx {} from end)
+         ver (:version tx)
          all (reduce (fn [m [key value]]
                        (cond
                          (not (in-range? key)) m
                          (= value "") (dissoc m key)
-                         :else (assoc m key value)))
+                         :else
+                         (let [vis (lease/visible-value value ver)]
+                           (if (nil? vis)
+                             (dissoc m key)
+                             (assoc m key vis)))))
                      found
                      (deref (:writes tx)))
-         sorted (mapv (fn [key] [key (lease/unescape-plain (clojure.core/get all key))]) (sort (keys all)))]
+         sorted (mapv (fn [key] [key (clojure.core/get all key)]) (sort (keys all)))]
      (ranges/shape-scan-page sorted (:limit opts) (boolean (:reverse? opts)) (boolean (:keys-only? opts))))))
 
 (defn scan
@@ -324,9 +329,9 @@
 
 (defn put-leased!
   "Write `key` with deterministic version-based TTL (`ttl-versions` committed Raft versions).
-  Specular DB D-2 fix: encodes a commit-anchored pending lease (`\"L2:\"`) resolved by
-  `txn/apply!` at the transaction's ACTUAL commit version so concurrent commits never
-  cause dead-on-arrival leases. Returns the minimum guaranteed expiration version."
+  Encodes a commit-anchored pending lease (`\"L2:\"`) resolved by `txn/apply!` at the
+  transaction's actual commit version so concurrent commits never cause dead-on-arrival
+  leases. Returns the minimum guaranteed expiration version."
   [tx key value ttl-versions]
   (put-raw! tx key (lease/encode-pending-grant ttl-versions value))
   (lease/grant-expiry-for-tx (:version tx) ttl-versions))
@@ -339,8 +344,8 @@
 
 (defn renew-leased!
   "Extend an active lease on `key` by `ttl-versions` without shortening it (anchored to
-  the actual commit version, Specular DB D-2 & D-5 fixes). Returns the minimum guaranteed
-  new expiration version, or `nil` if the key is absent, plain (non-leased), or expired."
+  the actual commit version). Returns the minimum guaranteed new expiration version, or
+  `nil` if the key is absent, plain (non-leased), or expired."
   [tx key ttl-versions]
   (let [raw (raw-get tx key)]
     (cond

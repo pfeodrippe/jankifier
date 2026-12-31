@@ -180,8 +180,8 @@ See [../PROOFS.md](../PROOFS.md) for the full proof methodology and living seam 
 
 ## Tests
 
-- One file of proofs: `lein prove proofs/db/proof/cluster.jank '@check db.proof.cluster'`
-- All of them: `../jank2lean/tools/prove-all.sh --jobs 6`
+- Interactive / one theorem or suite: `lein repl` (then `(require 'db.proof.cluster :reload)` and `(jank2lean/check-ns! 'db.proof.cluster)`)
+- All of them: `../jank2lean/tools/prove-all.sh --jobs 6` (or `lein prove --manifest tools/manifest.txt`)
 - Deterministic fault simulator (real nodes and `db.client` in one process, zero `with-redefs`, strictly-typed `defcprotocol` `SimDbDisk`/`SimLinks`/`SimObserver`/`SimWire`, ~40× real time single-core / ~190× across 6 cores): `lein compile-simulator`, then:
   - `./target/db-simulator 1 200 5000` (200 seeded runs of 5 s simulated time each, checking strict serializability, convergence, and backup/restore at the end of every run)
   - `./target/db-simulator 42` (replay seed 42 aloud)

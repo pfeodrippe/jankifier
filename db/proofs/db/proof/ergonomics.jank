@@ -112,6 +112,7 @@
 (l/defschema db.lease/escape-plain [[value :string]] :string)
 (l/defschema db.lease/escaped-plain? [[raw :string]] :bool)
 (l/defschema db.lease/unescape-plain [[raw :string]] :string)
+(l/defschema db.lease/saturating-add-version [[base :i64] [delta :i64]] :i64)
 (l/defschema db.lease/grant-expiry [[current-version :i64] [ttl-versions :i64]] :i64)
 (l/defschema db.lease/grant-expiry-for-tx [[read-version :i64] [ttl-versions :i64]] :i64)
 (l/defschema db.lease/renew-expiry [[old-expiry :i64] [current-version :i64] [ttl-versions :i64]] :i64)
@@ -130,6 +131,7 @@
 (l/defschema db.lease/decode-pending-value [[raw :string]] :string)
 (l/defschema db.lease/resolve-write [[value :string] [commit-version :i64]] :string)
 (l/defschema db.lease/visible-value [[raw [:maybe :string]] [version :i64]] [:maybe :string])
+(l/defschema db.lease/project-visible-pairs [[pairs [:vec [:pair :string :string]]] [version :i64]] [:vec [:pair :string :string]])
 (l/defschema db.lease/client-row-expired? [[row-version :i64] [current-version :i64] [retention-versions :i64]] :bool)
 (l/defschema db.lease/safe-retention [[requested-retention :i64] [min-kept :i64]] :i64)
 
@@ -147,8 +149,8 @@
      - when `v < expires-at` (alive), `visible-value` returns `(some value)`;
      - when `v >= expires-at` (expired), `visible-value` returns `nil`;
      - `expired?` and `alive?` are exact complements.
-  3. `grant-expiry` is strictly alive at `v` (when `v + max(1, ttl) <= max-i64`) and
-     `renew-expiry` never shortens `old-expiry`."
+  3. `grant-expiry` is strictly alive at `v` (whenever `v < INT64_MAX`, saturating at `INT64_MAX`
+     for arbitrarily large `ttl`) and `renew-expiry` never shortens `old-expiry`."
   [[expires-at :i64] [value :string] [v :i64] [ttl :i64] [old-exp :i64]]
   (l/given [small-val (small-payload? value)]
     (l/let [encoded (lease/encode-leased expires-at value)]
@@ -161,10 +163,9 @@
                  (= (lease/visible-value (l/some-val encoded) v) (l/some-val value)))
            (l/=> (<= expires-at v)
                  (= (lease/visible-value (l/some-val encoded) v) nil))
-           (l/=> (<= (+' v (max 1 ttl)) 9223372036854775807)
+           (l/=> (< v 9223372036854775807)
                  (= (lease/alive? (lease/grant-expiry v ttl) v) true))
-           (l/=> (<= (+' v (max 1 ttl)) 9223372036854775807)
-                 (<= old-exp (lease/renew-expiry old-exp v ttl))))))
+           (<= old-exp (lease/renew-expiry old-exp v ttl)))))
   {:proof [(l/unfold small-payload? :at small-val)
            (l/intro encoded)
            (l/have len8 := (bytes/an-i64-takes-8 expires-at (by l/omega)))
@@ -193,11 +194,12 @@
                       (by (l/intro hge)
                           (l/have hnlt (not (< v expires-at)) :by [l/omega])
                           (l/simp [lease/visible-value is-leased lease/alive? dec-exp hnlt]))
-                      (by (l/intro hfit)
-                          (l/simp [lease/alive? lease/grant-expiry l/add-of-fits])
-                          l/grind)
-                      (by (l/intro hfit)
-                          (l/simp [lease/renew-expiry])
+                      (by (l/intro hlt)
+                          (l/have hgt (< v (lease/grant-expiry v ttl))
+                            :by [(l/simp [lease/grant-expiry lease/saturating-add-version])
+                                 l/omega])
+                          (l/simp [lease/alive? hgt]))
+                      (by (l/simp [lease/renew-expiry lease/saturating-add-version])
                           l/omega)])]} )
 
 (l/defthm plain-value-escape-roundtrip-and-lease-isolation
@@ -258,9 +260,8 @@
   3. Never shorten `old-exp` on renewal, and expire at `max(min-exp, commit-v + max(1, ttl))`."
   [[ttl :i64] [old-exp :i64] [value :string] [commit-v :i64]]
   (l/given [small-val (small-payload? value)
-            fits [(<= (+' commit-v (max 1 ttl)) 9223372036854775807)
-                  "commit version plus positive TTL does not overflow signed 64-bit integer"]
-            nonneg-cv [(<= 0 commit-v) "Raft log commit version is non-negative"]]
+            nonneg-cv [(<= 0 commit-v) "negative versions are invalid Raft log indices and saturating-add clamps them to 0"]
+            below-max [(< commit-v 9223372036854775807) "at INT64_MAX no strictly greater signed 64-bit expiration version exists"]]
     (let [pg (lease/encode-pending-grant ttl value)
           rg (lease/resolve-write pg commit-v)
           pr (lease/encode-pending-renew old-exp ttl value)
@@ -268,7 +269,7 @@
       (and (= (lease/pending-bytes? pg) true)
            (= (lease/leased-bytes? rg) true)
            (= (lease/decode-value rg) value)
-           (= (lease/decode-expires-at rg) (+' commit-v (max 1 ttl)))
+           (= (lease/decode-expires-at rg) (lease/grant-expiry commit-v ttl))
            (= (lease/visible-value (l/some-val rg) commit-v) (l/some-val value))
            (= (lease/pending-bytes? pr) true)
            (= (lease/leased-bytes? rr) true)
@@ -311,11 +312,11 @@
                   (l/simp [d1 d2])
                   (l/rw [(<- String/length-toList) List/take-length])
                   (l/simp)])
+           (l/have rg-exp-eq (= (lease/renew-expiry 0 commit-v (max 1 ttl)) (lease/grant-expiry commit-v ttl))
+             :by [(l/simp [lease/renew-expiry lease/grant-expiry lease/saturating-add-version]) l/omega])
            (l/have rg-eq (= (lease/resolve-write (lease/encode-pending-grant ttl value) commit-v)
-                            (lease/encode-leased (+' commit-v (max 1 ttl)) value))
-             :by [(l/simp [lease/resolve-write pg-pb pg-min pg-ttl pg-val lease/renew-expiry])
-                  (l/have hm (= (max 0 (+' commit-v (max 1 ttl))) (+' commit-v (max 1 ttl))) :by [l/omega])
-                  (l/rw [hm])])
+                            (lease/encode-leased (lease/grant-expiry commit-v ttl) value))
+             :by [(l/simp [lease/resolve-write pg-pb pg-min pg-ttl pg-val rg-exp-eq])])
            ;; Renew pending decode
            (l/have pr-pb (= (lease/pending-bytes? (lease/encode-pending-renew old-exp ttl value)) true)
              :by [(l/simp [lease/pending-bytes? lease/encode-pending-renew lease/pending-magic lease/pending-header-len String/length-append lo lt subs]) l/omega])
@@ -345,15 +346,27 @@
                   (l/simp [d1 d2])
                   (l/rw [(<- String/length-toList) List/take-length])
                   (l/simp)])
+           (l/have rr-exp-eq (= (lease/renew-expiry old-exp commit-v (max 1 ttl)) (lease/renew-expiry old-exp commit-v ttl))
+             :by [(l/simp [lease/renew-expiry lease/saturating-add-version])])
            (l/have rr-eq (= (lease/resolve-write (lease/encode-pending-renew old-exp ttl value) commit-v)
-                            (lease/encode-leased (max old-exp (+' commit-v (max 1 ttl))) value))
-             :by [(l/simp [lease/resolve-write pr-pb pr-min pr-ttl pr-val lease/renew-expiry])])
+                            (lease/encode-leased (lease/renew-expiry old-exp commit-v ttl) value))
+             :by [(l/simp [lease/resolve-write pr-pb pr-min pr-ttl pr-val rr-exp-eq])])
+           (l/have g-gt (< commit-v (lease/grant-expiry commit-v ttl))
+             :by [(l/simp [lease/grant-expiry lease/saturating-add-version]) l/omega])
+           (l/have g-le (<= (lease/grant-expiry commit-v ttl) 9223372036854775807)
+             :by [(l/simp [lease/grant-expiry lease/saturating-add-version]) l/omega])
+           (l/have r-gt (< commit-v (lease/renew-expiry old-exp commit-v ttl))
+             :by [(l/simp [lease/renew-expiry lease/saturating-add-version]) l/omega])
+           (l/have r-le (<= (lease/renew-expiry old-exp commit-v ttl) 9223372036854775807)
+             :by [(l/simp [lease/renew-expiry lease/saturating-add-version]) l/omega])
+           (l/have r-ge (<= old-exp (lease/renew-expiry old-exp commit-v ttl))
+             :by [(l/simp [lease/renew-expiry lease/saturating-add-version]) l/omega])
            (l/obtain [gl gexp gval _ _ gvis _ _ _] :=
-             (lease-codec-and-deterministic-expiry (+' commit-v (max 1 ttl)) (by l/omega) value commit-v (by l/omega) ttl (by l/omega) old-exp (by l/omega) small-val))
+             (lease-codec-and-deterministic-expiry (lease/grant-expiry commit-v ttl) (by l/omega) value commit-v (by l/omega) ttl (by l/omega) old-exp (by l/omega) small-val))
            (l/obtain [rl rexp rval _ _ rvis _ _ _] :=
-             (lease-codec-and-deterministic-expiry (max old-exp (+' commit-v (max 1 ttl))) (by l/omega) value commit-v (by l/omega) ttl (by l/omega) old-exp (by l/omega) small-val))
+             (lease-codec-and-deterministic-expiry (lease/renew-expiry old-exp commit-v ttl) (by l/omega) value commit-v (by l/omega) ttl (by l/omega) old-exp (by l/omega) small-val))
            (l/simp :only [rg-eq rr-eq])
-           (l/refine [pg-pb gl gval gexp (gvis (by l/omega)) pr-pb rl rval (by (l/rw [rexp]) l/omega) (rvis (by l/omega))])]} )
+           (l/refine [pg-pb gl gval gexp (gvis g-gt) pr-pb rl rval (by (l/rw [rexp]) (l/exact r-ge)) (rvis r-gt)])]} )
 
 (l/defmutant escape-plain-noop
   "Specular DB D-5 mutant: not escaping plain values lets `L1:`/`L2:` strings collide with leases."
@@ -427,7 +440,7 @@
 (l/defmutant lease-renew-shortens-lease
   "Omitting `(max old-expiry ...)` lets a renewal with a shorter TTL shorten an active lease."
   lease/renew-expiry
-  {(max old-expiry (+' current-version (max 1 ttl-versions))) (+' current-version (max 1 ttl-versions))}
+  {(max old-expiry (saturating-add-version current-version ttl-versions)) (saturating-add-version current-version ttl-versions)}
   {:noticed-by [lease-codec-and-deterministic-expiry]})
 
 (l/defmutant client-gc-ignores-min-kept
@@ -436,31 +449,52 @@
   {(max (max 1 min-kept) requested-retention) requested-retention}
   {:noticed-by [client-gc-respects-retention-window]})
 
+(l/defthm lease-saturating-add-never-overflows
+  "`saturating-add-version` NEVER wraps signed 64-bit integers for ANY non-negative `base`
+  and ANY `delta` (including `INT64_MAX`), always stays in `[base, INT64_MAX]`, and strictly
+  exceeds `base` whenever `base < INT64_MAX`."
+  [[base :i64] [delta :i64]]
+  (l/given [hnn [(<= 0 base) "negative inputs are clamped to 0 by (max 0 base), whereas valid Raft log versions are non-negative"]]
+    (let [r (lease/saturating-add-version base delta)]
+      (and (<= base r)
+           (<= r 9223372036854775807)
+           (l/=> (< base 9223372036854775807) (< base r)))))
+  {:proof [(l/simp [lease/saturating-add-version])
+           (l/refine [(by l/omega) (by l/omega) (by (l/intro hlt) l/omega)])]})
+
+(l/defmutant lease-saturating-add-overflows-mutant
+  "Restoring unchecked `(+' b d)` in `saturating-add-version` lets large TTLs overflow past `INT64_MAX`."
+  lease/saturating-add-version
+  {(if (> d (-' math/i64-max b))
+     math/i64-max
+     (+' b d))
+   (+' b d)}
+  {:noticed-by [lease-saturating-add-never-overflows]})
+
 (l/defthm lease-tx-grant-and-renew-alive-at-commit
-  "Specular D-7: a lease granted or renewed inside a transaction reading at `read-v`
-  (which commits at `>= read-v + 1`) is ALWAYS strictly alive at its minimum commit
-  version `(inc read-v)` even when `ttl = 1`, and renewals never shorten `old-exp`."
+  "A lease granted or renewed inside a transaction reading at non-negative `read-v < INT64_MAX - 1`
+  is ALWAYS strictly alive at `(inc read-v)` even for `ttl = INT64_MAX` (no upper-bound cap on
+  `ttl`), and renewals never shorten `old-exp`."
   [[read-v :i64] [ttl :i64] [old-exp :i64]]
-  (l/given [fits [(<= (+' read-v (+' 1 (max 1 ttl))) 9223372036854775807)
-                  "read version plus 1 and positive TTL fits in signed 64-bit integer"]
-            fits-inc [(< read-v 9223372036854775807)
-                      "read version stays below i64 max so inc does not overflow"]]
+  (l/given [hnn [(<= 0 read-v) "negative versions are clamped to 0 by saturating-add-version; valid MVCC read versions are non-negative"]
+            room [(< (+' read-v 1) 9223372036854775807)
+                  "the commit version (inc read-v) must leave at least one signed 64-bit version above it so a lease can be strictly alive at commit"]]
     (and (= (lease/alive? (lease/grant-expiry-for-tx read-v ttl) (inc read-v)) true)
          (= (lease/alive? (lease/renew-expiry-for-tx old-exp read-v ttl) (inc read-v)) true)
          (<= old-exp (lease/renew-expiry-for-tx old-exp read-v ttl))))
   {:proof [(l/refine
-             [(by (l/simp [lease/alive? lease/grant-expiry-for-tx lease/grant-expiry l/add-of-fits])
-                  l/grind)
-              (by (l/simp [lease/alive? lease/renew-expiry-for-tx lease/renew-expiry l/add-of-fits])
-                  l/grind)
-              (by (l/simp [lease/renew-expiry-for-tx lease/renew-expiry])
+             [(by (l/simp [lease/alive? lease/grant-expiry-for-tx lease/grant-expiry lease/saturating-add-version])
+                  (l/split) [l/omega] [l/omega])
+              (by (l/simp [lease/alive? lease/renew-expiry-for-tx lease/renew-expiry lease/saturating-add-version])
+                  (l/split) [l/omega] [l/omega])
+              (by (l/simp [lease/renew-expiry-for-tx lease/renew-expiry lease/saturating-add-version])
                   l/omega)])]})
 
 (l/defmutant lease-tx-anchored-to-read-version
-  "Anchoring lease expiry to `read-version` instead of `(inc read-version)` makes `ttl = 1`
-  dead on arrival at the commit version (Specular D-7)."
+  "Anchoring lease expiry to `read-version` instead of `(saturating-add-version read-version 1)`
+  makes `ttl = 1` dead on arrival at the commit version."
   lease/grant-expiry-for-tx
-  {(inc read-version) read-version}
+  {(saturating-add-version read-version 1) read-version}
   {:noticed-by [lease-tx-grant-and-renew-alive-at-commit]})
 
 ;; ---------------------------------------------------------------------------
@@ -489,9 +523,11 @@
 (l/defschema db.watch/max-version-of [[events [:vec WatchEvent]] [fallback :i64]] :i64)
 (l/defschema db.watch/take-whole-versions [[ordered [:vec WatchEvent]] [cap :i64]] [:vec WatchEvent])
 (l/defschema db.watch/version-too-old? [[from-version :i64] [oldest :i64]] :bool)
+(l/defschema db.watch/expired-lease-events [[rows [:vec Row]] [from-version :i64] [prefix :string] [up-to-version :i64]] [:vec WatchEvent])
+(l/defschema db.watch/finish-changes-since [[events [:vec WatchEvent]] [from-version :i64] [limit :i64]] WatchResult)
 (l/defschema db.watch/changes-since
-  [[rows [:vec Row]] [from-version :i64] [prefix :string] [limit :i64]]
-  WatchResult)
+  ([[rows [:vec Row]] [from-version :i64] [prefix :string] [limit :i64]] WatchResult)
+  ([[rows [:vec Row]] [from-version :i64] [prefix :string] [limit :i64] [up-to-version :i64]] WatchResult))
 (l/defschema db.watch/default-limit [] :i64)
 (l/defschema db.watch/prefix-end-key [[prefix :string]] [:maybe :string])
 (l/defschema db.watch/rows-for-watch! [[engine Engine] [from-version :i64] [prefix :string]] [:vec Row])
@@ -733,22 +769,22 @@
            (l/have ord-mem (l/forall [ev WatchEvent] (l/iff (l/in? ev ordered) (l/in? ev matched)))
              :by [(l/intro ev) (l/simp [ordered watch/sort-events (sort-events-mem-iff matched [] ev)])])
            (l/refine
-             [(by (l/simp [res watch/changes-since])
+             [(by (l/simp [res watch/changes-since watch/finish-changes-since])
                   (l/exact (max-version-ge-fallback _ [from-v true])))
               (by (l/intro ev hev)
                   (l/have hev0 := hev)
-                  (l/simp [res watch/changes-since] :at hev)
+                  (l/simp [res watch/changes-since watch/finish-changes-since] :at hev)
                   (l/have in-ord := (take-whole-versions-subset ordered (max 1 limit) (by l/omega) ev hev))
                   (l/obtain [hgt hpre] := (sorted-ok ev in-ord))
                   (l/have hle := (max-version-ge-member (:events res) [from-v true] ev hev0))
-                  (l/simp [res watch/changes-since] :at hle)
-                  (l/exact [hgt (by (l/simp [res watch/changes-since]) (l/exact hle)) hpre]))
+                  (l/simp [res watch/changes-since watch/finish-changes-since] :at hle)
+                  (l/exact [hgt (by (l/simp [res watch/changes-since watch/finish-changes-since]) (l/exact hle)) hpre]))
               (by (l/intro hpos)
                   (l/have hnonempty := (Iff/mp List/length-pos-iff-exists-mem hpos))
                   (l/obtain [ev hev] := hnonempty)
                   (l/have hord-pos (< 0 (count ordered))
                     :by [(l/exact (list-length-pos-of-mem (Iff/mpr (ord-mem ev) hev)))])
-                  (l/simp [res watch/changes-since])
+                  (l/simp [res watch/changes-since watch/finish-changes-since])
                   (l/exact (prog hord-pos)))
               (by (l/intro r hr hmatch)
                   (l/have ev-in-m (l/in? (watch/row->event r) matched)
@@ -762,40 +798,40 @@
                      (l/have hnotle (not (<= (:version (watch/row->event r)) (:next-version res)))
                        :by [(l/intro hle)
                             (l/have hres-pos (< 0 (count (:events res)))
-                              :by [(l/simp [res watch/changes-since]) (l/exact hpage-pos)])
+                              :by [(l/simp [res watch/changes-since watch/finish-changes-since]) (l/exact hpage-pos)])
                             (l/have hpage-ne := (Iff/mp List/length-pos-iff-exists-mem hres-pos))
                             (l/rcases (max-version-is-attained (:events res) from-v) [heq [m hm-in hmeq]])
                             [(l/obtain [a ha] := hpage-ne)
                              (l/have ha-in := ha)
-                             (l/simp [res watch/changes-since] :at ha)
+                             (l/simp [res watch/changes-since watch/finish-changes-since] :at ha)
                              (l/obtain [hgt _] := (sorted-ok a (take-whole-versions-subset ordered (max 1 limit) (by l/omega) a ha)))
                              (l/have hge := (max-version-ge-member (:events res) [from-v true] a ha-in))
                              (l/rw [heq] :at hge)
                              l/omega]
                             [(l/have hmeq2 := hmeq)
                              (l/have hm2 := hm-in)
-                             (l/simp [res watch/changes-since] :at [hm2 hmeq2 hle])
+                             (l/simp [res watch/changes-since watch/finish-changes-since] :at [hm2 hmeq2 hle])
                              (l/have hr-in := (whole-ver m hm2 (watch/row->event r) ev-in-o (by l/omega)))
                              (l/exact (hin hr-in))]])
                      (l/simp [watch/row->event] :at hnotle)
                      l/omega]))
-              (by (l/simp [res watch/changes-since ordered matched]))])]} )
+              (by (l/simp [res watch/changes-since watch/finish-changes-since ordered matched]))])]} )
 
 (l/defmutant watch-changes-since-never-has-more
   "Proofs D-3 mutant: hardcoding `:has-more? false` causes watch callers to stop polling early."
-  watch/changes-since
+  watch/finish-changes-since
   {(> (count ordered) (count page)) false}
   {:noticed-by [watch-changes-since-sound]})
 
 (l/defmutant watch-drops-all-events
   "Proofs D-3 mutant: returning an empty page silently drops all matching watch events."
-  watch/changes-since
+  watch/finish-changes-since
   {(take-whole-versions ordered cap) (vec (take 0 ordered))}
   {:noticed-by [watch-changes-since-sound]})
 
 (l/defmutant watch-next-stuck
   "Proofs D-3 mutant: leaving `:next-version` stuck at `from-version` causes infinite replay loops."
-  watch/changes-since
+  watch/finish-changes-since
   {(max-version-of page from-version) from-version}
   {:noticed-by [watch-changes-since-sound]})
 
@@ -994,22 +1030,31 @@
    [:val [:maybe :i64]]])
 
 (l/defschema db.http-kv/hex-char [[n :i64]] :char)
+(l/defschema db.http-kv/hex-digit-str [[n :i64]] :string)
 (l/defschema db.http-kv/json-escape-char [[c :char]] :string)
+(l/defschema db.http-kv/json-escape-byte [[b :i64]] :string)
+(l/defschema db.http-kv/utf8-cont-byte? [[b :i64]] :bool)
+(l/defschema db.http-kv/utf8-seq-len-at [[s :string] [i :i64] [n :i64]] :i64)
+(l/defschema db.http-kv/json-str-at [[s :string] [i :i64] [acc :string]] :string)
+(l/defrecursion-fuel db.http-kv/json-str-at (inc (count s)))
+(l/defschema db.http-kv/json-str [[s :string]] :string)
+(l/defschema db.http-kv/hex-byte-digit [[code :i64]] :i64)
 (l/defschema db.http-kv/hex-digit [[c :char]] :i64)
-(l/defschema db.http-kv/percent-decode-at [[cs [:vec :char]] [i :nat] [acc :string]] :string)
-(l/defrecursion-fuel db.http-kv/percent-decode-at (inc (count cs)))
+(l/defschema db.http-kv/percent-decode-at [[s :string] [i :i64] [acc :string]] :string)
+(l/defrecursion-fuel db.http-kv/percent-decode-at (inc (count s)))
 (l/defschema db.http-kv/percent-decode [[s :string]] :string)
-(l/defschema db.http-kv/index-of-char-at [[cs [:vec :char]] [target :char] [i :nat]] [:maybe :nat])
-(l/defrecursion-fuel db.http-kv/index-of-char-at (inc (count cs)))
-(l/defschema db.http-kv/index-of-char [[s :string] [target :char]] [:maybe :nat])
-(l/defschema db.http-kv/ascii-lower-char [[c :char]] :char)
+(l/defschema db.http-kv/index-of-byte-at [[s :string] [target-byte :i64] [i :i64]] [:maybe :i64])
+(l/defrecursion-fuel db.http-kv/index-of-byte-at (inc (count s)))
+(l/defschema db.http-kv/index-of-char [[s :string] [target :char]] [:maybe :i64])
+(l/defschema db.http-kv/ascii-lower-byte [[code :i64]] :i64)
 (l/defschema db.http-kv/ascii-lower [[s :string]] :string)
-(l/defschema db.http-kv/ascii-ws? [[c :char]] :bool)
-(l/defschema db.http-kv/trim-start-idx [[cs [:vec :char]] [i :nat]] :nat)
-(l/defrecursion-fuel db.http-kv/trim-start-idx (inc (count cs)))
-(l/defschema db.http-kv/trim-end-idx [[cs [:vec :char]] [start :nat] [end :nat]] :nat)
-(l/defrecursion-fuel db.http-kv/trim-end-idx (inc (count cs)))
+(l/defschema db.http-kv/ascii-ws-byte? [[b :i64]] :bool)
+(l/defschema db.http-kv/trim-start-byte [[s :string] [i :i64]] :i64)
+(l/defrecursion-fuel db.http-kv/trim-start-byte (inc (count s)))
+(l/defschema db.http-kv/trim-end-byte [[s :string] [start :i64] [end :i64]] :i64)
+(l/defrecursion-fuel db.http-kv/trim-end-byte (inc (count s)))
 (l/defschema db.http-kv/ascii-trim [[s :string]] :string)
+(l/defschema db.http-kv/valid-header-name? [[s :string]] :bool)
 (l/defschema db.http-kv/parse-nonneg-digits [[s :string]] :i64)
 (l/defschema db.http-kv/parse-content-length-lines [[lines [:vec :string]]] :i64)
 (l/defschema db.http-kv/parse-opt-pos-int [[raw [:maybe :string]]] ParsedOptInt)
@@ -1078,26 +1123,35 @@
                   l/omega)])]})
 
 (l/defthm http-content-length-and-transfer-encoding-sound
-  "Specular DB D-4 & D-9: `parse-content-length-lines` rejects `Transfer-Encoding` with `-2`
-  (never treating chunked bodies as empty-body deletes), rejects duplicate `Content-Length`
-  (even when the first header is `0`) and malformed `Content-Length` with `-1`, and parses
-  valid single `Content-Length` headers exactly."
+  "Specular DB D-4, D-9 & Phase P.4 D-P4-2: `parse-content-length-lines` rejects `Transfer-Encoding`
+  with `-2`, rejects duplicate/malformed `Content-Length` AND non-ASCII header names with `-1`,
+  and parses valid single `Content-Length` headers exactly."
   []
   (and (= (http-kv/parse-content-length-lines ["Transfer-Encoding: chunked"]) -2)
        (= (http-kv/parse-content-length-lines ["Content-Length: 5" "Transfer-Encoding: chunked"]) -2)
        (= (http-kv/parse-content-length-lines ["Content-Length: 0" "Content-Length: 5"]) -1)
        (= (http-kv/parse-content-length-lines ["Content-Length: 5" "Content-Length: 5"]) -1)
        (= (http-kv/parse-content-length-lines ["Content-Length: abc"]) -1)
+       (= (http-kv/parse-content-length-lines [(str (bin/byte-str 195) (bin/byte-str 169) ": x")]) -1)
        (= (http-kv/parse-content-length-lines ["Content-Length: 0"]) 0)
        (= (http-kv/parse-content-length-lines ["Content-Length: 42"]) 42)
        (= (http-kv/parse-content-length-lines ["Host: localhost"]) 0))
   {:proof [l/decide-kernel]})
 
 (l/defthm http-percent-decode-and-query-int-parsing-sound
-  "Specular DB D-6 & D-8: `percent-decode` decodes `%XX` hex escapes and `+` spaces, and
-  `parse-opt-pos-int` / `parse-opt-nonneg-int` distinguish absent/empty params from malformed ones."
+  "Specular DB D-6, D-8 & Phase P.4 D-P4-1/D-P4-4: `percent-decode` decodes `%XX` hex escapes
+  as raw bytes (so `%C3%A9` yields exact 2 bytes `[195 169]`, never double-encoded UTF-8),
+  `json-str` safely escapes raw non-UTF-8 byte `0xFF`, `prefix-end-key` handles high-byte/non-ASCII
+  prefixes cleanly without throwing, and `parse-opt-pos-int` / `parse-opt-nonneg-int` distinguish
+  absent/empty params from malformed ones."
   []
   (and (= (http-kv/percent-decode "a%2Fb+c%20d") "a/b c d")
+       (= (count (http-kv/percent-decode "%C3%A9")) 2)
+       (= (bin/byte-at (http-kv/percent-decode "%C3%A9") 0) 195)
+       (= (bin/byte-at (http-kv/percent-decode "%C3%A9") 1) 169)
+       (= (http-kv/json-str (bin/byte-str 255)) "\"\\u00ff\"")
+       (= (watch/prefix-end-key (str (bin/byte-str 195) (bin/byte-str 169))) nil)
+       (= (watch/prefix-end-key "ab") (l/some-val "ac"))
        (= (http-kv/parse-opt-pos-int nil) {:ok true :val nil})
        (= (http-kv/parse-opt-pos-int (l/some-val "")) {:ok true :val nil})
        (= (http-kv/parse-opt-pos-int (l/some-val "10")) {:ok true :val (l/some-val 10)})
@@ -1128,7 +1182,8 @@
                          [(l/if [h6 (= (int c) 8)] [(l/simp :at h6) (l/simp [h1 h2 h3 h4 h5 h6 subs])]
                             [(l/if [h7 (= (int c) 12)] [(l/simp :at [h6 h7]) (l/simp [h1 h2 h3 h4 h5 h6 h7 subs])]
                                [(l/simp :at [h6 h7])
-                                (l/simp [h1 h2 h3 h4 h5 h6 h7 hlt subs string-length-push string-toList-push String/length-append String/toList-append])
+                                (l/simp [h1 h2 h3 h4 h5 h6 h7 hlt http-kv/hex-digit-str subs string-length-push string-toList-push String/length-append String/toList-append])
+                                (l/try-step l/omega)
                                 ])])])])])])])]} )
 
 (l/defmutant http-boot-prefix-ignores-boot-id

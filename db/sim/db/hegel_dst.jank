@@ -21,7 +21,9 @@
             [db.http-kv :as http-kv]
             [db.lease :as lease]
             [db.rows :as rows]
-            [jank2lean.hegel :as h]))
+            [db.watch :as watch]
+            [jank2lean.hegel :as h]
+            [raft.bin :as bin]))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Stateful MVCC + Lease + Bloom + Range-Scan DST
@@ -219,11 +221,20 @@
           :cur-v (h/draw-int-targeted tc -9223372036854775808 9223372036854775807)
           :ret-v (h/draw-int-targeted tc -9223372036854775808 9223372036854775807)})
        (fn [{:keys [row-v cur-v ret-v]}]
-         (let [exp? (lease/client-row-expired? row-v cur-v ret-v)]
-           (cond
-             (or (<= row-v 0) (<= ret-v 0) (< cur-v row-v)) (false? exp?)
-             ;; Safe non-overflowing mathematical check: cur-v - row-v >= ret-v
-             :else (= exp? (<= ret-v (- cur-v row-v))))))))))
+         (let [exp? (lease/client-row-expired? row-v cur-v ret-v)
+               ;; Phase P.3 Bug 3 regression: saturating-add-version & grant-expiry NEVER wrap i64!
+               sat (lease/saturating-add-version (max 0 cur-v) ret-v)
+               sat-ok? (and (<= (max 0 cur-v) sat) (<= sat 9223372036854775807))
+               resolved (lease/resolve-write (lease/encode-pending-grant ret-v "v") (max 0 cur-v))
+               res-ok? (and (lease/leased-bytes? resolved)
+                            (= (lease/decode-value resolved) "v")
+                            (<= (max 0 cur-v) (lease/decode-expires-at resolved)))]
+           (and sat-ok?
+                res-ok?
+                (cond
+                  (or (<= row-v 0) (<= ret-v 0) (< cur-v row-v)) (false? exp?)
+                  ;; Safe non-overflowing mathematical check: cur-v - row-v >= ret-v
+                  :else (= exp? (<= ret-v (- cur-v row-v)))))))))))
 
 (defn fuzz-http-and-backup!
   "Fuzz `db.http-kv` (HTTP/1.1 framing, Transfer-Encoding smuggling, duplicate
@@ -270,8 +281,25 @@
                ;; 5. Same-path DB recreation before incremental backup MUST NOT reuse SSTs
                ;; when incarnation differs, and MUST allow reuse when both path & incarnation match.
                same-src? (backup/same-source? dir dir inc-a inc-b)
-               backup-ok? (= same-src? (= inc-a inc-b))]
-           (and no-raw-c0? te-ok? dup-ok? frame-ok? backup-ok?)))))))
+               backup-ok? (= same-src? (= inc-a inc-b))
+               ;; 6. Phase P.3 / P.4 regressions: non-UTF-8 json-str, byte-safe percent-decode,
+               ;; non-ASCII header 400 rejection, non-ASCII watch prefix-end-key, and strict
+               ;; 16 KiB header cap even when CRLFCRLF is present.
+               raw-bin (str raw-str (bin/byte-str 255) (bin/byte-str 128))
+               bin-js (http-kv/json-str raw-bin)
+               bin-json-ok? (and (string? bin-js) (>= (count bin-js) 2))
+               pct (http-kv/percent-decode "%C3%A9")
+               pct-ok? (and (= (count pct) 2) (= (bin/byte-at pct 0) 195) (= (bin/byte-at pct 1) 169))
+               nonascii-hdr-ok? (= -1 (http-kv/parse-content-length
+                                        (str "GET /healthz HTTP/1.1\r\n" pct ": x\r\nContent-Length: 0")))
+               watch-prefix-ok? (nil? (watch/prefix-end-key (str raw-str pct)))
+               ;; 7. Phase P.3 Bug 2: project-visible-pairs never leaks L1:/P1: envelopes.
+               leaked? (let [exp-env (lease/encode-leased 1 "secret")
+                             plain-esc (lease/escape-plain "P1:hello")
+                             proj (lease/project-visible-pairs [["k1" exp-env] ["k2" plain-esc]] 5)]
+                         (not= proj [["k2" "P1:hello"]]))]
+           (and no-raw-c0? te-ok? dup-ok? frame-ok? backup-ok?
+                bin-json-ok? pct-ok? nonascii-hdr-ok? watch-prefix-ok? (not leaked?))))))))
 
 (defn -main
   "Standalone Hegel stateful DB DST runner (`lein run -m db.hegel-dst [cases]`)."

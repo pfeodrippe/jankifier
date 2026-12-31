@@ -226,7 +226,7 @@
   {:effects #{:throw :uncaught :try}
    :uses [perg/plain-value-escape-roundtrip-and-lease-isolation]
    :proof [(l/if [hemp (= v "")]
-             [(l/simp [client/put! client/put-raw! client/get client/raw-get
+             [(l/simp [client/put! client/put-raw! client/get client/raw-get lease/visible-value
                        hmem hemp List/getD-eq-getElem?-getD l/get-after-assoc])]
              [(l/have hrt := (perg/plain-value-escape-roundtrip-and-lease-isolation v 0 (by l/omega) (:version tx) hv))
               (l/have hnesc (not= (lease/escape-plain v) "")
@@ -245,16 +245,17 @@
       (and (= (l/result w1 (client/get tx key)) nil)
            (= (l/after w1 (client/get tx key)) w1))))
   {:effects #{:throw :uncaught :try}
-   :proof [(l/simp [client/delete! client/put-raw! client/get client/raw-get
+   :proof [(l/simp [client/delete! client/put-raw! client/get client/raw-get lease/visible-value
                     hmem List/getD-eq-getElem?-getD l/get-after-assoc])]})
 
 (l/defthm client-revoke-leased-tombstones-key
-  "`revoke-leased!` records an empty-string tombstone in `(:writes tx)` so subsequent
-  `get-leased` returns `nil`."
+  "`revoke-leased!` records an explicit empty-string tombstone `\"\"` in `(:writes tx)` so
+  subsequent `get-leased` returns `nil` (Phase P.6 H-7)."
   [[w :world] [tx FullTx] [key :string]]
   (l/given [hmem [(l/in-world? w (:writes tx)) "writes atom is allocated in world w"]]
     (let [w1 (l/after w (client/revoke-leased! tx key))]
-      (= (l/result w1 (client/get-leased tx key)) nil)))
+      (and (= (get (l/deref-in w1 (:writes tx)) key) "")
+           (= (l/result w1 (client/get-leased tx key)) nil))))
   {:effects #{:throw :uncaught :try}
    :proof [(l/simp [client/revoke-leased! client/delete! client/put-raw!
                     client/get-leased client/raw-get lease/visible-value
@@ -276,13 +277,15 @@
 
 (l/defthm client-attempt-readonly-commits-without-rpc
   "For ANY callback `f` that returns `[res w1]` without writing to `(:writes tx)`, `attempt!`
-  returns `{:done true :result res}` immediately without calling `commit!`."
+  returns `{:done true :result res}` immediately with world `w1` completely unchanged (ZERO RPC
+  or commit side effects, Phase P.6 H-7)."
   [[w :world] [w1 :world] [tx FullTx] [res :any] [f [:sefn FullTx :any]]]
   (l/given [hf [(= (f w tx) (except-ok (prod-mk res w1))) "callback f returns [res w1] without throwing"]
             hro [(empty? (l/deref-in w1 (:writes tx)))
                  "transaction write-set is empty after callback f"]]
     (and (l/returns? w (client/attempt! tx f))
-         (= (l/result w (client/attempt! tx f)) {:done true :result res})))
+         (= (l/result w (client/attempt! tx f)) {:done true :result res})
+         (= (l/after w (client/attempt! tx f)) w1)))
   {:effects #{:throw :uncaught :try}
    :proof [(l/simp [List/getD-eq-getElem?-getD] :at hro)
            (l/simp [client/attempt! hf hro List/getD-eq-getElem?-getD])]})
@@ -292,14 +295,16 @@
 ;; ---------------------------------------------------------------------------
 
 (l/defthm backup-refuses-existing-target-directory
-  "`backup/backup!` throws immediately when `dir` already exists on disk, without creating
-  or overwriting any files."
+  "`backup/backup!` throws immediately when `dir` already exists on disk, leaving world
+  completely unchanged after the existence check (zero files/dirs created, Phase P.6 H-7)."
   [[w :world] [conn FullClientConn] [least :i64] [dir :string] [d DbDiskHandle] [opts EngineOpts]]
-  (l/given [hdisk [(= (:db.io/disk opts) d) "opts selects disk handle d"]
-            hok [(l/returns? w (durable/file-exists? d dir)) "disk existence check succeeds"]
+  (l/given [hdisk [(= (:db.io/disk opts) d) "binds the injected disk handle so backup/backup! checks the same filesystem as the premise"]
+            hok [(l/returns? w (durable/file-exists? d dir)) "existence probe must return rather than throw so the overwrite guard runs"]
             hexists [(= (l/result w (durable/file-exists? d dir)) true)
-                     "backup target directory already exists"]]
-    (not (l/returns? w (backup/backup! conn least dir opts))))
+                     "exercises the overwrite-protection branch when the target backup path already exists"]]
+    (and (not (l/returns? w (backup/backup! conn least dir opts)))
+         (= (l/after w (backup/backup! conn least dir opts))
+            (l/after w (durable/file-exists? d dir)))))
   {:effects #{:throw :uncaught :try}
    :proof [(l/obtain [b w1 is1 _] := (l/returned hok))
            (l/simp [is1] :at hexists)
@@ -307,14 +312,17 @@
            (l/simp [backup/backup! hdisk is1])]})
 
 (l/defthm backup-verify-refuses-missing-manifest
-  "`backup/verify-backup!` throws immediately when `dir/files` does not exist on disk."
+  "`backup/verify-backup!` throws immediately when `dir/files` does not exist on disk,
+  leaving world unchanged after the existence check (Phase P.6 H-7)."
   [[w :world] [dir :string] [d DbDiskHandle] [opts EngineOpts]]
-  (l/given [hdisk [(= (:db.io/disk opts) d) "opts selects disk handle d"]
+  (l/given [hdisk [(= (:db.io/disk opts) d) "binds the injected disk handle so verify-backup! checks the same filesystem as the premise"]
             hok [(l/returns? w (durable/file-exists? d (engine/files-path dir)))
-                 "disk existence check succeeds"]
+                 "existence probe must return rather than throw so the missing-manifest guard runs"]
             hmissing [(= (l/result w (durable/file-exists? d (engine/files-path dir))) false)
-                      "backup directory has no manifest file"]]
-    (not (l/returns? w (backup/verify-backup! dir opts))))
+                      "exercises the rejection branch when no manifest exists in the backup directory"]]
+    (and (not (l/returns? w (backup/verify-backup! dir opts)))
+         (= (l/after w (backup/verify-backup! dir opts))
+            (l/after w (durable/file-exists? d (engine/files-path dir))))))
   {:effects #{:throw :uncaught}
    :proof [(l/obtain [b w1 is1 _] := (l/returned hok))
            (l/simp [is1] :at hmissing)
@@ -322,15 +330,37 @@
            (l/simp [backup/verify-backup! hdisk is1])]})
 
 (l/defthm backup-restore-refuses-existing-node-dir
-  "`backup/restore!` refuses to overwrite an already-initialized node directory."
+  "`backup/restore!` separately refuses BOTH (1) an already-initialized node directory AND
+  (2) a missing backup manifest, leaving world unchanged after the failing guard check (Phase P.6 H-7)."
   [[w :world] [id :i32] [from :string] [dir :string] [d DbDiskHandle] [opts EngineOpts]]
-  (l/given [hdisk [(= (:db.io/disk opts) d) "opts selects disk handle d"]
-            hfail [(not (l/returns? w (backup/restore-guards! d from dir)))
-                   "restore-guards! rejected existing node dir or missing backup manifest"]]
-    (not (l/returns? w (backup/restore! id from dir opts))))
+  (l/given [hdisk [(= (:db.io/disk opts) d) "binds the injected disk handle so restore! checks the same filesystem as the guard premises"]]
+    (and (l/=> (and (l/returns? w (node/made? d dir))
+                    (= (l/result w (node/made? d dir)) true))
+               (and (not (l/returns? w (backup/restore! id from dir opts)))
+                    (= (l/after w (backup/restore! id from dir opts))
+                       (l/after w (node/made? d dir)))))
+         (l/=> (and (l/returns? w (node/made? d dir))
+                    (= (l/result w (node/made? d dir)) false)
+                    (l/returns? (l/after w (node/made? d dir)) (durable/file-exists? d (engine/files-path from)))
+                    (= (l/result (l/after w (node/made? d dir)) (durable/file-exists? d (engine/files-path from))) false))
+               (and (not (l/returns? w (backup/restore! id from dir opts)))
+                    (= (l/after w (backup/restore! id from dir opts))
+                       (l/after (l/after w (node/made? d dir)) (durable/file-exists? d (engine/files-path from))))))))
   {:effects #{:throw :uncaught :try}
-   :proof [(l/obtain [e w1 is1] := (l/threw hfail))
-           (l/simp [backup/restore! hdisk is1])]})
+   :proof [(l/refine
+             [(by (l/intro [hok1 hmade])
+                  (l/obtain [b1 w1 is1 _] := (l/returned hok1))
+                  (l/simp [is1] :at hmade)
+                  (l/subst hmade)
+                  (l/simp [backup/restore! backup/restore-guards! hdisk is1]))
+              (by (l/intro [hok1 hnotmade hok2 hmissing])
+                  (l/obtain [b1 w1 is1 _] := (l/returned hok1))
+                  (l/simp [is1] :at [hnotmade hok2 hmissing])
+                  (l/subst hnotmade)
+                  (l/obtain [b2 w2 is2 _] := (l/returned hok2))
+                  (l/simp [is2] :at hmissing)
+                  (l/subst hmissing)
+                  (l/simp [backup/restore! backup/restore-guards! hdisk is1 is2]))])]})
 
 ;; ---------------------------------------------------------------------------
 ;; 4. Non-Vacuity Mutation Tests
@@ -341,6 +371,18 @@
   client/delete!
   {"" "x"}
   {:noticed-by [client-delete-then-get-returns-nil]})
+
+(l/defmutant client-revoke-leased-skips-tombstone
+  "Skipping `delete!` in `client/revoke-leased!` leaves no empty tombstone in `(:writes tx)` and MUST be caught (Phase P.6 H-7)."
+  client/revoke-leased!
+  {(delete! tx key) nil}
+  {:noticed-by [client-revoke-leased-tombstones-key]})
+
+(l/defmutant backup-mutant-allows-existing-dir
+  "Skipping the existing-directory guard in `backup/backup!` MUST be caught (Phase P.6 H-7)."
+  backup/backup!
+  {(durable/file-exists? d dir) false}
+  {:noticed-by [backup-refuses-existing-target-directory]})
 
 (l/defmutant backup-verify-mutant-skip-manifest-check
   "Skipping the missing-manifest guard in `verify-backup!` must be caught by `backup-verify-refuses-missing-manifest`."

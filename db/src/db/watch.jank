@@ -9,7 +9,8 @@
             [db.lease :as lease]
             [db.ranges :as ranges]
             [db.rows :as rows]
-            [db.txn :as txn]))
+            [db.txn :as txn]
+            [raft.bin :as bin]))
 
 (defn default-limit [] 256)
 
@@ -40,14 +41,21 @@
        (starts-with-prefix? (strip-user-key (:key row)) prefix)))
 
 (defn row->event
-  "Convert an internal MVCC `row` into a public changefeed event map, unescaping plain
-  `\"P1:\"` values transparently."
+  "Convert an internal MVCC `row` into a public changefeed event map, unwrapping
+  both plain `\"P1:\"` escapes and `\"L1:\"`/`\"L2:\"` lease envelopes via `lease/visible-value`
+  so raw internal envelope bytes never leak."
   [row]
   (let [v (:value row)]
-    {:key (strip-user-key (:key row))
-     :value (if (= v "") "" (lease/unescape-plain v))
-     :version (:version row)
-     :deleted? (= v "")}))
+    (if (= v "")
+      {:key (strip-user-key (:key row))
+       :value ""
+       :version (:version row)
+       :deleted? true}
+      (let [vis (lease/visible-value v (:version row))]
+        {:key (strip-user-key (:key row))
+         :value (if (nil? vis) "" vis)
+         :version (:version row)
+         :deleted? (nil? vis)}))))
 
 (defn event-before?
   "Canonical ascending order for changefeed events: oldest `:version` first, then `:key`."
@@ -74,8 +82,8 @@
   (reduce (fn [acc ev] (max acc (:version ev))) fallback events))
 
 (defn take-whole-versions
-  "Take up to `cap` sorted changefeed events WITHOUT splitting a multi-key transaction's
-  version across pages (Specular D-4 fix):
+  "Take up to `cap` sorted changefeed events without splitting a multi-key transaction's
+  version across pages:
   - If `(count ordered) <= cap`, return `ordered`.
   - Otherwise, if any event has `:version < boundary-version`, return all events strictly
     before `boundary-version` (guaranteeing `<= cap` and zero split versions).
@@ -92,22 +100,46 @@
         (filterv (fn [ev] (= (:version ev) cut-v)) ordered)))))
 
 (defn version-too-old?
-  "Specular D-5 fix: `rows/deleted-by?` garbage-collects tombstones at `version <= oldest`,
-  so a watch starting from `from-version < oldest` (when `oldest > 0`) could miss deletes
-  at `version == oldest` and must return `:too-old`."
+  "`rows/deleted-by?` garbage-collects tombstones at `version <= oldest`, so a watch
+  starting from `from-version < oldest` (when `oldest > 0`) could miss deletes at
+  `version == oldest` and must return `:too-old`."
   [from-version oldest]
   (and (pos? oldest) (< from-version oldest)))
 
-(defn changes-since
-  "Pure changefeed extraction over raw MVCC `rows`:
-  filters to user keys strictly after `from-version` matching `prefix`, sorts by ascending
-  `(:version, :key)`, slices on atomic version boundaries around `(max 1 limit)`, and
-  computes the resumable `:next-version`."
-  [rows from-version prefix limit]
+(defn expired-lease-events
+  "Synthesize deterministic expiry deletion events for any matching user key whose latest
+  MVCC row at `<= up-to-version` is a resolved `\"L1:\"` lease expiring in
+  `(from-version, up-to-version]`."
+  [rows from-version prefix up-to-version]
+  (let [latest (reduce (fn [m r]
+                         (if (and (user-row? r)
+                                  (<= (:version r) up-to-version)
+                                  (starts-with-prefix? (strip-user-key (:key r)) prefix))
+                           (let [uk (strip-user-key (:key r))
+                                 prev (get m uk)]
+                             (if (or (nil? prev) (> (:version r) (:version prev)))
+                               (assoc m uk r)
+                               m))
+                           m))
+                       {}
+                       rows)]
+    (reduce (fn [acc uk]
+              (let [r (get latest uk)
+                    v (:value r)]
+                (if (lease/leased-bytes? v)
+                  (let [exp (lease/decode-expires-at v)]
+                    (if (and (> exp from-version) (<= exp up-to-version))
+                      (conj acc {:key uk :value "" :version exp :deleted? true})
+                      acc))
+                  acc)))
+            []
+            (keys latest))))
+
+(defn finish-changes-since
+  "Sort, slice on atomic version boundaries around `(max 1 limit)`, and compute `:next-version`."
+  [events from-version limit]
   (let [cap (max 1 limit)
-        matched (mapv row->event
-                      (filterv (fn [r] (matching-row? r from-version prefix)) rows))
-        ordered (sort-events matched)
+        ordered (sort-events events)
         page (take-whole-versions ordered cap)
         has-more? (> (count ordered) (count page))
         next-v (max-version-of page from-version)]
@@ -115,32 +147,47 @@
      :next-version next-v
      :has-more? has-more?}))
 
+(defn changes-since
+  "Pure changefeed extraction over raw MVCC `rows`:
+  filters to user keys strictly after `from-version` matching `prefix`, sorts by ascending
+  `(:version, :key)`, slices on atomic version boundaries around `(max 1 limit)`, and
+  computes the resumable `:next-version`. When `up-to-version` is supplied, also emits
+  deterministic deletion events for leases that expired in `(from-version, up-to-version]`."
+  ([rows from-version prefix limit]
+   (let [matched (mapv row->event
+                       (filterv (fn [r] (matching-row? r from-version prefix)) rows))]
+     (finish-changes-since matched from-version limit)))
+  ([rows from-version prefix limit up-to-version]
+   (let [matched (mapv row->event
+                       (filterv (fn [r] (and (matching-row? r from-version prefix)
+                                             (<= (:version r) up-to-version)))
+                                rows))
+         expired (expired-lease-events rows from-version prefix up-to-version)]
+     (finish-changes-since (into matched expired) from-version limit))))
+
 (defn prefix-end-key
-  "Upper bound user key for prefix scanning, or nil for empty prefix."
+  "Byte-safe upper bound user key for prefix scanning, or nil when empty or last byte >= 0x7E
+  (operates strictly on bytes via `raft.bin`, never mixing byte `count` with codepoint `(vec s)`)."
   [prefix]
-  (if (empty? prefix)
-    nil
-    (let [n (count prefix)
-          last-code (int (nth (vec prefix) (dec n)))]
-      (if (< last-code 126)
-        (let [head (subs prefix 0 (dec n))
-              tail (str (char (inc last-code)))
-              res (str head tail)]
-          res)
-        nil))))
+  (let [n (count prefix)]
+    (if (= n 0)
+      nil
+      (let [last-code (bin/byte-at prefix (-' n 1))]
+        (if (< last-code 126)
+          (str (subs prefix 0 (-' n 1)) (bin/byte-str (+' last-code 1)))
+          nil)))))
 
 (defn rows-for-watch!
-  "Collect all raw MVCC rows in `engine` that could match `prefix` with version `> from-version`."
+  "Collect all raw MVCC rows in `engine` that could match `prefix` (including earlier lease
+  rows whose expiration falls after `from-version`)."
   [engine from-version prefix]
   (let [state (deref (:state engine))
         u-from (txn/user-key prefix)
         u-end (txn/end-key (prefix-end-key prefix))
         mem-rows (engine/recent-rows (:recent state) u-from u-end)]
     (reduce (fn [acc run]
-              (if (> (:newest run) from-version)
-                (let [nums (ranges/blocks-of-range (:index run) u-from u-end)]
-                  (ranges/rows-of-blocks! engine run acc nums))
-                acc))
+              (let [nums (ranges/blocks-of-range (:index run) u-from u-end)]
+                (ranges/rows-of-blocks! engine run acc nums)))
             mem-rows
             (:runs state))))
 
@@ -148,6 +195,7 @@
   "Extract resumable prefix changefeed events from `engine` starting strictly after `from-version`."
   [engine from-version prefix limit]
   (let [oldest (engine/oldest engine)
+        applied (engine/applied engine)
         eff-limit (if-let [lim limit]
                     (if (pos? lim) lim (default-limit))
                     (default-limit))
@@ -157,4 +205,5 @@
     (changes-since (rows-for-watch! engine from-version eff-prefix)
                    from-version
                    eff-prefix
-                   eff-limit)))
+                   eff-limit
+                   applied)))
