@@ -4,7 +4,9 @@
   and one that answers gets every byte once, in order."
   (:require [jank2lean :as l :refer [by ?_]]
             [lean.int :as Int]
+            [lean.list :as List]
             [lean.nat :as Nat]
+            [lean.option :as Option]
             [raft.guests :as guests]
             [raft.proof.bytes :as bytes]
             [raft.proof.guests :as guest-proofs]
@@ -270,7 +272,7 @@
 
 (l/defthm letting-in-over-tls-keeps-the-limit
   "However many knock, and at whichever door, there are never more than 256 who said nothing."
-  [[w :world] [door :i64] [listener :i32] [ctx :i32]]
+  [[w :world] [door :i32] [listener :i32] [ctx :i32]]
   (l/given [before (guest-proofs/guests-within-cap? w door)]
     (<= (guests/silent-at (l/deref-in (l/after w (tls/let-in! listener ctx)) guests/silent-guests) door) 256))
   {:proof [(l/unfold guest-proofs/guests-within-cap? :at before)
@@ -286,17 +288,161 @@
                                (fn [v [left new] now]
                                  (by (l/simp :at [now])
                                      (l/if [more (< 0 left)]
-                                       (l/if [room (< (guests/silent-at (l/deref-in v guests/silent-guests) (l/int listener)) 256)]
+                                       (l/if [room (< (guests/silent-at (l/deref-in v guests/silent-guests) listener) 256)]
                                          [(l/if [came (< 0 (l/result v (tls/accept! listener ctx)))]
                                             [(l/simp [more room came a-tls-accept-tells-no-guests guest-proofs/the-time-changes-nothing guests/room? guests/room-at? guests/max-silent guests/came!])
-                                             (l/refine (Nat/le-trans (guest-proofs/one-more-at-the-door-that-they-came-to _ _ (by l/assumption) _ (guest-proofs/a-descriptor-is-a-whole-number _) _) ?_))
-                                             (l/if [here (= (l/int listener) door)]
+                                             (l/refine (Nat/le-trans (guest-proofs/one-more-at-the-door-that-they-came-to _ _ _ _) ?_))
+                                             (l/if [here (= listener door)]
                                                [(l/subst here) l/simp l/omega]
                                                [(l/simp [here now])])]
                                             [(l/simp [more room came now a-tls-accept-tells-no-guests guest-proofs/the-time-changes-nothing guests/room? guests/room-at? guests/max-silent])])]
                                          [(l/simp [more room now guests/room? guests/room-at? guests/max-silent])])
                                        [(l/simp [more now])])))))
              (l/simp :at [kept]) (l/try-step (l/exact kept)))]})
+
+;; ---------------------------------------------------------------------------
+;; Whoever is hung up on is forgotten (raft.proof.doors has the same without TLS, and for
+;; whatever happens in between). The next link may get the same number.
+;; ---------------------------------------------------------------------------
+
+(l/defprop hung-up-on?
+  "The link `ssl` is closed, and on no list."
+  [[w :world] [ssl :i32]]
+  (and (l/in? ssl (l/deref-in w closed))
+       (= (contains? (l/deref-in w tls/tls-conns) ssl) false)
+       (not (l/in? ssl (l/deref-in w tls/tls-leaving)))
+       (= (contains? (l/deref-in w guests/inside) ssl) false)
+       (= (contains? (l/deref-in w guests/silent-guests) ssl) false)))
+
+(l/defthm whoever-is-closed-is-forgotten
+  [[w :world] [ssl :i32]]
+  (l/given [there [(= (contains? (l/deref-in w tls/tls-conns) ssl) true) "nobody is closed twice"]]
+    (hung-up-on? (l/after w (tls/close! ssl)) ssl))
+  {:proof [(l/simp :at [there])
+           (l/simp [tls/close! tls/should-free-ssl? guests/left! close-model hung-up-on? there l/get-after-dissoc])]})
+
+(l/deflemma whoever-is-forgotten-stays-so
+  [[w :world] [ssl :i32] [x :i32]]
+  (l/given [gone (hung-up-on? w x)]
+    (hung-up-on? (l/after w (tls/close! ssl)) x))
+  {:proof [(l/have either (or (= (contains? (l/deref-in w tls/tls-conns) ssl) true)
+                              (= (contains? (l/deref-in w tls/tls-conns) ssl) false))
+             :by [l/grind])
+           (l/obtain [a b c d e] := gone)
+           (l/rcases either [there nobody])
+           [(l/simp :at [b d e there])
+            (l/if [same (= x ssl)]
+              [(l/simp [tls/close! tls/should-free-ssl? guests/left! close-model hung-up-on? there same l/get-after-dissoc])]
+              [(l/simp [tls/close! tls/should-free-ssl? guests/left! close-model hung-up-on? there same l/get-after-dissoc])
+               (l/exact [a b c d e])])]
+           [(l/simp :at [nobody])
+            (l/simp [tls/close! tls/should-free-ssl? hung-up-on? nobody])
+            (l/simp :at [b d e])
+            (l/exact [a b c d e])]]})
+
+(defn hang-up-on! [links]
+  (doseq [ssl links]
+    (tls/close! ssl))
+  nil)
+(l/defschema hang-up-on! [[links [:vec :i32]]] :nil)
+
+(l/defprop came-through?
+  "`ssl` came through `door`, and is still here."
+  [[w :world] [ssl :i32] [door :i32]]
+  (= (List/lookup ssl (l/deref-in w guests/inside)) (l/some-val door)))
+
+(l/deflemma whoever-is-forgotten-stays-so-for-good
+  "However many are hung up on."
+  [[links [:vec :i32]] [w :world] [x :i32]]
+  (l/given [gone (hung-up-on? w x)]
+    (hung-up-on? (l/after w (hang-up-on! links)) x))
+  {:proof [(l/simp [hang-up-on!])
+           (l/refine (l/doseq-keeps
+                       (fn [v] (hung-up-on? v x))
+                       _ links
+                       (fn [acc ssl there so-far] ?_)
+                       _ ?_))
+           [(l/exact (whoever-is-forgotten-stays-so _ ssl x so-far))]
+           [(l/exact gone)]]})
+
+(l/deflemma the-others-keep-their-links
+  [[w :world] [ssl :i32] [x :i32]]
+  (l/given [other [(not= x ssl) "whoever is closed has none"]
+            there [(= (contains? (l/deref-in w tls/tls-conns) x) true) "who has no link gets none"]]
+    (= (contains? (l/deref-in (l/after w (tls/close! ssl)) tls/tls-conns) x) true))
+  {:proof [(l/have either (or (= (contains? (l/deref-in w tls/tls-conns) ssl) true)
+                              (= (contains? (l/deref-in w tls/tls-conns) ssl) false))
+             :by [l/grind])
+           (l/rcases either [here nobody])
+           [(l/simp :at [here])
+            (l/simp [tls/close! tls/should-free-ssl? guests/left! close-model here other l/get-after-dissoc])
+            (l/simp :at [there])
+            (l/exact there)]
+           [(l/simp :at [nobody])
+            (l/simp [tls/close! tls/should-free-ssl? nobody])
+            (l/simp :at [there])
+            (l/exact there)]]})
+
+(l/deflemma everybody-in-a-row-is-hung-up-on
+  [[links [:vec :i32]] [w :world] [x :i32]]
+  (l/given [one [(l/in? x links) "the others may stay"]
+            there [(= (contains? (l/deref-in w tls/tls-conns) x) true) "nobody is closed twice"]]
+    (hung-up-on? (l/after w (hang-up-on! links)) x))
+  {:proof [(l/induction links :generalizing [w] :ih ih
+             []           [(l/simp :at [one])]
+             [ssl & more] [(l/have now := (whoever-is-forgotten-stays-so-for-good more (l/after w (tls/close! ssl)) x))
+                           (l/have later := (ih (l/after w (tls/close! ssl))))
+                           (l/simp :only [hang-up-on!] :at now)
+                           (l/simp :only [hang-up-on!] :at later)
+                           (l/simp :only [hang-up-on! List/foldl-cons])
+                           (l/if [same (= x ssl)]
+                             [(l/subst same)
+                              (l/exact (now (whoever-is-closed-is-forgotten w x there)))]
+                             [(l/simp [same] :at one)
+                              (l/exact (later one (the-others-keep-their-links w ssl x same there)))])])]})
+
+(l/deflemma closing-the-door-itself-brings-nobody-back
+  [[w :world] [door :i32] [x :i32]]
+  (l/given [gone (hung-up-on? w x)]
+    (hung-up-on? (l/after w (tcp/close! door)) x))
+  {:proof [(l/obtain [a b c d e] := gone)
+           (l/simp :at [b d e])
+           (l/simp [tcp/close! guests/left! peer-links/close-model hung-up-on? l/get-after-dissoc a b c])
+           (l/if [same (= x door)]
+             (l/simp [same])
+             [(l/simp [same]) l/grind])]})
+
+(l/defthm a-closed-door-leaves-nobody-behind
+  "Everybody who came through it is hung up on, also those who wait for their answer or have only
+  a part of it."
+  [[w :world] [door :i32] [ssl :i32]]
+  (l/given [came (came-through? w ssl door)
+            there [(= (contains? (l/deref-in w tls/tls-conns) ssl) true) "whoever is let in has a link until it is closed"]]
+    (hung-up-on? (l/after w (tls/close-door! door)) ssl))
+  {:proof [(l/simp [tls/close-door!])
+           (l/refine (closing-the-door-itself-brings-nobody-back _ door ssl ?_))
+           (l/have one (l/in? ssl (l/result w (guests/who-came-through door)))
+             :by [(l/unfold came-through? :at came)
+                  (l/have here (= (contains? (l/deref-in w guests/inside) ssl) true)
+                    :by [(l/simp :only [came Option/something?])])
+                  (l/simp :at [here])
+                  (l/simp [guests/who-came-through l/get-by-lookup came here])])
+           (l/have all := (everybody-in-a-row-is-hung-up-on _ w ssl one there))
+           (l/simp [hang-up-on!] :at all)
+           (l/exact all)]})
+
+(l/defmutant a-closed-link-that-is-still-leaving
+  "Whoever was closed while it was leaving stayed on that list, and was closed once more when its
+  number was somebody else's."
+  tls/close!
+  {(filterv (fn [x] (not= x ssl)) links) links}
+  {:noticed-by [whoever-is-closed-is-forgotten]})
+
+(l/defmutant a-closed-door-with-people-inside
+  "Those who waited for an answer stayed connected to a server that was gone."
+  tls/close-door!
+  {(guests/who-came-through listener) []}
+  {:noticed-by [a-closed-door-leaves-nobody-behind]})
 
 ;; ---------------------------------------------------------------------------
 ;; Optional strict SAN / hostname verification (X509_VERIFY_PARAM_set1_host)

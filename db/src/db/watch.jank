@@ -45,17 +45,11 @@
   both plain `\"P1:\"` escapes and `\"L1:\"`/`\"L2:\"` lease envelopes via `lease/visible-value`
   so raw internal envelope bytes never leak."
   [row]
-  (let [v (:value row)]
-    (if (= v "")
-      {:key (strip-user-key (:key row))
-       :value ""
-       :version (:version row)
-       :deleted? true}
-      (let [vis (lease/visible-value v (:version row))]
-        {:key (strip-user-key (:key row))
-         :value (if (nil? vis) "" vis)
-         :version (:version row)
-         :deleted? (nil? vis)}))))
+  (let [vis (lease/visible-value (:value row) (:version row))]
+    {:key (strip-user-key (:key row))
+     :value (or vis "")
+     :version (:version row)
+     :deleted? (nil? vis)}))
 
 (defn event-before?
   "Canonical ascending order for changefeed events: oldest `:version` first, then `:key`."
@@ -106,34 +100,42 @@
   [from-version oldest]
   (and (pos? oldest) (< from-version oldest)))
 
+(defn written-again?
+  "Whether `rows` have a newer row than `row` for its key, of the version `version` at the
+  latest."
+  [rows row version]
+  (boolean (some (fn [other]
+                   (and (= (:key other) (:key row))
+                        (< (:version row) (:version other))
+                        (<= (:version other) version)))
+                 rows)))
+
+(defn expires?
+  "Whether the value of `row` is a lease that ran out after `from-version`, at `up-to-version` at
+  the latest, and that was the value of its key until then."
+  [rows row from-version up-to-version]
+  (and (lease/leased-bytes? (:value row))
+       (let [expires-at (lease/decode-expires-at (:value row))]
+         (and (< from-version expires-at)
+              (< (:version row) expires-at)
+              (<= expires-at up-to-version)
+              (not (written-again? rows row expires-at))))))
+
 (defn expired-lease-events
-  "Synthesize deterministic expiry deletion events for any matching user key whose latest
-  MVCC row at `<= up-to-version` is a resolved `\"L1:\"` lease expiring in
-  `(from-version, up-to-version]`."
+  "The deletions that nobody wrote: one for each lease of a key with `prefix` that ran out in
+  `(from-version, up-to-version]`. A later row of that key doesn't take it back, so who asks
+  late hears the same as who asked at once."
   [rows from-version prefix up-to-version]
-  (let [latest (reduce (fn [m r]
-                         (if (and (user-row? r)
-                                  (<= (:version r) up-to-version)
-                                  (starts-with-prefix? (strip-user-key (:key r)) prefix))
-                           (let [uk (strip-user-key (:key r))
-                                 prev (get m uk)]
-                             (if (or (nil? prev) (> (:version r) (:version prev)))
-                               (assoc m uk r)
-                               m))
-                           m))
-                       {}
-                       rows)]
-    (reduce (fn [acc uk]
-              (let [r (get latest uk)
-                    v (:value r)]
-                (if (lease/leased-bytes? v)
-                  (let [exp (lease/decode-expires-at v)]
-                    (if (and (> exp from-version) (<= exp up-to-version))
-                      (conj acc {:key uk :value "" :version exp :deleted? true})
-                      acc))
-                  acc)))
-            []
-            (keys latest))))
+  (mapv (fn [r]
+          {:key (strip-user-key (:key r))
+           :value ""
+           :version (lease/decode-expires-at (:value r))
+           :deleted? true})
+        (filterv (fn [r]
+                   (and (user-row? r)
+                        (starts-with-prefix? (strip-user-key (:key r)) prefix)
+                        (expires? rows r from-version up-to-version)))
+                 rows)))
 
 (defn finish-changes-since
   "Sort, slice on atomic version boundaries around `(max 1 limit)`, and compute `:next-version`."
@@ -147,23 +149,21 @@
      :next-version next-v
      :has-more? has-more?}))
 
+(defn all-changes
+  "All events for keys with `prefix` in `(from-version, up-to-version]`, in no order: what was
+  written, and the leases that ran out."
+  [rows from-version prefix up-to-version]
+  (into (mapv row->event
+              (filterv (fn [r] (and (matching-row? r from-version prefix)
+                                    (<= (:version r) up-to-version)))
+                       rows))
+        (expired-lease-events rows from-version prefix up-to-version)))
+
 (defn changes-since
-  "Pure changefeed extraction over raw MVCC `rows`:
-  filters to user keys strictly after `from-version` matching `prefix`, sorts by ascending
-  `(:version, :key)`, slices on atomic version boundaries around `(max 1 limit)`, and
-  computes the resumable `:next-version`. When `up-to-version` is supplied, also emits
-  deterministic deletion events for leases that expired in `(from-version, up-to-version]`."
-  ([rows from-version prefix limit]
-   (let [matched (mapv row->event
-                       (filterv (fn [r] (matching-row? r from-version prefix)) rows))]
-     (finish-changes-since matched from-version limit)))
-  ([rows from-version prefix limit up-to-version]
-   (let [matched (mapv row->event
-                       (filterv (fn [r] (and (matching-row? r from-version prefix)
-                                             (<= (:version r) up-to-version)))
-                                rows))
-         expired (expired-lease-events rows from-version prefix up-to-version)]
-     (finish-changes-since (into matched expired) from-version limit))))
+  "The first of `(all-changes ...)`, the oldest first: about `limit` of them, but never a part of
+  what one version changed. `:next-version` is where to go on."
+  [rows from-version prefix limit up-to-version]
+  (finish-changes-since (all-changes rows from-version prefix up-to-version) from-version limit))
 
 (defn prefix-end-key
   "Byte-safe upper bound user key for prefix scanning, or nil when empty or last byte >= 0x7E

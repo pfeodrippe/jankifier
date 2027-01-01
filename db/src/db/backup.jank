@@ -51,29 +51,23 @@
      (durable/replace! d (source-path dir) (bin/encode-frame {:of of :incarnation incarnation})))
    nil))
 
+(defn ask!
+  "What the node that `conn` is connected to says to the `question` of a copy."
+  [conn question]
+  (:reply (client/told! (client/ask! conn {:ask :copy :question question}))))
+
 (defn backup!
   "Copy the data of the node that `conn` is connected to into the directory `dir`, which is
   made. It has everything up to the version `least`, and maybe more. Returns the version."
   ([conn least dir]
    (backup! conn least dir {}))
   ([conn least dir opts]
-   (let [d (or (:db.io/disk opts) disk/os-disk)
-         ask! (fn [question] (:reply (client/told! (client/ask! conn {:ask :copy :question question}))))]
+   (let [d (or (:db.io/disk opts) disk/os-disk)]
      (when (durable/file-exists? d dir)
        (throw (ex-info (str "db: " dir " is there already") {:dir dir})))
      (durable/make-dir! d dir)
-     (let [first-reply (loop []
-                         (let [r (ask! {:say :files? :least least})]
-                           (if (and (some? r) (= (:say r) :files) (>= (:flushed (:told r)) least))
-                             r
-                             (recur))))
-           of (:of first-reply)
-           inc-tok (:incarnation first-reply)
-           seeded (assoc (copy/new-copy d dir least)
-                         :of of
-                         :told (:told first-reply))]
-       (copy/copy-all! seeded ask!)
-       (write-saved-source! d dir of inc-tok))
+     (let [copy (copy/copy-all! (copy/new-copy d dir least) (fn [question] (ask! conn question)))]
+       (write-saved-source! d dir (:of copy) (:incarnation copy)))
      (let [engine (engine/open-read-only! dir opts)]
        (check! engine)
        (engine/applied engine)))))
@@ -124,36 +118,61 @@
         :runs (count runs)
         :blocks blocks}))))
 
+(defn forget-source!
+  "When this returns, nothing in `dir` says any more that it has a backup, not even after a
+  power loss. Throws when that can't be done."
+  [d dir]
+  (doseq [path [(source-path dir) (engine/files-path dir)]]
+    (durable/done! (disk/delete-file! d path) "delete" path))
+  (durable/sync-dir! d dir)
+  nil)
+
+(defn forget-other-source!
+  "Files of this `incarnation` of the directory `of` are about to come into `dir`. If those that
+  are there are from elsewhere, nothing says any more that they are a backup: some of them will
+  be written over, and nobody may take the rest for whole if this stops halfway."
+  [d dir of incarnation]
+  (let [saved (read-saved-source d dir)]
+    (when-not (same-source? (:of saved) of (:incarnation saved) incarnation)
+      (forget-source! d dir))
+    nil))
+
+(defn ask-for!
+  "What the node that `conn` is connected to says to the `question` of a copy into `dir`, which
+  may have an earlier backup (forget-other-source!)."
+  [d dir conn question]
+  (let [reply (ask! conn question)]
+    (when (= (:say reply) :files)
+      (forget-other-source! d dir (:of reply) (:incarnation reply)))
+    reply))
+
 (defn incremental-backup!
-  "Incrementally copy data up to at least version `least` into `dir` (creating it if needed).
-  Immutable `.rows` files already present in `dir` from the SAME source directory and
-  incarnation with matching exact byte length are reused with zero network transfer; only
-  new SSTs are copied, then every block is verified via `check!`."
+  "Copy data up to at least version `least` into `dir`, which may have an earlier backup. Its
+  files that the node still has are not copied again, if they are from the same incarnation of
+  the same directory. Then every block is read and checked."
   ([conn least dir] (incremental-backup! conn least dir {}))
   ([conn least dir opts]
    (let [d (or (:db.io/disk opts) disk/os-disk)
-         ask! (fn [question] (:reply (client/told! (client/ask! conn {:ask :copy :question question}))))]
+         ask! (fn [question] (ask-for! d dir conn question))]
      (durable/make-dir! d dir)
-     (let [first-reply (loop []
-                         (let [r (ask! {:say :files? :least least})]
-                           (if (and (some? r) (= (:say r) :files) (>= (:flushed (:told r)) least))
-                             r
-                             (recur))))
-           told (:told first-reply)
-           of (:of first-reply)
-           inc-tok (:incarnation first-reply)
+     (let [{:keys [of incarnation told]} (loop []
+                                           (let [r (ask! {:say :files? :least least})]
+                                             (if (and (= (:say r) :files) (>= (:flushed (:told r)) least))
+                                               r
+                                               (recur))))
            saved (read-saved-source d dir)
-           reused (existing-run-bytes d dir (:runs told) (:of saved) of (:incarnation saved) inc-tok)
-           seeded (assoc (copy/new-copy d dir least)
-                         :of of
-                         :told told
-                         :have reused)]
-       (copy/copy-all! seeded ask!)
-       (write-saved-source! d dir of inc-tok)
+           reused (existing-run-bytes d dir (:runs told) (:of saved) of (:incarnation saved) incarnation)
+           copy (copy/copy-all! (assoc (copy/new-copy d dir least)
+                                       :of of
+                                       :incarnation incarnation
+                                       :told told
+                                       :have reused)
+                                ask!)]
+       (write-saved-source! d dir (:of copy) (:incarnation copy))
        (let [engine (engine/open! dir opts)]
          (check! engine)
          {:version (engine/applied engine)
-          :reused-files (count reused)
+          :reused-files (if (same-source? of (:of copy) incarnation (:incarnation copy)) (count reused) 0)
           :total-files (count (:runs (deref (:state engine))))})))))
 
 (defn first-entry!

@@ -1,0 +1,159 @@
+;; Each operation on numbers, on the edges of every mix of number types: jank does it, and Lean
+;; proves that the model gives the same.
+(ns numbers-as-in-jank
+  "The model's numbers are jank's: at 0, below it, and where 32 and 64 bits end. The few places
+  where they aren't are named here, and a proof that meets one says so in its assumptions."
+  (:require [clojure.string :as str]
+            [jankifier.math :as math]
+            [jank2lean :as l]
+            [jank2lean.runtime :as rt]))
+
+(def edges
+  {:i32 [math/i32-min -7 -1 0 1 2 33 math/i32-max]
+   :i64 [(inc math/i64-min) (dec math/i32-min) -7 0 3 math/i32-max math/u32-mod math/i64-max]
+   ;; A number from 0 on.
+   :nat [0 1 2 5 math/i32-max math/u31-mod math/u32-mod]})
+
+(defn fits? [v] (and (integer? v) (<= (inc math/i64-min) v) (<= v math/i64-max)))
+(defn wraps? [a b exact]
+  (not (if (and (math/i32? a) (math/i32? b)) (math/i32? exact) (fits? exact))))
+(defn past-2-to-53? [a] (> (abs a) 9007199254740992))
+
+(def differs
+  "Where the model has another number than jank, by the operation and the types it's given. A
+  proof that uses one of these says so in its assumptions (`l/note-int!` in the prover)."
+  {'[+ :nat :nat] (fn [a b] (wraps? a b (+' a b)))
+   '[* :nat :nat] (fn [a b] (wraps? a b (*' a b)))
+   '[inc :i32] (fn [a _] (= a math/i32-max))
+   '[dec :i32] (fn [a _] (= a math/i32-min))
+   ;; jank divides as floating-point numbers, which past 2^53 aren't exact.
+   'quot (fn [a b] (or (past-2-to-53? a) (past-2-to-53? b) (= [a b] [math/i32-min -1])))
+   ;; +' and *' go on past 64 bits, and -' wraps.
+   '-' (fn [a b] (and b (not (fits? (+' a (*' -1 b))))))
+   ;; jank shifts 64 bits, by what is left of the count mod 64. An i32 has 32 bits in the model,
+   ;; and a number from 0 on as many as it needs.
+   '[bit-shift-left :nat :nat] (fn [a b] (or (>= b 64) (not (fits? (reduce *' a (repeat b 2))))))
+   '[bit-shift-right :nat :nat] (fn [_ b] (>= b 64))
+   '[unsigned-bit-shift-right :nat :nat] (fn [_ b] (>= b 64))
+   '[bit-shift-left :i32 :i32] (constantly true)
+   '[bit-shift-right :i32 :i32] (constantly true)
+   '[unsigned-bit-shift-right :i32 :i32] (constantly true)})
+
+(defn asked
+  "What `op` is asked: numbers of `types`, for which jank gives a boolean or an i64."
+  [op types]
+  (let [two? (next types)
+        differs? (or (get differs (into [op] types)) (get differs op) (constantly false))
+        f (deref (resolve op))]
+    (for [a (get edges (first types)), b (if two? (get edges (second types)) [nil])
+          ;; (Nothing divides by 0: jank throws.)
+          :when (not (or (differs? a b) (and (= b 0) (contains? '#{quot rem mod} op))))
+          :let [args (if two? [a b] [a])
+                v (try (apply f args) (catch cpp/jank.runtime.object_ref _ nil))]
+          :when (or (boolean? v) (fits? v))]
+      [args v])))
+
+(def mixes
+  {1 [[:i32] [:i64] [:nat]]
+   2 (vec (for [a [:i32 :i64 :nat], b [:i32 :i64 :nat]] [a b]))})
+
+(defmacro as-in-jank
+  "For each of `ops`, taking `arity` numbers, and each mix of types a theorem: it gives what jank
+  gives. The result is compared with an i64 inside the function, so that nothing asks for its
+  type there."
+  [arity & ops]
+  `(do ~@(mapcat
+           (fn [[nm op]]
+             (mapcat
+               (fn [types]
+                 (let [f (symbol (str/join "-" (map name (into [nm] types))))
+                       rows (asked op types)
+                       yes-or-no? (boolean? (second (first rows)))
+                       params (vec (take arity '[a b]))
+                       call `(~op ~@params)
+                       all-params (if yes-or-no? params (conj params 'gives))
+                       body (if yes-or-no? call `(~'= ~call ~'gives))]
+                   (when (seq rows)
+                     [`(defn ~f ~all-params ~body)
+                      ;; Proofs know a function by its source, and this one is in no file.
+                      `(rt/register-macro-def! ~(str *ns* "/" f)
+                                               ~(pr-str (list 'defn f all-params
+                                                              (if yes-or-no?
+                                                                (cons op params)
+                                                                (list '= (cons op params) 'gives)))))
+                      `(l/defschema ~f ~(mapv vector all-params (conj types :i64)) :bool)
+                      `(l/defthm ~(symbol (str (name f) "-as-in-jank")) []
+                         (~'and ~@(map (fn [[args v]]
+                                         (if yes-or-no?
+                                           `(~'= (~f ~@args) ~v)
+                                           `(~'= (~f ~@args ~v) true)))
+                                       rows))
+                         {:proof [l/decide]})])))
+               (get mixes arity)))
+           (partition 2 ops))))
+
+(as-in-jank 2
+  sum + difference - product * exact-sum +' exact-difference -' exact-product *'
+  quotient quot remainder rem modulo mod smallest min largest max)
+
+(as-in-jank 2
+  bits-in-both bit-and bits-in-one bit-or bits-that-differ bit-xor
+  shifted-left bit-shift-left shifted-right bit-shift-right filled-with-0 unsigned-bit-shift-right)
+
+(as-in-jank 2
+  less < at-most <= more > at-least >= same = other not=)
+
+(as-in-jank 1
+  next-one inc one-before dec negated - exactly-negated -' without-sign abs all-bits-other bit-not
+  below-0 neg? above-0 pos? is-0 zero? is-even even? is-odd odd?)
+
+;; A number from 0 on, given where an i64 or an i32 is wanted: it becomes one once, whatever
+;; form it comes out of.
+(l/defstruct-model SomeNumbers [[:full? :bool] [:weight :nat]])
+
+(defn one-more [n] (+' n 1))
+(l/defschema one-more [[n :i64]] :i64)
+
+(defn one-more-in-32 [n] (+ n 1))
+(l/defschema one-more-in-32 [[n :i32]] :i32)
+
+(defn out-of-an-if [p xs] (one-more (if (:full? p) (count xs) (:weight p))))
+(l/defschema out-of-an-if [[p SomeNumbers] [xs [:vec :char]]] :i64)
+
+(defn out-of-an-if-in-32 [p xs] (one-more-in-32 (if (:full? p) (count xs) (:weight p))))
+(l/defschema out-of-an-if-in-32 [[p SomeNumbers] [xs [:vec :char]]] :i32)
+
+(defn out-of-a-let [p xs] (one-more (let [n (count xs)] n)))
+(l/defschema out-of-a-let [[p SomeNumbers] [xs [:vec :char]]] :i64)
+
+(defn out-of-a-do [p xs] (one-more (do (count xs))))
+(l/defschema out-of-a-do [[p SomeNumbers] [xs [:vec :char]]] :i64)
+
+(defn out-of-an-or [p xs] (one-more (or (when (:full? p) (count xs)) (:weight p))))
+(l/defschema out-of-an-or [[p SomeNumbers] [xs [:vec :char]]] :i64)
+
+(defn out-of-a-case [p xs] (one-more (case (count xs) 1 (count xs) 2 (:weight p) 7)))
+(l/defschema out-of-a-case [[p SomeNumbers] [xs [:vec :char]]] :i64)
+
+(defn out-of-a-cond-in-a-let [p xs]
+  (one-more (let [n (:weight p)]
+              (cond (empty? xs) 3
+                    (:full? p) n
+                    :else (count xs)))))
+(l/defschema out-of-a-cond-in-a-let [[p SomeNumbers] [xs [:vec :char]]] :i64)
+
+(defmacro comes-out-the-same
+  "Proves that each of `fs` gives, for a few parcels and texts, what it gives in jank."
+  [& fs]
+  `(do
+     ~@(map (fn [f]
+              `(l/defthm ~(symbol (str (name f) "-as-in-jank")) []
+                 (~'and ~@(for [parcel [{:full? true :weight 5} {:full? false :weight 5}]
+                                xs [[] [\a] [\a \b] [\a \b \c]]]
+                            `(~'= (~f ~parcel ~xs) ~((deref (resolve f)) parcel xs))))
+                 {:proof [l/decide]}))
+            fs)))
+
+(comes-out-the-same
+  out-of-an-if out-of-an-if-in-32 out-of-a-let out-of-a-do out-of-an-or out-of-a-case
+  out-of-a-cond-in-a-let)

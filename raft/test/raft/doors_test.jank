@@ -1,0 +1,125 @@
+;; Who comes to a node's servers and who goes, over real sockets. The system gives the number of a
+;; closed connection to the next one, so a server that remembers it hangs up on somebody else.
+(ns raft.doors-test
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is]]
+            [raft.bin :as bin]
+            [raft.guests :as guests]
+            [raft.http-obs :as http-obs]
+            [raft.rpc :as rpc]
+            [raft.server :as server]
+            [raft.tcp :as tcp]
+            [raft.transport :as transport]))
+
+(defn node
+  "A leader, alone."
+  []
+  (let [srv (server/new-server 1 [1] (transport/memory-network) {:election-timeout 1})]
+    (loop []
+      (server/tick! srv)
+      (when-not (server/leader? srv)
+        (tcp/sleep! 2)
+        (recur)))
+    srv))
+
+(defn drain!
+  "All that comes on `fd` until nothing more does: how much, and whether it ended with a hang-up."
+  [fd]
+  (loop [bytes 0 quiet 0]
+    (let [chunk (cpp/raft_tcp_raw_recv fd)
+          status (cpp/raft_tcp_raw_recv_status)]
+      (cond
+        (= 1 status) (recur (+ bytes (count chunk)) 0)
+        (neg? status) {:bytes bytes :hung-up? true}
+        (> quiet 50) {:bytes bytes :hung-up? false}
+        :else (do (tcp/sleep! 2) (recur bytes (inc quiet)))))))
+
+(defn answer-to
+  "What the HTTP server says to `request`, within `ms`; nil when it says nothing."
+  [http srv request ms]
+  (let [fd (tcp/connect! "127.0.0.1" (:port http))
+        end (+ (tcp/now-ms) ms)]
+    (when (pos? fd)
+      (try
+        (tcp/send-all-bounded! fd request)
+        (loop []
+          (http-obs/poll-http-server! http srv)
+          (let [chunk (cpp/raft_tcp_raw_recv fd)]
+            (cond
+              (seq chunk) chunk
+              (> (tcp/now-ms) end) nil
+              :else (do (tcp/sleep! 5) (recur)))))
+        (finally
+          (tcp/close! fd))))))
+
+(def health "GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+
+(deftest talkers-without-end-keep-nobody-out
+  (let [srv (node)
+        http (http-obs/start-http-server! 9451)
+        talkers (mapv (fn [i]
+                        (when (zero? (mod i 20)) (http-obs/poll-http-server! http srv))
+                        (tcp/connect! "127.0.0.1" 9451))
+                      (range (guests/max-silent)))
+        talk! (fn []
+                (doseq [fd talkers]
+                  (cpp/raft_tcp_raw_send fd "A" 0 1))
+                (http-obs/poll-http-server! http srv))]
+    (try
+      (dotimes [_ 6]
+        (talk!)
+        (tcp/sleep! 400))
+      (is (some? (answer-to http srv health 1000)))
+      (finally
+        (doseq [fd talkers] (tcp/close! fd))
+        (http-obs/close-http-server! http)))))
+
+(deftest a-closed-server-leaves-the-others-alone
+  (let [srv (node)
+        a (http-obs/start-http-server! 9452)]
+    (is (str/includes? (answer-to a srv health 1000) "200 OK"))
+    ;; b's sockets get the numbers of those whom a has answered.
+    (let [b (http-obs/start-http-server! 9453)]
+      (try
+        (http-obs/close-http-server! a)
+        (http-obs/close-http-server! a)
+        (is (str/includes? (or (answer-to b srv health 1000) "") "200 OK"))
+        (finally
+          (http-obs/close-http-server! b))))))
+
+(def long-text (apply str (repeat 3900 (apply str (repeat 1000 "x")))))
+
+(deftest half-an-answer-ends-with-its-server
+  (let [srv (node)
+        a (http-obs/start-http-server! 9454)
+        slow (tcp/connect! "127.0.0.1" 9454)]
+    (tcp/send-all-bounded! slow "GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n")
+    (tcp/sleep! 20)
+    (http-obs/poll-http-server-with! a srv long-text)
+    (http-obs/close-http-server! a)
+    (let [{:keys [bytes hung-up?]} (drain! slow)]
+      (is (< 0 bytes 3900000))
+      (is hung-up?))
+    (tcp/close! slow)
+    ;; Whoever gets the number of the half-answered one is not hung up on for it.
+    (let [b (http-obs/start-http-server! 9455)]
+      (try
+        (is (str/includes? (or (answer-to b srv health 1000) "") "200 OK"))
+        (finally
+          (http-obs/close-http-server! b))))))
+
+(deftest an-rpc-server-hangs-up-on-those-who-wait
+  (let [srv (server/new-server 1 [1 2 3] (transport/memory-network) {:election-timeout 1})
+        _ (server/start-election! srv (tcp/now-ms))
+        _ (swap! (:state srv) assoc :role :leader)
+        rpc-state (rpc/new-rpc-state {:max-pending 1 :wait-ms 100000})
+        a (rpc/start-rpc-server! 9456)
+        client (tcp/connect! "127.0.0.1" 9456)]
+    (tcp/send! client (bin/encode-frame {:op :read-index}))
+    (tcp/sleep! 20)
+    (dotimes [_ 3] (rpc/poll-rpc-server! a srv rpc-state))
+    (is (= 1 (count (deref (:waits rpc-state)))))
+    (rpc/close-rpc-server! a rpc-state)
+    (is (:hung-up? (drain! client)))
+    (is (= 0 (deref (:pending rpc-state)) (count (deref (:waits rpc-state)))))
+    (tcp/close! client)))

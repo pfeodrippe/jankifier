@@ -47,6 +47,7 @@ namespace lean_kernel {
   jank::runtime::object_ref read_source(jank::runtime::object_ref path);
   /* Whether the file was modified after this process started, so what was loaded from
    * it may not be what it says now. */
+  jank::runtime::object_ref source_there(jank::runtime::object_ref path);
   jank::runtime::object_ref changed_since_start(jank::runtime::object_ref path);
   jank::runtime::object_ref analyze_code(jank::runtime::object_ref code);
   jank::runtime::object_ref eval_file_captured(jank::runtime::object_ref path);

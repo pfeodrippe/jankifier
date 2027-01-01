@@ -1,12 +1,14 @@
 (ns raft.proof.guests
   "Proofs about those who open a connection to a node and say nothing (raft.guests, and
   raft.tcp/let-in!, which lets them in): there are never more than 256 of them at a door,
-  whatever happens, and nobody may stay without a word for more than ten seconds. So they can't
-  take the files that a node needs for its disk and its peers."
+  whatever happens, nobody may stay without a word for more than ten seconds, and at a full door
+  nobody for more than two without having said something valid. So they can't take the files that
+  a node needs for its disk and its peers, nor keep others out."
   (:require [jank2lean :as l :refer [by ?_]]
             [lean.false :as False]
             [lean.int :as Int]
             [lean.int32 :as Int32]
+            [lean.list :as List]
             [lean.nat :as Nat]
             [raft.guests :as guests]
             [raft.proof.link-schemas :refer [Guest]]
@@ -29,27 +31,73 @@
 ;; How long
 ;; ---------------------------------------------------------------------------
 
-(l/defthm a-silent-guest-is-let-go-after-ten-seconds
-  "And not before."
-  [[w :world] [door :i64] [conn :i64] [now :i64] [later :i64]]
+(l/defthm how-long-a-guest-may-stay
+  "Ten seconds without a word, but not longer than two at a full door."
+  [[w :world] [door :i32] [conn :i32] [now :i64] [later :i64]]
   (l/given [sane [(and (<= 0 now) (<= now later)) "monotonic timestamps are non-negative and non-decreasing"]]
-    (= (l/result (l/after w (guests/came! door conn now)) (guests/silent-too-long? conn later))
-       (< 10000 (- (l/int later) (l/int now)))))
-  {:proof [(l/simp [guests/came! guests/silent-too-long? l/get-after-assoc])
-           (l/simp [guests/silence-ms l/jank-sub l/jank-wrap32 l/jank-wrap64])
-           l/omega]})
+    (let [inside (l/after w (guests/came! door conn now))
+          stayed (- (l/int later) (l/int now))]
+      (= (l/result inside (guests/overstays? conn later))
+         (or (< 10000 stayed)
+             (and (< 2000 stayed)
+                  (not (l/result inside (guests/room? door))))))))
+  {:proof [(l/simp [guests/came! guests/overstays? guests/room? l/get-after-assoc])
+           (l/simp [guests/silence-ms guests/moment-ms l/jank-sub l/jank-wrap32 l/jank-wrap64])
+           l/grind]})
+
+(defn talks!
+  "`conn` says something at each of `times`, and nothing of it is valid."
+  [conn times]
+  (doseq [now times] (guests/heard! conn now)))
+(l/defschema talks! [[conn :i32] [times [:vec :i64]]] :nil)
+
+(l/defprop came-at?
+  "`conn` came to `door` at `now`, and said nothing valid since."
+  [[w :world] [door :i32] [conn :i32] [now :i64]]
+  (l/exists [guest Guest]
+    (and (= (List/lookup conn (l/deref-in w guests/silent-guests)) (l/some-val guest))
+         (= (:door guest) door)
+         (= (:came guest) now))))
+
+(l/defthm talking-keeps-no-place
+  "Whoever has been at a full door for more than two seconds without having said anything valid
+  is hung up on, however often it says something: those outside get in."
+  [[w :world] [door :i32] [conn :i32] [now :i64] [times [:vec :i64]] [later :i64]]
+  (l/given [sane [(and (<= 0 now) (<= now later)) "monotonic timestamps are non-negative and non-decreasing"]
+            long-ago [(< 2000 (- (l/int later) (l/int now))) "a guest has two seconds to say something valid"]
+            full [(= (l/result (l/after (l/after w (guests/came! door conn now)) (talks! conn times)) (guests/room? door)) false)
+                  "while there is room, a talker takes nobody's place"]]
+    (= (l/result (l/after (l/after w (guests/came! door conn now)) (talks! conn times)) (guests/overstays? conn later))
+       true))
+  {:proof [(l/have still (came-at? (l/after (l/after w (guests/came! door conn now)) (talks! conn times)) door conn now)
+             :by [(l/simp [talks!])
+                  (l/refine (l/doseq-keeps
+                              (fn [v] (came-at? v door conn now))
+                              _ times
+                              (fn [v time there so-far] ?_)
+                              _ ?_))
+                  [(l/unfold came-at? :at so-far)
+                   (l/obtain [guest found at came] := so-far)
+                   (l/simp [came-at? guests/heard! found l/get-after-assoc at came])]
+                  [(l/simp [came-at? guests/came! l/get-after-assoc])]])
+           (l/unfold came-at? :at still)
+           (l/obtain [guest found at came] := still)
+           (l/simp [guests/room?] :at [full])
+           (l/simp [guests/overstays? found at came full])
+           (l/simp [guests/moment-ms l/jank-sub l/jank-wrap32 l/jank-wrap64])
+           l/grind]})
 
 (l/defthm whoever-said-something-may-stay
-  [[w :world] [conn :i64] [later :i64]]
-  (= (l/result (l/after w (guests/known! conn)) (guests/silent-too-long? conn later)) false)
-  {:proof [(l/simp [guests/known! guests/silent-too-long? l/get-after-dissoc])]})
+  [[w :world] [conn :i32] [later :i64]]
+  (= (l/result (l/after w (guests/known! conn)) (guests/overstays? conn later)) false)
+  {:proof [(l/simp [guests/known! guests/overstays? l/get-after-dissoc])]})
 
 ;; ---------------------------------------------------------------------------
 ;; How many
 ;; ---------------------------------------------------------------------------
 
 (l/defthm one-more-at-the-door-that-they-came-to
-  [[guests [:map :i64 Guest]] [door :i64] [conn :i64] [guest Guest]]
+  [[guests [:map :i32 Guest]] [door :i32] [conn :i32] [guest Guest]]
   (<= (guests/silent-at (assoc guests conn guest) door)
       (+ (guests/silent-at guests door) (if (= (:door guest) door) 1 0)))
   {:proof [(l/unfold guests/silent-at)
@@ -58,7 +106,7 @@
            (l/exact most)]})
 
 (l/defthm no-more-when-one-is-known
-  [[guests [:map :i64 Guest]] [door :i64] [conn :i64]]
+  [[guests [:map :i32 Guest]] [door :i32] [conn :i32]]
   (<= (guests/silent-at (dissoc guests conn) door) (guests/silent-at guests door))
   {:proof [(l/unfold guests/silent-at)
            (l/exact (l/count-after-dissoc (fn [guest] (= (:door guest) door)) guests conn))]})
@@ -77,20 +125,14 @@
   (= (l/after w (tcp/now-ms)) w)
   {:proof [(l/simp [tcp/now-ms clock-model])]})
 
-(l/defthm a-descriptor-is-a-whole-number [[fd :i32]]
-  (and (<= -9223372036854775808 (l/int fd)) (<= (l/int fd) 9223372036854775807))
-  {:proof [(l/have low := (Int32/value-at-least fd))
-           (l/have high := (Int32/value-below fd))
-           l/omega]})
-
 (l/defprop guests-within-cap?
   "Open silent connections on listening socket `door` do not exceed the 256-slot cap."
-  [[w :world] [door :i64]]
+  [[w :world] [door :i32]]
   (<= (guests/silent-at (l/deref-in w guests/silent-guests) door) 256))
 
 (l/defthm letting-in-keeps-the-limit
   "However many knock, and at whichever door."
-  [[w :world] [door :i64] [listener :i32]]
+  [[w :world] [door :i32] [listener :i32]]
   (l/given [before (guests-within-cap? w door)]
     (<= (guests/silent-at (l/deref-in (l/after w (tcp/let-in! listener)) guests/silent-guests) door) 256))
   {:proof [(l/unfold guests-within-cap? :at before)
@@ -106,11 +148,11 @@
                                (fn [v [left new] now]
                                  (by (l/simp :at [now])
                                      (l/if [more (< 0 left)]
-                                       (l/if [room (< (guests/silent-at (l/deref-in v guests/silent-guests) (l/int listener)) 256)]
+                                       (l/if [room (< (guests/silent-at (l/deref-in v guests/silent-guests) listener) 256)]
                                          [(l/if [came (< 0 (l/result v (tcp/accept! listener)))]
                                             [(l/simp [more room came an-accept-tells-no-guests a-new-link-tells-no-guests the-time-changes-nothing guests/room? guests/room-at? guests/max-silent guests/came!])
-                                             (l/refine (Nat/le-trans (one-more-at-the-door-that-they-came-to _ _ (by l/assumption) _ (a-descriptor-is-a-whole-number _) _) ?_))
-                                             (l/if [here (= (l/int listener) door)]
+                                             (l/refine (Nat/le-trans (one-more-at-the-door-that-they-came-to _ _ _ _) ?_))
+                                             (l/if [here (= listener door)]
                                                [(l/subst here) l/simp l/omega]
                                                [(l/simp [here now])])]
                                             [(l/simp [more room came now an-accept-tells-no-guests a-new-link-tells-no-guests the-time-changes-nothing guests/room? guests/room-at? guests/max-silent])])]
@@ -134,22 +176,22 @@
   (doseq [event events] (happens! event)))
 (l/defschema all-happens! [[events [:vec Event]]] :nil)
 
-(l/defthm an-event-keeps-the-limit [[w :world] [door :i64] [event Event]]
+(l/defthm an-event-keeps-the-limit [[w :world] [door :i32] [event Event]]
   (l/given [before (guests-within-cap? w door)]
     (<= (guests/silent-at (l/deref-in (l/after w (happens! event)) guests/silent-guests) door) 256))
   {:proof [(l/if [knock (= (:what event) :knock)]
              [(l/simp [happens! knock])
-              (l/exact (letting-in-keeps-the-limit w door (by l/assumption) (:who event) before))]
+              (l/exact (letting-in-keeps-the-limit w door (:who event) before))]
              [(l/unfold guests-within-cap? :at before)
               (l/if [word (= (:what event) :word)]
                 [(l/simp [happens! word guests/known!])
-                 (l/exact (Nat/le-trans (no-more-when-one-is-known _ door (by l/assumption) _ (a-descriptor-is-a-whole-number _)) before))]
-                [(l/simp [happens! knock word tcp/close! guests/known! close-model])
-                 (l/exact (Nat/le-trans (no-more-when-one-is-known _ door (by l/assumption) _ (a-descriptor-is-a-whole-number _)) before))])])]})
+                 (l/exact (Nat/le-trans (no-more-when-one-is-known _ door _) before))]
+                [(l/simp [happens! knock word tcp/close! guests/left! close-model])
+                 (l/exact (Nat/le-trans (no-more-when-one-is-known _ door _) before))])])]})
 
 (l/defthm never-more-than-256-silent-guests-at-a-door
   "After any events, in any order."
-  [[w :world] [door :i64] [events [:vec Event]]]
+  [[w :world] [door :i32] [events [:vec Event]]]
   (l/given [nobody-yet [(empty? (l/deref-in w guests/silent-guests))
                         "server boots with zero open silent guest connections"]]
     (<= (guests/silent-at (l/deref-in (l/after w (all-happens! events)) guests/silent-guests) door) 256))
@@ -158,7 +200,7 @@
            (l/refine (l/doseq-keeps
                        (fn [v] (<= (guests/silent-at (l/deref-in v guests/silent-guests) door) 256))
                        _ events
-                       (fn [acc event there so-far] (an-event-keeps-the-limit _ door (by l/assumption) event so-far))
+                       (fn [acc event there so-far] (an-event-keeps-the-limit _ door event so-far))
                        _ (by (l/simp [nobody-yet guests/silent-at]))))]})
 
 ;; ---------------------------------------------------------------------------
@@ -170,7 +212,7 @@
   [[w :world] [doors [:vec :i32]] [door :i32]]
   (= (l/in? door (l/result w (guests/open-doors doors)))
      (and (l/in? door doors)
-          (l/result w (guests/room? (l/int door)))))
+          (l/result w (guests/room? door))))
   {:proof [(l/simp [guests/open-doors guests/room?])]})
 
 ;; ---------------------------------------------------------------------------
@@ -211,6 +253,18 @@
 
 (l/defmutant a-guest-who-may-stay-for-ever
   "A connection that said nothing was kept until its peer closed it."
-  guests/silent-too-long?
+  guests/overstays?
   {(> (- now (:since guest)) (silence-ms)) false}
-  {:noticed-by [a-silent-guest-is-let-go-after-ten-seconds]})
+  {:noticed-by [how-long-a-guest-may-stay]})
+
+(l/defmutant a-talker-that-keeps-its-place
+  "One byte now and then was enough to stay: 256 talkers kept everybody else out."
+  guests/overstays?
+  {(not (room-at? guests (:door guest))) false}
+  {:noticed-by [talking-keeps-no-place]})
+
+(l/defmutant a-talker-that-comes-again-and-again
+  "Whoever says something counts as if it had only just come."
+  guests/heard!
+  {(assoc g :since now) (assoc g :since now :came now)}
+  {:noticed-by [talking-keeps-no-place]})

@@ -1,0 +1,1176 @@
+(ns db.proof.packing
+  "Keys that are made of parts (db.tuple): whatever parts one packs, one gets back, the keys sort
+  like their parts, and the range of a subspace has its keys and no others."
+  (:require [clojure.string :as str]
+            [db.tuple :as tuple]
+            [jank2lean :as l :refer [<- by ?_]]
+            [lean.and :as And]
+            [lean.char :as Char]
+            [lean.core :as lean :refer [Int]]
+            [lean.eq :as Eq]
+            [lean.false :as False]
+            [lean.iff :as Iff]
+            [lean.int :as Int]
+            [lean.list :as List]
+            [lean.nat :as Nat]
+            [lean.or :as Or]
+            [lean.order :as Order]
+            [lean.string :as String]
+            [lean.uint32 :as UInt32]
+            [raft.bin :as bin]
+            [raft.proof.bytes :as bytes]))
+
+(l/defstruct-model Subspace [[:prefix :string]])
+(l/defstruct-model Found [[:value :string] [:next :i64]])
+
+(l/defschema db.tuple/tag-nil [] :string)
+(l/defschema db.tuple/tag-false [] :string)
+(l/defschema db.tuple/tag-true [] :string)
+(l/defschema db.tuple/tag-int [] :string)
+(l/defschema db.tuple/tag-str [] :string)
+(l/defschema db.tuple/flip-sign-u32 [[u :i64]] :i64)
+(l/defschema db.tuple/i64->hi-lo [[x :i64]] [:pair :i64 :i64])
+(l/defschema db.tuple/hi-lo->i64 [[hi :i64] [lo :i64]] :i64)
+(l/defschema db.tuple/encode-u32-5 [[u :i64]] :string)
+(l/defschema db.tuple/decode-u32-5 [[s :string] [off :i64]] :i64)
+(l/defschema db.tuple/encode-i64 [[x :i64]] :string)
+(l/defschema db.tuple/decode-i64-at [[s :string] [off :i64]] :i64)
+(l/defschema db.tuple/byte-0 [] :string)
+(l/defschema db.tuple/end-of-string [] :string)
+(l/defschema db.tuple/escape-byte [[b :i64]] :string)
+(l/defschema db.tuple/encode-string [[s :string]] :string)
+(l/defschema db.tuple/decode-string-from [[raw :string] [i :i64] [parts [:vec :string]]] Found)
+(l/defrecursion-fuel db.tuple/decode-string-from (inc (count raw)))
+(l/defschema db.tuple/decode-string-at [[raw :string] [off :i64]] Found)
+(l/defschema db.tuple/encode-elem [[x :any]] :string)
+(l/defschema db.tuple/pack [[elems [:vec :any]]] :string)
+(l/defschema db.tuple/unpack-from [[raw :string] [i :i64] [acc [:vec :any]]] [:vec :any])
+(l/defrecursion-fuel db.tuple/unpack-from (inc (count raw)))
+(l/defschema db.tuple/unpack [[raw :string]] [:vec :any])
+(l/defschema db.tuple/subspace [[prefix-elems [:vec :any]]] Subspace)
+(l/defschema db.tuple/subspace-pack [[sub Subspace] [elems [:vec :any]]] :string)
+(l/defschema db.tuple/subspace-unpack [[sub Subspace] [key :string]] [:vec :any])
+(l/defschema db.tuple/subspace-range [[sub Subspace]] [:pair :string :string])
+
+(l/deflemma the-bytes-in-turn
+  [[s :string]]
+  (= (mapv (fn [i] (tuple/escape-byte (bin/byte-at s i))) (range (count s)))
+     (mapv (fn [c] (tuple/escape-byte (int c))) (vec s)))
+  {:proof [(l/refine (List/same-lookups-same-list ?_))
+           (l/intro i)
+           (l/if [inside (< i (count (vec s)))]
+             [(l/have inside-too := inside)
+              (l/simp :only [String/length-toList] :at inside-too)
+              (l/have there (not (l/=> (<= 0 (l/int i)) (<= (l/int (count s)) (l/int i)))) :by [l/omega])
+              (l/simp [l/range-def bin/byte-at bytes/byte-at inside-too])
+              (l/have before-the-end (not (<= (count s) i)) :by [l/omega])
+              (l/simp [there (List/lookup-inside inside) before-the-end])]
+             [(l/have outside := inside)
+              (l/simp :only [String/length-toList] :at outside)
+              (l/rw [(List/lookup-outside (by (l/simp) l/omega)) (List/lookup-outside (by (l/simp) l/omega))])])]})
+
+;; ---------------------------------------------------------------------------
+;; Strings
+;; ---------------------------------------------------------------------------
+
+(l/defprop all-bytes?
+  "Whether each character of `chars` is a byte, as it is in each string of jank."
+  [[chars [:vec :char]]]
+  (l/forall [c :in chars] (< (int c) 256)))
+
+(l/defspec escaped
+  "How `chars` are in a packed string."
+  [[chars [:vec :char]]] :string
+  (str/join (mapv (fn [c] (tuple/escape-byte (int c))) chars)))
+
+(l/deflemma what-a-packed-string-is
+  [[s :string]]
+  (= (tuple/encode-string s) (str (tuple/tag-str) (escaped (vec s)) "\u0000\u0000"))
+  {:proof [(l/have two-0s (= (tuple/end-of-string) "\u0000\u0000") :by [l/decide-kernel])
+           (l/simp [tuple/encode-string escaped two-0s (the-bytes-in-turn s)])]})
+
+(l/deflemma one-more-is-escaped
+  [[c :char] [more [:vec :char]]]
+  (= (escaped (cons c more)) (str (tuple/escape-byte (int c)) (escaped more)))
+  {:proof [(l/simp [escaped])]})
+
+(l/deflemma the-byte-0-is-written
+  []
+  (and (= (tuple/escape-byte 0) "\u0000\u0001") (= (vec (tuple/byte-0)) [(char 0)]))
+  {:proof [l/decide-kernel]})
+
+(l/deflemma another-byte-is-written
+  [[c :char]]
+  (l/given [byte [(< (Char/toNat c) 256) "c is a byte"]
+            other [(not= (Char/toNat c) 0) "but not 0"]]
+    (and (= (tuple/escape-byte (Char/toNat c)) (bin/byte-str (Char/toNat c)))
+         (= (vec (bin/byte-str (Char/toNat c))) [c])))
+  {:proof [(l/have one := (bytes/a-byte-is-one-char (Char/toNat c) (by l/omega)))
+           (l/simp :only [Int/nat-as-int-and-back Char/of-its-number] :at one)
+           (l/refine [?_ one])
+           (l/simp [tuple/escape-byte other])]})
+
+(l/deflemma reading-on
+  "From where the rest of a packed string starts, it is read to its end."
+  [[chars [:vec :char]] [depth :nat] [raw :string] [i :nat] [parts [:vec :string]]]
+  (l/given [here (bytes/at? raw i (str (escaped chars) "\u0000\u0000"))
+            are-bytes (all-bytes? chars)
+            enough [(< (count chars) depth) "there are more rounds than characters"]]
+    (and (= (vec (:value (l/to-depth depth (tuple/decode-string-from raw i parts))))
+            (into (vec (str/join parts)) chars))
+         (= (:next (l/to-depth depth (tuple/decode-string-from raw i parts)))
+            (+ i (count (escaped chars)) 2))))
+  {:proof [(l/induction chars :generalizing [depth i parts] :ih ih
+             []       [(l/cases depth)
+                       [(l/simp :at enough)]
+                       [(l/simp [escaped] :at here)
+                        (l/have first-0 := (bytes/the-byte-at raw i "\u0000\u0000" 0 here (by (l/simp))))
+                        (l/have then-0 := (bytes/the-byte-at raw i "\u0000\u0000" 1 here (by (l/simp))))
+                        (l/simp :at [first-0 then-0])
+                        (l/have inside := (And/left here))
+                        (l/simp :at inside)
+                        (l/have not-the-end (not (<= (count raw) i)) :by [l/omega])
+                        (l/simp [tuple/decode-string-from first-0 then-0 escaped not-the-end])]]
+             [c & more] [(l/cases depth)
+                         [(l/simp :at enough)]
+                         [(l/simp :at enough)
+                          (l/have c-is (< (Char/toNat c) 256) :by [(l/have c-in := (are-bytes c List/first-is-in)) l/omega])
+                          (l/have are-too (all-bytes? more) :by [(l/intro x x-in) (l/exact (are-bytes x (List/in-rest c x-in)))])
+                          (l/rw [(one-more-is-escaped c more) String/append-assoc] :at here)
+                          (l/obtain [is-c is-more] := (bytes/at-one-after-the-other raw i _ _ here))
+                          (l/if [zero (= (Char/toNat c) 0)]
+                            [(l/obtain [written is-0] := the-byte-0-is-written)
+                             (l/have c-0 (= (char 0) c) :by [(l/have made := (Char/of-its-number c))
+                                                             (l/rw [zero] :at made)
+                                                             (l/exact made)])
+                             (l/rw [c-0] :at is-0)
+                             (l/simp [zero written] :at [is-c is-more])
+                             (l/have first-0 := (bytes/the-byte-at raw i _ 0 is-c (by (l/simp))))
+                             (l/have then-1 := (bytes/the-byte-at raw i _ 1 is-c (by (l/simp))))
+                             (l/simp :at [first-0 then-1])
+                             (l/have inside := (And/left is-c))
+                             (l/simp :at inside)
+                             (l/have not-the-end (not (<= (count raw) i)) :by [l/omega])
+                             (l/obtain [says ends] := (ih _ (+ i 2) (conj parts (tuple/byte-0)) is-more are-too (by l/omega)))
+                             (l/simp [is-0] :at [says ends])
+                             (l/simp [tuple/decode-string-from first-0 then-1 not-the-end one-more-is-escaped zero written says ends])
+                             l/omega]
+                            [(l/obtain [written is-c-too] := (another-byte-is-written c c-is zero))
+                             (l/obtain [is-byte then] := (bytes/the-kind-and-the-rest raw i (Char/toNat c) _
+                                                           (by l/omega) (by (l/rw [(<- written)]) (l/exact here))))
+                             (l/have inside := (And/left then))
+                             (l/have not-the-end (not (<= (count raw) i)) :by [l/omega])
+                             (l/obtain [says ends] := (ih _ (+ i 1) (conj parts (bin/byte-str (Char/toNat c))) then are-too (by l/omega)))
+                             (l/simp [is-c-too] :at [says ends])
+                             (l/simp [tuple/decode-string-from one-more-is-escaped written says ends is-byte zero not-the-end
+                                      bytes/a-byte-takes-1])
+                             l/omega])]])]})
+
+(l/deflemma no-fewer-when-escaped
+  [[chars [:vec :char]]]
+  (<= (count chars) (count (escaped chars)))
+  {:proof [(l/induction chars :ih ih
+             []         (l/simp)
+             [c & more] [(l/rw [one-more-is-escaped])
+                         (l/have one (<= 1 (count (tuple/escape-byte (int c)))) :by
+                           [(l/simp :only [tuple/escape-byte])
+                            (l/split)
+                            [(l/simp)]
+                            [(l/simp [bin/byte-str bytes/byte-str])]])
+                         (l/simp :only [String/length-append List/length-cons])
+                         l/omega])]})
+
+(l/deflemma a-packed-string-is-read-back
+  [[raw :string] [p :nat] [s :string]]
+  (l/given [here (bytes/at? raw p (tuple/encode-string s))
+            are-bytes (all-bytes? (vec s))]
+    (and (= (:value (tuple/decode-string-at raw p)) s)
+         (= (:next (tuple/decode-string-at raw p)) (+ p (count (tuple/encode-string s))))))
+  {:proof [(l/rw [what-a-packed-string-is String/append-assoc] :at here)
+           (l/obtain [tag text] := (bytes/at-one-after-the-other raw p _ _ here))
+           (l/have tag-takes-1 (= (count (tuple/tag-str)) 1) :by [l/decide-kernel])
+           (l/rw [tag-takes-1] :at text)
+           (l/have fits := (And/left text))
+           (l/simp :only [String/length-append] :at fits)
+           (l/have no-fewer := (no-fewer-when-escaped (vec s)))
+           (l/obtain [says ends] := (reading-on (vec s) (+ (count raw) 1) raw (+ p 1) [] text are-bytes (by l/omega)))
+           (l/simp :at [says ends])
+           (l/have long (= (l/int (count (tuple/encode-string s))) (+ (+ 1 (l/int (count (escaped (vec s))))) 2))
+             :by [(l/simp [what-a-packed-string-is tag-takes-1])])
+           (l/have whole (= (tuple/decode-string-from raw (+ p 1) [])
+                            (l/to-depth (+ (count raw) 1) (tuple/decode-string-from raw (+ p 1) []))) := l/rfl)
+           (l/simp :only [tuple/decode-string-at whole])
+           (l/refine [((Iff/forward String/same-chars-same-string) says) ?_])
+           (l/rw [ends])
+           l/omega]})
+
+;; ---------------------------------------------------------------------------
+;; Numbers
+;; ---------------------------------------------------------------------------
+
+(l/deflemma i64-halves-exact
+  "Exact unsigned 32-bit half decomposition of any signed `i64`."
+  [[n :i64]]
+  (and (<= 0 (bin/u64-hi n)) (< (bin/u64-hi n) 4294967296)
+       (<= 0 (bin/u64-lo n)) (< (bin/u64-lo n) 4294967296)
+       (= (bin/pack-u64-halves (bin/u64-hi n) (bin/u64-lo n)) n)
+       (= n (if (< (bin/u64-hi n) 2147483648)
+              (+' (*' (bin/u64-hi n) 4294967296) (bin/u64-lo n))
+              (+' (*' (-' (bin/u64-hi n) 4294967296) 4294967296) (bin/u64-lo n)))))
+  {:proof [(l/obtain [whole h0 h1 l0 l1] := (bytes/an-i64-from-its-halves n (by l/omega)))
+           (l/refine [h0 (by l/omega) l0 (by l/omega) whole ?_])
+           (l/have hpack := whole)
+           (l/simp :only [bin/pack-u64-halves l/big-int Int/nat-literal-as-int] :at hpack)
+           (l/rw [l/band-u32-any (l/halves-64 _ _ (by l/omega) (by l/omega) (by l/omega) (by l/omega))] :at hpack)
+           (l/simp :only [l/jank-wrap64] :at hpack)
+           (l/simp :only [l/big-int Int/nat-literal-as-int])
+           l/omega]})
+
+(l/defthm tuple-i64-hi-lo-bijective-and-order-preserving
+  "For EVERY signed 64-bit integer `a, b ∈ [-2^63, 2^63 - 1]`:
+  1. `i64->hi-lo` maps `a` into `[0, 2^32 - 1] × [0, 2^32 - 1]`.
+  2. `hi-lo->i64` is the exact inverse of `i64->hi-lo`.
+  3. `a < b` iff `(hi_a, lo_a)` is strictly lexicographically before `(hi_b, lo_b)`."
+  [[a :i64] [b :i64]]
+  (l/let [pa (tuple/i64->hi-lo a)
+          pb (tuple/i64->hi-lo b)
+          ha (first pa)
+          la (second pa)
+          hb (first pb)
+          lb (second pb)]
+    (and (<= 0 ha) (< ha 4294967296)
+         (<= 0 la) (< la 4294967296)
+         (= (tuple/hi-lo->i64 ha la) a)
+         (l/iff (< a b)
+                (or (< ha hb) (and (= ha hb) (< la lb))))))
+  {:proof [(l/intro pa pb ha la hb lb)
+           (l/obtain [ha0 ha1 la0 la1 pack-a eq-a] := (i64-halves-exact a (by l/omega)))
+           (l/obtain [hb0 hb1 lb0 lb1 _ eq-b] := (i64-halves-exact b (by l/omega)))
+           (l/have flip-inv (= (tuple/flip-sign-u32 (tuple/flip-sign-u32 (bin/u64-hi a))) (bin/u64-hi a))
+             :by [(l/simp [tuple/flip-sign-u32]) l/omega])
+           (l/simp [pa pb ha la hb lb tuple/i64->hi-lo tuple/hi-lo->i64 flip-inv pack-a])
+           (l/simp [tuple/flip-sign-u32])
+           l/omega]})
+
+(l/defmutant tuple-hi-lo-drops-sign-flip
+  "Omitting `flip-sign-u32` breaks sign-order so negative i64 keys sort AFTER positive keys."
+  tuple/i64->hi-lo
+  {(flip-sign-u32 (bin/u64-hi x)) (bin/u64-hi x)}
+  {:noticed-by [tuple-i64-hi-lo-bijective-and-order-preserving]})
+
+(l/deflemma the-digits-of-a-number
+  "The digits of a number below 2^32, to the base 125."
+  [[u :nat]]
+  (l/given [below [(< u 4294967296) "u fits in 32 bits"]]
+    (l/exists [d0 :nat d1 :nat d2 :nat d3 :nat d4 :nat]
+      (and (< d0 125) (< d1 125) (< d2 125) (< d3 125) (< d4 125)
+           (= u (+ (* (+ (* (+ (* (+ (* d0 125) d1) 125) d2) 125) d3) 125) d4))
+           (= (vec (tuple/encode-u32-5 u))
+              [(char (+ d0 1)) (char (+ d1 1)) (char (+ d2 1)) (char (+ d3 1)) (char (+ d4 1))]))))
+  {:proof [(l/refine [(quot (quot (quot (quot u 125) 125) 125) 125) (mod (quot (quot (quot u 125) 125) 125) 125)
+                      (mod (quot (quot u 125) 125) 125) (mod (quot u 125) 125) (mod u 125)
+                      (by l/omega) (by l/omega) (by l/omega) (by l/omega) (by l/omega) (by l/omega) ?_])
+           (l/have q1 (<= 0 (quot (l/int u) 125)) :by [(l/simp [quot Int/quot-of-nonnegative]) l/omega])
+           (l/simp [quot Int/quot-of-nonnegative] :at q1)
+           (l/have q2 (<= 0 (quot (quot (l/int u) 125) 125)) :by [(l/simp [quot Int/quot-of-nonnegative q1]) l/omega])
+           (l/simp [quot Int/quot-of-nonnegative q1] :at q2)
+           (l/have q3 (<= 0 (quot (quot (quot (l/int u) 125) 125) 125)) :by [(l/simp [quot Int/quot-of-nonnegative q1 q2]) l/omega])
+           (l/simp [quot Int/quot-of-nonnegative q1 q2] :at q3)
+           (l/simp [tuple/encode-u32-5 bin/byte-str bytes/byte-str quot mod Int/floor-mod-is-mod
+                    Int/quot-of-nonnegative q1 q2 q3])
+           (l/refine [?_ ?_ ?_ ?_ ?_])
+           (l/all-goals (l/congr 1) l/omega)]})
+
+(l/deflemma digits-are-read-back
+  [[raw :string] [p :nat] [u :nat]]
+  (l/given [below [(< u 4294967296) "u fits in 32 bits"]
+            here (bytes/at? raw p (tuple/encode-u32-5 u))]
+    (and (= (tuple/decode-u32-5 raw p) u)
+         (= (count (tuple/encode-u32-5 u)) 5)))
+  {:proof [(l/obtain [d0 d1 d2 d3 d4 s0 s1 s2 s3 s4 is-u digits] := (the-digits-of-a-number u below))
+           (l/have long (= (count (tuple/encode-u32-5 u)) 5) :by [(l/rw [(<- String/length-toList) digits]) l/rfl])
+           (l/have b0 := (bytes/the-byte-at raw p _ 0 here (by l/omega)))
+           (l/have b1 := (bytes/the-byte-at raw p _ 1 here (by l/omega)))
+           (l/have b2 := (bytes/the-byte-at raw p _ 2 here (by l/omega)))
+           (l/have b3 := (bytes/the-byte-at raw p _ 3 here (by l/omega)))
+           (l/have b4 := (bytes/the-byte-at raw p _ 4 here (by l/omega)))
+           (l/have c0 := (bytes/every-code-is-a-char (+ d0 1) (by l/omega)))
+           (l/have c1 := (bytes/every-code-is-a-char (+ d1 1) (by l/omega)))
+           (l/have c2 := (bytes/every-code-is-a-char (+ d2 1) (by l/omega)))
+           (l/have c3 := (bytes/every-code-is-a-char (+ d3 1) (by l/omega)))
+           (l/have c4 := (bytes/every-code-is-a-char (+ d4 1) (by l/omega)))
+           (l/rw [digits] :at [b0 b1 b2 b3 b4])
+           (l/simp :at [b0 b1 b2 b3 b4 c0 c1 c2 c3 c4])
+           (l/refine [?_ long])
+           (l/simp [tuple/decode-u32-5 b0 b1 b2 b3 b4 c0 c1 c2 c3 c4])
+           l/omega]})
+
+(l/deflemma how-a-number-is-written
+  [[n :i64]]
+  (l/exists [hi :nat lo :nat]
+    (and (< hi 4294967296)
+         (< lo 4294967296)
+         (= (l/int n) (- (+ (* (l/int hi) 4294967296) (l/int lo)) 9223372036854775808))
+         (= (tuple/encode-i64 n) (str (tuple/tag-int) (tuple/encode-u32-5 hi) (tuple/encode-u32-5 lo)))
+         (= (tuple/hi-lo->i64 hi lo) n)))
+  {:proof [(l/obtain [h0 h1 l0 l1 whole is-n] := (i64-halves-exact n __range_n))
+           (l/have flip-inv (= (tuple/flip-sign-u32 (tuple/flip-sign-u32 (bin/u64-hi n))) (bin/u64-hi n))
+             :by [(l/simp [tuple/flip-sign-u32]) l/omega])
+           (l/have flipped (or (and (< (bin/u64-hi n) 2147483648)
+                                    (= (tuple/flip-sign-u32 (bin/u64-hi n)) (+' (bin/u64-hi n) 2147483648)))
+                               (and (<= 2147483648 (bin/u64-hi n))
+                                    (= (tuple/flip-sign-u32 (bin/u64-hi n)) (-' (bin/u64-hi n) 2147483648))))
+             :by [(l/simp [tuple/flip-sign-u32]) l/omega])
+           (l/have hi-back (= (l/int (l/nat (tuple/flip-sign-u32 (bin/u64-hi n)))) (tuple/flip-sign-u32 (bin/u64-hi n))) :by [l/omega])
+           (l/have lo-back (= (l/int (l/nat (bin/u64-lo n))) (bin/u64-lo n)) :by [l/omega])
+           (l/refine [(l/nat (tuple/flip-sign-u32 (bin/u64-hi n))) (l/nat (bin/u64-lo n)) (by l/omega) (by l/omega) ?_ ?_ ?_])
+           [(l/rw [hi-back lo-back]) l/omega]
+           [(l/rw [hi-back lo-back]) (l/simp [tuple/encode-i64 tuple/i64->hi-lo])]
+           [(l/rw [hi-back lo-back]) (l/simp [tuple/hi-lo->i64 flip-inv whole])]]})
+
+(l/deflemma a-packed-number-is-read-back
+  [[raw :string] [p :nat] [n :i64]]
+  (l/given [here (bytes/at? raw p (tuple/encode-i64 n))]
+    (and (= (tuple/decode-i64-at raw p) n)
+         (= (count (tuple/encode-i64 n)) 11)))
+  {:proof [(l/obtain [hi lo hi-fits lo-fits is-n written back] := (how-a-number-is-written n __range_n))
+           (l/have tag-takes-1 (= (count (tuple/tag-int)) 1) :by [l/decide-kernel])
+           (l/rw [written String/append-assoc] :at here)
+           (l/obtain [tag digits] := (bytes/at-one-after-the-other raw p _ _ here))
+           (l/rw [tag-takes-1] :at digits)
+           (l/obtain [first-5 last-5] := (bytes/at-one-after-the-other raw _ _ _ digits))
+           (l/obtain [is-hi hi-5] := (digits-are-read-back raw _ hi hi-fits first-5))
+           (l/rw [hi-5] :at last-5)
+           (l/obtain [is-lo lo-5] := (digits-are-read-back raw _ lo lo-fits last-5))
+           (l/refine [?_ (by (l/rw [written]) (l/simp [tag-takes-1 hi-5 lo-5]))])
+           (l/simp [Int/nat-sum-as-int] :at [is-hi is-lo])
+           (l/simp [tuple/decode-i64-at is-hi])
+           (l/have on (= (+ (+ (l/int p) 1) 5) (+ (l/int p) 6)) :by [l/omega])
+           (l/rw [on] :at is-lo)
+           (l/rw [is-lo back])]})
+
+;; ---------------------------------------------------------------------------
+;; One element after the other
+;; ---------------------------------------------------------------------------
+
+(defn has-bytes? [s] (every? (fn [c] (< (int c) 256)) (vec s)))
+(l/defschema has-bytes? [[s :string]] :bool)
+
+(defn packable?
+  "What can be a part of a key: nil, true, false, a number of 64 bits, or a string, which has
+  bytes in jank."
+  [x]
+  (cond
+    (string? x) (has-bytes? x)
+    :else (or (nil? x) (boolean? x) (int? x))))
+(l/defschema packable? [[x :any]] :bool)
+
+(l/deflemma each-tag-is-another
+  []
+  (and (= (count (tuple/tag-nil)) 1) (= (count (tuple/tag-false)) 1) (= (count (tuple/tag-true)) 1)
+       (= (count (tuple/tag-int)) 1) (= (count (tuple/tag-str)) 1)
+       (not= (tuple/tag-false) (tuple/tag-nil))
+       (not= (tuple/tag-true) (tuple/tag-nil)) (not= (tuple/tag-true) (tuple/tag-false))
+       (not= (tuple/tag-int) (tuple/tag-nil)) (not= (tuple/tag-int) (tuple/tag-false))
+       (not= (tuple/tag-int) (tuple/tag-true))
+       (not= (tuple/tag-str) (tuple/tag-nil)) (not= (tuple/tag-str) (tuple/tag-false))
+       (not= (tuple/tag-str) (tuple/tag-true)) (not= (tuple/tag-str) (tuple/tag-int)))
+  {:proof [l/decide-kernel]})
+
+(l/deflemma the-tag-is-there
+  [[raw :string] [p :nat] [tag :string] [more :string]]
+  (l/given [one [(= (count tag) 1) "a tag is one byte"]
+            here (bytes/at? raw p (str tag more))]
+    (and (not (<= (count raw) p))
+         (= (subs raw p (+ p 1)) tag)))
+  {:proof [(l/obtain [there _] := (bytes/at-one-after-the-other raw p tag more here))
+           (l/obtain [fits is] := there)
+           (l/rw [one] :at [fits is])
+           (l/exact [(by l/omega) is])]})
+
+(l/deflemma then-it-has-bytes
+  [[s :string]]
+  (l/given [fine [(packable? s) "encode-elem writes the bytes of it"]]
+    (all-bytes? (vec s)))
+  {:proof [(l/simp [packable? has-bytes?] :at fine)
+           (l/simp [all-bytes?])
+           (l/exact fine)]})
+
+(l/deflemma an-element-is-read-back
+  "It is written, and from where it is, it is read, and then what is behind it."
+  [[x :any]]
+  (l/given [fine [(packable? x) "encode-elem refuses other values"]]
+    (l/exists [s :string]
+      (and (l/exception-is-ok (tuple/encode-elem x))
+           (= (l/exception-value (tuple/encode-elem x) "") s)
+           (<= 1 (count s))
+           (l/forall [raw :string p :nat depth :nat acc [:vec :any]]
+             (l/=> (bytes/at? raw p s)
+                   (= (l/to-depth (+ depth 1) (tuple/unpack-from raw p acc))
+                      (l/to-depth depth (tuple/unpack-from raw (+ p (count s)) (conj acc x)))))))))
+  {:effects #{:throw :uncaught}
+   :proof [(l/obtain [n1 f1 t1 i1 s1 fn- tn tf in- if- it- sn sf st si] := each-tag-is-another)
+           (l/cases x
+             nil         [(l/refine [(tuple/tag-nil) (by (l/simp [tuple/encode-elem])) (by (l/simp [tuple/encode-elem])) (by l/omega) ?_])
+                          (l/intro raw p depth acc here)
+                          (l/obtain [inside is-tag] := (the-tag-is-there raw p _ "" n1 (by (l/simp :only [String/and-nothing]) (l/exact here))))
+                          (l/simp [tuple/unpack-from inside is-tag n1])]
+             (boolean b) [(l/cases b)
+                          [(l/refine [(tuple/tag-false) (by (l/simp [tuple/encode-elem])) (by (l/simp [tuple/encode-elem])) (by l/omega) ?_])
+                           (l/intro raw p depth acc here)
+                           (l/obtain [inside is-tag] := (the-tag-is-there raw p _ "" f1 (by (l/simp :only [String/and-nothing]) (l/exact here))))
+                           (l/simp [tuple/unpack-from inside is-tag f1 fn-])]
+                          [(l/refine [(tuple/tag-true) (by (l/simp [tuple/encode-elem])) (by (l/simp [tuple/encode-elem])) (by l/omega) ?_])
+                           (l/intro raw p depth acc here)
+                           (l/obtain [inside is-tag] := (the-tag-is-there raw p _ "" t1 (by (l/simp :only [String/and-nothing]) (l/exact here))))
+                           (l/simp [tuple/unpack-from inside is-tag t1 tn tf])]]
+             (int n)     [(l/simp [packable?] :at fine)
+                          (l/have range := fine)
+                          (l/refine [(tuple/encode-i64 n) (by (l/simp [tuple/encode-elem range])) (by (l/simp [tuple/encode-elem range])) ?_ ?_])
+                          [(l/obtain [hi lo _ _ _ written _] := (how-a-number-is-written n range))
+                           (l/rw [written])
+                           (l/simp :only [String/length-append])
+                           l/omega]
+                          [(l/intro raw p depth acc here)
+                           (l/obtain [is-n long] := (a-packed-number-is-read-back raw p n range here))
+                           (l/obtain [hi lo _ _ _ written _] := (how-a-number-is-written n range))
+                           (l/rw [written String/append-assoc] :at here)
+                           (l/obtain [inside is-tag] := (the-tag-is-there raw p _ _ i1 here))
+                           (l/simp [tuple/unpack-from inside is-tag is-n long in- if- it-])]]
+             (keyword k) [(l/simp [packable?] :at fine)]
+             (string s)  [(l/have are-bytes := (then-it-has-bytes s fine))
+                          (l/refine [(tuple/encode-string s) (by (l/simp [tuple/encode-elem])) (by (l/simp [tuple/encode-elem])) ?_ ?_])
+                          [(l/rw [what-a-packed-string-is])
+                           (l/simp :only [String/length-append])
+                           l/omega]
+                          [(l/intro raw p depth acc here)
+                           (l/obtain [is-s ends] := (a-packed-string-is-read-back raw p s here are-bytes))
+                           (l/rw [what-a-packed-string-is String/append-assoc] :at here)
+                           (l/obtain [inside is-tag] := (the-tag-is-there raw p _ _ s1 here))
+                           (l/simp [tuple/unpack-from inside is-tag is-s ends sn sf st si])]]
+             (vector xs) [(l/simp [packable?] :at fine)]
+             (map m)     [(l/simp [packable?] :at fine)])]})
+
+(l/defprop all-packable?
+  "Whether a key can be made of `elems`."
+  [[elems [:vec :any]]]
+  (l/forall [x :in elems] (packable? x)))
+
+(defn pack-behind [before elems]
+  (reduce (fn [acc elem] (str acc (tuple/encode-elem elem))) before elems))
+(l/defschema pack-behind [[before :string] [elems [:vec :any]]] :string)
+
+(l/deflemma none-behind
+  [[before :string]]
+  (and (l/exception-is-ok (pack-behind before []))
+       (= (l/exception-value (pack-behind before []) "") before))
+  {:effects #{:throw :uncaught}
+   :proof [(l/exact [l/rfl l/rfl])]})
+
+(l/deflemma one-more-behind
+  [[before :string] [x :any] [more [:vec :any]]]
+  (l/given [ok [(l/exception-is-ok (tuple/encode-elem x)) "else nothing is written"]]
+    (and (= (l/exception-is-ok (pack-behind before (cons x more)))
+            (l/exception-is-ok (pack-behind (str before (l/exception-value (tuple/encode-elem x) "")) more)))
+         (= (l/exception-value (pack-behind before (cons x more)) "")
+            (l/exception-value (pack-behind (str before (l/exception-value (tuple/encode-elem x) "")) more) ""))))
+  {:effects #{:throw :uncaught}
+   :proof [(l/obtain [given is] := (l/gave ok))
+           (l/simp [is pack-behind])
+           (l/exact [l/rfl l/rfl])]})
+
+(l/deflemma elements-are-read-back
+  [[elems [:vec :any]] [before :string]]
+  (l/given [fine (all-packable? elems)]
+    (l/exists [s :string]
+      (and (l/exception-is-ok (pack-behind before elems))
+           (= (l/exception-value (pack-behind before elems) "") (str before s))
+           (<= (count elems) (count s))
+           (l/forall [raw :string p :nat depth :nat acc [:vec :any]]
+             (l/=> (bytes/at? raw p s)
+                   (= (l/to-depth (+ depth (count elems)) (tuple/unpack-from raw p acc))
+                      (l/to-depth depth (tuple/unpack-from raw (+ p (count s)) (into acc elems)))))))))
+  {:effects #{:throw :uncaught}
+   :proof [(l/induction elems :generalizing [before] :ih ih
+             []         [(l/obtain [ok-none is-none] := (none-behind before))
+                         (l/refine ["" ok-none (by (l/simp [is-none])) ?_ ?_])
+                         (l/all-goals (l/simp))]
+             [x & more] [(l/obtain [e ok is-e some reads] := (an-element-is-read-back x (fine x List/first-is-in)))
+                         (l/obtain [ok-if is-if] := (one-more-behind before x more ok))
+                         (l/rw [is-e] :at [ok-if is-if])
+                         (l/obtain [s ok-too is-s enough read] := (ih (str before e) (fn [y in] (fine y (List/in-rest x in)))))
+                         (l/refine [(str e s) (by (l/rw [ok-if]) (l/exact ok-too)) (by (l/rw [is-if is-s]) (l/simp [String/append-assoc])) ?_ ?_])
+                         [(l/simp) l/omega]
+                         [(l/intro raw p depth acc here)
+                          (l/obtain [first-one others] := (bytes/at-one-after-the-other raw p _ _ here))
+                          (l/have now := (reads raw p (+ depth (count more)) acc first-one))
+                          (l/have then := (read raw (+ p (count e)) depth (conj acc x) others))
+                          (l/simp :at [now then])
+                          (l/simp [(<- Nat/add-assoc) now then Int/add-assoc])]])]})
+
+;; ---------------------------------------------------------------------------
+;; Keys
+;; ---------------------------------------------------------------------------
+
+(l/deflemma nothing-more-to-read
+  [[raw :string] [depth :nat] [acc [:vec :any]]]
+  (and (l/exception-is-ok (l/to-depth (+ depth 1) (tuple/unpack-from raw (count raw) acc)))
+       (= (l/exception-value (l/to-depth (+ depth 1) (tuple/unpack-from raw (count raw) acc)) []) acc))
+  {:effects #{:throw :uncaught}
+   :proof [(l/simp [tuple/unpack-from])]})
+
+(l/deflemma a-string-is-at-its-start
+  [[s :string]]
+  (bytes/at? s 0 s)
+  {:proof [(l/refine [(by l/omega) ?_])
+           (l/apply (Iff/forward String/same-chars-same-string))
+           (l/simp [subs])
+           (l/exact (List/take-all (Nat/le-of-eq String/length-toList)))]})
+
+(l/defthm what-is-packed-comes-back
+  "Whatever parts a key is made of, unpacking it gives them: nil, true, false, numbers, and
+  strings with any bytes in them."
+  [[elems [:vec :any]]]
+  (l/given [fine (all-packable? elems)]
+    (and (l/exception-is-ok (tuple/pack elems))
+         (l/exception-is-ok (tuple/unpack (l/exception-value (tuple/pack elems) "")))
+         (= (l/exception-value (tuple/unpack (l/exception-value (tuple/pack elems) "")) []) elems)))
+  {:effects #{:throw :uncaught}
+   :proof [(l/have same (= (tuple/pack elems) (pack-behind "" elems)) := l/rfl)
+           (l/obtain [s ok is-s enough read] := (elements-are-read-back elems "" fine))
+           (l/have is-just-s (= (l/exception-value (pack-behind "" elems) "") s) :by [(l/rw [is-s]) (l/simp)])
+           (l/have all := (read s 0 (- (+ (count s) 1) (count elems)) [] (a-string-is-at-its-start s)))
+           (l/have rounds (= (+ (- (+ (count s) 1) (count elems)) (count elems)) (+ (count s) 1)) :by [l/omega])
+           (l/have left (= (- (+ (count s) 1) (count elems)) (+ (- (count s) (count elems)) 1)) :by [l/omega])
+           (l/rw [rounds left] :at all)
+           (l/simp :at all)
+           (l/have got (= (tuple/unpack s) (l/to-depth (+ (count s) 1) (tuple/unpack-from s 0 []))) := l/rfl)
+           (l/obtain [ends gives] := (nothing-more-to-read s (- (count s) (count elems)) elems))
+           (l/rw [same is-just-s got])
+           (l/refine [ok ?_ ?_])
+           [(l/rw [all]) (l/exact ends)]
+           [(l/rw [all]) (l/exact gives)]]})
+
+;; ---------------------------------------------------------------------------
+;; Their order
+;; ---------------------------------------------------------------------------
+
+(l/defprop less-at-a-byte?
+  "Whether `xs` and `ys` have different bytes at some place, that of `xs` is less, and all before
+  is the same. Whatever is put behind them, `xs` stays before `ys`."
+  [[xs [:vec :char]] [ys [:vec :char]]]
+  (l/exists [same [:vec :char] c :char d :char more [:vec :char] others [:vec :char]]
+    (and (= xs (into same (cons c more)))
+         (= ys (into same (cons d others)))
+         (< (int c) (int d)))))
+
+(l/deflemma less-as-numbers
+  [[c :char] [d :char]]
+  (l/iff (< c d) (< (int c) (int d)))
+  {:proof [(l/simp [Char/less-by-number UInt32/less-by-number])]})
+
+(l/deflemma it-stays-before
+  [[xs [:vec :char]] [ys [:vec :char]] [u [:vec :char]] [v [:vec :char]]]
+  (l/given [less (less-at-a-byte? xs ys)]
+    (< (into xs u) (into ys v)))
+  {:proof [(l/obtain [same c d more others is-x is-y first-less] := less)
+           (l/rw [is-x is-y List/append-assoc List/append-assoc])
+           (l/apply List/the-same-before-both-keeps-less)
+           (l/simp :only [List/cons-append List/cons-less-iff])
+           (l/exact (Or/inl (Iff/mpr (less-as-numbers c d) first-less)))]})
+
+(l/deflemma also-behind-the-same
+  [[p [:vec :char]] [xs [:vec :char]] [ys [:vec :char]]]
+  (l/given [less (less-at-a-byte? xs ys)]
+    (less-at-a-byte? (into p xs) (into p ys)))
+  {:proof [(l/obtain [same c d more others is-x is-y first-less] := less)
+           (l/refine [(into p same) c d more others (by (l/rw [is-x List/append-assoc])) (by (l/rw [is-y List/append-assoc])) first-less])]})
+
+(l/deflemma also-with-more
+  [[xs [:vec :char]] [ys [:vec :char]] [u [:vec :char]] [v [:vec :char]]]
+  (l/given [less (less-at-a-byte? xs ys)]
+    (less-at-a-byte? (into xs u) (into ys v)))
+  {:proof [(l/obtain [same c d more others is-x is-y first-less] := less)
+           (l/refine [same c d (into more u) (into others v) (by (l/rw [is-x]) (l/simp)) (by (l/rw [is-y]) (l/simp)) first-less])]})
+
+(l/deflemma a-digit-is-a-byte
+  [[d :nat] [e :nat]]
+  (l/given [small [(< d 125) "a digit to the base 125"] small-too [(< e 125) "so is this"]
+            less [(< d e) "the first digit is less"]]
+    (< (int (char (+ d 1))) (int (char (+ e 1)))))
+  {:proof [(l/have one := (bytes/every-code-is-a-char (+ d 1) (by l/omega)))
+           (l/have other := (bytes/every-code-is-a-char (+ e 1) (by l/omega)))
+           (l/simp :at [one other])
+           (l/simp [one other])
+           l/omega]})
+
+(l/deflemma a-smaller-half-is-before
+  [[u :nat] [v :nat]]
+  (l/given [below [(< v 4294967296) "both fit in 32 bits"]
+            less [(< u v) "u is less than v"]]
+    (less-at-a-byte? (vec (tuple/encode-u32-5 u)) (vec (tuple/encode-u32-5 v))))
+  {:proof [(l/obtain [d0 d1 d2 d3 d4 s0 s1 s2 s3 s4 is-u u-digits] := (the-digits-of-a-number u (by l/omega)))
+           (l/obtain [e0 e1 e2 e3 e4 r0 r1 r2 r3 r4 is-v v-digits] := (the-digits-of-a-number v below))
+           (l/rw [u-digits v-digits])
+           (l/if [l0 (< d0 e0)]
+             [(l/exact [[] _ _ _ _ l/rfl l/rfl (a-digit-is-a-byte d0 e0 s0 r0 l0)])]
+             [(l/have q0 (= d0 e0) :by [l/omega])
+              (l/subst q0)
+              (l/if [l1 (< d1 e1)]
+                [(l/exact [(cons (char (+ d0 1)) []) _ _ _ _ l/rfl l/rfl (a-digit-is-a-byte d1 e1 s1 r1 l1)])]
+                [(l/have q1 (= d1 e1) :by [l/omega])
+                 (l/subst q1)
+                 (l/if [l2 (< d2 e2)]
+                   [(l/exact [(cons (char (+ d0 1)) (cons (char (+ d1 1)) [])) _ _ _ _ l/rfl l/rfl (a-digit-is-a-byte d2 e2 s2 r2 l2)])]
+                   [(l/have q2 (= d2 e2) :by [l/omega])
+                    (l/subst q2)
+                    (l/if [l3 (< d3 e3)]
+                      [(l/exact [(cons (char (+ d0 1)) (cons (char (+ d1 1)) (cons (char (+ d2 1)) []))) _ _ _ _ l/rfl l/rfl (a-digit-is-a-byte d3 e3 s3 r3 l3)])]
+                      [(l/have q3 (= d3 e3) :by [l/omega])
+                       (l/subst q3)
+                       (l/exact [(cons (char (+ d0 1)) (cons (char (+ d1 1)) (cons (char (+ d2 1)) (cons (char (+ d3 1)) [])))) _ _ _ _ l/rfl l/rfl (a-digit-is-a-byte d4 e4 s4 r4 (by l/omega))])])])])])]})
+
+(l/deflemma a-smaller-number-is-before
+  [[a :i64] [b :i64]]
+  (l/given [less [(< a b) "a is less than b"]]
+    (less-at-a-byte? (vec (tuple/encode-i64 a)) (vec (tuple/encode-i64 b))))
+  {:proof [(l/obtain [hi lo hi-fits lo-fits is-a a-written _] := (how-a-number-is-written a __range_a))
+           (l/obtain [hj lp hj-fits lp-fits is-b b-written _] := (how-a-number-is-written b __range_b))
+           (l/rw [a-written b-written])
+           (l/simp :only [String/toList-append])
+           (l/if [first-half (< hi hj)]
+             [(l/exact (also-with-more _ _ _ _ (also-behind-the-same _ _ _ (a-smaller-half-is-before hi hj hj-fits first-half))))]
+             [(l/have same (= hi hj) :by [l/omega])
+              (l/subst same)
+              (l/exact (also-behind-the-same _ _ _ (a-smaller-half-is-before lo lp lp-fits (by l/omega))))])]})
+
+(l/deflemma what-a-byte-becomes
+  [[c :char]]
+  (l/given [byte [(< (int c) 256) "c is a byte"]]
+    (or (and (= (int c) 0) (= (vec (tuple/escape-byte (int c))) [(char 0) (char 1)]))
+        (and (< 0 (int c)) (= (vec (tuple/escape-byte (int c))) [c]))))
+  {:proof [(l/if [zero (= (Char/toNat c) 0)]
+             [(l/refine (Or/inl [(by l/omega) ?_]))
+              (l/simp :only [zero])
+              l/decide-kernel]
+             [(l/obtain [written is-c] := (another-byte-is-written c (by l/omega) zero))
+              (l/refine (Or/inr [(by l/omega) ?_]))
+              (l/rw [(<- written)] :at is-c)
+              (l/exact is-c)])]})
+
+(l/deflemma an-end-is-before-more
+  [[c :char] [more [:vec :char]]]
+  (l/given [byte [(< (int c) 256) "c is a byte"]]
+    (less-at-a-byte? (vec "\u0000\u0000") (vec (str (escaped (cons c more)) "\u0000\u0000"))))
+  {:proof [(l/rw [one-more-is-escaped])
+           (l/simp :only [String/toList-append])
+           (l/rcases (what-a-byte-becomes c byte) [[zero is] [some is]])
+           [(l/rw [is])
+            (l/exact [(cons (char 0) []) (char 0) (char 1) [] _ l/rfl l/rfl (by l/decide-kernel)])]
+           [(l/rw [is])
+            (l/exact [[] (char 0) c _ _ l/rfl l/rfl some])]]})
+
+(l/deflemma an-earlier-text-is-before
+  [[xs [:vec :char]] [ys [:vec :char]]]
+  (l/given [bytes-x (all-bytes? xs)
+            bytes-y (all-bytes? ys)
+            less [(< xs ys) "xs is before ys"]]
+    (less-at-a-byte? (vec (str (escaped xs) "\u0000\u0000")) (vec (str (escaped ys) "\u0000\u0000"))))
+  {:proof [(l/induction xs :generalizing [ys] :ih ih
+             []         [(l/cases ys
+                           []         [(l/simp :at less)]
+                           [d & rest] [(l/exact (an-end-is-before-more d rest (bytes-y d List/first-is-in)))])]
+             [c & more] [(l/cases ys
+                           []         [(l/simp :at less)]
+                           [d & rest] [(l/have c-byte := (bytes-x c List/first-is-in))
+                                       (l/have d-byte := (bytes-y d List/first-is-in))
+                                       (l/rw [List/cons-less-iff] :at less)
+                                       (l/rw [one-more-is-escaped one-more-is-escaped String/append-assoc String/append-assoc])
+                                       (l/simp :only [String/toList-append])
+                                       (l/rcases less [first-less [same then-less]])
+                                       [(l/have as-numbers := (Iff/mp (less-as-numbers c d) first-less))
+                                        (l/rcases (what-a-byte-becomes d d-byte) [[d-zero _] [d-some d-is]])
+                                        [l/omega]
+                                        [(l/rcases (what-a-byte-becomes c c-byte) [[c-zero c-is] [c-some c-is]])
+                                         [(l/rw [c-is d-is])
+                                          (l/exact [[] (char 0) d _ _ l/rfl l/rfl d-some])]
+                                         [(l/rw [c-is d-is])
+                                          (l/exact [[] c d _ _ l/rfl l/rfl as-numbers])]]]
+                                       [(l/subst same)
+                                        (l/have others := (ih rest (fn [x in] (bytes-x x (List/in-rest c in)))
+                                                                   (fn [x in] (bytes-y x (List/in-rest c in))) then-less))
+                                        (l/simp :only [String/toList-append] :at others)
+                                        (l/exact (also-behind-the-same _ _ _ others))]])])]})
+
+;; What a tuple is before: a specification, that no program calls.
+
+(defn kind
+  "Which kind of value `x` is: nil, then false, true, numbers, and strings."
+  [x]
+  (cond
+    (nil? x) 1
+    (string? x) 32
+    (int? x) 16
+    (= x true) 3
+    :else 2))
+(l/defschema kind [[x :any]] :i64)
+
+(defn earlier? [x y]
+  (cond
+    (not= (kind x) (kind y)) (< (kind x) (kind y))
+    (and (int? x) (int? y)) (< (int x) (int y))
+    (and (string? x) (string? y)) (neg? (compare (str x) (str y)))
+    :else false))
+(l/defschema earlier? [[x :any] [y :any]] :bool)
+
+(l/defspec written
+  "The bytes of one part of a key."
+  [[x :any]] :string
+  (l/exception-value (tuple/encode-elem x) ""))
+
+(l/deflemma how-a-text-starts
+  [[s :string]]
+  (l/exists [more [:vec :char]]
+    (and (= (vec (written s)) (cons (char (kind s)) more))
+         (<= 1 (kind s)) (<= (kind s) 32)))
+  {:effects #{:throw :uncaught}
+   :proof [(l/refine [(vec (str (escaped (vec s)) "\u0000\u0000")) ?_ (by (l/simp [kind])) (by (l/simp [kind]))])
+           (l/simp [written tuple/encode-elem what-a-packed-string-is kind tuple/tag-str])]})
+
+(l/deflemma it-starts-with-its-kind
+  [[x :any]]
+  (l/given [fine [(packable? x) "else nothing is written"]]
+    (l/exists [more [:vec :char]]
+      (and (= (vec (written x)) (cons (char (kind x)) more))
+           (<= 1 (kind x)) (<= (kind x) 32))))
+  {:effects #{:throw :uncaught}
+   :proof [(l/cases x
+             nil         [(l/exact [[] (by l/decide-kernel) (by l/decide-kernel) (by l/decide-kernel)])]
+             (boolean b) [(l/cases b)
+                          [(l/exact [[] (by l/decide-kernel) (by l/decide-kernel) (by l/decide-kernel)])]
+                          [(l/exact [[] (by l/decide-kernel) (by l/decide-kernel) (by l/decide-kernel)])]]
+             (int n)     [(l/simp [packable?] :at fine)
+                          (l/obtain [hi lo _ _ _ is _] := (how-a-number-is-written n fine))
+                          (l/refine [(vec (str (tuple/encode-u32-5 hi) (tuple/encode-u32-5 lo))) ?_ (by (l/simp [kind fine])) (by (l/simp [kind fine]))])
+                          (l/simp [written tuple/encode-elem fine is kind tuple/tag-int])]
+             (keyword k) [(l/simp [packable?] :at fine)]
+             (string s)  [(l/exact (how-a-text-starts s))]
+             (vector xs) [(l/simp [packable?] :at fine)]
+             (map m)     [(l/simp [packable?] :at fine)])]})
+
+(l/deflemma an-earlier-string-is-before
+  [[s :string] [t :string]]
+  (l/given [fine-s [(packable? s) "else nothing is written"]
+            fine-t [(packable? t) "else nothing is written"]
+            less [(earlier? s t) "s is before t"]]
+    (less-at-a-byte? (vec (written s)) (vec (written t))))
+  {:effects #{:throw :uncaught}
+   :proof [(l/simp [earlier? kind] :at less)
+           (l/rw [(<- String/less-by-characters)] :at less)
+           (l/have there := (an-earlier-text-is-before _ _ (then-it-has-bytes s fine-s) (then-it-has-bytes t fine-t) less))
+           (l/have behind := (also-behind-the-same (vec (tuple/tag-str)) _ _ there))
+           (l/simp :at behind)
+           (l/simp [written tuple/encode-elem what-a-packed-string-is])
+           (l/exact behind)]})
+
+(l/deflemma a-code-is-a-char
+  [[x :i64]]
+  (l/given [from-0 [(<= 0 x) "a byte is not negative"]
+            byte [(< x 256) "nor more than 255"]]
+    (= (int (char x)) x))
+  {:proof [(l/have h := (bytes/every-code-is-a-char (l/nat x) (by l/omega)))
+           (l/have same (= (l/int (l/nat x)) x) :by [l/omega])
+           (l/rw [same] :at h)
+           (l/exact h)]})
+
+(l/deflemma an-earlier-part-is-before
+  [[x :any] [y :any]]
+  (l/given [fine-x [(packable? x) "else nothing is written"]
+            fine-y [(packable? y) "else nothing is written"]
+            less [(earlier? x y) "x is before y"]]
+    (less-at-a-byte? (vec (written x)) (vec (written y))))
+  {:effects #{:throw :uncaught}
+   :proof [(l/if [same (= (kind x) (kind y))]
+             [(l/cases x
+                nil         [(l/simp [earlier? same] :at less)]
+                (boolean b) [(l/simp [earlier? same] :at less)]
+                (int n)     [(l/simp [packable?] :at fine-x)
+                             (l/cases y
+                               nil         [(l/simp [kind fine-x] :at same)]
+                               (boolean b) [(l/cases b) [(l/simp [kind fine-x] :at same)] [(l/simp [kind fine-x] :at same)]]
+                               (int m)     [(l/simp [packable?] :at fine-y)
+                                            (l/simp [earlier? kind fine-x fine-y] :at less)
+                                            (l/simp [written tuple/encode-elem fine-x fine-y])
+                                            (l/exact (a-smaller-number-is-before n fine-x m fine-y less))]
+                               (keyword k) [(l/simp [packable?] :at fine-y)]
+                               (string s)  [(l/simp [kind fine-x] :at same)]
+                               (vector xs) [(l/simp [packable?] :at fine-y)]
+                               (map m)     [(l/simp [packable?] :at fine-y)])]
+                (keyword k) [(l/simp [packable?] :at fine-x)]
+                (string s)  [(l/cases y
+                               nil         [(l/simp [kind] :at same)]
+                               (boolean b) [(l/cases b) [(l/simp [kind] :at same)] [(l/simp [kind] :at same)]]
+                               (int m)     [(l/simp [packable?] :at fine-y) (l/simp [kind fine-y] :at same)]
+                               (keyword k) [(l/simp [packable?] :at fine-y)]
+                               (string t)  [(l/exact (an-earlier-string-is-before s t fine-x fine-y less))]
+                               (vector xs) [(l/simp [packable?] :at fine-y)]
+                               (map m)     [(l/simp [packable?] :at fine-y)])]
+                (vector xs) [(l/simp [packable?] :at fine-x)]
+                (map m)     [(l/simp [packable?] :at fine-x)])]
+             [(l/simp [earlier? same] :at less)
+              (l/obtain [xs is-x x1 x2] := (it-starts-with-its-kind x fine-x))
+              (l/obtain [ys is-y y1 y2] := (it-starts-with-its-kind y fine-y))
+              (l/rw [is-x is-y])
+              (l/refine [[] (char (kind x)) (char (kind y)) xs ys l/rfl l/rfl ?_])
+              (l/rw [(a-code-is-a-char (kind x) (by l/omega) (by l/omega) (by l/omega)) (a-code-is-a-char (kind y) (by l/omega) (by l/omega) (by l/omega))])
+              (l/exact less)])]})
+
+(l/defspec packed
+  "The bytes of a key."
+  [[elems [:vec :any]]] :string
+  (str/join (mapv (fn [x] (written x)) elems)))
+
+(l/deflemma it-is-packed-behind
+  [[elems [:vec :any]] [before :string]]
+  (l/given [fine (all-packable? elems)]
+    (= (l/exception-value (pack-behind before elems) "") (str before (packed elems))))
+  {:effects #{:throw :uncaught}
+   :proof [(l/induction elems :generalizing [before] :ih ih
+             []         [(l/rw [(And/right (none-behind before))]) (l/simp [packed])]
+             [x & more] [(l/obtain [e ok _ _ _] := (an-element-is-read-back x (fine x List/first-is-in)))
+                         (l/rw [(And/right (one-more-behind before x more ok))
+                                (ih _ (fn [y in] (fine y (List/in-rest x in))))])
+                         (l/simp [packed written String/append-assoc])])]})
+
+(l/deflemma what-pack-gives
+  [[elems [:vec :any]]]
+  (l/given [fine (all-packable? elems)]
+    (= (l/exception-value (tuple/pack elems) "") (packed elems)))
+  {:effects #{:throw :uncaught}
+   :proof [(l/have same (= (tuple/pack elems) (pack-behind "" elems)) := l/rfl)
+           (l/rw [same (it-is-packed-behind elems "" fine)])
+           (l/simp)]})
+
+(defn alike? [x y] (= x y))
+(l/defschema alike? [[x :any] [y :any]] :bool)
+
+(defn earlier-tuple? [xs ys]
+  (cond
+    (empty? ys) false
+    (empty? xs) true
+    (alike? (first xs) (first ys)) (recur (rest xs) (rest ys))
+    :else (earlier? (first xs) (first ys))))
+(l/defschema earlier-tuple? [[xs [:vec :any]] [ys [:vec :any]]] :bool)
+(l/defrecursion-fuel earlier-tuple? (inc (count xs)))
+
+(l/deflemma of-two-strings-one-is-earlier
+  [[s :string] [t :string]]
+  (or (alike? s t) (earlier? s t) (earlier? t s))
+  {:proof [(l/simp [alike? earlier? kind])
+           l/grind]})
+
+(l/deflemma of-two-of-a-kind-one-is-earlier
+  [[x :any] [y :any]]
+  (l/given [fine-x [(packable? x) "of other values nothing is said"]
+            fine-y [(packable? y) "of other values nothing is said"]
+            same [(= (kind x) (kind y)) "both are of a kind"]]
+    (or (alike? x y) (earlier? x y) (earlier? y x)))
+  {:proof [(l/cases x
+             nil         [(l/cases y
+                            nil         [(l/simp [alike?])]
+                            (boolean b) [(l/cases b) [(l/simp [kind] :at same)] [(l/simp [kind] :at same)]]
+                            (int m)     [(l/simp [packable?] :at fine-y) (l/simp [kind fine-y] :at same)]
+                            (keyword k) [(l/simp [packable?] :at fine-y)]
+                            (string s)  [(l/simp [kind] :at same)]
+                            (vector xs) [(l/simp [packable?] :at fine-y)]
+                            (map m)     [(l/simp [packable?] :at fine-y)])]
+             (boolean b) [(l/cases b)
+                          (l/all-goals
+                            (l/cases y
+                              nil         [(l/simp [kind] :at same)]
+                              (boolean c) [(l/cases c) (l/all-goals (l/simp [kind] :at same)) (l/all-goals (l/simp [alike?]))]
+                              (int m)     [(l/simp [packable?] :at fine-y) (l/simp [kind fine-y] :at same)]
+                              (keyword k) [(l/simp [packable?] :at fine-y)]
+                              (string s)  [(l/simp [kind] :at same)]
+                              (vector xs) [(l/simp [packable?] :at fine-y)]
+                              (map m)     [(l/simp [packable?] :at fine-y)]))]
+             (int n)     [(l/simp [packable?] :at fine-x)
+                          (l/cases y
+                            nil         [(l/simp [kind fine-x] :at same)]
+                            (boolean b) [(l/cases b) [(l/simp [kind fine-x] :at same)] [(l/simp [kind fine-x] :at same)]]
+                            (int m)     [(l/simp [packable?] :at fine-y)
+                                         (l/simp [alike? earlier? kind fine-x fine-y])
+                                         l/omega]
+                            (keyword k) [(l/simp [packable?] :at fine-y)]
+                            (string s)  [(l/simp [kind fine-x] :at same)]
+                            (vector xs) [(l/simp [packable?] :at fine-y)]
+                            (map m)     [(l/simp [packable?] :at fine-y)])]
+             (keyword k) [(l/simp [packable?] :at fine-x)]
+             (string s)  [(l/cases y
+                            nil         [(l/simp [kind] :at same)]
+                            (boolean b) [(l/cases b) [(l/simp [kind] :at same)] [(l/simp [kind] :at same)]]
+                            (int m)     [(l/simp [packable?] :at fine-y) (l/simp [kind fine-y] :at same)]
+                            (keyword k) [(l/simp [packable?] :at fine-y)]
+                            (string t)  [(l/have one := (of-two-strings-one-is-earlier s t))
+                                         (l/exact one)]
+                            (vector xs) [(l/simp [packable?] :at fine-y)]
+                            (map m)     [(l/simp [packable?] :at fine-y)])]
+             (vector xs) [(l/simp [packable?] :at fine-x)]
+             (map m)     [(l/simp [packable?] :at fine-x)])]})
+
+(l/deflemma one-is-earlier
+  [[x :any] [y :any]]
+  (l/given [fine-x [(packable? x) "of other values nothing is said"]
+            fine-y [(packable? y) "of other values nothing is said"]]
+    (or (alike? x y) (earlier? x y) (earlier? y x)))
+  {:proof [(l/if [same (= (kind x) (kind y))]
+             [(l/exact (of-two-of-a-kind-one-is-earlier x y fine-x fine-y same))]
+             [(l/have other-way (not (= (kind y) (kind x))) :by [l/omega])
+              (l/simp [earlier? same other-way])
+              l/omega])]})
+
+(l/deflemma the-same-is-written-alike
+  [[x :any] [y :any]]
+  (l/given [fine-x [(packable? x) "of other values nothing is said"]
+            same [(alike? x y) "both are the same"]]
+    (= (written x) (written y)))
+  {:effects #{:throw :uncaught}
+   :proof [(l/cases x
+             nil         [(l/cases y) (l/all-goals (l/simp [alike? l/any-equal] :at same)) (l/all-goals l/rfl)]
+             (boolean b) [(l/cases y) (l/all-goals (l/simp [alike? l/any-equal] :at same)) (l/all-goals (l/simp [same]))]
+             (int n)     [(l/cases y) (l/all-goals (l/simp [alike? l/any-equal] :at same)) (l/all-goals (l/simp [same]))]
+             (keyword k) [(l/simp [packable?] :at fine-x)]
+             (string s)  [(l/cases y) (l/all-goals (l/simp [alike? l/any-equal] :at same)) (l/all-goals (l/simp [same]))]
+             (vector xs) [(l/simp [packable?] :at fine-x)]
+             (map m)     [(l/simp [packable?] :at fine-x)])]})
+
+(l/deflemma never-both-ways
+  [[x :any] [y :any]]
+  (l/given [fine-x [(packable? x) "of other values nothing is said"]
+            fine-y [(packable? y) "of other values nothing is said"]
+            less [(earlier? x y) "x is before y"]]
+    (not (or (earlier? y x) (alike? x y) (alike? y x))))
+  {:effects #{:throw :uncaught}
+   :proof [(l/have one := (it-stays-before _ _ [] [] (an-earlier-part-is-before x y fine-x fine-y less)))
+           (l/intro either)
+           (l/rcases either [back same same])
+           [(l/have other := (it-stays-before _ _ [] [] (an-earlier-part-is-before y x fine-y fine-x back)))
+            (l/exact (Order/less-one-way-only one other))]
+           [(l/rw [(the-same-is-written-alike x y fine-x same)] :at one)
+            (l/exact (Order/never-less-than-itself one))]
+           [(l/rw [(the-same-is-written-alike y x fine-y same)] :at one)
+            (l/exact (Order/never-less-than-itself one))]]})
+
+(l/deflemma then-the-rest-decides
+  [[x :any] [more [:vec :any]] [y :any] [rest [:vec :any]]]
+  (= (earlier-tuple? (cons x more) (cons y rest))
+     (if (alike? x y) (earlier-tuple? more rest) (earlier? x y)))
+  {:proof [l/rfl]})
+
+(l/deflemma something-is-written
+  [[x :any]]
+  (l/given [fine [(packable? x) "else nothing is written"]]
+    (l/exists [c :char more [:vec :char]] (= (vec (written x)) (cons c more))))
+  {:effects #{:throw :uncaught}
+   :proof [(l/obtain [more is _ _] := (it-starts-with-its-kind x fine))
+           (l/exact [_ more is])]})
+
+(l/defthm keys-sort-like-what-they-are-made-of
+  "Of two keys, the bytes of one are before those of the other just when its parts are:
+  nil, then false, true, the numbers from the least on, and strings, byte for byte; and of
+  two that start the same, the shorter one."
+  [[xs [:vec :any]] [ys [:vec :any]]]
+  (l/given [fine-x (all-packable? xs)
+            fine-y (all-packable? ys)]
+    (l/iff (neg? (compare (l/exception-value (tuple/pack xs) "") (l/exception-value (tuple/pack ys) "")))
+           (earlier-tuple? xs ys)))
+  {:effects #{:throw :uncaught}
+   :proof [(l/rw [(what-pack-gives xs fine-x) (what-pack-gives ys fine-y)])
+           (l/induction xs :generalizing [ys] :ih ih
+             []         [(l/cases ys
+                           []         [(l/simp [earlier-tuple? packed])]
+                           [y & rest] [(l/obtain [c others is] := (something-is-written y (fine-y y List/first-is-in)))
+                                       (l/simp [earlier-tuple? packed])
+                                       (l/rw [(<- String/less-by-characters) String/toList-append is])
+                                       (l/simp)])]
+             [x & more] [(l/have x-fine := (fine-x x List/first-is-in))
+                         (l/cases ys
+                           []         [(l/simp [earlier-tuple? packed])
+                                       (l/rw [(<- String/less-by-characters)])
+                                       (l/simp)]
+                           [y & rest] [(l/have y-fine := (fine-y y List/first-is-in))
+                                       (l/have others := (ih rest (fn [z in] (fine-x z (List/in-rest x in))) (fn [z in] (fine-y z (List/in-rest y in)))))
+                                       (l/rw [then-the-rest-decides])
+                                       (l/simp [packed] :at others)
+                                       (l/simp [packed])
+                                       (l/rw [(<- String/less-by-characters) String/toList-append String/toList-append])
+                                       (l/rw [(<- String/less-by-characters)] :at others)
+                                       (l/rcases (one-is-earlier x y x-fine y-fine) [same first-less back])
+                                       [(l/rw [(the-same-is-written-alike x y x-fine same)])
+                                        (l/simp :at others)
+                                        (l/simp [same others])]
+                                       [(l/have not-back := (never-both-ways x y x-fine y-fine first-less))
+                                        (l/have before := (it-stays-before _ _ (vec (packed more)) (vec (packed rest))
+                                                            (an-earlier-part-is-before x y x-fine y-fine first-less)))
+                                        (l/simp :at not-back)
+                                        (l/simp [packed] :at before)
+                                        (l/simp [not-back first-less before])]
+                                       [(l/have not-this := (never-both-ways y x y-fine x-fine back))
+                                        (l/have before := (it-stays-before _ _ (vec (packed rest)) (vec (packed more))
+                                                            (an-earlier-part-is-before y x y-fine x-fine back)))
+                                        (l/have not-before := (Order/less-one-way-only before))
+                                        (l/simp :at not-this)
+                                        (l/simp [packed] :at not-before)
+                                        (l/simp [not-this])
+                                        (l/exact not-before)]])])]})
+
+;; ---------------------------------------------------------------------------
+;; Subspaces: the keys that start with the same parts
+;; ---------------------------------------------------------------------------
+
+(l/deflemma what-is-behind-the-start
+  [[a :string] [b :string]]
+  (and (= (subs (str a b) 0 (count a)) a)
+       (= (subs (str a b) (count a)) b))
+  {:proof [(l/refine [?_ ?_])
+           (l/all-goals (l/apply (Iff/forward String/same-chars-same-string)))
+           (l/all-goals (l/simp [subs]))
+           (l/all-goals (l/simp :only [(<- String/length-toList)]))
+           [(l/exact List/take-the-first)]
+           [(l/rw [List/drop-the-first List/take-length])]]})
+
+(l/defthm what-is-packed-in-a-subspace-comes-back
+  "The parts behind those that all keys of a subspace start with come back, too."
+  [[sub Subspace] [elems [:vec :any]]]
+  (l/given [fine (all-packable? elems)]
+    (and (l/exception-is-ok (tuple/subspace-unpack sub (l/exception-value (tuple/subspace-pack sub elems) "")))
+         (= (l/exception-value (tuple/subspace-unpack sub (l/exception-value (tuple/subspace-pack sub elems) "")) []) elems)))
+  {:effects #{:throw :uncaught}
+   :proof [(l/obtain [ok ok-too back] := (what-is-packed-comes-back elems fine))
+           (l/obtain [raw is] := (l/gave ok))
+           (l/simp [is] :at [ok-too back])
+           (l/obtain [starts then] := (what-is-behind-the-start (:prefix sub) raw))
+           (l/simp :at [starts then])
+           (l/simp [tuple/subspace-pack is tuple/subspace-unpack starts then])
+           (l/exact [ok-too back])]})
+
+(l/defthm tuple-subspace-unpack-rejects-foreign-key
+  "`subspace-unpack` throws whenever `key` does not begin with `(:prefix sub)` — covering
+  BOTH short keys (`count key < count prefix`) AND equal/longer keys with a wrong prefix (Phase P.6 H-6)."
+  [[sub Subspace] [key :string]]
+  (l/given [hforeign [(or (< (count key) (count (:prefix sub)))
+                          (not= (subs key 0 (count (:prefix sub))) (:prefix sub)))
+                      "subspace-unpack only throws on keys outside the subspace's prefix domain"]]
+    (l/exception-is-error (tuple/subspace-unpack sub key)))
+  {:effects #{:throw :uncaught}
+   :proof [(l/obtain (or hshort hdiff) := hforeign)
+           [(l/simp [tuple/subspace-unpack])
+            (l/have hnot (not (<= (count (:prefix sub)) (count key))) :by [l/omega])
+            (l/simp [hnot])]
+           [(l/simp [tuple/subspace-unpack hdiff])]]})
+
+(l/deflemma between-is-a-longer-one
+  "What isn't before `start`, but before `start` with one more character, starts with `start`."
+  [[start [:vec :char]] [chars [:vec :char]] [end :char]]
+  (l/given [behind [(not (< chars start)) "chars isn't before start"]
+            before [(< chars (into start [end])) "but before start with end behind it"]]
+    (l/exists [more [:vec :char]] (= chars (into start more))))
+  {:proof [(l/induction start :generalizing [chars] :ih ih
+             []         [(l/exact [chars l/rfl])]
+             [s & rest] [(l/cases chars
+                           []         [(l/simp :at behind)]
+                           [c & more] [(l/simp :only [List/cons-append List/cons-less-iff] :at [behind before])
+                                       (l/rcases before [first-less [same then-less]])
+                                       [(l/exact (False/elim (behind (Or/inl first-less))))]
+                                       [(l/subst same)
+                                        (l/obtain [others is] := (ih more (fn [less] (behind (Or/inr [l/rfl less]))) then-less))
+                                        (l/exact [others (by (l/rw [is]) (l/simp))])]])])]})
+
+(l/deflemma no-key-reaches-the-last-byte
+  [[elems [:vec :any]]]
+  (l/given [fine (all-packable? elems)]
+    (< (vec (packed elems)) [(char 127)]))
+  {:effects #{:throw :uncaught}
+   :proof [(l/cases elems
+             []         [(l/simp [packed])]
+             [x & more] [(l/obtain [others is k1 k2] := (it-starts-with-its-kind x (fine x List/first-is-in)))
+                         (l/simp [packed is List/cons-less-iff])
+                         (l/refine (Iff/mpr (less-as-numbers _ _) ?_))
+                         (l/rw [(a-code-is-a-char (kind x) (by l/omega) (by l/omega) (by l/omega))])
+                         (l/have below (< (kind x) (int (char 127)))
+                           :by [(l/have last (= (int (char 127)) 127) :by [l/decide-kernel]) (l/rw [last]) l/omega])
+                         (l/exact below)])]})
+
+(l/defthm a-subspace-has-its-keys-and-no-others
+  "Every key that is packed in a subspace is in its range, and what else is in it starts like
+  those, too: a scan of the range gives all keys of the subspace, and none of others."
+  [[sub Subspace] [elems [:vec :any]] [key :string]]
+  (l/given [fine (all-packable? elems)]
+    (and (not (neg? (compare (l/exception-value (tuple/subspace-pack sub elems) "") (first (tuple/subspace-range sub)))))
+         (neg? (compare (l/exception-value (tuple/subspace-pack sub elems) "") (second (tuple/subspace-range sub))))
+         (l/=> (and (not (neg? (compare key (first (tuple/subspace-range sub)))))
+                    (neg? (compare key (second (tuple/subspace-range sub)))))
+               (= (subs key 0 (count (:prefix sub))) (:prefix sub)))))
+  {:effects #{:throw :uncaught}
+   :proof [(l/obtain [ok _ _] := (what-is-packed-comes-back elems fine))
+           (l/obtain [raw is] := (l/gave ok))
+           (l/have raw-is := (what-pack-gives elems fine))
+           (l/simp [is] :at raw-is)
+           (l/have not-last := (no-key-reaches-the-last-byte elems fine))
+           (l/rw [(<- raw-is)] :at not-last)
+           (l/have last (= (vec "\u007f") [(char 127)]) :by [l/decide-kernel])
+           (l/simp [tuple/subspace-range tuple/subspace-pack is])
+           (l/refine [?_ ?_ ?_])
+           [(l/rw [(<- String/less-by-characters) String/toList-append])
+            (l/exact (List/a-start-is-not-behind (List/append-starts-with-the-first _ _)))]
+           [(l/rw [(<- String/less-by-characters) String/toList-append String/toList-append last])
+            (l/exact (List/the-same-before-both-keeps-less not-last))]
+           [(l/intro behind before)
+            (l/rw [(<- String/less-by-characters)] :at behind)
+            (l/rw [(<- String/less-by-characters) String/toList-append last] :at before)
+            (l/obtain [more is-key] := (between-is-a-longer-one _ _ _ behind before))
+            (l/apply (Iff/forward String/same-chars-same-string))
+            (l/simp [subs is-key])
+            (l/rw [(<- String/length-toList)])
+            (l/exact List/take-the-first)]]})
+
+;; ---------------------------------------------------------------------------
+;; What these theorems notice
+;; ---------------------------------------------------------------------------
+
+(l/defmutant tuple-subspace-unpack-skips-prefix-eq
+  "Comparing the length of a key only: a key of another subspace is unpacked as one of this."
+  tuple/subspace-unpack
+  {(= (subs key 0 plen) p) true}
+  {:noticed-by [tuple-subspace-unpack-rejects-foreign-key]})
+
+(l/defmutant a-zero-byte-is-written-as-it-is
+  "A string with a zero byte ends there, and what is behind it is read as more parts."
+  tuple/escape-byte
+  {(str (byte-0) "\u0001") (byte-0)}
+  {:noticed-by [what-is-packed-comes-back keys-sort-like-what-they-are-made-of]})
+
+(l/defmutant a-string-has-no-end
+  "Without its end, a string runs into the next part."
+  tuple/encode-string
+  {(end-of-string) ""}
+  {:noticed-by [what-is-packed-comes-back keys-sort-like-what-they-are-made-of]})
+
+(l/defmutant negative-numbers-are-last
+  "The bytes of a number without its sign turned around: -1 is behind 1."
+  tuple/i64->hi-lo
+  {(flip-sign-u32 (bin/u64-hi x)) (bin/u64-hi x)}
+  {:noticed-by [keys-sort-like-what-they-are-made-of]})
+
+(l/defmutant true-is-before-false
+  "It still comes back, but a scan has it in the wrong place."
+  tuple/encode-elem
+  {(= x false) (= x true)
+   (= x true) (= x false)}
+  {:noticed-by [keys-sort-like-what-they-are-made-of]})
+
+(l/defmutant strings-are-outside-of-the-range
+  "The range ends where the strings of the subspace start."
+  tuple/subspace-range
+  {"\u007f" "\u0020"}
+  {:noticed-by [a-subspace-has-its-keys-and-no-others]})

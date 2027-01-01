@@ -67,6 +67,9 @@ target/db add 4      # returns when the node has all data, and a vote
 target/db remove 3
 ```
 
+The new node needs the whole `DB_NODES` too, and not only the address of one of the others: any
+of them may lead, and a node doesn't listen to one that it doesn't know.
+
 A program can do it with `db.client/add-node!` and `remove-node!`. Clients go on meanwhile.
 
 ### Back up and restore
@@ -185,7 +188,7 @@ See [../PROOFS.md](../PROOFS.md) for the full proof methodology and living seam 
 - Deterministic fault simulator (real nodes and `db.client` in one process, zero `with-redefs`, strictly-typed `defcprotocol` `SimDbDisk`/`SimLinks`/`SimObserver`/`SimWire`, ~40× real time single-core / ~190× across 6 cores): `lein compile-simulator`, then:
   - `./target/db-simulator 1 200 5000` (200 seeded runs of 5 s simulated time each, checking strict serializability, convergence, and backup/restore at the end of every run)
   - `./target/db-simulator 42` (replay seed 42 aloud)
-  - `./target/db-simulator mistakes` and `./target/db-simulator mistake 1 1 300 5000` (verify all 14 planted database, consensus, membership, and client bugs are caught)
+  - `./target/db-simulator mistakes` and `./target/db-simulator mistake 1 1 300 5000` (whether these runs notice a mistake that was made on purpose: 300 runs notice 10 of the 14. The others, numbers 2, 4, 5 and 9, need a rarer order of events; each is also made in the proofs, which notice it)
 - Every node replaced by a new one while clients use them: `./tools/run-with-new-nodes.sh 60`
 - A backup is taken while clients write, and a new database begins with it, gets its other nodes,
   and has the same rows: `./tools/run-with-a-backup.sh 40 4`

@@ -1,10 +1,16 @@
 (ns raft.guests
   "Those who open a connection to this node. Whoever has said something valid may stay; how many
   others there are at each door, and for how long, is limited, so that connections that nobody
-  uses can't take the files that the node needs for its disk and its peers.")
+  uses can't take the files that the node needs for its disk and its peers, nor keep out those
+  who have something to say.")
 
-;; connection -> {:door :since}, until it says something or is closed.
+;; connection -> {:door :came :since}, until it says something valid or is closed. The last word
+;; of any kind was at `:since`.
 (def ^:private silent-guests (atom {}))
+
+;; connection -> the door it came through, until it is closed. The system gives the number of a
+;; closed connection to the next one: nobody else may remember it.
+(def inside (atom {}))
 
 (defn max-silent
   "How many who said nothing yet may be at one door. The next ones wait in the system's queue."
@@ -15,6 +21,12 @@
   "How long one may be there without a word."
   []
   10000)
+
+(defn moment-ms
+  "How long one may be there at a full door without having said anything valid, however much it
+  says: somebody else may be waiting outside."
+  []
+  2000)
 
 (defn silent-at
   "How many of `guests` are at `door`."
@@ -37,12 +49,12 @@
     (filterv (fn [door] (room-at? guests door)) doors)))
 
 (defn came! [door conn now]
-  (swap! silent-guests assoc conn {:door door :since now})
+  (swap! silent-guests assoc conn {:door door :came now :since now})
+  (swap! inside assoc conn door)
   nil)
 
 (defn heard!
-  "Refresh guest activity timestamp on partial progress so actively-streaming
-  large frames are not evicted by the silence timeout."
+  "`conn` said something, though nothing valid yet: a large frame takes a while to come."
   [conn now]
   (swap! silent-guests
          (fn [m]
@@ -52,11 +64,31 @@
   nil)
 
 (defn known!
-  "`conn` said something valid, or is closed: it doesn't count any more."
+  "`conn` said something valid: it doesn't count any more."
   [conn]
   (swap! silent-guests dissoc conn)
   nil)
 
-(defn silent-too-long? [conn now]
-  (let [guest (get (deref silent-guests) conn)]
-    (and (some? guest) (> (- now (:since guest)) (silence-ms)))))
+(defn left!
+  "`conn` is closed."
+  [conn]
+  (swap! silent-guests dissoc conn)
+  (swap! inside dissoc conn)
+  nil)
+
+(defn who-came-through
+  "Those who came through `door` and are still here."
+  [door]
+  (let [in (deref inside)]
+    (filterv (fn [conn] (= door (get in conn))) (keys in))))
+
+(defn overstays?
+  "Whether to hang up on `conn`, which said nothing valid yet: it was silent for too long, or
+  has been there for a while and the door is full."
+  [conn now]
+  (let [guests (deref silent-guests)
+        guest (get guests conn)]
+    (and (some? guest)
+         (or (> (- now (:since guest)) (silence-ms))
+             (and (> (- now (:came guest)) (moment-ms))
+                  (not (room-at? guests (:door guest))))))))

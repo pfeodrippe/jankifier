@@ -406,6 +406,8 @@ Each has a docstring: `(doc l/induction)`, or `C-c C-d C-d` in CIDER. An example
 | `l/get-after-assoc`, `l/get-after-dissoc` | what `(get (assoc m k v) j)` finds, and `(get (dissoc m k) j)` |
 | `l/assoc-again` | `(assoc (assoc m k a) k b)` is `(assoc m k b)` |
 | `l/count-after-assoc`, `l/count-after-dissoc` | how many values of a map pass a test after `(assoc m k v)` and `(dissoc m k)` |
+| `l/get-by-lookup` | `(get m k d)` is what `(get m k)` finds, or `d` where it finds nothing |
+| `l/last-index-after` | where the last `c` of `(str a b)` is, when `b` has one |
 | `l/range-goes-up` | each number of `(range a b)` is less than those behind it |
 | `l/doseq-keeps`, `l/doseq-each`, `l/doseq-fold` | what holds before a `doseq` and is kept by each step holds after it; the same when a step may throw; the `doseq` as a `reduce` |
 | `l/mapv-keeps` | the same for `(mapv f xs)` where `f` changes something or throws |
@@ -976,6 +978,7 @@ jank proof forms above.
 - `test/analyzer_run.jank` — exposes jank’s analyzed IR as jank data.
 - `test/int32_run.jank` — detached schemas and `:u32`/`:i32`/`:i64` overflow tests.
 - `test/int_conformance_run.jank` — jank's integer rules, live runtime vs model.
+- `test/numbers_as_in_jank.jank` — each number operation on every mix of number types, jank vs model.
 - `test/lean_kernel/real/fsdb/log.jank` — pure fsdb log and its proofs.
 - `test/lean_kernel/real/fsdb/store.jank` — checksummed file store boundary.
 - `test/lean_kernel/real/fsdb/main.jank` — fsdb command-line entry point.

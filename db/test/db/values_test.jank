@@ -1,0 +1,90 @@
+(ns db.values-test
+  "Keys and values can be any bytes, of any length that a transaction takes, and a lease can be
+  anything that a program asks for. Readers, scans, watches, HTTP and tuples all agree on them."
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is]]
+            [db.engine :as engine]
+            [db.http-kv :as http-kv]
+            [db.lease :as lease]
+            [db.requests :as requests]
+            [db.tuple :as tuple]
+            [db.txn :as txn]
+            [db.watch :as watch]
+            [jankifier.math :as math]
+            [raft.bin :as bin]))
+
+(defn commit! [engine version writes]
+  (txn/apply! engine version {:client (str "c" version) :request 1 :seen (dec version)
+                              :keys [] :ranges [] :writes writes}))
+
+(defn new-engine []
+  (engine/open! (str "/tmp/db-values-" (random-uuid) "/rows-1")))
+
+(defn heard [engine from]
+  (:events (watch/watch! engine from "" nil)))
+
+(deftest an-expiry-is-heard-of-by-those-who-ask-late
+  (doseq [then ["next" "" (lease/encode-pending-grant 5 "next")]]
+    (let [e (new-engine)]
+      (commit! e 1 {"lock" (lease/encode-pending-grant 1 "me")})
+      (commit! e 2 {"other" "x"})
+      (let [at-once (heard e 0)]
+        (is (= {:key "lock" :value "" :version 2 :deleted? true}
+               (first (filter :deleted? at-once))))
+        (commit! e 3 {"lock" then})
+        (is (= at-once (filterv (fn [event] (<= (:version event) 2)) (heard e 0))))))))
+
+(deftest a-lease-that-was-renewed-does-not-expire
+  (let [e (new-engine)]
+    (commit! e 1 {"lock" (lease/encode-pending-grant 2 "me")})
+    (commit! e 2 {"lock" (lease/encode-pending-grant 5 "me")})
+    (commit! e 3 {"other" "x"})
+    (is (= [] (filterv :deleted? (heard e 0))))))
+
+(deftest an-empty-value-is-none
+  (let [e (new-engine)]
+    (commit! e 1 {"k" (lease/encode-pending-grant 5 "")})
+    (is (nil? (lease/visible-value (txn/read! e "k" 1) 1)))
+    (is (= [] (lease/project-visible-pairs (:found (txn/scan! e "" nil 1)) 1)))
+    (is (= [{:key "k" :value "" :version 1 :deleted? true}] (heard e 0)))))
+
+(deftest a-lease-for-longer-than-there-are-versions
+  (let [too-long (+' math/i64-max 1)
+        e (new-engine)]
+    (commit! e 1 {"k" (lease/encode-pending-grant too-long "v")
+                  "l" (lease/encode-pending-renew 3 too-long "v")})
+    (doseq [key ["k" "l"]]
+      (is (= math/i64-max (lease/decode-expires-at (txn/read! e key 1))))
+      (is (= "v" (lease/visible-value (txn/read! e key 1) (dec math/i64-max)))))))
+
+(def not-text (str "a" (bin/byte-str 255) (bin/byte-str 0) "b"))
+
+(deftest tuples-of-any-bytes
+  (doseq [s [not-text "" "é😀" (str (bin/byte-str 0) (bin/byte-str 0)) (str/join (map bin/byte-str (range 256)))]]
+    (is (= [s 7 s] (tuple/unpack (tuple/pack [s 7 s])))))
+  (is (neg? (compare (tuple/pack ["a"]) (tuple/pack [not-text])))))
+
+(deftest http-tells-bytes-from-text
+  (is (= "\"\\u0000é\"" (http-kv/json-str (str (bin/byte-str 0) "é"))))
+  (is (= "{\"hex\":\"61ff0062\"}" (http-kv/json-str not-text)))
+  (is (not= (http-kv/json-str (bin/byte-str 255)) (http-kv/json-str "ÿ")))
+  (is (= not-text (http-kv/percent-decode "a%FF%00b")))
+  (is (= "%Z% 1%" (http-kv/percent-decode "%Z%+1%"))))
+
+(defn long-text [n]
+  (str/join (repeat (quot n 10) "0123456789")))
+
+(deftest http-takes-long-texts
+  (let [value (long-text (http-kv/max-http-body-bytes))
+        head (long-text 16000)]
+    (is (= (+' 2 (count value)) (count (http-kv/json-str value))))
+    (is (= {"key" head} (http-kv/parse-query (str "key=" head))))
+    (is (= 0 (http-kv/parse-content-length (str "GET / HTTP/1.1\r\nX: " head "\r\n" head ": 1"))))
+    (is (= "x" (http-kv/ascii-trim (str (str/join (repeat 8000 " ")) "x" (str/join (repeat 8000 " "))))))))
+
+(deftest a-transaction-says-nothing-else
+  (let [txn {:client "c" :request 1 :seen 0 :keys [] :ranges [] :writes {"k" "v"}}
+        address {:sys :node-addr :id 2 :addr ["10.0.0.9" 1 2]}]
+    (is (txn/valid? txn))
+    (is (not (txn/valid? (merge txn address))))
+    (is (= {2 ["10.0.0.9" 1 2]} (requests/apply-node-addr-cmd {} address)))))

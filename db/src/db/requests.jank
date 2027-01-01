@@ -92,7 +92,7 @@
 (defn register-node-addr!
   "Register `id -> [host peer-port client-port]` in this node's `:live-nodes` and `:net`."
   [node id addr]
-  (when (and (int? id) (pos? id) (valid-node-addr? addr))
+  (when (and (rpc/node-id? id) (valid-node-addr? addr))
     (when-let [live (:live-nodes node)]
       (swap! live assoc id addr))
     (when-let [net (:net node)]
@@ -177,18 +177,13 @@
      :copying (some? (deref (:copy node)))}))
 
 (defn copy!
-  "What somebody who copies the files of this node asks for.
-  Attaches the source directory's unique `:incarnation` token to `:files` replies so
-  incremental backups never reuse SSTs across recreated databases."
+  "What somebody who copies the files of this node asks for."
   [node question]
   (if (copy/question? question)
     (let [engine (deref (:engine node))]
       (copy/get-ready! engine question)
       (if-let [reply (copy/answer! engine question)]
-        {:ok true
-         :reply (if (= (:say reply) :files)
-                  (assoc reply :incarnation (engine/incarnation! engine))
-                  reply)}
+        {:ok true :reply reply}
         (failed :too-new)))
     (failed :bad-request)))
 
@@ -278,13 +273,13 @@
 (defn apply-node-addr-cmd
   "Raft state-machine reducer persisting `{:sys :node-addr}` entries inside Raft's
   `:snapshot-store`, so dynamic peer addresses survive log compaction, process restarts,
-  and `InstallSnapshot` replication while keeping `db.engine` purely user/client rows."
+  and `InstallSnapshot` replication while keeping `db.engine` purely user/client rows. A
+  transaction of a client is never one of them (db.txn/valid?)."
   [contents command]
   (let [m (or contents {})]
     (if (and (map? command)
              (= (:sys command) :node-addr)
-             (int? (:id command))
-             (>= (:id command) 1)
+             (rpc/node-id? (:id command))
              (valid-node-addr? (:addr command)))
       (assoc m (:id command) (:addr command))
       m)))
@@ -338,10 +333,18 @@
 ;; The nodes that belong to the database
 ;; ---------------------------------------------------------------------------
 
+(defn settled?
+  "Whether a majority knows every change of who belongs to the database, with a vote or without,
+  that is in this node's log."
+  [state]
+  (every? (fn [e] (or (<= (:index e) (:commit-index state))
+                      (not (or (core/config-entry? e) (core/learner-entry? e)))))
+          (:log state)))
+
 (defn nodes-reply
   "Which nodes belong to the database, once a majority of them know it."
   [state]
-  (if (<= (core/latest-config-index state) (:commit-index state))
+  (if (settled? state)
     {:ok true :nodes (:peers state)}
     (failed :not-yet)))
 
@@ -364,11 +367,6 @@
    (let [state (deref (:state server))]
      (when (and (some? addr) (valid-node-addr? addr) (leader? node))
        (register-node-addr! node id addr)
-       (doseq [p (concat (:peers state) (deref (:learners server)))]
-         (when (not= p (:id server))
-           (server/send! server p {:type :app :say :node-addr :term (:current-term state) :id id :addr addr})))
-       ;; Gate Raft replication on whether the address is committed in Raft's state machine
-       ;; (not volatile `live-nodes`), so stale-leader gossip cannot suppress it.
        (when-not (node-addr-committed? (server/contents server) id addr)
          (server/submit! server {:sys :node-addr :id id :addr addr})))
      (cond
@@ -376,49 +374,43 @@
        (nil? (lookup-node node id)) (failed :unknown-node)
        (core/member? (:peers state) id) (nodes-reply state)
        :else (do
-               (server/add-learner! server id)
-               (if (server/learners-reconfig-safe? server (conj (:peers state) id))
+               (if (core/member? (core/learners state) id)
                  (when (and (peer-has-rows? state (deref peer-applied) id)
                             (server/promote-learner! server id))
                    (metrics/emit-event! observer :info (:id server) :adds {:id id}))
-                 (server/sync-learners-to-peer! server id))
+                 (server/change-learner! server id true))
                (failed :not-yet))))))
 
 (defn hand-over!
-  "Have another node lead, one that has the whole log and all database rows."
+  "Have another node lead, one that has the whole log and all database rows. Whether there was
+  one to ask."
   [server peer-applied]
   (let [state (deref (:state server))
         pa (deref peer-applied)]
-    (when-let [next (first (filter (fn [p]
-                                     (and (ops/can-transfer-leadership? state p)
-                                          (peer-has-rows? state pa p)))
-                                   (:peers state)))]
-      (server/transfer-leadership! server next))
-    nil))
+    (if-let [next (first (filter (fn [p]
+                                   (and (ops/can-transfer-leadership? state p)
+                                        (peer-has-rows? state pa p)))
+                                 (:peers state)))]
+      (server/transfer-leadership! server next)
+      false)))
 
 (defn remove-node!
-  "Have the node `id` no longer belong to the database. A leader first has another one lead,
-  and refuses to remove a node while the leader itself is still copying rows."
+  "Have the node `id` no longer belong to the database, also one that didn't get its vote yet.
+  A leader first has another one lead, and refuses to remove a node while the leader itself is
+  still copying rows."
   [{:keys [server engine peer-applied] :raft.io/keys [observer] :as node} id]
   (let [state (deref (:state server))]
     (cond
       (not (leader? node)) (not-leader node)
-      (not (core/member? (:peers state) id))
-      (do
-        (when-let [lr (:learners server)]
-          (swap! lr ops/remove-learner id)
-          (server/sync-learners-to-peers! server 0))
-        (nodes-reply state))
+      (not (or (core/member? (:peers state) id)
+               (core/member? (core/learners state) id))) (nodes-reply state)
       (= [id] (:peers state)) (failed :last-node)
       (not (has-all-rows? state (deref engine))) (failed :not-yet)
       :else (do
               (if (= id (:id state))
                 (hand-over! server peer-applied)
-                (if (server/learners-reconfig-safe? server (core/remove-from-vec (:peers state) id))
-                  (when (server/remove-peer! server id)
-                    (server/sync-learners-to-peers! server 0)
-                    (metrics/emit-event! observer :info (:id server) :removes {:id id}))
-                  (server/sync-learners-to-peers! server 0)))
+                (when (server/remove-node! server id)
+                  (metrics/emit-event! observer :info (:id server) :removes {:id id})))
               (failed :not-yet)))))
 
 ;; ---------------------------------------------------------------------------
@@ -432,10 +424,16 @@
 (defn token-ok? [node request]
   (or (nil? (:token node)) (= (:token node) (:token request))))
 
+(defn about-a-node?
+  "Whether the request names a node that can be, when it has to name one."
+  [request]
+  (or (not (contains? #{:add-node :remove-node} (:ask request)))
+      (rpc/node-id? (:id request))))
+
 (defn handle!
   "The reply to a request, or nil when the client has to wait for it."
   [node fd request]
-  (if-not (and (map? request) (token-ok? node request))
+  (if-not (and (map? request) (token-ok? node request) (about-a-node? request))
     (failed :bad-request)
     (do
       (links/known! (:req/links (:requests node)) fd)

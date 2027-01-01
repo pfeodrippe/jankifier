@@ -53,7 +53,7 @@
   [[w :world] [node LiveNode] [fd :i32]]
   (l/iff (l/in? fd (l/result w (requests/open-links node)))
          (or (and (= fd (:listener (:requests node)))
-                  (= (l/result w (guests/room? (l/int fd))) true))
+                  (= (l/result w (guests/room? fd)) true))
              (l/exists [link :in (l/deref-in w (:clients (:requests node)))]
                (= (l/result w (links/socket (:req/links (:requests node)) link)) fd))))
   {:proof [(l/simp [requests/open-links guests/open-doors guests/room? link-schemas/the-sockets-of-link-list])]})
@@ -482,6 +482,7 @@
 (l/defschema durable/has-disk-room? [[free-bytes :i64] [min-free-bytes :i64]] :bool)
 (l/defschema requests/disk-full? [[node LiveNode]] :bool)
 (l/defschema requests/valid-node-addr? [[addr :any]] :bool)
+(l/defschema rpc/node-id? [[x :any]] :bool)
 
 (l/defthm disk-full-guardrail-sound
   "Proofs D-6 strengthened: for ANY `LiveNode` and ANY `min-free : [:maybe :i64]` (explicitly including `nil`!),
@@ -567,7 +568,7 @@
   commands, AND rejects invalid addresses (leaving `contents` unchanged)."
   [[contents [:map :any :any]] [id :i64] [other :i64]
    [host :string] [pport :i64] [cport :i64]]
-  (l/given [pos-id [(<= 1 id) "dynamic Raft node ID is positive"]
+  (l/given [can-be [(= (rpc/node-id? id) true) "a request with another id is answered :bad-request"]
             addr-ok (valid-addr-tuple? host pport cport)
             ne-other [(not= other id) "other is a distinct node ID to verify map isolation"]]
     (let [res (requests/apply-node-addr-cmd (l/some-val contents) {:sys :node-addr :id id :addr [host pport cport]})]
@@ -582,14 +583,109 @@
              :by [(l/simp [requests/valid-node-addr?])])
            (l/have hne (not= id other) :by [(l/intro h) (l/exact (ne-other (Eq/symm h)))])
            (l/refine
-             [(by (l/simp [requests/apply-node-addr-cmd get pos-id hvalid])
-                  (l/split) [(l/simp [l/get-after-assoc])] [l/omega])
-              (by (l/simp [requests/apply-node-addr-cmd get pos-id hvalid])
-                  (l/split) [(l/simp [l/get-after-assoc ne-other hne])] [l/omega])
+             [(by (l/simp [requests/apply-node-addr-cmd get can-be hvalid l/get-after-assoc]))
+              (by (l/simp [requests/apply-node-addr-cmd get can-be hvalid l/get-after-assoc ne-other hne]))
               (by (l/simp [requests/apply-node-addr-cmd]))
-              (by (l/simp [requests/apply-node-addr-cmd get pos-id hbad]) l/omega)
-              (by (l/simp [requests/apply-node-addr-cmd get pos-id hvalid])
-                  (l/split) [(l/simp [l/get-after-assoc])] [l/omega])])]} )
+              (by (l/simp [requests/apply-node-addr-cmd get can-be hbad]))
+              (by (l/simp [requests/apply-node-addr-cmd get can-be hvalid l/get-after-assoc]))])]})
+
+(l/deflemma what-is-at-a-key-after-assoc
+  [[m [:map :any :any]] [k :any] [v :any] [id :any]]
+  (and (= (get (assoc m k v) k) v)
+       (l/=> (not= id k) (= (get (assoc m k v) id) (get m id))))
+  {:proof [(l/refine [(by (l/simp [l/get-by-lookup l/get-after-assoc]))
+                      (by (l/intro it) (l/simp [l/get-by-lookup l/get-after-assoc it]))])]})
+
+(l/defthm what-the-log-adds-can-be-an-address
+  "Whatever entry comes, each address that it changes is a good one, of a node that can be."
+  [[contents [:map :any :any]] [command :any] [id :any]]
+  (or (= (get (requests/apply-node-addr-cmd (l/some-val contents) command) id) (get contents id))
+      (and (= (rpc/node-id? id) true)
+           (= (requests/valid-node-addr?
+                (get (requests/apply-node-addr-cmd (l/some-val contents) command) id))
+              true)))
+  {:proof [(l/if [taken (and (= (map? command) true)
+                             (= (:sys command) :node-addr)
+                             (= (rpc/node-id? (:id command)) true)
+                             (= (requests/valid-node-addr? (:addr command)) true))]
+             [(l/obtain [is-map sys can-be good] := taken)
+              (l/have added (= (requests/apply-node-addr-cmd (l/some-val contents) command)
+                               (assoc contents (:id command) (:addr command)))
+                :by [(l/simp :only [requests/apply-node-addr-cmd is-map sys can-be good]) (l/simp)])
+              (l/obtain [its others] := (what-is-at-a-key-after-assoc contents (:id command) (:addr command) id))
+              (l/rw [added])
+              (l/if [it (= id (:id command))]
+                [(l/right) (l/rw [it its]) (l/exact [can-be good])]
+                [(l/left) (l/exact (others it))])]
+             [(l/left)
+              (l/have same (= (requests/apply-node-addr-cmd (l/some-val contents) command) contents)
+                :by [(l/cases command)
+                     (l/all-goals (l/simp [requests/apply-node-addr-cmd]))
+                     (l/simp :at taken)
+                     l/grind])
+              (l/rw [same])])]})
+
+(l/defschema txn/range? [[x :any]] :bool)
+(l/defschema txn/valid? [[x :any]] :bool)
+
+(l/deflemma it-has-no-other-key
+  [[ps [:map :any :any]] [k :any]]
+  (l/given [none [(l/forall [key :in (keys ps)] (not= key k)) "k is not one of the keys"]]
+    (= (get ps k) nil))
+  {:proof [(l/induction ps :ih ih
+             []         [(l/simp [get])]
+             [p & more] [(l/have other := (none (first p) (by (l/simp))))
+                         (l/have rest := (ih (fn [key in] (none key (by (l/simp :at in) (l/simp) l/grind)))))
+                         (l/simp [l/get-by-lookup] :at rest)
+                         (l/simp [l/get-by-lookup List/lookup])
+                         l/grind])]})
+
+(l/deflemma it-has-only-its-own-keys
+  [[x :any]]
+  (l/given [taken [(= (txn/valid? x) true) "x is a transaction"]]
+    (and (map? x) (every? #{:client :request :seen :keys :ranges :writes} (keys x))))
+  {:proof [(l/simp :only [txn/valid?] :at taken)
+           (l/if [is-map (map? x)]
+             [(l/if [known (every? #{:client :request :seen :keys :ranges :writes} (keys x))]
+                [(l/exact [is-map known])]
+                [(l/simp :only [known] :at taken) l/grind])]
+             [(l/simp :only [is-map] :at taken) l/grind])]})
+
+(l/deflemma it-has-no-key-of-the-nodes
+  [[x :any]]
+  (l/given [taken [(= (txn/valid? x) true) "x is a transaction"]]
+    (and (= (get x :sys) nil) (= (get x :raft/learner) nil)))
+  {:proof [(l/obtain [is-map known] := (it-has-only-its-own-keys x taken))
+           (l/clear taken)
+           (l/cases x)
+           (l/all-goals (l/simp :at [is-map known]))
+           (l/refine [(it-has-no-other-key _ _ ?_) (it-has-no-other-key _ _ ?_)])
+           (l/all-goals (l/intro key in is))
+           (l/all-goals (l/subst is))
+           (l/all-goals (l/simp :at in))
+           (l/all-goals (l/obtain [value there] := in))
+           (l/all-goals (l/have its := (known _ value there)))
+           (l/all-goals (l/simp :at its))]})
+
+(l/defthm what-a-client-asks-is-no-command-of-the-nodes
+  "Whatever a client sends as a transaction, once it is taken for one, no node takes it for a
+  command that only nodes put in the log: the addresses of the nodes stay as they are, and so
+  does who learns."
+  [[contents [:map :any :any]] [x :any]]
+  (l/given [taken [(= (txn/valid? x) true) "db.requests/commit! puts nothing else in the log"]]
+    (and (= (requests/apply-node-addr-cmd (l/some-val contents) x) contents)
+         (= (core/learner-change? x) false)))
+  {:proof [(l/obtain [no-address no-learner] := (it-has-no-key-of-the-nodes x taken))
+           (l/clear taken)
+           (l/cases x)
+           (l/all-goals (l/simp :at [no-address no-learner]))
+           (l/all-goals (l/simp [requests/apply-node-addr-cmd core/learner-change? no-address no-learner]))]})
+
+(l/defmutant a-client-may-send-any-key
+  "A transaction with `:sys :node-addr` in it changes where the nodes are looked for."
+  txn/valid?
+  {(every? #{:client :request :seen :keys :ranges :writes} (keys x)) true}
+  {:noticed-by [what-a-client-asks-is-no-command-of-the-nodes]})
 
 (l/defthm node-addr-committed-rejects-nil-or-mismatch
   "Specular D-2b & Proofs D-5 full iff: `requests/node-addr-committed?` is false when Raft's
@@ -612,7 +708,13 @@
   "Proofs D-5 mutant: skipping `valid-node-addr?` persists malformed addresses into Raft state."
   requests/apply-node-addr-cmd
   {(valid-node-addr? (:addr command)) true}
-  {:noticed-by [apply-node-addr-cmd-persists-valid-and-preserves-others]})
+  {:noticed-by [apply-node-addr-cmd-persists-valid-and-preserves-others what-the-log-adds-can-be-an-address]})
+
+(l/defmutant keeps-an-address-for-any-id
+  "An address is kept for a node 0, or for one whose id 32 bits don't hold."
+  requests/apply-node-addr-cmd
+  {(rpc/node-id? (:id command)) true}
+  {:noticed-by [what-the-log-adds-can-be-an-address]})
 
 (l/defmutant node-addr-committed-always-true
   "Returning `true` without checking committed addresses lets stale gossip suppress replication (D-2b)."
@@ -654,7 +756,7 @@
   [[snap-idx :i64] [commit-idx :i64] [entry-idx :i64] [snap-map [:map :any :any]] [id0 :i64] [id :i64]
    [host :string] [pport :i64] [cport :i64]]
   (l/given [after-snap [(< snap-idx entry-idx) "persisted-node-addrs only folds log entries strictly after :snapshot-index"]
-            pos-id [(<= 1 id) "apply-node-addr-cmd ignores non-positive sentinel node IDs"]
+            can-be [(= (rpc/node-id? id) true) "a request with another id is answered :bad-request"]
             hne [(not= id0 id) "distinct keys ensure the post-snapshot entry augments rather than overwrites the snapshot entry at id0"]
             addr-ok (valid-addr-tuple? host pport cport)]
     (let [entry {:term 1 :index entry-idx :command {:sys :node-addr :id id :addr [host pport cport]} :kind :client :config []}
@@ -669,13 +771,9 @@
            (l/refine
              [(by (l/simp [node/persisted-node-addrs]))
               (by (l/simp [node/persisted-node-addrs core/config-entry? requests/apply-node-addr-cmd
-                           get after-snap pos-id hvalid])
-                  (l/split)
-                  [(l/simp [l/get-after-assoc hne hne-sym])]
-                  [l/omega])
+                           get after-snap can-be hvalid l/get-after-assoc hne hne-sym]))
               (by (l/simp [node/persisted-node-addrs core/config-entry? requests/apply-node-addr-cmd
-                           get after-snap pos-id hvalid])
-                  (l/split) [(l/simp [l/get-after-assoc])] [l/omega])])]} )
+                           get after-snap can-be hvalid l/get-after-assoc]))])]})
 
 (l/defmutant persisted-node-addrs-ignores-log
   "Specular DB D-1 mutant: reading only `:snapshot-store` loses dynamic peer addresses on pre-compaction restart."

@@ -6,8 +6,8 @@
 
   - **Crash-consistent POSIX filesystem** (arbitrary file paths, per-file
     inodes, open file descriptors, page-cache vs synced `:kept` bytes,
-    unsynced directory entries reverting on power loss until parent dir
-    `fsync`, partial `write()` transfers, arbitrary `-errno` failures, and
+    unsynced directory entries reverting on power loss until the `fsync` of
+    the directory that they are in, and of no other, partial `write()` transfers, arbitrary `-errno` failures, and
     multi-host isolation with single-host default `0`).
   - **Adversarial POSIX network** (`socket`, `connect`, `send`, `sendto`,
     `recv` over a shared multi-host message bag with drops, duplicates,
@@ -20,7 +20,8 @@
   `durable-file?`, `in-flight`, `mono-ms`, `wall-ms`) takes and/or returns
   `:world` directly so threading `(-> (l/after w ...) os/crash (os/file-bytes path))`
   works naturally."
-  (:require [jankifier.math :as math]
+  (:require [clojure.string :as str]
+            [jankifier.math :as math]
             [jank2lean :as l :refer [by <- ?_]]
             [lean.and :as And]
             [lean.core :as lean :refer [Int]]
@@ -88,7 +89,7 @@
    ;; Inode bound at open() time so write/pwrite/fsync/ftruncate/read follow the
    ;; inode even after rename() or unlink() replaces the directory entry at :path.
    [:inode :nat]
-   ;; Directory descriptor opened with O_RDONLY: `fsync` on it persists directory entries.
+   ;; Directory descriptor opened with O_RDONLY: `fsync` on it persists the entries of `:path`.
    [:dir? :bool]
    ;; True when opened with O_WRONLY or O_RDWR; write/pwrite/ftruncate require writable?.
    [:writable? :bool]
@@ -116,6 +117,9 @@
    [:durable-files [:map :string OsFile]]
    ;; Existing directories (created via mkdir or pre-populated in world preconditions).
    [:dirs [:map :string :bool]]
+   ;; Directories whose name is on the disk, once the one they are in is synced
+   ;; (the others are gone after a dir-reverted crash).
+   [:durable-dirs [:map :string :bool]]
    ;; Unlinked/replaced files kept alive until all fds referencing their inode close.
    [:orphans [:map :nat OsFile]]
    [:fds [:map :i64 OsFd]]
@@ -147,7 +151,7 @@
 (l/defschema closed-fd [] OsFd)
 
 (defn empty-host-disk []
-  {:files [] :durable-files [] :dirs [] :orphans [] :fds [] :next-fd 3 :next-inode 1})
+  {:files [] :durable-files [] :dirs [] :durable-dirs [] :orphans [] :fds [] :next-fd 3 :next-inode 1})
 (l/defschema empty-host-disk [] HostDisk)
 
 (defn default-fate []
@@ -199,6 +203,35 @@
                             (assoc (:durable-files hd) path f)
                             (:durable-files hd)))))
 (l/defschema update-inode-file [[hd HostDisk] [path :string] [f OsFile]] HostDisk)
+
+(defn dir-of
+  "The directory that has the name `path` in it."
+  [path]
+  (let [slash (str/last-index-of path "/")]
+    (cond
+      (nil? slash) "."
+      (zero? slash) "/"
+      :else (subs path 0 slash))))
+(l/defschema dir-of [[path :string]] :string)
+
+(defn files-synced
+  "The entries on the disk, `durable`, once the directory `dir` is synced: those of `dir` are
+  as the running system has them, `live`, and those of other directories as they were."
+  [live durable dir]
+  (into (filterv (fn [p] (= (dir-of (first p)) dir)) live)
+        (filterv (fn [p] (not= (dir-of (first p)) dir)) durable)))
+(l/defschema files-synced
+  [[live [:map :string OsFile]] [durable [:map :string OsFile]] [dir :string]]
+  [:map :string OsFile])
+
+(defn dirs-synced
+  "As files-synced, for the directories that are in `dir`."
+  [live durable dir]
+  (into (filterv (fn [p] (= (dir-of (first p)) dir)) live)
+        (filterv (fn [p] (not= (dir-of (first p)) dir)) durable)))
+(l/defschema dirs-synced
+  [[live [:map :string :bool]] [durable [:map :string :bool]] [dir :string]]
+  [:map :string :bool])
 
 (defn flag-set? [flags bit]
   (if (and (>= flags 0) (> bit 0))
@@ -280,10 +313,12 @@
 (defn crash-host-disk [hd c]
   (if (:lost c)
     (let [base (if (:dir-reverted c) (:durable-files hd) (:files hd))
-          rec (crash-files base c)]
+          rec (crash-files base c)
+          dirs' (if (:dir-reverted c) (:durable-dirs hd) (:dirs hd))]
       {:files rec
        :durable-files rec
-       :dirs (:dirs hd)
+       :dirs dirs'
+       :durable-dirs dirs'
        :orphans []
        :fds []
        :next-fd 3
@@ -508,13 +543,16 @@
         (cond
           (not (:open? fde))
           (do
-            (reset! os-disk (assoc d1 :last-errno 22))
+            (reset! os-disk (assoc d1 :last-errno 9))
             -1)
 
           (:dir? fde)
-          ;; Directory fsync persists directory entries (renames/creates/unlinks)
-          ;; without flushing unsynced file data.
-          (let [hd' (assoc hd :durable-files (:files hd))]
+          ;; Directory fsync persists the entries of that directory (renames/creates/
+          ;; unlinks/mkdirs), not those of others, without flushing unsynced file data.
+          (let [dir (:path fde)
+                hd' (assoc hd
+                           :durable-files (files-synced (:files hd) (:durable-files hd) dir)
+                           :durable-dirs (dirs-synced (:dirs hd) (:durable-dirs hd) dir))]
             (reset! os-disk (put-host-disk d1 h hd'))
             0)
 
@@ -553,12 +591,12 @@
             hd (host-disk-of d1 h)
             fde (get (:fds hd) fd (closed-fd))]
         (cond
-          (or (not (:open? fde)) (:dir? fde) (not (:writable? fde)))
+          (not (:open? fde))
           (do
             (reset! os-disk (assoc d1 :last-errno 9))
             -1)
 
-          (< len 0)
+          (or (:dir? fde) (not (:writable? fde)) (< len 0))
           (do
             (reset! os-disk (assoc d1 :last-errno 22))
             -1)
@@ -638,9 +676,14 @@
         -1)
       (let [h (:active-host d1)
             hd (host-disk-of d1 h)
-            hd' (assoc hd :dirs (assoc (:dirs hd) path true))]
-        (reset! os-disk (put-host-disk d1 h hd'))
-        0))))
+            cur (get (:files hd) path (no-file))]
+        (if (or (:there cur) (get (:dirs hd) path false))
+          (do
+            (reset! os-disk (assoc d1 :last-errno 17))
+            -1)
+          (let [hd' (assoc hd :dirs (assoc (:dirs hd) path true))]
+            (reset! os-disk (put-host-disk d1 h hd'))
+            0))))))
 (l/defschema posix-mkdir [[path :string] [mode :i64]] :i64)
 
 (defn posix-access [path mode]
@@ -654,7 +697,7 @@
       (let [h (:active-host d1)
             hd (host-disk-of d1 h)
             cur (get (:files hd) path (no-file))]
-        (if (:there cur)
+        (if (or (:there cur) (get (:dirs hd) path false))
           (do (reset! os-disk d1) 0)
           (do (reset! os-disk (assoc d1 :last-errno 2)) -1))))))
 (l/defschema posix-access [[path :string] [mode :i64]] :i64)
@@ -670,10 +713,23 @@
       (let [h (:active-host d1)
             hd (host-disk-of d1 h)
             fde (get (:fds hd) fd (closed-fd))]
-        (if (or (not (:open? fde)) (:dir? fde) (< n 0))
+        (cond
+          (not (:open? fde))
+          (do
+            (reset! os-disk (assoc d1 :last-errno 9))
+            -1)
+
+          (:dir? fde)
+          (do
+            (reset! os-disk (assoc d1 :last-errno 21))
+            -1)
+
+          (< n 0)
           (do
             (reset! os-disk (assoc d1 :last-errno 22))
             -1)
+
+          :else
           (let [f (fd-read-file hd fde)
                 pos (:pos fde)
                 len (count (:bytes f))
@@ -743,6 +799,17 @@
    [:drop? :bool]
    [:dup? :bool]])
 
+;; What `SIGPIPE` does to the process of one host.
+(l/defstruct-model OsSigpipe
+  [[:ignored? :bool]
+   [:killed? :bool]])
+
+(defn default-sigpipe []
+  {:ignored? false :killed? false})
+(l/defschema default-sigpipe [] OsSigpipe)
+
+;; `:sigpipe-ignored?` and `:killed-by-sigpipe?` are the active host's;
+;; `:sigpipe-of-hosts` keeps them for the hosts that aren't active.
 (l/defstruct-model OsNet
   [[:active-host :i64]
    [:in-flight [:vec OsPacket]]
@@ -752,8 +819,10 @@
    [:open-socks [:map :i64 :bool]]
    [:nosigpipe-socks [:map :i64 :bool]]
    [:closed-socks [:map :i64 :bool]]
+   [:sock-hosts [:map :i64 :i64]]
    [:sigpipe-ignored? :bool]
    [:killed-by-sigpipe? :bool]
+   [:sigpipe-of-hosts [:map :i64 OsSigpipe]]
    [:last-errno :i64]])
 
 (def os-net
@@ -765,24 +834,52 @@
          :open-socks []
          :nosigpipe-socks []
          :closed-socks []
+         :sock-hosts []
          :sigpipe-ignored? false
          :killed-by-sigpipe? false
+         :sigpipe-of-hosts []
          :last-errno 0}))
 (l/defschema os-net [] OsNet)
 
-(defn crash-os-net
-  "On process crash, close all open sockets (marking them in `:closed-socks`) and reset
-  `SIGPIPE` disposition back to default (`SIG_DFL`)."
-  [net]
-  (let [newly-closed (mapv (fn [p] [(first p) true]) (:socks net))]
+(defn switch-host-net
+  "Make `host-id` the active host: its `SIGPIPE` state comes in, the other's is kept."
+  [net host-id]
+  (if (= host-id (:active-host net))
+    net
+    (let [kept (assoc (:sigpipe-of-hosts net) (:active-host net)
+                      {:ignored? (:sigpipe-ignored? net) :killed? (:killed-by-sigpipe? net)})
+          its (get kept host-id (default-sigpipe))]
+      (assoc net
+             :active-host host-id
+             :sigpipe-of-hosts kept
+             :sigpipe-ignored? (:ignored? its)
+             :killed-by-sigpipe? (:killed? its)))))
+(l/defschema switch-host-net [[net OsNet] [host-id :i64]] OsNet)
+
+(defn crash-os-net-on
+  "What a crash of `host-id` does to the network: its sockets close and its `SIGPIPE`
+  is the default again. The other hosts keep theirs."
+  [net host-id]
+  (let [owns? (fn [s] (= (get (:sock-hosts net) s (:active-host net)) host-id))
+        kept-socks (filterv (fn [p] (not (owns? (first p)))) (:socks net))
+        crashed-socks (filterv (fn [p] (owns? (first p))) (:socks net))
+        kept-open (filterv (fn [p] (not (owns? (first p)))) (:open-socks net))
+        kept-nsig (filterv (fn [p] (not (owns? (first p)))) (:nosigpipe-socks net))
+        kept-sh (filterv (fn [p] (not (owns? (first p)))) (:sock-hosts net))
+        newly-closed (mapv (fn [p] [(first p) true]) crashed-socks)
+        active? (= host-id (:active-host net))]
     (assoc net
-           :socks []
-           :open-socks []
-           :nosigpipe-socks []
+           :socks kept-socks
+           :open-socks kept-open
+           :nosigpipe-socks kept-nsig
            :closed-socks (into (:closed-socks net) newly-closed)
-           :sigpipe-ignored? false
-           :killed-by-sigpipe? false)))
-(l/defschema crash-os-net [[net OsNet]] OsNet)
+           :sock-hosts kept-sh
+           :sigpipe-ignored? (if active? false (:sigpipe-ignored? net))
+           :killed-by-sigpipe? (if active? false (:killed-by-sigpipe? net))
+           :sigpipe-of-hosts (if active?
+                               (:sigpipe-of-hosts net)
+                               (assoc (:sigpipe-of-hosts net) host-id (default-sigpipe))))))
+(l/defschema crash-os-net-on [[net OsNet] [host-id :i64]] OsNet)
 
 (defn posix-close [fd]
   (let [d (deref os-disk)
@@ -843,15 +940,24 @@
                               :socks (assoc (:socks n1) s "")
                               :open-socks (assoc (:open-socks n1) s true)
                               :nosigpipe-socks (assoc (:nosigpipe-socks n1) s false)
-                              :closed-socks (assoc (:closed-socks n1) s false)))
+                              :closed-socks (assoc (:closed-socks n1) s false)
+                              :sock-hosts (assoc (:sock-hosts n1) s (:active-host n1))))
         s))))
 (l/defschema posix-socket [[domain :i64] [ty :i64] [proto :i64]] :i64)
 
 (defn posix-setsockopt5 [fd level optname optval optlen]
-  (let [net (deref os-net)
+  (let [d (deref os-disk)
+        hd (host-disk-of d (:active-host d))
+        disk-fd? (:open? (get (:fds hd) fd (closed-fd)))
+        net (deref os-net)
         fate (next-net-fate net)
         n1 (pop-net-fate net)]
     (cond
+      disk-fd?
+      (do
+        (reset! os-net (assoc n1 :last-errno 38))
+        -1)
+
       (get (:closed-socks n1) fd false)
       (do
         (reset! os-net (assoc n1 :last-errno 9))
@@ -877,10 +983,16 @@
         (reset! os-net (assoc n1 :nosigpipe-socks (assoc (:nosigpipe-socks n1) fd (not= optval 0))))
         0)
 
-      :else
+      (or (and (= level 1) (= optname 9))
+          (and (= level 6) (or (= optname 18) (= optname 128) (= optname 4) (= optname 16))))
       (do
         (reset! os-net n1)
-        0))))
+        0)
+
+      :else
+      (do
+        (reset! os-net (assoc n1 :last-errno 42))
+        -1))))
 (l/defschema posix-setsockopt5 [[fd :i64] [level :i64] [optname :i64] [optval :i64] [optlen :i64]] :i64)
 
 (defn posix-setsockopt [fd level optname optval]
@@ -926,10 +1038,18 @@
 (l/defschema posix-connect [[fd :i64] [addr :string] [addrlen :i64]] :i64)
 
 (defn posix-sendto-slice-os [fd data off n flags dst allow-nosignal?]
-  (let [net (deref os-net)
+  (let [d (deref os-disk)
+        hd (host-disk-of d (:active-host d))
+        disk-fd? (:open? (get (:fds hd) fd (closed-fd)))
+        net (deref os-net)
         fate (next-net-fate net)
         n1 (pop-net-fate net)]
     (cond
+      disk-fd?
+      (do
+        (reset! os-net (assoc n1 :last-errno 38))
+        -1)
+
       (get (:closed-socks n1) fd false)
       (do
         (reset! os-net (assoc n1 :last-errno 9))
@@ -997,17 +1117,32 @@
 (l/defschema posix-send-macos [[fd :i64] [data :string] [n :i64] [flags :i64]] :i64)
 
 (defn posix-recv [fd n flags]
-  (let [net (deref os-net)
+  (let [d (deref os-disk)
+        hd (host-disk-of d (:active-host d))
+        disk-fd? (:open? (get (:fds hd) fd (closed-fd)))
+        net (deref os-net)
         fate (next-net-fate net)
         n1 (pop-net-fate net)]
-    (if (or (get (:closed-socks n1) fd false) (not (:ok? fate)) (empty? (:in-flight n1)))
-      (do
-        (reset! os-net (assoc n1 :last-errno (if (get (:closed-socks n1) fd false) 9 (pos-errno (:err fate)))))
-        -1)
+    (cond
+      disk-fd?
+      (do (reset! os-net (assoc n1 :last-errno 38)) -1)
+
+      (get (:closed-socks n1) fd false)
+      (do (reset! os-net (assoc n1 :last-errno 9)) -1)
+
+      (not (:ok? fate))
+      (do (reset! os-net (assoc n1 :last-errno (pos-errno (:err fate)))) -1)
+
+      (<= n 0)
+      (do (reset! os-net n1) 0)
+
+      (empty? (:in-flight n1))
+      (do (reset! os-net (assoc n1 :last-errno 11)) -1)
+
+      :else
       (let [pkt (first (:in-flight n1))
             plen (count (:payload pkt))
-            req (if (< n 0) 0 n)
-            want (if (< req plen) req plen)
+            want (if (< n plen) n plen)
             take-n (if (<= want 0) 0 (taken-amount want (:amount fate)))]
         (reset! os-net (assoc n1 :in-flight (vec (rest (:in-flight n1)))))
         take-n))))
@@ -1105,36 +1240,38 @@
   "Switch the active host in world `w` to `host-id` (for multi-host proofs)."
   [[w :world] [host-id :i64]] :world
   (let [w1 (l/reset-in w os-disk (assoc (l/deref-in w os-disk) :active-host host-id))
-        w2 (l/reset-in w1 os-net (assoc (l/deref-in w1 os-net) :active-host host-id))]
+        w2 (l/reset-in w1 os-net (switch-host-net (l/deref-in w1 os-net) host-id))]
     (l/reset-in w2 os-clock (assoc (l/deref-in w2 os-clock) :active-host host-id))))
 
 (l/defspec crash-host-with
   "Crash host `host-id` in world `w` with explicit crash outcome `c` (other hosts keep running)."
   [[w :world] [host-id :i64] [c Crash]] :world
   (let [w1 (l/reset-in w os-disk (crash-os-disk-on (l/deref-in w os-disk) host-id c))]
-    (l/reset-in w1 os-net (crash-os-net (l/deref-in w1 os-net)))))
+    (l/reset-in w1 os-net (crash-os-net-on (l/deref-in w1 os-net) host-id))))
 
 (l/defspec crash-host
   "Crash host `host-id` in world `w` using the next adversary crash outcome in `w`."
   [[w :world] [host-id :i64]] :world
   (let [d (l/deref-in w os-disk)
         w1 (l/reset-in w os-disk (crash-os-disk-on (pop-crash d) host-id (next-crash d)))]
-    (l/reset-in w1 os-net (crash-os-net (l/deref-in w1 os-net)))))
+    (l/reset-in w1 os-net (crash-os-net-on (l/deref-in w1 os-net) host-id))))
 
 (l/defspec crash-with
   "Crash the active host (default host 0) in world `w` with explicit crash outcome `c`."
   [[w :world] [c Crash]] :world
   (let [d (l/deref-in w os-disk)
-        w1 (l/reset-in w os-disk (crash-os-disk-on d (:active-host d) c))]
-    (l/reset-in w1 os-net (crash-os-net (l/deref-in w1 os-net)))))
+        h (:active-host d)
+        w1 (l/reset-in w os-disk (crash-os-disk-on d h c))]
+    (l/reset-in w1 os-net (crash-os-net-on (l/deref-in w1 os-net) h))))
 
 (l/defspec crash
   "Crash the active host (default host 0) in world `w` using the next adversary crash in `w`.
   Designed for threading: `(-> (l/after w (save! ...)) os/crash (os/file-bytes path))`."
   [[w :world]] :world
   (let [d (l/deref-in w os-disk)
-        w1 (l/reset-in w os-disk (crash-os-disk-on (pop-crash d) (:active-host d) (next-crash d)))]
-    (l/reset-in w1 os-net (crash-os-net (l/deref-in w1 os-net)))))
+        h (:active-host d)
+        w1 (l/reset-in w os-disk (crash-os-disk-on (pop-crash d) h (next-crash d)))]
+    (l/reset-in w1 os-net (crash-os-net-on (l/deref-in w1 os-net) h))))
 
 (l/defspec file-on
   "The `OsFile` at `path` on host `host-id` in world `w`."
@@ -1222,23 +1359,40 @@
   (let [d (l/deref-in w os-disk)]
     (get (:dirs (host-disk-of d (:active-host d))) dir false)))
 
+(l/defspec dir-durable?
+  "Whether `dir` is durably persisted in `:durable-dirs` on the active host in world `w`."
+  [[w :world] [dir :string]] :bool
+  (let [d (l/deref-in w os-disk)]
+    (get (:durable-dirs (host-disk-of d (:active-host d))) dir false)))
+
 (l/defprop is-dir?
-  "In world `w` on the active host, `dir` is an existing directory (registered in `:dirs` and not a regular file)."
+  "In world `w` on the active host, `dir` is an existing durable directory (in `:dirs` and `:durable-dirs`, and not a regular file). It has a name, as POSIX has no file named \"\"."
+  [[w :world] [dir :string]]
+  (and (= (dir-exists? w dir) true)
+       (= (dir-durable? w dir) true)
+       (= (:there (file-live w dir)) false)
+       (= (:there (file-durable w dir)) false)
+       (not= dir "")))
+
+(l/defprop a-dir-now?
+  "In world `w` on the active host, `dir` is a directory of the running system, whether or not
+  its name is on the disk yet."
   [[w :world] [dir :string]]
   (and (= (dir-exists? w dir) true)
        (= (:there (file-live w dir)) false)
-       (= (:there (file-durable w dir)) false)))
+       (not= dir "")))
 
 (l/defprop open-dir-fd?
-  "In world `w` on the active host, `dfd` is an open directory descriptor (`3 <= dfd < 2147483647`)."
-  [[w :world] [dfd :i64]]
+  "In world `w` on the active host, `dfd` is an open descriptor of the directory `dir` (`3 <= dfd < 2147483647`)."
+  [[w :world] [dfd :i64] [dir :string]]
   (let [d  (l/deref-in w os-disk)
         hd (host-disk-of d (:active-host d))
         fde (get (:fds hd) dfd (closed-fd))]
     (and (<= 3 dfd)
          (< dfd math/i32-max)
          (= (:open? fde) true)
-         (= (:dir? fde) true))))
+         (= (:dir? fde) true)
+         (= (:path fde) dir))))
 
 (l/defprop open-file-fd?
   "In world `w` on the active host, `fd` is an open writable non-directory file descriptor for `path`
@@ -1281,7 +1435,8 @@
   (l/forall [p :string]
     (and (= (file-live w1 p) (file-live w p))
          (= (file-durable w1 p) (file-durable w p))
-         (= (dir-exists? w1 p) (dir-exists? w p)))))
+         (= (dir-exists? w1 p) (dir-exists? w p))
+         (= (dir-durable? w1 p) (dir-durable? w p)))))
 
 (l/defprop same-files-except?
   "In world `w1`, EVERY path `p != changed` on the active host has identical live/durable `OsFile` and dir status to world `w`."
@@ -1290,7 +1445,8 @@
     (l/=> (not= p changed)
           (and (= (file-live w1 p) (file-live w p))
                (= (file-durable w1 p) (file-durable w p))
-               (= (dir-exists? w1 p) (dir-exists? w p))))))
+               (= (dir-exists? w1 p) (dir-exists? w p))
+               (= (dir-durable? w1 p) (dir-durable? w p))))))
 
 (l/defprop open-append-fd?
   "In world `w` on the active host, `fd` is an open writable append-mode file descriptor
@@ -1402,13 +1558,15 @@
   (= (:kept f) (l/int (count (:bytes f)))))
 
 (l/defprop dir-synced-from?
-  "World `w1` results from a directory `fsync` of world `w`: every path keeps its live
-  `OsFile` and dir status unchanged and commits that live state into `file-durable`."
-  [[w1 :world] [w :world]]
+  "World `w1` results from the `fsync` of the directory `dir` in world `w`: every path keeps its
+  live `OsFile` and dir status. What is in `dir` is on the disk as it is live, and what is in
+  another directory as it was."
+  [[w1 :world] [w :world] [dir :string]]
   (l/forall [p :string]
     (and (= (file-live w1 p) (file-live w p))
-         (= (file-durable w1 p) (file-live w p))
-         (= (dir-exists? w1 p) (dir-exists? w p)))))
+         (= (file-durable w1 p) (if (= (dir-of p) dir) (file-live w p) (file-durable w p)))
+         (= (dir-exists? w1 p) (dir-exists? w p))
+         (= (dir-durable? w1 p) (if (= (dir-of p) dir) (dir-exists? w p) (dir-durable? w p))))))
 
 (l/defprop o-rdonly-flags?
   "POSIX `open(2)` flags select read-only access mode (`(flags & O_ACCMODE) == O_RDONLY`, i.e. `mod 4 == 0`)."
@@ -1497,6 +1655,76 @@
 ;; ---------------------------------------------------------------------------
 ;; 5. Reusable Proved Laws for POSIX Disk, Network & Clock
 ;; ---------------------------------------------------------------------------
+
+;; What is on the disk after the sync of a directory.
+
+(l/deflemma get-of-files-in-two-parts
+  [[xs [:map :string OsFile]] [ys [:map :string OsFile]] [k :string] [d OsFile]]
+  (= (get (concat xs ys) k d) (get xs k (get ys k d)))
+  {:proof [(l/induction xs :ih ih
+             [] (l/simp [get])
+             [p & tl] [(l/obtain [pk pv] := p)
+                       (l/simp [get ih])])]})
+
+(l/deflemma get-of-dirs-in-two-parts
+  [[xs [:map :string :bool]] [ys [:map :string :bool]] [k :string] [d :bool]]
+  (= (get (concat xs ys) k d) (get xs k (get ys k d)))
+  {:proof [(l/induction xs :ih ih
+             [] (l/simp [get])
+             [p & tl] [(l/obtain [pk pv] := p)
+                       (l/simp [get ih])])]})
+
+(l/deflemma get-of-the-files-of
+  "Looking `path` up among the entries that are in `dir`, or among those that aren't."
+  [[m [:map :string OsFile]] [dir :string] [path :string] [d OsFile]]
+  (and (= (get (filterv (fn [p] (= (dir-of (first p)) dir)) m) path d)
+          (if (= (dir-of path) dir) (get m path d) d))
+       (= (get (filterv (fn [p] (not= (dir-of (first p)) dir)) m) path d)
+          (if (= (dir-of path) dir) d (get m path d))))
+  {:proof [(l/induction m :ih ih
+             [] (l/simp [get])
+             [p & tl] [(l/obtain [pk pv] := p)
+                       (l/obtain [ours others] := ih)
+                       (l/simp :at others)
+                       (l/if [it (= pk path)]
+                         [(l/subst it) (l/if [in (= (dir-of pk) dir)] (l/simp [get in others ours]) (l/simp [get in others ours]))]
+                         [(l/if [in (= (dir-of pk) dir)] (l/simp [get in it others ours]) (l/simp [get in it others ours]))])])]})
+
+(l/deflemma get-of-the-dirs-of
+  "As get-of-the-files-of, for directories."
+  [[m [:map :string :bool]] [dir :string] [path :string] [d :bool]]
+  (and (= (get (filterv (fn [p] (= (dir-of (first p)) dir)) m) path d)
+          (if (= (dir-of path) dir) (get m path d) d))
+       (= (get (filterv (fn [p] (not= (dir-of (first p)) dir)) m) path d)
+          (if (= (dir-of path) dir) d (get m path d))))
+  {:proof [(l/induction m :ih ih
+             [] (l/simp [get])
+             [p & tl] [(l/obtain [pk pv] := p)
+                       (l/obtain [ours others] := ih)
+                       (l/simp :at others)
+                       (l/if [it (= pk path)]
+                         [(l/subst it) (l/if [in (= (dir-of pk) dir)] (l/simp [get in others ours]) (l/simp [get in others ours]))]
+                         [(l/if [in (= (dir-of pk) dir)] (l/simp [get in it others ours]) (l/simp [get in it others ours]))])])]})
+
+(l/deflemma files-synced-get
+  "What the sync of the directory `dir` leaves on the disk at `path`."
+  [[live [:map :string OsFile]] [durable [:map :string OsFile]] [dir :string] [path :string] [d OsFile]]
+  (= (get (files-synced live durable dir) path d)
+     (if (= (dir-of path) dir) (get live path d) (get durable path d)))
+  {:proof [(l/unfold files-synced)
+           (l/rw [get-of-files-in-two-parts (And/left (get-of-the-files-of live dir path _))
+                  (And/right (get-of-the-files-of durable dir path d))])
+           (l/split) (l/all-goals l/rfl)]})
+
+(l/deflemma dirs-synced-get
+  "As files-synced-get, for directories."
+  [[live [:map :string :bool]] [durable [:map :string :bool]] [dir :string] [path :string] [d :bool]]
+  (= (get (dirs-synced live durable dir) path d)
+     (if (= (dir-of path) dir) (get live path d) (get durable path d)))
+  {:proof [(l/unfold dirs-synced)
+           (l/rw [get-of-dirs-in-two-parts (And/left (get-of-the-dirs-of live dir path _))
+                  (And/right (get-of-the-dirs-of durable dir path d))])
+           (l/split) (l/all-goals l/rfl)]})
 
 (l/deflemma file-map-get-assoc-same
   [[m [:map :string OsFile]] [k :string] [v OsFile] [d OsFile]]
@@ -1618,6 +1846,36 @@
            (l/simp [hp hp2 h-neq get])
            (l/simp [hp hp2 get ih])))])]})
 
+(l/deflemma dir-map-get-assoc-same
+  [[m [:map :string :bool]] [k :string] [v :bool] [d :bool]]
+  (= (get (assoc m k v) k d) v)
+  {:proof
+   [(l/induction m :ih ih
+      [] (l/simp [get assoc])
+      [p & tl]
+      [(l/obtain [pk pv] := p)
+       (l/unfold assoc)
+       (l/if [hp (= pk k)]
+         (l/simp [hp get])
+         (l/simp [hp get ih]))])]})
+
+(l/deflemma dir-map-get-assoc-other
+  [[m [:map :string :bool]] [k :string] [v :bool] [k2 :string] [d :bool]]
+  (l/given [h-neq [(not= k2 k) "looking up a different path leaves its entry unchanged"]]
+    (= (get (assoc m k v) k2 d) (get m k2 d)))
+  {:proof
+   [(l/have h-neq' (not= k k2) :by [(l/intro h) (l/exact (h-neq (Eq/symm h)))])
+    (l/induction m :ih ih
+      [] (l/simp [get assoc h-neq h-neq'])
+      [p & tl]
+      [(l/obtain [pk pv] := p)
+       (l/unfold assoc)
+       (l/if [hp (= pk k)]
+         (l/simp [hp get h-neq h-neq'])
+         (l/if [hp2 (= pk k2)]
+           (l/simp [hp hp2 h-neq get])
+           (l/simp [hp hp2 get ih])))])]})
+
 (l/deflemma bool-map-get-assoc-same
   [[m [:map :i64 :bool]] [k Int] [v :bool] [d :bool]]
   (= (get (assoc m k v) k d) v)
@@ -1645,17 +1903,20 @@
   {:proof
    [(l/simp [process-alive? sigpipe-safe-fd? sigpipe-ignored? sock-nosigpipe? killed-by-sigpipe?
              posix-send posix-sendto-slice-os pop-net-fate] :at [h-alive h-safe :goal])
-    (l/if [hcls (= (get (:closed-socks (l/deref-in w os-net)) fd false) true)]
-      [(l/simp [hcls h-alive])]
-      [(l/simp [hcls])
-       (l/if [hok (= (:ok? (next-net-fate (l/deref-in w os-net))) true)]
-         [(l/simp [hok h-alive])]
-         [(l/simp [hok h-alive])
-          (l/rcases h-safe [hfd hflag])
-          [(l/rcases hfd [hign hsock])
-           [(l/simp [hign])]
-           [(l/simp [hsock])]]
-          [(l/simp [hflag])]])])]})
+    (l/if [hdisk (= (:open? (get (:fds (host-disk-of (l/deref-in w os-disk) (:active-host (l/deref-in w os-disk)))) fd (closed-fd))) true)]
+      [(l/simp [hdisk h-alive])]
+      [(l/simp [hdisk])
+       (l/if [hcls (= (get (:closed-socks (l/deref-in w os-net)) fd false) true)]
+         [(l/simp [hcls h-alive])]
+         [(l/simp [hcls])
+          (l/if [hok (= (:ok? (next-net-fate (l/deref-in w os-net))) true)]
+            [(l/simp [hok h-alive])]
+            [(l/simp [hok h-alive])
+             (l/rcases h-safe [hfd hflag])
+             [(l/rcases hfd [hign hsock])
+              [(l/simp [hign])]
+              [(l/simp [hsock])]]
+             [(l/simp [hflag])]])])])]})
 
 (l/deflemma send-macos-preserves-alive-when-sigpipe-safe
   "On `:macos` (where `MSG_NOSIGNAL` does not suppress `SIGPIPE`), calling
@@ -1668,15 +1929,18 @@
   {:proof
    [(l/simp [process-alive? sigpipe-safe-fd? sigpipe-ignored? sock-nosigpipe? killed-by-sigpipe?
              posix-send-macos posix-sendto-slice-os pop-net-fate] :at [h-alive h-safe :goal])
-    (l/if [hcls (= (get (:closed-socks (l/deref-in w os-net)) fd false) true)]
-      [(l/simp [hcls h-alive])]
-      [(l/simp [hcls])
-       (l/if [hok (= (:ok? (next-net-fate (l/deref-in w os-net))) true)]
-         [(l/simp [hok h-alive])]
-         [(l/simp [hok h-alive])
-          (l/rcases h-safe [hign hsock])
-          [(l/simp [hign])]
-          [(l/simp [hsock])]])])]})
+    (l/if [hdisk (= (:open? (get (:fds (host-disk-of (l/deref-in w os-disk) (:active-host (l/deref-in w os-disk)))) fd (closed-fd))) true)]
+      [(l/simp [hdisk h-alive])]
+      [(l/simp [hdisk])
+       (l/if [hcls (= (get (:closed-socks (l/deref-in w os-net)) fd false) true)]
+         [(l/simp [hcls h-alive])]
+         [(l/simp [hcls])
+          (l/if [hok (= (:ok? (next-net-fate (l/deref-in w os-net))) true)]
+            [(l/simp [hok h-alive])]
+            [(l/simp [hok h-alive])
+             (l/rcases h-safe [hign hsock])
+             [(l/simp [hign])]
+             [(l/simp [hsock])]])])])]})
 
 (l/deflemma setsockopt5-preserves-alive
   "Calling 5-arg `setsockopt` never triggers `SIGPIPE`."
@@ -1719,18 +1983,21 @@
   {:proof
    [(l/simp [process-alive? killed-by-sigpipe? sigpipe-safe-fd? sigpipe-ignored? sock-nosigpipe?
              posix-setsockopt5 pop-net-fate] :at [h-alive h-ok :goal])
-    (l/if [hcls (= (get (:closed-socks (l/deref-in w os-net)) fd false) true)]
-      [(l/simp [hcls] :at h-ok)]
-      [(l/simp [hcls] :at [h-ok :goal])
-       (l/if [hfd (< fd 0)]
-         [(l/simp [hfd] :at h-ok)]
-         [(l/simp [hfd] :at [h-ok :goal])
-          (l/if [hlen (< optlen 4)]
-            [(l/simp [hlen] :at h-ok)]
-            [(l/simp [hlen] :at [h-ok :goal])
-             (l/if [hf (= (:ok? (next-net-fate (l/deref-in w os-net))) true)]
-               [(l/simp [hf h-alive bool-map-get-assoc-same])]
-               [(l/simp [hf] :at h-ok)])])])])]})
+    (l/if [hdisk (= (:open? (get (:fds (host-disk-of (l/deref-in w os-disk) (:active-host (l/deref-in w os-disk)))) fd (closed-fd))) true)]
+      [(l/simp [hdisk] :at h-ok)]
+      [(l/simp [hdisk] :at [h-ok :goal])
+       (l/if [hcls (= (get (:closed-socks (l/deref-in w os-net)) fd false) true)]
+         [(l/simp [hcls] :at h-ok)]
+         [(l/simp [hcls] :at [h-ok :goal])
+          (l/if [hfd (< fd 0)]
+            [(l/simp [hfd] :at h-ok)]
+            [(l/simp [hfd] :at [h-ok :goal])
+             (l/if [hlen (< optlen 4)]
+               [(l/simp [hlen] :at h-ok)]
+               [(l/simp [hlen] :at [h-ok :goal])
+                (l/if [hf (= (:ok? (next-net-fate (l/deref-in w os-net))) true)]
+                  [(l/simp [hf h-alive bool-map-get-assoc-same])]
+                  [(l/simp [hf] :at h-ok)])])])])])]})
 
 (l/deflemma setsockopt-nosigpipe-makes-safe
   "If `setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, 1)` returns `0`, then `fd` is
@@ -2020,25 +2287,50 @@
       [(l/simp [hlost])])]})
 
 (l/deflemma crash-preserves-dir
-  "Crashing `(crash w)` always preserves directory status `(is-dir? w dir)`."
+  "Crashing `(crash w)` always preserves durable directory status `(is-dir? w dir)`."
   [[w :world] [dir :string]]
   (l/given [hdir (is-dir? w dir)]
     (is-dir? (crash w) dir))
   {:proof
    [(l/simp [is-dir?] :at [hdir ⊢])
     (l/obtain [hlive hdur] := (crash-live-durable-files w dir))
-    (l/have hde (= (dir-exists? (crash w) dir) (dir-exists? w dir))
+    (l/obtain [he [hdd [hfl [hfd named]]]] := hdir)
+    (l/have hde (= (dir-exists? (crash w) dir) true)
       :by [(l/simp [dir-exists? crash crash-os-disk-on put-host-disk pop-crash host-disk-of
-                    host-disk-map-get-assoc-same crash-host-disk])])
-    (l/rw [hde hlive hdur])
-    (l/simp [crash-file])
-    (l/refine [(And/left hdir) ?_ ?_])
+                    host-disk-map-get-assoc-same crash-host-disk])
+           (l/simp [dir-exists? dir-durable? host-disk-of] :at [he hdd])
+           (l/split)
+           [(l/split) [(l/simp [hdd])] [(l/simp [he])]]
+           [(l/simp [he])]])
+    (l/have hdd' (= (dir-durable? (crash w) dir) true)
+      :by [(l/simp [dir-durable? crash crash-os-disk-on put-host-disk pop-crash host-disk-of
+                    host-disk-map-get-assoc-same crash-host-disk])
+           (l/simp [dir-exists? dir-durable? host-disk-of] :at [he hdd])
+           (l/split)
+           [(l/split) [(l/simp [hdd])] [(l/simp [he])]]
+           [(l/simp [hdd])]])
+    (l/rw [hde hdd' hlive hdur])
+    (l/simp [crash-file named])
+    (l/refine [?_ ?_])
     [(l/split)
-     [(l/split) [(l/simp [hdir])] [(l/simp [hdir])]]
-     [(l/simp [hdir])]]
+     [(l/split) [(l/simp [hfd])] [(l/simp [hfl])]]
+     [(l/simp [hfl])]]
     [(l/split)
-     [(l/split) [(l/simp [hdir])] [(l/simp [hdir])]]
-     [(l/simp [hdir])]]]})
+     [(l/split) [(l/simp [hfd])] [(l/simp [hfl])]]
+     [(l/simp [hfd])]]]})
+
+(l/deflemma a-directory-on-the-disk-survives-a-crash
+  "One that is there and whose name is on the disk is there after `(crash w)`."
+  [[w :world] [dir :string]]
+  (l/given [there [(= (dir-exists? w dir) true) "a directory that is deleted isn't there after the crash either"]
+            kept [(= (dir-durable? w dir) true) "without its name on the disk a power cut can take it away"]]
+    (= (dir-exists? (crash w) dir) true))
+  {:proof [(l/simp [dir-exists? crash crash-os-disk-on put-host-disk pop-crash host-disk-of
+                    host-disk-map-get-assoc-same crash-host-disk])
+           (l/simp [dir-exists? dir-durable? host-disk-of] :at [there kept])
+           (l/split)
+           [(l/split) [(l/simp [kept])] [(l/simp [there])]]
+           [(l/simp [there])]]})
 
 (l/deflemma durable-file-survives-crash
   "A durable file at `path` with `data` always recovers exact `data` after `(crash w)`."
@@ -2306,9 +2598,9 @@
            (= (file-durable w1 p) (file-durable w p))
            (<= -1 dfd) (< dfd math/i32-max)
            (l/=> (< dfd 0) (errno-nonzero? w1))
-           (l/=> (>= dfd 0) (open-dir-fd? w1 dfd)))))
+           (l/=> (>= dfd 0) (open-dir-fd? w1 dfd dir)))))
   {:proof
-   [(l/simp [is-dir? dir-exists? file-live file-durable host-disk-of] :at hdir)
+   [(l/simp [is-dir? dir-exists? dir-durable? file-live file-durable host-disk-of] :at hdir)
     (l/if [hok (= (:ok? (next-fate (l/deref-in w os-disk))) true)]
       [(l/have hfd-b := (alloc-fd-bounds (host-disk-of (l/deref-in w os-disk) (:active-host (l/deref-in w os-disk)))))
        (l/simp [host-disk-of] :at hfd-b)
@@ -2320,22 +2612,24 @@
        (l/simp [posix-open hok file-live file-durable errno-nonzero? host-disk-of pop-fate herr])]) ]})
 
 (l/deflemma posix-fsync-dir-spec
-  "Calling `posix-fsync dfd` on an open directory descriptor `dfd`:
+  "Calling `posix-fsync dfd` on an open descriptor `dfd` of the directory `dir`:
   - Preserves `file-live` at every path `p`.
-  - Sets `file-durable w1 p` to `(file-live w p)` when `rc == 0`, else leaves it unchanged.
+  - Sets `file-durable w1 p` to `(file-live w p)` when `rc == 0` and `p` is in `dir`, else
+    leaves it unchanged.
   - Returns `rc` in `[-1, 0]` and sets `errno-nonzero?` on failure."
-  [[w :world] [dfd Int] [p :string]]
-  (l/given [hdfd (open-dir-fd? w dfd)]
+  [[w :world] [dfd Int] [dir :string] [p :string]]
+  (l/given [hdfd (open-dir-fd? w dfd dir)]
     (let [w1 (l/after w (posix-fsync dfd))
           rc (l/result w (posix-fsync dfd))]
       (and (= (file-live w1 p) (file-live w p))
-           (= (file-durable w1 p) (if (= rc 0) (file-live w p) (file-durable w p)))
+           (= (file-durable w1 p)
+              (if (and (= rc 0) (= (dir-of p) dir)) (file-live w p) (file-durable w p)))
            (<= -1 rc) (<= rc 0)
            (l/=> (not= rc 0) (errno-nonzero? w1)))))
   {:proof
    [(l/simp [open-dir-fd? host-disk-of] :at hdfd)
     (l/if [hok (= (:ok? (next-fate (l/deref-in w os-disk))) true)]
-      [(l/simp [posix-fsync hok hdfd file-live file-durable errno-nonzero?
+      [(l/simp [posix-fsync hok hdfd file-live file-durable errno-nonzero? files-synced-get
                 put-host-disk host-disk-of pop-fate host-disk-map-get-assoc-same])]
       [(l/have herr := (pos-errno-bounds (:err (next-fate (l/deref-in w os-disk)))))
        (l/simp [posix-fsync hok file-live file-durable errno-nonzero? host-disk-of pop-fate herr])]) ]})
@@ -2443,8 +2737,8 @@
   (l/given [hsame (same-files-all? w1 w) hdir (is-dir? w dir)]
     (is-dir? w1 dir))
   {:proof
-   [(l/obtain [hl [hd hde]] := (hsame dir))
-    (l/simp [is-dir? hl hd hde] :at [hdir ⊢])
+   [(l/obtain [hl [hd [hde hdd]]] := (hsame dir))
+    (l/simp [is-dir? hl hd hde hdd] :at [hdir ⊢])
     (l/exact hdir)]})
 
 (l/deflemma same-files-all-preserves-durable
@@ -2502,8 +2796,8 @@
             hdir  (is-dir? w dir)]
     (is-dir? w1 dir))
   {:proof
-   [(l/obtain [hl [hd hde]] := (hsame dir hneq))
-    (l/simp [is-dir? hl hd hde] :at [hdir ⊢])
+   [(l/obtain [hl [hd [hde hdd]]] := (hsame dir hneq))
+    (l/simp [is-dir? hl hd hde hdd] :at [hdir ⊢])
     (l/exact hdir)]})
 
 (l/deflemma same-files-except-preserves-durable
@@ -2544,7 +2838,8 @@
 (l/deflemma rename-preserves-dir
   [[w1 :world] [w :world] [src :string] [dst :string] [dir :string]]
   (l/given [hdur  [(l/forall [p :string] (and (= (file-durable w1 p) (file-durable w p))
-                                              (= (dir-exists? w1 p) (dir-exists? w p))))
+                                              (= (dir-exists? w1 p) (dir-exists? w p))
+                                              (= (dir-durable? w1 p) (dir-durable? w p))))
                    "rename does not alter durable directory entries or dir map before dir fsync"]
             hlive [(l/forall [p :string] (l/=> (not= p src) (l/=> (not= p dst) (= (file-live w1 p) (file-live w p)))))
                    "rename leaves live entries for all paths other than src and dst unchanged"]
@@ -2553,8 +2848,8 @@
             hdir  (is-dir? w dir)]
     (is-dir? w1 dir))
   {:proof
-   [(l/obtain [hd hde] := (hdur dir))
-    (l/simp [is-dir? hd hde (hlive dir hds hdd)] :at [hdir ⊢])
+   [(l/obtain [hd [hde hdd']] := (hdur dir))
+    (l/simp [is-dir? hd hde hdd' (hlive dir hds hdd)] :at [hdir ⊢])
     (l/exact hdir)]})
 
 (l/deflemma rename-makes-atomic-candidate
@@ -2569,19 +2864,35 @@
     (l/rw [hdur-eq])
     (l/simp [hcur hprev])]})
 
+(l/deflemma dir-of-an-entry
+  "The file named by `dir` and then `entry`, as \"/cfg\", with no other slash, is in `dir`."
+  [[dir :string] [entry :string]]
+  (l/given [named [(not= dir "") "without a directory \"/cfg\" is in \"/\""]
+            one-slash [(= (str/last-index-of entry "/") 0) "entry is a slash and a name"]]
+    (= (dir-of (str dir entry)) dir))
+  {:proof [(l/have at-the-end := (l/last-index-after dir entry "/" 0 one-slash))
+           (l/simp [dir-of at-the-end named (subs-concat-prefix dir entry)])]})
+
+(l/deflemma a-directory-has-a-name
+  [[w :world] [dir :string]]
+  (l/given [hdir (is-dir? w dir)]
+    (not= dir ""))
+  {:proof [(l/simp [is-dir?] :at hdir) (l/simp [hdir])]})
+
 (l/deflemma fsync-dir-preserves-dir
-  [[w1 :world] [w :world] [dir :string]]
-  (l/given [hsync (dir-synced-from? w1 w)
+  [[w1 :world] [w :world] [synced :string] [dir :string]]
+  (l/given [hsync (dir-synced-from? w1 w synced)
             hdir  (is-dir? w dir)]
     (is-dir? w1 dir))
   {:proof
-   [(l/obtain [hl [hd hde]] := (hsync dir))
-    (l/simp [is-dir? hl hd hde] :at [hdir ⊢])
-    (l/simp [hdir])]})
+   [(l/obtain [hl [hd [hde hdd]]] := (hsync dir))
+    (l/simp [is-dir?] :at [hdir ⊢])
+    (l/rw [hl hd hde hdd])
+    (l/split) (l/all-goals (l/simp [hdir]))]})
 
 (l/deflemma fsync-dir-preserves-file-state
-  [[w1 :world] [w :world] [path :string] [bytes :string] [kept Int]]
-  (l/given [hsync (dir-synced-from? w1 w)
+  [[w1 :world] [w :world] [synced :string] [path :string] [bytes :string] [kept Int]]
+  (l/given [hsync (dir-synced-from? w1 w synced)
             hst   (file-state? w path bytes kept)]
     (file-state? w1 path bytes kept))
   {:proof
@@ -2591,23 +2902,25 @@
     (l/exact hst)]})
 
 (l/deflemma fsync-dir-preserves-candidate
-  [[w1 :world] [w :world] [path :string] [old :string] [new :string]]
-  (l/given [hsync (dir-synced-from? w1 w)
+  [[w1 :world] [w :world] [synced :string] [path :string] [old :string] [new :string]]
+  (l/given [hsync (dir-synced-from? w1 w synced)
             hcand (atomic-candidate? w path old new)]
     (atomic-candidate? w1 path old new))
   {:proof
    [(l/obtain [hl [hd _]] := (hsync path))
     (l/simp [atomic-candidate? file-live file-durable] :at [hl hd hcand ⊢])
     (l/rw [hl hd])
-    (l/simp [hcand])]})
+    (l/split) (l/all-goals (l/simp [hcand]))]})
 
 (l/deflemma fsync-dir-makes-durable
-  [[w1 :world] [w :world] [path :string] [data :string]]
-  (l/given [hsync (dir-synced-from? w1 w)
+  [[w1 :world] [w :world] [synced :string] [path :string] [data :string]]
+  (l/given [hsync (dir-synced-from? w1 w synced)
+            hin   [(= (dir-of path) synced) "the sync of another directory says nothing about path"]
             hst   (file-state? w path data (l/int (count data)))]
     (durable-file? w1 path data))
   {:proof
    [(l/obtain [hl [hd _]] := (hsync path))
+    (l/simp [hin] :at hd)
     (l/simp [durable-file? file-state? file-live file-durable] :at [hl hd hst ⊢])
     (l/rw [hl hd])
     (l/simp [hst])]})
@@ -2643,7 +2956,7 @@
        (l/simp [posix-open hok hacc hcr hexcl htr happ put-host-disk host-disk-of pop-fate])
        (l/if [hthere (= (:there (get (:files (host-disk-of (l/deref-in w os-disk) (:active-host (l/deref-in w os-disk)))) path (no-file))) true)]
          [(l/simp [host-disk-of] :at hthere)
-          (l/simp [hthere update-inode-file same-files-except? dir-exists? file-live file-durable open-file-fd? file-state?
+          (l/simp [hthere update-inode-file same-files-except? dir-exists? dir-durable? file-live file-durable open-file-fd? file-state?
                    put-host-disk host-disk-of host-disk-map-get-assoc-same
                    fd-map-get-assoc-same file-map-get-assoc-same alloc-inode hfd-b hfd-w])
           (l/if [hino (= (:inode (get (:files (host-disk-of (l/deref-in w os-disk) (:active-host (l/deref-in w os-disk)))) path (no-file))) 0)]
@@ -2664,7 +2977,7 @@
               (l/split) [(l/simp [(file-map-get-assoc-other _ path _ p _ hp)])] [l/rfl]]
              [l/omega]])]
          [(l/simp [host-disk-of] :at hthere)
-          (l/simp [hthere same-files-except? dir-exists? file-live file-durable open-file-fd? file-state?
+          (l/simp [hthere same-files-except? dir-exists? dir-durable? file-live file-durable open-file-fd? file-state?
                    put-host-disk host-disk-of host-disk-map-get-assoc-same
                    fd-map-get-assoc-same file-map-get-assoc-same alloc-inode hfd-b hfd-w])
           (l/refine [?_ ?_])
@@ -2673,7 +2986,37 @@
           [(l/split) [l/omega] [l/omega]]])]
       [(l/apply Or/left)
        (l/have herr := (pos-errno-bounds (:err (next-fate (l/deref-in w os-disk)))))
-       (l/simp [posix-open hok same-files-all? dir-exists? file-live file-durable errno-nonzero? host-disk-of pop-fate herr])])]})
+       (l/simp [posix-open hok same-files-all? dir-exists? dir-durable? file-live file-durable errno-nonzero? host-disk-of pop-fate herr])])]})
+
+(l/deflemma posix-open-dir-now-elim
+  "Universal-path elimination rule for `open(dir, O_RDONLY|..., mode)`."
+  [[w :world] [dir :string] [flags Int] [mode Int]]
+  (l/given [hdir (a-dir-now? w dir)
+            hro  (o-rdonly-flags? flags)
+            hnc  (no-o-creat-flags? flags)]
+    (let [w1  (l/after w (posix-open dir flags mode))
+          dfd (l/result w (posix-open dir flags mode))]
+      (or (and (= dfd -1)
+               (same-files-all? w1 w)
+               (errno-nonzero? w1))
+          (and (<= 3 dfd) (< dfd math/i32-max)
+               (= (cpp-wrap-i32 dfd) dfd)
+               (same-files-all? w1 w)
+               (open-dir-fd? w1 dfd dir)))))
+  {:proof
+   [(l/simp [a-dir-now? dir-exists? file-live host-disk-of] :at hdir)
+    (l/simp [o-rdonly-flags? no-o-creat-flags?] :at [hro hnc])
+    (l/if [hok (= (:ok? (next-fate (l/deref-in w os-disk))) true)]
+      [(l/apply Or/right)
+       (l/have hfd-b := (alloc-fd-bounds (host-disk-of (l/deref-in w os-disk) (:active-host (l/deref-in w os-disk)))))
+       (l/have hfd-w := (cpp-wrap-i32-in-range (alloc-fd (host-disk-of (l/deref-in w os-disk) (:active-host (l/deref-in w os-disk)))) (by l/omega) (by l/omega)))
+       (l/simp [host-disk-of] :at [hfd-b hfd-w])
+       (l/simp [posix-open hok hro hnc hdir same-files-all? dir-exists? dir-durable? file-live file-durable open-dir-fd?
+                put-host-disk host-disk-of pop-fate host-disk-map-get-assoc-same fd-map-get-assoc-same
+                hfd-b hfd-w])]
+      [(l/apply Or/left)
+       (l/have herr := (pos-errno-bounds (:err (next-fate (l/deref-in w os-disk)))))
+       (l/simp [posix-open hok same-files-all? dir-exists? dir-durable? file-live file-durable errno-nonzero? host-disk-of pop-fate herr])])]})
 
 (l/deflemma posix-open-dir-elim
   "Universal-path elimination rule for `open(dir, O_RDONLY|..., mode)`."
@@ -2689,21 +3032,10 @@
           (and (<= 3 dfd) (< dfd math/i32-max)
                (= (cpp-wrap-i32 dfd) dfd)
                (same-files-all? w1 w)
-               (open-dir-fd? w1 dfd)))))
+               (open-dir-fd? w1 dfd dir)))))
   {:proof
-   [(l/simp [is-dir? dir-exists? file-live file-durable host-disk-of] :at hdir)
-    (l/simp [o-rdonly-flags? no-o-creat-flags?] :at [hro hnc])
-    (l/if [hok (= (:ok? (next-fate (l/deref-in w os-disk))) true)]
-      [(l/apply Or/right)
-       (l/have hfd-b := (alloc-fd-bounds (host-disk-of (l/deref-in w os-disk) (:active-host (l/deref-in w os-disk)))))
-       (l/have hfd-w := (cpp-wrap-i32-in-range (alloc-fd (host-disk-of (l/deref-in w os-disk) (:active-host (l/deref-in w os-disk)))) (by l/omega) (by l/omega)))
-       (l/simp [host-disk-of] :at [hfd-b hfd-w])
-       (l/simp [posix-open hok hro hnc hdir same-files-all? dir-exists? file-live file-durable open-dir-fd?
-                put-host-disk host-disk-of pop-fate host-disk-map-get-assoc-same fd-map-get-assoc-same
-                hfd-b hfd-w])]
-      [(l/apply Or/left)
-       (l/have herr := (pos-errno-bounds (:err (next-fate (l/deref-in w os-disk)))))
-       (l/simp [posix-open hok same-files-all? dir-exists? file-live file-durable errno-nonzero? host-disk-of pop-fate herr])])]})
+   [(l/simp [is-dir?] :at hdir)
+    (l/exact (posix-open-dir-now-elim w dir flags mode (by (l/simp [a-dir-now? hdir])) hro hnc))]})
 
 (l/deflemma posix-open-append-elim
   "Universal-path elimination rule for `open(path, O_WRONLY/RDWR|O_APPEND|..., mode)`
@@ -2737,7 +3069,7 @@
        (l/have hfd-w := (cpp-wrap-i32-in-range (alloc-fd (host-disk-of (l/deref-in w os-disk) (:active-host (l/deref-in w os-disk)))) (by l/omega) (by l/omega)))
        (l/simp [host-disk-of] :at [hfd-b hfd-w])
        (l/simp [posix-open hok hacc hexcl htr happ hth hino-nz update-inode-file
-                same-files-all? dir-exists? file-live file-durable open-append-fd?
+                same-files-all? dir-exists? dir-durable? file-live file-durable open-append-fd?
                 put-host-disk host-disk-of pop-fate host-disk-map-get-assoc-same fd-map-get-assoc-same
                 file-map-get-assoc-same hfd-b hfd-w])
        (l/intro p)
@@ -2752,7 +3084,7 @@
           [l/rfl]])]
       [(l/apply Or/left)
        (l/have herr := (pos-errno-bounds (:err (next-fate (l/deref-in w os-disk)))))
-       (l/simp [posix-open hok same-files-all? dir-exists? file-live file-durable errno-nonzero? host-disk-of pop-fate herr])])]})
+       (l/simp [posix-open hok same-files-all? dir-exists? dir-durable? file-live file-durable errno-nonzero? host-disk-of pop-fate herr])])]})
 
 (l/deflemma posix-write-full-elim
   "Universal-path 3-way elimination rule for `write(fd, data, count data)` on an open empty file:
@@ -2777,7 +3109,7 @@
       [(l/simp [posix-write posix-write-slice hok put-host-disk host-disk-of pop-fate hfd])
        (l/if [hdata (= data "")]
          [(l/apply Or/right) (l/apply Or/right)
-          (l/simp [hdata same-files-except? dir-exists? file-live file-durable open-file-fd? file-state?
+          (l/simp [hdata same-files-except? dir-exists? dir-durable? file-live file-durable open-file-fd? file-state?
                    host-disk-of hfd htmp])]
          [(l/have hpos (< 0 (count data))
             :by [(l/if [hz (= (count data) 0)]
@@ -2788,14 +3120,14 @@
             :by [(l/simp [taken-amount]) l/grind])
           (l/if [hfull (= (taken-amount (count data) (:amount (next-fate (l/deref-in w os-disk)))) (l/int (count data)))]
             [(l/apply Or/right) (l/apply Or/right)
-             (l/simp [hdata hpos hfull fd-read-file fd-write-file update-inode-file same-files-except? dir-exists? file-live file-durable
+             (l/simp [hdata hpos hfull fd-read-file fd-write-file update-inode-file same-files-except? dir-exists? dir-durable? file-live file-durable
                       open-file-fd? file-state? put-host-disk host-disk-of host-disk-map-get-assoc-same
                       fd-map-get-assoc-same file-map-get-assoc-same write-bytes-at subs-all-chars hfd htmp])
              (l/intro p hp)
              (l/simp [(file-map-get-assoc-other _ path _ p _ hp)])
              (l/split) [(l/simp [(file-map-get-assoc-other _ path _ p _ hp)])] [l/rfl]]
             [(l/apply Or/right) (l/apply Or/left)
-             (l/simp [hdata hpos fd-read-file fd-write-file update-inode-file same-files-except? dir-exists? file-live file-durable
+             (l/simp [hdata hpos fd-read-file fd-write-file update-inode-file same-files-except? dir-exists? dir-durable? file-live file-durable
                       put-host-disk host-disk-of host-disk-map-get-assoc-same hfd htmp])
              (l/refine [(by l/omega) (by l/omega) ?_])
              (l/intro p hp)
@@ -2803,7 +3135,7 @@
              (l/split) [(l/simp [(file-map-get-assoc-other _ path _ p _ hp)])] [l/rfl]])])]
       [(l/apply Or/left)
        (l/have herr := (pos-errno-bounds (:err (next-fate (l/deref-in w os-disk)))))
-       (l/simp [posix-write posix-write-slice hok same-files-all? dir-exists? file-live file-durable errno-nonzero? host-disk-of pop-fate herr])])]})
+       (l/simp [posix-write posix-write-slice hok same-files-all? dir-exists? dir-durable? file-live file-durable errno-nonzero? host-disk-of pop-fate herr])])]})
 
 (l/deflemma posix-write-append-elim
   "Universal-path 3-way elimination rule for `write(fd, rec, count rec)` on an open
@@ -2830,7 +3162,7 @@
       [(l/simp [posix-write posix-write-slice hok put-host-disk host-disk-of pop-fate hfd])
        (l/if [hrec (= rec "")]
          [(l/apply Or/right) (l/apply Or/right)
-          (l/simp [hrec same-files-except? dir-exists? append-file-state? file-live file-durable open-append-fd?
+          (l/simp [hrec same-files-except? dir-exists? dir-durable? append-file-state? file-live file-durable open-append-fd?
                    host-disk-of hfd hth hino hbytes hkept hkp0 hkp-le hdf])]
          [(l/have hpos (< 0 (count rec))
             :by [(l/if [hz (= (count rec) 0)]
@@ -2842,7 +3174,7 @@
           (l/have hnotlt (not (< (l/int (count cur)) kept)) :by [l/omega])
           (l/if [hfull (= (taken-amount (count rec) (:amount (next-fate (l/deref-in w os-disk)))) (l/int (count rec)))]
             [(l/apply Or/right) (l/apply Or/right)
-             (l/simp [hrec hpos hfull fd-read-file fd-write-file update-inode-file same-files-except? dir-exists? append-file-state?
+             (l/simp [hrec hpos hfull fd-read-file fd-write-file update-inode-file same-files-except? dir-exists? dir-durable? append-file-state?
                       file-live file-durable open-append-fd? put-host-disk host-disk-of
                       host-disk-map-get-assoc-same fd-map-get-assoc-same file-map-get-assoc-same
                       write-bytes-at subs-all-chars hfd hth hino hbytes hkept hkp0 hnotlt hdf])
@@ -2851,7 +3183,7 @@
               (l/simp [(file-map-get-assoc-other _ path _ p _ hp)])]
              [l/omega]]
             [(l/apply Or/right) (l/apply Or/left)
-             (l/simp [hrec hpos fd-read-file fd-write-file update-inode-file same-files-except? dir-exists? append-file-state?
+             (l/simp [hrec hpos fd-read-file fd-write-file update-inode-file same-files-except? dir-exists? dir-durable? append-file-state?
                       file-live file-durable put-host-disk host-disk-of
                       host-disk-map-get-assoc-same file-map-get-assoc-same
                       write-bytes-at hfd hth hino hbytes hkept hkp0 hnotlt hdf])
@@ -2861,7 +3193,7 @@
              [l/omega]])])]
       [(l/apply Or/left)
        (l/have herr := (pos-errno-bounds (:err (next-fate (l/deref-in w os-disk)))))
-       (l/simp [posix-write posix-write-slice hok same-files-all? dir-exists? file-live file-durable errno-nonzero? host-disk-of pop-fate herr])])]})
+       (l/simp [posix-write posix-write-slice hok same-files-all? dir-exists? dir-durable? file-live file-durable errno-nonzero? host-disk-of pop-fate herr])])]})
 
 (l/deflemma posix-fsync-file-elim
   "Universal-path elimination rule for `fsync(fd)` on an open file descriptor."
@@ -2880,14 +3212,14 @@
    [(l/simp [open-file-fd? file-state? host-disk-of] :at [hfd htmp])
     (l/if [hok (= (:ok? (next-fate (l/deref-in w os-disk))) true)]
       [(l/apply Or/right)
-       (l/simp [posix-fsync hok hfd fd-read-file fd-write-file update-inode-file same-files-except? dir-exists? file-live file-durable file-state?
+       (l/simp [posix-fsync hok hfd fd-read-file fd-write-file update-inode-file same-files-except? dir-exists? dir-durable? file-live file-durable file-state?
                 put-host-disk host-disk-of pop-fate host-disk-map-get-assoc-same file-map-get-assoc-same htmp])
        (l/intro p hp)
        (l/simp [(file-map-get-assoc-other _ path _ p _ hp)])
        (l/split) [(l/simp [(file-map-get-assoc-other _ path _ p _ hp)])] [l/rfl]]
       [(l/apply Or/left)
        (l/have herr := (pos-errno-bounds (:err (next-fate (l/deref-in w os-disk)))))
-       (l/simp [posix-fsync hok same-files-all? dir-exists? file-live file-durable errno-nonzero? host-disk-of pop-fate herr])])]})
+       (l/simp [posix-fsync hok same-files-all? dir-exists? dir-durable? file-live file-durable errno-nonzero? host-disk-of pop-fate herr])])]})
 
 (l/deflemma posix-fsync-append-elim
   "Universal-path elimination rule for `fsync(fd)` on an open append-mode descriptor
@@ -2908,35 +3240,35 @@
     (l/obtain [hth [hino [hbytes [_ [_ [_ hdf]]]]]] := hst)
     (l/if [hok (= (:ok? (next-fate (l/deref-in w os-disk))) true)]
       [(l/apply Or/right)
-       (l/simp [posix-fsync hok hfd fd-read-file fd-write-file update-inode-file same-files-except? dir-exists? file-live file-durable durable-file?
+       (l/simp [posix-fsync hok hfd fd-read-file fd-write-file update-inode-file same-files-except? dir-exists? dir-durable? file-live file-durable durable-file?
                 put-host-disk host-disk-of pop-fate host-disk-map-get-assoc-same file-map-get-assoc-same
                 hth hino hbytes hdf])
        (l/intro p hp)
        (l/simp [(file-map-get-assoc-other _ path _ p _ hp)])]
       [(l/apply Or/left)
        (l/have herr := (pos-errno-bounds (:err (next-fate (l/deref-in w os-disk)))))
-       (l/simp [posix-fsync hok same-files-all? dir-exists? file-live file-durable errno-nonzero? host-disk-of pop-fate herr])])]})
+       (l/simp [posix-fsync hok same-files-all? dir-exists? dir-durable? file-live file-durable errno-nonzero? host-disk-of pop-fate herr])])]})
 
 (l/deflemma posix-fsync-dir-elim
-  "Universal-path elimination rule for `fsync(dfd)` on an open directory descriptor."
-  [[w :world] [dfd Int]]
-  (l/given [hdfd (open-dir-fd? w dfd)]
+  "Universal-path elimination rule for `fsync(dfd)` on an open descriptor of the directory `dir`."
+  [[w :world] [dfd Int] [dir :string]]
+  (l/given [hdfd (open-dir-fd? w dfd dir)]
     (let [w1 (l/after w (posix-fsync dfd))
           rc (l/result w (posix-fsync dfd))]
       (or (and (= rc -1)
                (same-files-all? w1 w)
                (errno-nonzero? w1))
           (and (= rc 0)
-               (dir-synced-from? w1 w)))))
+               (dir-synced-from? w1 w dir)))))
   {:proof
    [(l/simp [open-dir-fd? host-disk-of] :at hdfd)
     (l/if [hok (= (:ok? (next-fate (l/deref-in w os-disk))) true)]
       [(l/apply Or/right)
-       (l/simp [posix-fsync hok hdfd dir-synced-from? dir-exists? file-live file-durable
-                put-host-disk host-disk-of pop-fate host-disk-map-get-assoc-same])]
+       (l/simp [posix-fsync hok hdfd dir-synced-from? dir-exists? dir-durable? file-live file-durable
+                files-synced-get dirs-synced-get put-host-disk host-disk-of pop-fate host-disk-map-get-assoc-same])]
       [(l/apply Or/left)
        (l/have herr := (pos-errno-bounds (:err (next-fate (l/deref-in w os-disk)))))
-       (l/simp [posix-fsync hok same-files-all? dir-exists? file-live file-durable errno-nonzero? host-disk-of pop-fate herr])])]})
+       (l/simp [posix-fsync hok same-files-all? dir-exists? dir-durable? file-live file-durable errno-nonzero? host-disk-of pop-fate herr])])]})
 
 (l/deflemma posix-fsync-preserves-open-file-fd
   "When `posix-fsync fd` fails (`rc = -1`), it never mutates `:files` or `:fds`, so `open-file-fd?` holds afterward."
@@ -2952,9 +3284,9 @@
 
 (l/deflemma posix-fsync-preserves-open-dir-fd
   "Calling `posix-fsync dfd` never closes or mutates `:fds`, so `open-dir-fd?` holds afterward."
-  [[w :world] [dfd Int]]
-  (l/given [hdfd (open-dir-fd? w dfd)]
-    (open-dir-fd? (l/after w (posix-fsync dfd)) dfd))
+  [[w :world] [dfd Int] [dir :string]]
+  (l/given [hdfd (open-dir-fd? w dfd dir)]
+    (open-dir-fd? (l/after w (posix-fsync dfd)) dfd dir))
   {:proof
    [(l/simp [open-dir-fd? host-disk-of] :at hdfd)
     (l/simp [posix-fsync open-dir-fd? host-disk-of put-host-disk pop-fate
@@ -2962,6 +3294,72 @@
     (l/try-step (l/split))
     (l/all-goals (l/try-step (l/split)))
     (l/all-goals (l/try-step (l/simp [hdfd host-disk-map-get-assoc-same])))]})
+
+(l/deflemma posix-access-elim
+  "To look whether `path` is there changes nothing."
+  [[w :world] [path :string] [mode Int]]
+  (let [w1 (l/after w (posix-access path mode))
+        rc (l/result w (posix-access path mode))]
+    (and (or (= rc 0) (= rc -1))
+         (same-files-all? w1 w)
+         (l/=> (= rc -1) (errno-nonzero? w1))))
+  {:proof
+   [(l/have herr := (pos-errno-bounds (:err (next-fate (l/deref-in w os-disk)))))
+    (l/if [hok (= (:ok? (next-fate (l/deref-in w os-disk))) true)]
+      [(l/if [a-file (= (:there (get (:files (host-disk-of (l/deref-in w os-disk) (:active-host (l/deref-in w os-disk)))) path (no-file))) true)]
+         [(l/simp [host-disk-of] :at a-file)
+          (l/simp [posix-access hok a-file same-files-all? dir-exists? dir-durable? file-live file-durable host-disk-of pop-fate])]
+         [(l/if [a-dir (= (get (:dirs (host-disk-of (l/deref-in w os-disk) (:active-host (l/deref-in w os-disk)))) path false) true)]
+            [(l/simp [host-disk-of] :at [a-file a-dir])
+             (l/simp [posix-access hok a-file a-dir same-files-all? dir-exists? dir-durable? file-live file-durable host-disk-of pop-fate])]
+            [(l/simp [host-disk-of] :at [a-file a-dir])
+             (l/simp [posix-access hok a-file a-dir same-files-all? dir-exists? dir-durable? file-live file-durable errno-nonzero? host-disk-of pop-fate])])])]
+      [(l/simp [posix-access hok herr same-files-all? dir-exists? dir-durable? file-live file-durable errno-nonzero? host-disk-of pop-fate])])]})
+
+(l/defprop dir-made-from?
+  "World `w1` results from a `mkdir` of `path` in world `w`: `path` is a directory of the running
+  system, and nothing else changed, nor what is on the disk."
+  [[w1 :world] [w :world] [path :string]]
+  (l/forall [p :string]
+    (and (= (file-live w1 p) (file-live w p))
+         (= (file-durable w1 p) (file-durable w p))
+         (= (dir-exists? w1 p) (if (= p path) true (dir-exists? w p)))
+         (= (dir-durable? w1 p) (dir-durable? w p)))))
+
+(l/deflemma posix-mkdir-elim
+  "Universal-path elimination rule for `mkdir(path, mode)`."
+  [[w :world] [path :string] [mode Int]]
+  (let [w1 (l/after w (posix-mkdir path mode))
+        rc (l/result w (posix-mkdir path mode))]
+    (or (and (= rc -1)
+             (same-files-all? w1 w)
+             (errno-nonzero? w1))
+        (and (= rc 0)
+             (dir-made-from? w1 w path))))
+  {:proof
+   [(l/have herr := (pos-errno-bounds (:err (next-fate (l/deref-in w os-disk)))))
+    (l/if [hok (= (:ok? (next-fate (l/deref-in w os-disk))) true)]
+      [(l/if [a-file (= (:there (get (:files (host-disk-of (l/deref-in w os-disk) (:active-host (l/deref-in w os-disk)))) path (no-file))) true)]
+         [(l/apply Or/left)
+          (l/simp [host-disk-of] :at a-file)
+          (l/simp [posix-mkdir hok a-file same-files-all? dir-exists? dir-durable? file-live file-durable
+                   errno-nonzero? host-disk-of pop-fate])]
+         [(l/if [a-dir (= (get (:dirs (host-disk-of (l/deref-in w os-disk) (:active-host (l/deref-in w os-disk)))) path false) true)]
+            [(l/apply Or/left)
+             (l/simp [host-disk-of] :at [a-file a-dir])
+             (l/simp [posix-mkdir hok a-file a-dir same-files-all? dir-exists? dir-durable? file-live file-durable
+                      errno-nonzero? host-disk-of pop-fate])]
+            [(l/apply Or/right)
+             (l/simp [host-disk-of] :at [a-file a-dir])
+             (l/simp [posix-mkdir hok a-file a-dir dir-made-from? dir-exists? dir-durable? file-live file-durable
+                      put-host-disk host-disk-of pop-fate host-disk-map-get-assoc-same])
+             (l/intro p)
+             (l/if [it (= p path)]
+               [(l/subst it) (l/simp [dir-map-get-assoc-same])]
+               [(l/simp [it (dir-map-get-assoc-other _ path _ p _ it)])])])])]
+      [(l/apply Or/left)
+       (l/simp [posix-mkdir hok same-files-all? dir-exists? dir-durable? file-live file-durable
+                errno-nonzero? host-disk-of pop-fate herr])])]})
 
 (l/deflemma posix-close-elim
   "Universal-path elimination rule for `close(fd)`."
@@ -2972,7 +3370,7 @@
          (same-files-all? w1 w)
          (l/=> (errno-nonzero? w) (errno-nonzero? w1))))
   {:proof
-   [(l/simp [posix-close same-files-all? dir-exists? file-live file-durable errno-nonzero?
+   [(l/simp [posix-close same-files-all? dir-exists? dir-durable? file-live file-durable errno-nonzero?
              put-host-disk host-disk-of])
     (l/if [hopen (= (:open? (get (:fds (get (:hosts (l/deref-in w os-disk)) (:active-host (l/deref-in w os-disk)) (empty-host-disk))) fd (closed-fd))) true)]
       [(l/simp [hopen host-disk-map-get-assoc-same])
@@ -2996,7 +3394,8 @@
                (errno-nonzero? w1))
           (and (= rc 0)
                (l/forall [p :string] (and (= (file-durable w1 p) (file-durable w p))
-                                          (= (dir-exists? w1 p) (dir-exists? w p))))
+                                          (= (dir-exists? w1 p) (dir-exists? w p))
+                                          (= (dir-durable? w1 p) (dir-durable? w p))))
                (l/forall [p :string]
                  (l/=> (not= p src) (l/=> (not= p dst) (= (file-live w1 p) (file-live w p)))))
                (= (file-live w1 dst) (file-live w src))
@@ -3006,7 +3405,7 @@
     (l/simp [file-state? host-disk-of] :at hsrc)
     (l/if [hok (= (:ok? (next-fate (l/deref-in w os-disk))) true)]
       [(l/apply Or/right)
-       (l/simp [posix-rename hok hsrc hsd dir-exists? file-live file-durable file-state?
+       (l/simp [posix-rename hok hsrc hsd dir-exists? dir-durable? file-live file-durable file-state?
                 put-host-disk host-disk-of pop-fate host-disk-map-get-assoc-same
                 file-map-get-assoc-same
                 (file-map-get-assoc-other _ src _ dst _ hds)])
@@ -3015,7 +3414,7 @@
                 (file-map-get-assoc-other _ dst _ p _ hpd)])]
       [(l/apply Or/left)
        (l/have herr := (pos-errno-bounds (:err (next-fate (l/deref-in w os-disk)))))
-       (l/simp [posix-rename hok same-files-all? dir-exists? file-live file-durable errno-nonzero? host-disk-of pop-fate herr])])]})
+       (l/simp [posix-rename hok same-files-all? dir-exists? dir-durable? file-live file-durable errno-nonzero? host-disk-of pop-fate herr])])]})
 
 (l/deflemma posix-errno-elim
   "Elimination rule for reading `errno`: never changes world state, and when
@@ -3222,8 +3621,8 @@
            ~(l/step-code o-body))))
 
 (defmacro step-fsync-dir!
-  "Manually step `fsync(dfd)` on an open directory descriptor, splitting into `:fail` and `:ok`."
-  [[w1 rc] [w dfd hdfd] & branches]
+  "Manually step `fsync(dfd)` on an open descriptor of the directory `dir`, splitting into `:fail` and `:ok`."
+  [[w1 rc] [w dfd dir hdfd] & branches]
   (let [[f-pat f-body] (step-branch branches :fail)
         [o-pat o-body] (step-branch branches :ok)
         h (gensym "hfsdir_")
@@ -3232,7 +3631,7 @@
     `(list :tactics
            (list :set-local '~w1 :world (list 'jank2lean/after '~w (list 'jank2lean.posix/posix-fsync '~dfd)))
            (list :set-local '~rc :i64 (list 'jank2lean/result '~w (list 'jank2lean.posix/posix-fsync '~dfd)))
-           (list :have2 '~h nil (list :term (list 'jank2lean.posix/posix-fsync-dir-elim '~w '~dfd '~hdfd)))
+           (list :have2 '~h nil (list :term (list 'jank2lean.posix/posix-fsync-dir-elim '~w '~dfd '~dir '~hdfd)))
            (list :rewrite ['~w1-eq '~rc-eq] '~h)
            (list :obtain (list 'or '~f-pat '~o-pat) nil (list :term '~h))
            ~(l/step-code f-body)

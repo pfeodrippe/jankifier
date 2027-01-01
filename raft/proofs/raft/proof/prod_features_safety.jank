@@ -17,6 +17,7 @@
   - Includes Lean-side l/search! mutant checks for disruptive PreVote term bumps
     and unsafe ReadIndex without a current-term commit."
   (:require [jank2lean :as l :refer [by <- ?_]]
+            [jankifier.math :as math]
             [raft.bin :as bin]
             [raft.core :as core]
             [raft.protocol :as proto]
@@ -49,10 +50,13 @@
   ([[from :i32] [to :i32] [term :nat] [granted :bool] [round :nat]] Message))
 (l/defschema raft.protocol/pre-vote-grant-condition? [[state RaftState] [msg Message]] :bool)
 (l/defschema raft.protocol/handle-pre-vote [[state RaftState] [msg Message]] VoteResult)
+(l/defschema raft.protocol/no-pre-vote [[round :nat]] PreVoteState)
 (l/defschema raft.protocol/empty-pre-vote [] PreVoteState)
 (l/defschema raft.protocol/clear-pre-vote [[pv PreVoteState]] PreVoteState)
 (l/defschema raft.protocol/start-pre-vote-round [[state RaftState] [round :nat]] PreVoteState)
 (l/defschema raft.protocol/start-pre-vote [[state RaftState]] PreVoteState)
+(l/defschema raft.rpc/config-op? [[op :any]] :bool)
+(l/defschema raft.rpc/node-id? [[x :any]] :bool)
 (l/defschema raft.rpc/valid-rpc-request? [[req :any]] :bool)
 (l/defschema raft.protocol/record-pre-vote [[state RaftState] [pv PreVoteState] [msg Message]] PreVoteState)
 (l/defschema raft.protocol/pre-vote-won? [[state RaftState] [pv PreVoteState]] :bool)
@@ -257,25 +261,51 @@
 ;; Specular Raft D-4, D-5, D-6 universal theorems + caught mutants
 ;; ---------------------------------------------------------------------------
 
-(l/defthm valid-rpc-request-rejects-malformed-frames
-  "Specular Raft D-4 & D-5 (universal over REAL `raft.rpc/valid-rpc-request?` on `:any`):
-  Rejects non-maps, `:kv-put` missing `:client-id`/`:request-id`/`:cmd`, `:kv-get`
-  missing `:key`, `:add-peer`/`:remove-peer`/`:add-learner`/`:promote-learner` with
-  missing/zero/negative `:peer`, and `:transfer-leadership` with `<= 0` `:target`."
+(l/defprop whole-number?
+  "`x`, of a client's request, is a whole number."
+  [[x :any]]
+  (= (int? x) true))
+
+(defn node-id?
+  "Whether `x`, of a client's request, can be the id of a node: 1 or more, and 32 bits hold it."
+  [x]
+  (and (int? x) (<= 1 x math/i32-max)))
+(l/defschema node-id? [[x :any]] :bool)
+
+(l/defthm an-accepted-request-has-what-it-needs
+  "Whatever a client sends, of any shape: when the node accepts it, it is a map with all that
+  its `:op` goes on to use. A write names the client, the request and the command, a read the
+  key, and a change of members or of leader a node that can be."
+  [[req :any]]
+  (l/given [accepted [(= (rpc/valid-rpc-request? req) true) "the others are answered :bad-request"]]
+    (and (= (map? req) true)
+         (l/=> (= (:op req) :kv-get) (whole-number? (:key req)))
+         (l/=> (= (:op req) :kv-put)
+           (and (whole-number? (:client-id req))
+                (whole-number? (:request-id req))
+                (whole-number? (:cmd req))))
+         (l/=> (= (rpc/config-op? (:op req)) true) (= (node-id? (:peer req)) true))
+         (l/=> (= (:op req) :transfer-leadership) (= (node-id? (:target req)) true))))
+  {:proof [(l/unfold rpc/valid-rpc-request? rpc/node-id? rpc/config-op? :at accepted)
+           (l/unfold whole-number? node-id? rpc/config-op?)
+           l/grind]})
+
+(l/defthm requests-that-are-accepted-or-not
+  "That it accepts what it should, on examples, and a few that it refuses."
   []
   (and (= (rpc/valid-rpc-request? nil) false)
        (= (rpc/valid-rpc-request? 42) false)
-       (= (rpc/valid-rpc-request? {:op :kv-put}) false)
        (= (rpc/valid-rpc-request? {:op :kv-put :client-id 1 :request-id 1}) false)
        (= (rpc/valid-rpc-request? {:op :kv-put :client-id "bad" :request-id 1 :cmd 1001}) false)
        (= (rpc/valid-rpc-request? {:op :kv-get}) false)
        (= (rpc/valid-rpc-request? {:op :add-peer}) false)
        (= (rpc/valid-rpc-request? {:op :add-peer :peer 0}) false)
-       (= (rpc/valid-rpc-request? {:op :add-peer :peer -1}) false)
-       (= (rpc/valid-rpc-request? {:op :remove-peer :peer 0}) false)
+       (= (rpc/valid-rpc-request? {:op :add-learner :peer 2147483648}) false)
        (= (rpc/valid-rpc-request? {:op :transfer-leadership :target 0}) false)
        (= (rpc/valid-rpc-request? {:op :kv-put :client-id 1 :request-id 1 :cmd 1001}) true)
+       (= (rpc/valid-rpc-request? {:op :kv-get :key 7}) true)
        (= (rpc/valid-rpc-request? {:op :add-peer :peer 4}) true)
+       (= (rpc/valid-rpc-request? {:op :transfer-leadership :target 2147483647}) true)
        (= (rpc/valid-rpc-request? {:op :status}) true))
   {:proof [l/decide]})
 
@@ -307,11 +337,17 @@
            [(l/simp [h2])]
            [(l/simp [h3])]]})
 
-(l/defmutant valid-rpc-request-skips-peer-pos-mutant
-  "Specular Raft D-5 mutant: skipping `(> (:peer req) 0)` lets peer 0/-1 into membership RPCs."
+(l/defmutant accepts-any-number-as-a-member
+  "An id that no node has, as 0, -1 or one past 32 bits, gets into the members."
+  rpc/node-id?
+  {(<= 1 x math/i32-max) true}
+  {:noticed-by [an-accepted-request-has-what-it-needs requests-that-are-accepted-or-not]})
+
+(l/defmutant accepts-a-write-without-its-request
+  "A write that nobody can tell from its own retry."
   rpc/valid-rpc-request?
-  {(> (:peer req) 0) true}
-  {:noticed-by [valid-rpc-request-rejects-malformed-frames]})
+  {(int? (:request-id req)) true}
+  {:noticed-by [an-accepted-request-has-what-it-needs]})
 
 (l/defmutant can-add-peer-allows-negative-mutant
   "Specular Raft D-5 mutant: dropping `(> peer 0)` lets negative peer IDs into `:peers`."

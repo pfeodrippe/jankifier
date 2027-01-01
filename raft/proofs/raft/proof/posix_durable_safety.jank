@@ -14,7 +14,7 @@
   4. `raft-durable-replace-survives-crash-linux` / `-macos`: REAL production
      `(durable/replace! durable/os-disk path data)` — including `write-next!`,
      `write-os-file!`, the partial-write loop `write-from!` calling real `raft_write_once`
-     (with `EINTR` retry + `PosixWriteClassifier::classify_write_done`), `raft_fsync_fd`,
+     (which goes on after any number of `EINTR`s), `raft_fsync_fd`,
      `raft_close_fd` in `finally`, `put-in-place!`, `raft_rename_file`, and `raft_sync_dir` —
      survives arbitrary POSIX syscall failures, partial writes, `EINTR`, and power loss
      (`os/crash`) under both Linux `fsync` and macOS `fcntl(F_FULLFSYNC)` + `fsync`.
@@ -47,8 +47,15 @@
 (l/defschema raft.durable/done! [[rc :i64] [what :string] [path :string]] :i64)
 (l/defschema raft.durable/parent-dir [[path :string]] :string)
 (l/defschema raft.durable/next-path [[path :string]] :string)
+(l/defschema raft.durable/os-file-exists? [[path :string]] :bool)
+(l/defschema raft.durable/not-allowed? [[rc :i64]] :bool)
+(l/defschema raft.durable/sync-made! [[path :string] [parent :string]] :nil)
+(l/defschema raft.durable/make-os-dir! [[path :string]] :string)
+(l/defrecursion-fuel raft.durable/make-os-dir! (inc (count path)))
 (l/defschema raft.durable/write-from! [[fd :i64] [data :string] [from :i64] [path :string]] :nil)
-(l/defrecursion-fuel raft.durable/write-from! (inc (count data)))
+;; Each write takes a byte or more, or uses up one of the answers that the disk has ready.
+(l/defrecursion-fuel raft.durable/write-from!
+  (+ (count data) (count (:fates (deref os/os-disk))) 1))
 (l/defschema raft.durable/write-os-file! [[path :string] [add? :bool] [data :string]] :nil)
 (l/defschema raft.durable/os-rename-file! [[src :string] [dst :string]] :nil)
 (l/defschema raft.durable/os-sync-dir! [[path :string]] :nil)
@@ -189,9 +196,9 @@
             h10 (os/same-files-except? w1 w0 changed)]
     (os/same-files-except? w2 w0 changed))
   {:proof [(l/intro p hp)
-           (l/obtain [a1 [a2 a3]] := (h21 p hp))
-           (l/obtain [b1 [b2 b3]] := (h10 p hp))
-           (l/exact [(Eq/trans a1 b1) [(Eq/trans a2 b2) (Eq/trans a3 b3)]])]})
+           (l/obtain [a1 a2 a3 a4] := (h21 p hp))
+           (l/obtain [b1 b2 b3 b4] := (h10 p hp))
+           (l/exact [(Eq/trans a1 b1) (Eq/trans a2 b2) (Eq/trans a3 b3) (Eq/trans a4 b4)])]})
 
 (l/deflemma next-path-distinct
   "For every `path`, `(durable/next-path path) != path` (since `path + \".new\"` is strictly longer)."
@@ -220,9 +227,16 @@
            (l/have there (= (+ 0 (- a 0)) a) :by [l/omega])
            (l/simp :only [subs (<- String/ofList-append) whole List/take-add List/drop-drop there])]})
 
+(l/defspec answers-left
+  "How many answers the disk still has ready. With none left, every call fails (`EIO`)."
+  [[w :world]] :nat
+  (count (:fates (l/deref-in w os/os-disk))))
+
 (l/deflemma posix-write-slice-step-elim
   "Universal elimination rule for one `write(fd, data + from, count data - from)`
-  call on an open file already holding `(subs data 0 from)` at offset `from`."
+  call on an open file already holding `(subs data 0 from)` at offset `from`. Each
+  call uses up one of the answers that the disk has ready, if it has any; one that
+  is interrupted (`EINTR`) had one."
   [[w :world] [fd Int] [path :string] [data :string] [from :nat]]
   (l/given [hfd  (os/open-file-fd? w fd path (l/int from))
             hst  (os/file-state? w path (subs data 0 from) 0)
@@ -235,12 +249,15 @@
                (os/same-files-all? w1 w)
                (os/open-file-fd? w1 fd path (l/int from))
                (os/file-state? w1 path (subs data 0 from) 0)
-               (os/errno-nonzero? w1))
+               (os/errno-nonzero? w1)
+               (l/=> (= (:last-errno (l/deref-in w1 os/os-disk)) os/EINTR)
+                     (< (answers-left w1) (answers-left w))))
           (and (<= 1 rc)
                (<= rc n)
                (os/same-files-except? w1 w path)
                (os/open-file-fd? w1 fd path (+' (l/int from) rc))
-               (os/file-state? w1 path (subs data 0 (+ from (l/nat rc))) 0)))))
+               (os/file-state? w1 path (subs data 0 (+ from (l/nat rc))) 0)
+               (<= (answers-left w1) (answers-left w))))))
   {:proof
    [(l/simp [os/open-file-fd? os/file-state? os/host-disk-of] :at [hfd hst])
     (l/simp [os/fits-write-len?] :at hfit)
@@ -268,10 +285,11 @@
        (l/have hf-notlt (not (< (l/int from) 0)) :by [l/omega])
        (l/have hf-lt (and (< (l/int from) (l/int (count data))) true) :by [(l/exact [(by l/omega) l/rfl])])
        (l/simp [os/posix-write-slice hok hfd os/fd-read-file os/fd-write-file os/update-inode-file
-                os/same-files-except? os/dir-exists? os/file-live os/file-durable
+                os/same-files-except? os/dir-exists? os/dir-durable? os/file-live os/file-durable
                 os/open-file-fd? os/file-state? os/put-host-disk os/host-disk-of os/pop-fate
                 os/host-disk-map-get-assoc-same os/fd-map-get-assoc-same os/file-map-get-assoc-same
-                os/write-bytes-at hst hlen htaken hend hcat hn-notle hf-notlt (And/left hf-lt)])
+                os/write-bytes-at hst hlen htaken hend hcat hn-notle hf-notlt (And/left hf-lt)
+                answers-left])
        (l/refine [?_ ?_])
        [(l/intro p hp)
         (l/simp [(os/file-map-get-assoc-other _ path _ p _ hp)])
@@ -286,16 +304,23 @@
         (l/exact hcat)]]
       [(l/apply Or/left)
        (l/have herr := (os/pos-errno-bounds (:err (os/next-fate (l/deref-in w os/os-disk)))))
-       (l/simp [os/posix-write-slice hok os/same-files-all? os/dir-exists? os/file-live os/file-durable
-                os/open-file-fd? os/file-state? os/errno-nonzero? os/host-disk-of os/pop-fate hfd hst herr])]) ]})
+       (l/simp [os/posix-write-slice hok os/same-files-all? os/dir-exists? os/dir-durable? os/file-live os/file-durable
+                os/open-file-fd? os/file-state? os/errno-nonzero? os/host-disk-of os/pop-fate hfd hst herr
+                answers-left])
+       (l/simp [os/next-fate os/default-fate os/pos-errno])
+       (l/cases (:fates (l/deref-in w os/os-disk))
+         []       [(l/simp)]
+         [f & fs] [(l/simp)])])]})
 
 (defn real-write-once! [fd data off len]
   (cpp/raft_write_once fd data off len))
 (l/defschema real-write-once! [[fd :i64] [data :string] [off :i64] [len :i64]] :i64)
 
 (l/deflemma raft-write-once-elim
-  "Universal elimination rule for REAL `libclang`-ingested `raft_write_once(fd, data, from, count data - from)`
-  including its `EINTR` retry and `PosixWriteClassifier::classify_write_done`."
+  "One REAL `libclang`-ingested `raft_write_once(fd, data, from, count data - from)`:
+  it fails for a reason other than an interruption, or it was interrupted and says
+  that it took nothing, or it wrote `rc` more bytes. The last two make progress:
+  fewer bytes are left, or the disk has fewer answers ready."
   [[w :world] [fd :i64] [path :string] [data :string] [from :nat]]
   (l/given [hfd-w [(= (os/cpp-wrap-i32 fd) fd) "C write(int fd, ...) truncates 64-bit fd to int32; requires a valid OS descriptor that does not wrap"]
             hfd   (os/open-file-fd? w fd path (l/int from))
@@ -306,12 +331,19 @@
           w1 (l/after w (real-write-once! fd data (l/int from) n))
           rc (l/result w (real-write-once! fd data (l/int from) n))]
       (or (and (< rc 0)
-               (os/same-files-all? w1 w))
+               (os/same-files-all? w1 w)
+               (not= (:last-errno (l/deref-in w1 os/os-disk)) os/EINTR))
+          (and (= rc 0)
+               (os/same-files-all? w1 w)
+               (os/open-file-fd? w1 fd path (l/int from))
+               (os/file-state? w1 path (subs data 0 from) 0)
+               (< (answers-left w1) (answers-left w)))
           (and (<= 1 rc)
                (<= rc n)
                (os/same-files-except? w1 w path)
                (os/open-file-fd? w1 fd path (+' (l/int from) rc))
-               (os/file-state? w1 path (subs data 0 (+ from (l/nat rc))) 0)))))
+               (os/file-state? w1 path (subs data 0 (+ from (l/nat rc))) 0)
+               (<= (answers-left w1) (answers-left w))))))
   {:cpp-profile :linux
    :proof
    [(l/simp [os/fits-write-len?] :at hfit)
@@ -319,10 +351,9 @@
     (l/have hlen-i64 := (os/cpp-wrap-i64-in-range (-' (l/int (count data)) (l/int from)) (by l/omega) (by l/omega)))
     (l/have h4 := (os/cpp-wrap-i32-in-range 4 (by l/omega) (by l/omega)))
     (l/have h5 := (os/cpp-wrap-i32-in-range 5 (by l/omega) (by l/omega)))
-    (l/have hneg5 := (os/cpp-wrap-i64-in-range (Int/neg 5) (by l/omega) (by l/omega)))
     (l/have hw1 := (posix-write-slice-step-elim w fd path data from hfd hst hlt (by (l/simp [os/fits-write-len?]) l/omega)))
-    (l/obtain (or [hrc1 [hsame1 [hfd1 [hst1 herr1]]]]
-                  [hlo1 [hhi1 [hsame1 [hfd1 hst1]]]]) := hw1)
+    (l/obtain (or [hrc1 [hsame1 [hfd1 [hst1 [herr1 hused1]]]]]
+                  [hlo1 [hhi1 [hsame1 [hfd1 [hst1 hused1]]]]]) := hw1)
     [(l/have he1 := (os/posix-errno-elim (l/after w (os/posix-write-slice fd data (l/int from) (-' (l/int (count data)) (l/int from))))))
      (l/obtain [he1w he1b] := he1)
      (l/obtain [he1lo [he1hi [he1w1 he1w2]]] := (he1b herr1))
@@ -332,50 +363,17 @@
      (l/have hnege1 := (os/cpp-wrap-i64-in-range
                          (Int/neg (l/result (l/after w (os/posix-write-slice fd data (l/int from) (-' (l/int (count data)) (l/int from)))) (os/posix-errno)))
                          (by l/omega) (by l/omega)))
+     (l/have hsays (= (l/result (l/after w (os/posix-write-slice fd data (l/int from) (-' (l/int (count data)) (l/int from)))) (os/posix-errno))
+                      (:last-errno (l/deref-in (l/after w (os/posix-write-slice fd data (l/int from) (-' (l/int (count data)) (l/int from)))) os/os-disk)))
+       :by [l/rfl])
      (l/if [hintr (= (l/result (l/after w (os/posix-write-slice fd data (l/int from) (-' (l/int (count data)) (l/int from)))) (os/posix-errno)) 4)]
-       [(l/have hw2 := (posix-write-slice-step-elim
-                         (l/after w (os/posix-write-slice fd data (l/int from) (-' (l/int (count data)) (l/int from))))
-                         fd path data from hfd1 hst1 hlt (by (l/simp [os/fits-write-len?]) l/omega)))
-        (l/obtain (or [hrc2 [hsame2 [_ [_ herr2]]]]
-                      [hlo2 [hhi2 [hsame2 [hfd2 hst2]]]]) := hw2)
-        [(l/have he2 := (os/posix-errno-elim
-                          (l/after (l/after w (os/posix-write-slice fd data (l/int from) (-' (l/int (count data)) (l/int from))))
-                                   (os/posix-write-slice fd data (l/int from) (-' (l/int (count data)) (l/int from))))))
-         (l/obtain [he2w he2b] := he2)
-         (l/obtain [he2lo [he2hi [he2w1 he2w2]]] := (he2b herr2))
-         (l/have hwe2 := (os/cpp-wrap-i32-in-range
-                           (l/result (l/after (l/after w (os/posix-write-slice fd data (l/int from) (-' (l/int (count data)) (l/int from))))
-                                              (os/posix-write-slice fd data (l/int from) (-' (l/int (count data)) (l/int from))))
-                                     (os/posix-errno))
-                           (by l/omega) (by l/omega)))
-         (l/have hnege2 := (os/cpp-wrap-i64-in-range
-                             (Int/neg (l/result (l/after (l/after w (os/posix-write-slice fd data (l/int from) (-' (l/int (count data)) (l/int from))))
-                                                         (os/posix-write-slice fd data (l/int from) (-' (l/int (count data)) (l/int from))))
-                                                (os/posix-errno)))
-                             (by l/omega) (by l/omega)))
-         (l/apply Or/left)
-         (l/simp [real-write-once! hfd-w hlen-u64 hlen-i64 h4 h5 hneg5 hrc1 he1w hwe1 hintr hrc2 he2w hwe2 hnege2])
-         (l/refine [(by l/omega) ?_])
-         (l/intro p)
-         (l/obtain [a1 [a2 a3]] := (hsame2 p))
-         (l/obtain [b1 [b2 b3]] := (hsame1 p))
-         (l/exact [(Eq/trans a1 b1) [(Eq/trans a2 b2) (Eq/trans a3 b3)]])]
-        [(l/have hpos2 (< 0 (l/result (l/after w (os/posix-write-slice fd data (l/int from) (-' (l/int (count data)) (l/int from))))
-                                      (os/posix-write-slice fd data (l/int from) (-' (l/int (count data)) (l/int from)))))
-           :by [l/omega])
-         (l/have hw2-i64 := (os/cpp-wrap-i64-in-range
-                              (l/result (l/after w (os/posix-write-slice fd data (l/int from) (-' (l/int (count data)) (l/int from))))
-                                        (os/posix-write-slice fd data (l/int from) (-' (l/int (count data)) (l/int from))))
-                              (by l/omega) (by l/omega)))
-         (l/have he2w := (And/left (os/posix-errno-elim
-                                     (l/after (l/after w (os/posix-write-slice fd data (l/int from) (-' (l/int (count data)) (l/int from))))
-                                              (os/posix-write-slice fd data (l/int from) (-' (l/int (count data)) (l/int from)))))))
-         (l/apply Or/right)
-         (l/simp [real-write-once! hfd-w hlen-u64 hlen-i64 h4 h5 hrc1 he1w hwe1 hintr he2w hpos2 hw2-i64])
-         (l/exact [hlo2 [hhi2 [(same-files-except-trans _ _ _ path hsame2 (same-files-all-imp-except _ _ path hsame1)) [hfd2 hst2]]]])]]
+       [(l/apply Or/right)
+        (l/apply Or/left)
+        (l/simp [real-write-once! hfd-w hlen-u64 hlen-i64 h4 h5 hrc1 he1w hwe1 hintr])
+        (l/exact [hsame1 [hfd1 [hst1 (hused1 (Eq/trans (Eq/symm hsays) hintr))]]])]
        [(l/apply Or/left)
-        (l/simp [real-write-once! hfd-w hlen-u64 hlen-i64 h4 h5 hneg5 hrc1 he1w hwe1 hintr hnege1])
-        (l/exact [(by l/omega) hsame1])])]
+        (l/simp [real-write-once! hfd-w hlen-u64 hlen-i64 h4 h5 hrc1 he1w hwe1 hintr hnege1])
+        (l/exact [(by l/omega) [hsame1 (fn [is] (hintr (Eq/trans hsays is)))]])])]
     [(l/have hnn1 (not (< (l/result w (os/posix-write-slice fd data (l/int from) (-' (l/int (count data)) (l/int from)))) 0)) :by [l/omega])
      (l/have hpos1 (< 0 (l/result w (os/posix-write-slice fd data (l/int from) (-' (l/int (count data)) (l/int from))))) :by [l/omega])
      (l/have hw1-i64 := (os/cpp-wrap-i64-in-range
@@ -383,26 +381,30 @@
                           (by l/omega) (by l/omega)))
      (l/have he1w := (And/left (os/posix-errno-elim (l/after w (os/posix-write-slice fd data (l/int from) (-' (l/int (count data)) (l/int from)))))))
      (l/apply Or/right)
+     (l/apply Or/right)
      (l/simp [real-write-once! hfd-w hlen-u64 hlen-i64 h4 h5 he1w hnn1 hpos1 hw1-i64])
-     (l/exact [hlo1 [hhi1 [hsame1 [hfd1 hst1]]]])]]})
+     (l/exact [hlo1 [hhi1 [hsame1 [hfd1 [hst1 hused1]]]]])]]})
 
 (l/deflemma raft-write-from-elim
   "Induction over REAL production `(durable/write-from! fd data from path)` calling
   real `libclang`-ingested `raft_write_once`: under ANY partial writes, `EINTR`s,
-  or syscall errors, unrelated files are untouched, and if `write-from!` returns
-  normally (`l/returns?`), the file holds ALL of `data`."
+  or syscall errors, unrelated files are untouched; if `write-from!` returns
+  normally (`l/returns?`), the file holds ALL of `data`; if it throws, that is not
+  because a write was interrupted."
   [[depth :nat] [w :world] [fd :i64] [path :string] [data :string] [from :nat]]
   (l/given [hfd-w [(= (os/cpp-wrap-i32 fd) fd) "C write(int fd, ...) truncates 64-bit fd to int32; requires a valid OS descriptor that does not wrap"]
             hfd   (os/open-file-fd? w fd path (l/int from))
             hst   (os/file-state? w path (subs data 0 from) 0)
             hle   [(<= from (count data)) "ensures remaining length (count data - from) is non-negative and subs prefix is in bounds"]
-            hdep  [(< (- (count data) from) depth) "every successful write_once advances by >= 1 byte, so fuel > remaining bytes guarantees loop termination"]
+            hdep  [(< (+ (- (count data) from) (answers-left w)) depth) "every write_once takes >= 1 byte or uses up one of the disk's ready answers, so this many calls guarantee loop termination"]
             hfit  (os/fits-write-len? data)]
     (let [w1 (l/after w (l/to-depth depth (durable/write-from! fd data (l/int from) path)))]
       (and (os/same-files-except? w1 w path)
            (l/=> (l/returns? w (l/to-depth depth (durable/write-from! fd data (l/int from) path)))
                  (and (os/open-file-fd? w1 fd path (l/int (count data)))
-                      (os/file-state? w1 path data 0))))))
+                      (os/file-state? w1 path data 0)))
+           (l/=> (not (l/returns? w (l/to-depth depth (durable/write-from! fd data (l/int from) path))))
+                 (not= (:last-errno (l/deref-in w1 os/os-disk)) os/EINTR)))))
   {:cpp-profile :linux
    :effects #{:throw :uncaught :try}
    :proof
@@ -414,10 +416,20 @@
          [(l/have hwo := (raft-write-once-elim w fd (by l/omega) path data from hfd-w hfd hst hmore hfit))
           (l/simp [os/fits-write-len?] :at hfit)
           (l/have hsub := (l/sub-of-fits (l/int (count data)) (l/int from) (by l/omega)))
-          (l/obtain (or [hneg hsame1] [hlo [hhi [hsame1 [hfd1 hst1]]]]) := hwo)
-          [(l/simp [real-write-once!] :at [hneg hsame1])
+          (l/obtain (or [hneg [hsame1 hwhy]] [hnone [hsame1 [hfd1 [hst1 hfewer]]]]
+                        [hlo [hhi [hsame1 [hfd1 [hst1 hfewer]]]]]) := hwo)
+          [(l/simp [real-write-once!] :at [hneg hsame1 hwhy])
            (l/simp [durable/write-from! durable/done! hmore hsub hneg])
-           (l/exact (same-files-all-imp-except _ _ path hsame1))]
+           (l/exact [(same-files-all-imp-except _ _ path hsame1) hwhy])]
+          [(l/have hih := (ih (l/after w (real-write-once! fd data (l/int from) (-' (l/int (count data)) (l/int from)))) from hfd1 hst1 (by l/omega) (by l/omega)))
+           (l/have hstay (= (+ (l/int from) (l/result w (real-write-once! fd data (l/int from) (-' (l/int (count data)) (l/int from))))) (l/int from))
+             :by [(l/rw [(l/add-of-fits (l/int from) (l/result w (real-write-once! fd data (l/int from) (-' (l/int (count data)) (l/int from)))) (by l/omega))]) l/omega])
+           (l/have h0r (<= 0 (l/result w (real-write-once! fd data (l/int from) (-' (l/int (count data)) (l/int from))))) :by [l/omega])
+           (l/simp [real-write-once!] :at [h0r hstay hsame1 hih])
+           (l/have hnotlt := (Int/not-lt-of-ge h0r))
+           (l/simp [durable/write-from! durable/done! hmore hsub hnotlt hstay])
+           (l/obtain [hsame2 hret2] := hih)
+           (l/exact [(same-files-except-trans _ _ _ path hsame2 (same-files-all-imp-except _ _ path hsame1)) hret2])]
           [(l/have hadd := (l/add-of-fits (l/int from)
                                           (l/result w (real-write-once! fd data (l/int from) (-' (l/int (count data)) (l/int from))))
                                           (by l/omega)))
@@ -442,8 +454,11 @@
           (l/simp [durable/write-from! (os/subs-all-chars data)] :at [hst :goal])
           (l/exact [(same-files-except-refl w path) [hfd hst]])])])]})
 
-(l/deflemma raft-write-from-full-elim
-  "Full `durable/write-from!` from offset 0 (instantiating fuel `count data + 1`)."
+(l/defthm only-the-disk-stops-a-write
+  "REAL production `(durable/write-from! fd data 0 path)`, however little each write
+  takes and however often one is interrupted (`EINTR`): it goes on until all of `data`
+  is in the file, or until the disk refuses, and an interruption is no refusal. No
+  other file changes."
   [[w :world] [fd :i64] [path :string] [data :string]]
   (l/given [hfd-w [(= (os/cpp-wrap-i32 fd) fd) "C write(int fd, ...) truncates 64-bit fd to int32; requires a valid OS descriptor that does not wrap"]
             hfd   (os/open-file-fd? w fd path 0)
@@ -453,10 +468,12 @@
       (and (os/same-files-except? w1 w path)
            (l/=> (l/returns? w (durable/write-from! fd data 0 path))
                  (and (os/open-file-fd? w1 fd path (l/int (count data)))
-                      (os/file-state? w1 path data 0))))))
+                      (os/file-state? w1 path data 0)))
+           (l/=> (not (l/returns? w (durable/write-from! fd data 0 path)))
+                 (not= (:last-errno (l/deref-in w1 os/os-disk)) os/EINTR)))))
   {:cpp-profile :linux
    :effects #{:throw :uncaught :try}
-   :proof [(l/exact (raft-write-from-elim (+ (count data) 1) w fd (by l/omega) path data 0 hfd-w hfd
+   :proof [(l/exact (raft-write-from-elim (+ (count data) (answers-left w) 1) w fd (by l/omega) path data 0 hfd-w hfd
                       (by (l/simp [subs]) (l/exact hst)) (by l/omega) (by l/omega) hfit))]})
 
 (defn real-close-fd! [fd]
@@ -536,15 +553,64 @@
       (l/simp [real-fsync-fd! os/posix-fcntl2 os/posix-fcntl hfd-w hrc1 hrc2 hew hw1 hw2 os/cpp-wrap-i64])
       (l/refine [(by l/omega) ?_])
       (l/intro p)
-      (l/obtain [a1 [a2 a3]] := (hsame2 p))
-      (l/obtain [b1 [b2 b3]] := (hsame1 p))
-      (l/exact [(Eq/trans a1 b1) [(Eq/trans a2 b2) (Eq/trans a3 b3)]])]
+      (l/obtain [a1 a2 a3 a4] := (hsame2 p))
+      (l/obtain [b1 b2 b3 b4] := (hsame1 p))
+      (l/exact [(Eq/trans a1 b1) (Eq/trans a2 b2) (Eq/trans a3 b3) (Eq/trans a4 b4)])]
      [(l/apply Or/right)
       (l/simp [real-fsync-fd! os/posix-fcntl2 os/posix-fcntl hfd-w hrc1 hrc2 os/cpp-wrap-i64])
       (l/exact [(same-files-except-trans _ _ _ path hsame2 (same-files-all-imp-except _ _ path hsame1)) hst2])]]
     [(l/apply Or/right)
      (l/simp [real-fsync-fd! os/posix-fcntl2 os/posix-fcntl hfd-w hrc1 os/cpp-wrap-i64])
      (l/exact [hsame1 hst1])]]})
+
+(l/deflemma raft-sync-dir-now-elim-linux
+  "Linux (`open(O_RDONLY)` + `fsync` + `close`): real `raft_sync_dir` either returns `< 0`
+  (`same-files-all?`) or returns `0` (`dir-synced-from?`)."
+  [[w :world] [dir :string]]
+  (l/given [hdir (os/a-dir-now? w dir)]
+    (let [w1 (l/after w (real-sync-dir! dir))
+          rc (l/result w (real-sync-dir! dir))]
+      (or (and (< rc 0)
+               (os/same-files-all? w1 w))
+          (and (= rc 0)
+               (os/dir-synced-from? w1 w dir)))))
+  {:cpp-profile :linux
+   :proof
+   [(l/have ho := (os/posix-open-dir-now-elim w dir 0 0 hdir
+                    (by (l/simp [os/o-rdonly-flags? l/jank-mod]))
+                    (by (l/simp [os/no-o-creat-flags? os/flag-set? mod quot]))))
+    (l/obtain (or [hfd [hsame0 herr0]] [hfd-lo [hfd-hi [hfd-w [hsame0 hdfd]]]]) := ho)
+    [(l/obtain [hew heb] := (os/posix-errno-elim (l/after w (os/posix-open dir 0 0))))
+     (l/obtain [helo [hehi [hw1 hw2]]] := (heb herr0))
+     (l/apply Or/left)
+     (l/simp [real-sync-dir! hfd hew hw1 hw2 os/cpp-wrap-i64])
+     (l/exact [(by l/omega) hsame0])]
+    [(l/have hfd-nn (not (< (l/result w (os/posix-open dir 0 0)) 0)) :by [l/omega])
+     (l/have hf := (os/posix-fsync-dir-elim (l/after w (os/posix-open dir 0 0))
+                                            (l/result w (os/posix-open dir 0 0)) dir hdfd))
+     (l/obtain (or [hrc [hsame1 herr1]] [hrc hsync1]) := hf)
+     [(l/obtain [hew heb] := (os/posix-errno-elim _))
+      (l/obtain [helo [hehi [hw1 hw2]]] := (heb herr1))
+      (l/obtain [_ [hcls _]] := (os/posix-close-elim _ _))
+      (l/apply Or/left)
+      (l/simp [real-sync-dir! hfd-w hfd-nn hrc hew hw1 hw2 os/cpp-wrap-i64])
+      (l/refine [(by l/omega) ?_])
+      (l/intro p)
+      (l/obtain [c1 c2 c3 c4] := (hcls p))
+      (l/obtain [a1 a2 a3 a4] := (hsame1 p))
+      (l/obtain [b1 b2 b3 b4] := (hsame0 p))
+      (l/exact [(Eq/trans c1 (Eq/trans a1 b1)) (Eq/trans c2 (Eq/trans a2 b2))
+                (Eq/trans c3 (Eq/trans a3 b3)) (Eq/trans c4 (Eq/trans a4 b4))])]
+     [(l/obtain [_ [hcls _]] := (os/posix-close-elim _ _))
+      (l/apply Or/right)
+      (l/simp [real-sync-dir! hfd-w hfd-nn hrc os/cpp-wrap-i64])
+      (l/intro p)
+      (l/obtain [c1 c2 c3 c4] := (hcls p))
+      (l/obtain [a1 a2 a3 a4] := (hsync1 p))
+      (l/obtain [b1 b2 b3 b4] := (hsame0 p))
+      (l/rw [b1 b2] :at a2) (l/rw [b3 b4] :at a4)
+      (l/exact [(Eq/trans c1 (Eq/trans a1 b1)) (Eq/trans c2 a2)
+                (Eq/trans c3 (Eq/trans a3 b3)) (Eq/trans c4 a4)])]]]})
 
 (l/deflemma raft-sync-dir-elim-linux
   "Linux (`open(O_RDONLY)` + `fsync` + `close`): real `raft_sync_dir` either returns `< 0`
@@ -556,10 +622,25 @@
       (or (and (< rc 0)
                (os/same-files-all? w1 w))
           (and (= rc 0)
-               (os/dir-synced-from? w1 w)))))
+               (os/dir-synced-from? w1 w dir)))))
   {:cpp-profile :linux
+   :proof [(l/simp [os/is-dir?] :at hdir)
+           (l/exact (raft-sync-dir-now-elim-linux w dir (by (l/simp [os/a-dir-now? hdir]))))]})
+
+(l/deflemma raft-sync-dir-now-elim-macos
+  "macOS (`open(O_RDONLY)` + `fcntl(F_FULLFSYNC)` + `fsync` fallback + `close`):
+  real `raft_sync_dir` satisfies the exact same universal directory-sync postcondition."
+  [[w :world] [dir :string]]
+  (l/given [hdir (os/a-dir-now? w dir)]
+    (let [w1 (l/after w (real-sync-dir! dir))
+          rc (l/result w (real-sync-dir! dir))]
+      (or (and (< rc 0)
+               (os/same-files-all? w1 w))
+          (and (= rc 0)
+               (os/dir-synced-from? w1 w dir)))))
+  {:cpp-profile :macos
    :proof
-   [(l/have ho := (os/posix-open-dir-elim w dir 0 0 hdir
+   [(l/have ho := (os/posix-open-dir-now-elim w dir 0 0 hdir
                     (by (l/simp [os/o-rdonly-flags? l/jank-mod]))
                     (by (l/simp [os/no-o-creat-flags? os/flag-set? mod quot]))))
     (l/obtain (or [hfd [hsame0 herr0]] [hfd-lo [hfd-hi [hfd-w [hsame0 hdfd]]]]) := ho)
@@ -569,30 +650,48 @@
      (l/simp [real-sync-dir! hfd hew hw1 hw2 os/cpp-wrap-i64])
      (l/exact [(by l/omega) hsame0])]
     [(l/have hfd-nn (not (< (l/result w (os/posix-open dir 0 0)) 0)) :by [l/omega])
-     (l/have hf := (os/posix-fsync-dir-elim (l/after w (os/posix-open dir 0 0))
-                                            (l/result w (os/posix-open dir 0 0)) hdfd))
-     (l/obtain (or [hrc [hsame1 herr1]] [hrc hsync1]) := hf)
-     [(l/obtain [hew heb] := (os/posix-errno-elim _))
-      (l/obtain [helo [hehi [hw1 hw2]]] := (heb herr1))
-      (l/obtain [_ [hcls _]] := (os/posix-close-elim _ _))
-      (l/apply Or/left)
-      (l/simp [real-sync-dir! hfd-w hfd-nn hrc hew hw1 hw2 os/cpp-wrap-i64])
-      (l/refine [(by l/omega) ?_])
-      (l/intro p)
-      (l/obtain [c1 [c2 c3]] := (hcls p))
-      (l/obtain [a1 [a2 a3]] := (hsame1 p))
-      (l/obtain [b1 [b2 b3]] := (hsame0 p))
-      (l/exact [(Eq/trans c1 (Eq/trans a1 b1))
-                [(Eq/trans c2 (Eq/trans a2 b2)) (Eq/trans c3 (Eq/trans a3 b3))]])]
+     (l/have hf1 := (os/posix-fsync-dir-elim (l/after w (os/posix-open dir 0 0))
+                                             (l/result w (os/posix-open dir 0 0)) dir hdfd))
+     (l/obtain (or [hrc1 [hsame1 herr1]] [hrc1 hsync1]) := hf1)
+     [(l/have hdfd1 := (os/posix-fsync-preserves-open-dir-fd _ _ dir hdfd))
+      (l/have hf2 := (os/posix-fsync-dir-elim _ _ dir hdfd1))
+      (l/obtain (or [hrc2 [hsame2 herr2]] [hrc2 hsync2]) := hf2)
+      [(l/obtain [hew heb] := (os/posix-errno-elim _))
+       (l/obtain [helo [hehi [hw1 hw2]]] := (heb herr2))
+       (l/obtain [_ [hcls _]] := (os/posix-close-elim _ _))
+       (l/apply Or/left)
+       (l/simp [real-sync-dir! os/posix-fcntl2 os/posix-fcntl hfd-w hfd-nn hrc1 hrc2 hew hw1 hw2 os/cpp-wrap-i64])
+       (l/refine [(by l/omega) ?_])
+       (l/intro p)
+       (l/obtain [c1 c2 c3 c4] := (hcls p))
+       (l/obtain [d1 d2 d3 d4] := (hsame2 p))
+       (l/obtain [a1 a2 a3 a4] := (hsame1 p))
+       (l/obtain [b1 b2 b3 b4] := (hsame0 p))
+       (l/exact [(Eq/trans c1 (Eq/trans d1 (Eq/trans a1 b1)))
+                 (Eq/trans c2 (Eq/trans d2 (Eq/trans a2 b2)))
+                 (Eq/trans c3 (Eq/trans d3 (Eq/trans a3 b3)))
+                 (Eq/trans c4 (Eq/trans d4 (Eq/trans a4 b4)))])]
+      [(l/obtain [_ [hcls _]] := (os/posix-close-elim _ _))
+       (l/apply Or/right)
+       (l/simp [real-sync-dir! os/posix-fcntl2 os/posix-fcntl hfd-w hfd-nn hrc1 hrc2 os/cpp-wrap-i64])
+       (l/intro p)
+       (l/obtain [c1 c2 c3 c4] := (hcls p))
+       (l/obtain [d1 d2 d3 d4] := (hsync2 p))
+       (l/obtain [a1 a2 a3 a4] := (hsame1 p))
+       (l/obtain [b1 b2 b3 b4] := (hsame0 p))
+       (l/rw [a1 b1 a2 b2] :at d2) (l/rw [a3 b3 a4 b4] :at d4)
+       (l/exact [(Eq/trans c1 (Eq/trans d1 (Eq/trans a1 b1))) (Eq/trans c2 d2)
+                 (Eq/trans c3 (Eq/trans d3 (Eq/trans a3 b3))) (Eq/trans c4 d4)])]]
      [(l/obtain [_ [hcls _]] := (os/posix-close-elim _ _))
       (l/apply Or/right)
-      (l/simp [real-sync-dir! hfd-w hfd-nn hrc os/cpp-wrap-i64])
+      (l/simp [real-sync-dir! os/posix-fcntl2 os/posix-fcntl hfd-w hfd-nn hrc1 os/cpp-wrap-i64])
       (l/intro p)
-      (l/obtain [c1 [c2 c3]] := (hcls p))
-      (l/obtain [a1 [a2 a3]] := (hsync1 p))
-      (l/obtain [b1 [b2 b3]] := (hsame0 p))
-      (l/exact [(Eq/trans c1 (Eq/trans a1 b1))
-                [(Eq/trans c2 (Eq/trans a2 b1)) (Eq/trans c3 (Eq/trans a3 b3))]])]]]})
+      (l/obtain [c1 c2 c3 c4] := (hcls p))
+      (l/obtain [a1 a2 a3 a4] := (hsync1 p))
+      (l/obtain [b1 b2 b3 b4] := (hsame0 p))
+      (l/rw [b1 b2] :at a2) (l/rw [b3 b4] :at a4)
+      (l/exact [(Eq/trans c1 (Eq/trans a1 b1)) (Eq/trans c2 a2)
+                (Eq/trans c3 (Eq/trans a3 b3)) (Eq/trans c4 a4)])]]]})
 
 (l/deflemma raft-sync-dir-elim-macos
   "macOS (`open(O_RDONLY)` + `fcntl(F_FULLFSYNC)` + `fsync` fallback + `close`):
@@ -604,59 +703,10 @@
       (or (and (< rc 0)
                (os/same-files-all? w1 w))
           (and (= rc 0)
-               (os/dir-synced-from? w1 w)))))
+               (os/dir-synced-from? w1 w dir)))))
   {:cpp-profile :macos
-   :proof
-   [(l/have ho := (os/posix-open-dir-elim w dir 0 0 hdir
-                    (by (l/simp [os/o-rdonly-flags? l/jank-mod]))
-                    (by (l/simp [os/no-o-creat-flags? os/flag-set? mod quot]))))
-    (l/obtain (or [hfd [hsame0 herr0]] [hfd-lo [hfd-hi [hfd-w [hsame0 hdfd]]]]) := ho)
-    [(l/obtain [hew heb] := (os/posix-errno-elim (l/after w (os/posix-open dir 0 0))))
-     (l/obtain [helo [hehi [hw1 hw2]]] := (heb herr0))
-     (l/apply Or/left)
-     (l/simp [real-sync-dir! hfd hew hw1 hw2 os/cpp-wrap-i64])
-     (l/exact [(by l/omega) hsame0])]
-    [(l/have hfd-nn (not (< (l/result w (os/posix-open dir 0 0)) 0)) :by [l/omega])
-     (l/have hf1 := (os/posix-fsync-dir-elim (l/after w (os/posix-open dir 0 0))
-                                             (l/result w (os/posix-open dir 0 0)) hdfd))
-     (l/obtain (or [hrc1 [hsame1 herr1]] [hrc1 hsync1]) := hf1)
-     [(l/have hdfd1 := (os/posix-fsync-preserves-open-dir-fd _ _ hdfd))
-      (l/have hf2 := (os/posix-fsync-dir-elim _ _ hdfd1))
-      (l/obtain (or [hrc2 [hsame2 herr2]] [hrc2 hsync2]) := hf2)
-      [(l/obtain [hew heb] := (os/posix-errno-elim _))
-       (l/obtain [helo [hehi [hw1 hw2]]] := (heb herr2))
-       (l/obtain [_ [hcls _]] := (os/posix-close-elim _ _))
-       (l/apply Or/left)
-       (l/simp [real-sync-dir! os/posix-fcntl2 os/posix-fcntl hfd-w hfd-nn hrc1 hrc2 hew hw1 hw2 os/cpp-wrap-i64])
-       (l/refine [(by l/omega) ?_])
-       (l/intro p)
-       (l/obtain [c1 [c2 c3]] := (hcls p))
-       (l/obtain [d1 [d2 d3]] := (hsame2 p))
-       (l/obtain [a1 [a2 a3]] := (hsame1 p))
-       (l/obtain [b1 [b2 b3]] := (hsame0 p))
-       (l/exact [(Eq/trans c1 (Eq/trans d1 (Eq/trans a1 b1)))
-                 [(Eq/trans c2 (Eq/trans d2 (Eq/trans a2 b2)))
-                  (Eq/trans c3 (Eq/trans d3 (Eq/trans a3 b3)))]])]
-      [(l/obtain [_ [hcls _]] := (os/posix-close-elim _ _))
-       (l/apply Or/right)
-       (l/simp [real-sync-dir! os/posix-fcntl2 os/posix-fcntl hfd-w hfd-nn hrc1 hrc2 os/cpp-wrap-i64])
-       (l/intro p)
-       (l/obtain [c1 [c2 c3]] := (hcls p))
-       (l/obtain [d1 [d2 d3]] := (hsync2 p))
-       (l/obtain [a1 [a2 a3]] := (hsame1 p))
-       (l/obtain [b1 [b2 b3]] := (hsame0 p))
-       (l/exact [(Eq/trans c1 (Eq/trans d1 (Eq/trans a1 b1)))
-                 [(Eq/trans c2 (Eq/trans d2 (Eq/trans a1 b1)))
-                  (Eq/trans c3 (Eq/trans d3 (Eq/trans a3 b3)))]])]]
-     [(l/obtain [_ [hcls _]] := (os/posix-close-elim _ _))
-      (l/apply Or/right)
-      (l/simp [real-sync-dir! os/posix-fcntl2 os/posix-fcntl hfd-w hfd-nn hrc1 os/cpp-wrap-i64])
-      (l/intro p)
-      (l/obtain [c1 [c2 c3]] := (hcls p))
-      (l/obtain [a1 [a2 a3]] := (hsync1 p))
-      (l/obtain [b1 [b2 b3]] := (hsame0 p))
-      (l/exact [(Eq/trans c1 (Eq/trans a1 b1))
-                [(Eq/trans c2 (Eq/trans a2 b1)) (Eq/trans c3 (Eq/trans a3 b3))]])]]]})
+   :proof [(l/simp [os/is-dir?] :at hdir)
+           (l/exact (raft-sync-dir-now-elim-macos w dir (by (l/simp [os/a-dir-now? hdir]))))]})
 
 (l/deflemma raft-write-os-file-trunc-elim-linux
   "Linux: real production `(durable/write-os-file! tmp false data)` leaves all files
@@ -683,11 +733,11 @@
      (l/simp [durable/write-os-file! durable/done! hfd hew hw1 hw2 hneg os/cpp-wrap-i64])
      (l/exact (same-files-all-imp-except _ _ tmp hsame0))]
     [(l/have hfd-nn (not (< (l/result w (os/posix-open tmp 577 420)) 0)) :by [l/omega])
-     (l/have hwf := (raft-write-from-full-elim
+     (l/have hwf := (only-the-disk-stops-a-write
                       (l/after w (os/posix-open tmp 577 420))
                       (l/result w (os/posix-open tmp 577 420)) (by l/omega)
                       tmp data hfd-w hopen htmp hfit))
-     (l/obtain [hsame1 hret1] := hwf)
+     (l/obtain [hsame1 [hret1 _]] := hwf)
      (l/if [hback (l/returns? (l/after w (os/posix-open tmp 577 420))
                               (durable/write-from! (l/result w (os/posix-open tmp 577 420)) data 0 tmp))]
        [(l/obtain [_ w2 hres2 _] := (l/returned hback))
@@ -752,11 +802,11 @@
      (l/simp [durable/write-os-file! durable/done! hfd hew hw1 hw2 hneg os/cpp-wrap-i64])
      (l/exact (same-files-all-imp-except _ _ tmp hsame0))]
     [(l/have hfd-nn (not (< (l/result w (os/posix-open tmp 577 420)) 0)) :by [l/omega])
-     (l/have hwf := (raft-write-from-full-elim
+     (l/have hwf := (only-the-disk-stops-a-write
                       (l/after w (os/posix-open tmp 577 420))
                       (l/result w (os/posix-open tmp 577 420)) (by l/omega)
                       tmp data hfd-w hopen htmp hfit))
-     (l/obtain [hsame1 hret1] := hwf)
+     (l/obtain [hsame1 [hret1 _]] := hwf)
      (l/if [hback (l/returns? (l/after w (os/posix-open tmp 577 420))
                               (durable/write-from! (l/result w (os/posix-open tmp 577 420)) data 0 tmp))]
        [(l/obtain [_ w2 hres2 _] := (l/returned hback))
@@ -819,7 +869,7 @@
   [[w :world] [dir :string] [path :string] [old :string] [data :string]]
   (l/given [had-old (os/durable-file? w path old)
             is-dir  (os/is-dir? w dir)
-            hparent [(= (durable/parent-dir path) dir) "replace! fsyncs (parent-dir path) after rename, so dir must match that parent directory"]
+            hparent [(= (durable/parent-dir path) dir) "dir is the directory of path, the one that replace! syncs"]
             hndir   [(not= dir path) "target file path cannot alias its own parent directory or rename would fail/clobber dir"]
             hntmp   [(not= dir (durable/next-path path)) "temp file path must not alias parent directory so writing temp preserves dir"]
             small   (os/fits-write-len? data)]
@@ -832,6 +882,7 @@
    :effects #{:throw :uncaught :try}
    :proof
    [(l/have hnt := (next-path-distinct path))
+    (l/have in-it (= (os/dir-of path) dir) :by [(l/rw [(<- hparent)]) l/rfl])
     (l/have hpt (not= path (durable/next-path path)) :by [(l/intro h) (l/exact (hnt (Eq/symm h)))])
     (l/have hwo := (raft-write-os-file-trunc-elim-linux w (durable/next-path path) data small))
     (l/obtain [hsame1 hret1] := hwo)
@@ -869,7 +920,7 @@
                   durable/rename-file! durable/OsDisk-Disk-rename-file! durable/os-rename-file!
                   durable/sync-dir! durable/OsDisk-Disk-sync-dir! durable/os-sync-dir!
                   durable/done! hparent hres1 hrrc hsrc])
-         (l/have hdur3 := (os/fsync-dir-makes-durable _ _ path data hsync3 hdst2))
+         (l/have hdur3 := (os/fsync-dir-makes-durable _ _ dir path data hsync3 in-it hdst2))
          (l/exact [(Or/right (os/durable-file-survives-crash _ path data hdur3))
                    (os/durable-file-survives-crash _ path data hdur3)])]]]
       [(l/obtain [_ w1 hres1] := (l/threw hb1))
@@ -886,7 +937,7 @@
   [[w :world] [dir :string] [path :string] [old :string] [data :string]]
   (l/given [had-old (os/durable-file? w path old)
             is-dir  (os/is-dir? w dir)
-            hparent [(= (durable/parent-dir path) dir) "replace! fsyncs (parent-dir path) after rename, so dir must match that parent directory"]
+            hparent [(= (durable/parent-dir path) dir) "dir is the directory of path, the one that replace! syncs"]
             hndir   [(not= dir path) "target file path cannot alias its own parent directory or rename would fail/clobber dir"]
             hntmp   [(not= dir (durable/next-path path)) "temp file path must not alias parent directory so writing temp preserves dir"]
             small   (os/fits-write-len? data)]
@@ -899,6 +950,7 @@
    :effects #{:throw :uncaught :try}
    :proof
    [(l/have hnt := (next-path-distinct path))
+    (l/have in-it (= (os/dir-of path) dir) :by [(l/rw [(<- hparent)]) l/rfl])
     (l/have hpt (not= path (durable/next-path path)) :by [(l/intro h) (l/exact (hnt (Eq/symm h)))])
     (l/have hwo := (raft-write-os-file-trunc-elim-macos w (durable/next-path path) data small))
     (l/obtain [hsame1 hret1] := hwo)
@@ -936,7 +988,7 @@
                   durable/rename-file! durable/OsDisk-Disk-rename-file! durable/os-rename-file!
                   durable/sync-dir! durable/OsDisk-Disk-sync-dir! durable/os-sync-dir!
                   durable/done! hparent hres1 hrrc hsrc])
-         (l/have hdur3 := (os/fsync-dir-makes-durable _ _ path data hsync3 hdst2))
+         (l/have hdur3 := (os/fsync-dir-makes-durable _ _ dir path data hsync3 in-it hdst2))
          (l/exact [(Or/right (os/durable-file-survives-crash _ path data hdur3))
                    (os/durable-file-survives-crash _ path data hdur3)])]]]
       [(l/obtain [_ w1 hres1] := (l/threw hb1))
@@ -945,6 +997,14 @@
        (l/simp [durable/replace! durable/write-next! durable/os-disk
                 durable/write-to! durable/OsDisk-Disk-write-to! hres1])
        (l/exact (Or/left (os/durable-file-survives-crash w1 path old hdur1)))])]})
+
+(l/defmutant an-interrupted-write-is-an-error
+  "A write that a signal interrupts makes the whole save fail."
+  durable/write-from!
+  {(cpp/raft_write_once fd data from (- (count data) from))
+   (let [took (cpp/raft_write_once fd data from (- (count data) from))]
+     (if (zero? took) -4 took))}
+  {:noticed-by [only-the-disk-stops-a-write]})
 
 (l/defmutant raft-durable-replace-mutant-skip-fsync
   "Real production mutant (Phase P.6 C-3): dropping `raft_fsync_fd` in `durable/write-os-file!`
@@ -959,6 +1019,12 @@
   durable/put-in-place!
   {(sync-dir! disk (parent-dir path)) nil}
   {:noticed-by [raft-durable-replace-survives-crash-linux]})
+
+(l/defmutant a-save-syncs-another-directory
+  "The name of the new file is in a directory that nobody synced: a power cut brings the old one back."
+  durable/put-in-place!
+  {(parent-dir path) (parent-dir (parent-dir path))}
+  {:noticed-by [raft-durable-replace-survives-crash-linux raft-durable-replace-survives-crash-macos]})
 
 ;; ---------------------------------------------------------------------------
 ;; 4. Real `raft_file_exists` & `raft_make_dir` Errno Classification Proofs
@@ -1023,8 +1089,9 @@
     (let [e (l/result (l/after w (os/posix-mkdir path mode)) (os/posix-errno))]
       (and (<= 1 e) (< e 4096))))
   {:proof [(l/simp [os/posix-mkdir os/posix-errno os/pos-errno os/pop-fate os/host-disk-of] :at [herr :goal])
-           (l/simp [herr])
-           l/grind]})
+           (l/split :at herr)
+           [l/simp-all (l/split) (l/all-goals l/omega)]
+           [l/grind]]})
 
 (l/defthm raft-durable-sync-dir-returns-nonpositive
   "Real `raft_sync_dir` (`open(O_RDONLY)` + `fsync` + `close`) always returns `0` or `< 0` (`-errno`)."
@@ -1073,5 +1140,194 @@
                                (l/result (l/after w (os/posix-mkdir path 493)) (os/posix-errno))
                                (by l/omega) (by l/omega)))
               (l/have hw17 := (os/cpp-wrap-i32-in-range 17 (by l/omega) (by l/omega)))
-              (l/simp [h1 hwi hw17 os/cpp-wrap-i64])
-              (l/split) (l/all-goals (l/try-step (l/split))) (l/all-goals (l/try-step l/omega))]) ]})
+              (l/have hs := (raft-durable-sync-dir-returns-nonpositive
+                              (l/after (l/after w (os/posix-mkdir path 493)) (os/posix-errno)) parent))
+              (l/simp [real-sync-dir!] :at hs)
+              (l/if [there (= (l/result (l/after w (os/posix-mkdir path 493)) (os/posix-errno)) 17)]
+                [(l/simp [h1 hwi hw17 there os/cpp-wrap-i64])
+                 (l/exact hs)]
+                [(l/simp [h1 hwi hw17 there os/cpp-wrap-i64])
+                 (l/split) (l/all-goals (l/try-step (l/split))) (l/all-goals (l/try-step l/omega))])]) ]})
+
+;; ---------------------------------------------------------------------------
+;; 5. A directory that is made, or was made before, is there after a power cut
+;; ---------------------------------------------------------------------------
+
+(l/deflemma looking-for-it-changes-nothing
+  [[w :world] [path :string]]
+  (os/same-files-all? (l/after w (real-file-exists! path)) w)
+  {:cpp-profile :linux
+   :proof [(l/obtain [_ [same _]] := (os/posix-access-elim w path 0))
+           (l/have read := (And/left (os/posix-errno-elim (l/after w (os/posix-access path 0)))))
+           (l/simp [real-file-exists! read])
+           (l/exact same)]})
+
+;; The steps of `make-os-dir!`, as it takes them, through the calls of section 1: what the C++
+;; of a call says inside doesn't matter here. That they are the same is by definition (`l/show`).
+(defn look! [path] (= 1 (durable/done! (real-file-exists! path) "look for" path)))
+(l/defschema look! [[path :string]] :bool)
+
+(defn sync-the-one-that-has! [path parent]
+  (let [rc (real-sync-dir! parent)]
+    (when-not (durable/not-allowed? rc)
+      (durable/done! rc "sync the directory that has" path))
+    nil))
+(l/defschema sync-the-one-that-has! [[path :string] [parent :string]] :nil)
+
+(l/deflemma what-a-look-says
+  "A look comes back with what the C++ call says, and changes only what that one changes."
+  [[w :world] [path :string]]
+  (and (= (l/after w (durable/os-file-exists? path)) (l/after w (real-file-exists! path)))
+       (l/implies (l/returns? w (durable/os-file-exists? path))
+                  (and (<= 0 (l/result w (real-file-exists! path)))
+                       (= (l/result w (durable/os-file-exists? path))
+                          (= 1 (l/result w (real-file-exists! path)))))))
+  {:cpp-profile :linux
+   :effects #{:throw :uncaught :try}
+   :proof [(l/show (and (= (l/after w (look! path)) (l/after w (real-file-exists! path)))
+                        (l/implies (l/returns? w (look! path))
+                                   (and (<= 0 (l/result w (real-file-exists! path)))
+                                        (= (l/result w (look! path)) (= 1 (l/result w (real-file-exists! path))))))))
+           (l/if [bad (< (l/result w (real-file-exists! path)) 0)]
+             [(l/simp [look! durable/done! bad])]
+             [(l/simp [look! durable/done! bad]) l/omega])]})
+
+(l/deflemma what-a-sync-says
+  "The sync of the directory that has `path` comes back when the C++ call went well, or wasn't
+  allowed, and changes only what that one changes."
+  [[w :world] [path :string] [parent :string]]
+  (and (= (l/after w (durable/sync-made! path parent)) (l/after w (real-sync-dir! parent)))
+       (l/implies (l/returns? w (durable/sync-made! path parent))
+                  (or (= (durable/not-allowed? (l/result w (real-sync-dir! parent))) true)
+                      (<= 0 (l/result w (real-sync-dir! parent))))))
+  {:cpp-profile :linux
+   :effects #{:throw :uncaught :try}
+   :proof [(l/show (and (= (l/after w (sync-the-one-that-has! path parent)) (l/after w (real-sync-dir! parent)))
+                        (l/implies (l/returns? w (sync-the-one-that-has! path parent))
+                                   (or (= (durable/not-allowed? (l/result w (real-sync-dir! parent))) true)
+                                       (<= 0 (l/result w (real-sync-dir! parent)))))))
+           (l/if [may-not (= (durable/not-allowed? (l/result w (real-sync-dir! parent))) true)]
+             [(l/simp [sync-the-one-that-has! may-not])]
+             [(l/if [bad (< (l/result w (real-sync-dir! parent)) 0)]
+                [(l/simp [sync-the-one-that-has! durable/done! may-not bad])]
+                [(l/simp [sync-the-one-that-has! durable/done! may-not bad])
+                 (l/try-step l/omega)])])]})
+
+(l/deflemma what-a-synced-directory-has-stays
+  "Once the directory of `path` is synced, a power cut doesn't take the directory `path` away."
+  [[w :world] [path :string] [parent :string]]
+  (l/given [there [(= (os/dir-exists? w path) true) "what isn't there can't stay"]
+            in-it [(= (os/dir-of path) parent) "the sync of another directory says nothing about path"]
+            its-dir (os/a-dir-now? w parent)
+            done [(= (l/result w (real-sync-dir! parent)) 0) "a sync that failed promises nothing"]]
+    (= (os/dir-exists? (os/crash (l/after w (real-sync-dir! parent))) path) true))
+  {:cpp-profile :linux
+   :proof [(l/obtain (or [failed _] [_ synced]) := (raft-sync-dir-now-elim-linux w parent its-dir))
+           [(l/rw [done] :at failed) (l/exact (lean/absurd failed (by l/decide)))]
+           [(l/obtain [_ [_ [now kept]]] := (synced path))
+            (l/simp [in-it there] :at [now kept])
+            (l/exact (os/a-directory-on-the-disk-survives-a-crash _ path now kept))]]})
+
+(l/defthm a-directory-that-was-there-stays
+  "REAL production `(durable/make-os-dir! path)` of a directory that is there already, whoever
+  made it, though its name may have never been synced, as when a process died between the two:
+  once it returns, a power cut doesn't take the directory away, and with it all that the node
+  has in it. Only where the system doesn't let this process sync the directory that has it is
+  nothing said: it can't have made it there either."
+  [[w :world] [path :string]]
+  (l/given [there [(= (os/dir-exists? w path) true) "one that isn't there is made, see the-directory-it-makes-stays"]
+            its-dir (os/a-dir-now? w (durable/parent-dir path))
+            found [(not= (l/result w (real-file-exists! path)) 0) "POSIX doesn't say ENOENT of what is there; any other error is allowed"]
+            back [(l/returns? w (durable/make-os-dir! path)) "a node whose call failed doesn't start"]]
+    (or (= (durable/not-allowed? (l/result (l/after w (real-file-exists! path)) (real-sync-dir! (durable/parent-dir path)))) true)
+        (= (os/dir-exists? (os/crash (l/after w (durable/make-os-dir! path))) path) true)))
+  {:cpp-profile :linux
+   :effects #{:throw :uncaught :try}
+   :proof [(l/have same := (looking-for-it-changes-nothing w path))
+           (l/obtain [_ [_ [now _]]] := (same path))
+           (l/obtain [files [_ [dirs _]]] := (same (durable/parent-dir path)))
+           (l/have its-dir-now (os/a-dir-now? (l/after w (real-file-exists! path)) (durable/parent-dir path))
+             :by [(l/simp [os/a-dir-now?] :at [its-dir :goal]) (l/rw [files dirs]) (l/exact its-dir)])
+           (l/have stays := (what-a-synced-directory-has-stays (l/after w (real-file-exists! path)) path (durable/parent-dir path)
+                              (by (l/rw [now]) (l/exact there)) l/rfl its-dir-now))
+           (l/obtain [looked says] := (what-a-look-says w path))
+           (l/if [looks (l/returns? w (durable/os-file-exists? path))]
+             [(l/obtain [v w1 gives _] := (l/returned looks))
+              (l/obtain [came it] := (says looks))
+              (l/have rc := (raft-durable-file-exists-returns-valid-code w path))
+              (l/have is-there (= (l/result w (real-file-exists! path)) 1) :by [l/omega])
+              (l/simp [gives is-there] :at [looked it])
+              (l/rw [(<- looked)] :at stays)
+              (l/obtain [synced-to went] := (what-a-sync-says w1 path (durable/parent-dir path)))
+              (l/if [syncs (l/returns? w1 (durable/sync-made! path (durable/parent-dir path)))]
+                [(l/obtain [u w2 is-synced _] := (l/returned syncs))
+                 (l/simp [is-synced] :at synced-to)
+                 (l/rw [(<- looked)])
+                 (l/obtain (or no fine) := (went syncs))
+                 [(l/apply Or/left) (l/exact no)]
+                 [(l/apply Or/right)
+                  (l/have all-well (= (l/result w1 (real-sync-dir! (durable/parent-dir path))) 0)
+                    :by [(l/have at-most := (raft-durable-sync-dir-returns-nonpositive w1 (durable/parent-dir path))) l/omega])
+                  (l/have safe := (stays all-well))
+                  (l/rw [(<- synced-to)] :at safe)
+                  (l/simp [durable/make-os-dir! gives it is-synced])
+                  (l/exact safe)]]
+                [(l/obtain [thrown w2 stops] := (l/threw syncs))
+                 (l/simp [durable/make-os-dir! gives it stops] :at back)])]
+             [(l/obtain [thrown w1 stops] := (l/threw looks))
+              (l/simp [durable/make-os-dir! stops] :at back)])]})
+
+(l/deflemma it-ends-with-a-sync
+  "When the C++ `raft_make_dir` says that it went well, its last step was to sync `parent`, and
+  that went well, whether it made `path` or somebody else did."
+  [[w :world] [path :string] [parent :string]]
+  (l/given [done [(= (l/result w (real-make-dir! path parent)) 0) "one that failed can have stopped before the sync"]]
+    (let [w1 (l/after w (os/posix-mkdir path 493))]
+      (and (= (l/result w1 (real-sync-dir! parent)) 0)
+           (= (l/after w (real-make-dir! path parent)) (l/after w1 (real-sync-dir! parent))))))
+  {:cpp-profile :linux
+   :proof [(l/obtain (or [failed [_ err]] [made _]) := (os/posix-mkdir-elim w path 493))
+           [(l/obtain [read errs] := (os/posix-errno-elim (l/after w (os/posix-mkdir path 493))))
+            (l/obtain [e-lo [e-hi _]] := (errs err))
+            (l/have in-32 := (os/cpp-wrap-i32-in-range (l/result (l/after w (os/posix-mkdir path 493)) (os/posix-errno)) (by l/omega) (by l/omega)))
+            (l/have exist := (os/cpp-wrap-i32-in-range 17 (by l/omega) (by l/omega)))
+            (l/if [was-first (= (l/result (l/after w (os/posix-mkdir path 493)) (os/posix-errno)) 17)]
+              [(l/simp [real-make-dir! failed read in-32 exist was-first os/cpp-wrap-i64] :at done)
+               (l/simp [real-make-dir! real-sync-dir! failed read in-32 exist was-first os/cpp-wrap-i64])
+               (l/exact done)]
+              [(l/have above (< 0 (l/result (l/after w (os/posix-mkdir path 493)) (os/posix-errno))) :by [l/omega])
+               (l/have not-0 (not (= (l/result (l/after w (os/posix-mkdir path 493)) (os/posix-errno)) 0)) :by [l/omega])
+               (l/simp [real-make-dir! failed read in-32 exist was-first above not-0 os/cpp-wrap-i64] :at done)])]
+           [(l/simp [real-make-dir! made os/cpp-wrap-i64] :at done)
+            (l/simp [real-make-dir! real-sync-dir! made os/cpp-wrap-i64])
+            (l/exact done)]]})
+
+(l/defthm the-directory-it-makes-stays
+  "The real C++ `raft_make_dir`, when the directory is there afterwards, because it made it or
+  because somebody else was first: once it says so, a power cut doesn't take it away."
+  [[w :world] [path :string] [parent :string]]
+  (l/given [its-dir (os/a-dir-now? w parent)
+            in-it [(= (os/dir-of path) parent) "make-os-dir! gives it (parent-dir path)"]
+            done [(= (l/result w (real-make-dir! path parent)) 0) "one that failed promises nothing"]
+            there [(= (os/dir-exists? (l/after w (real-make-dir! path parent)) path) true) "EEXIST can also mean that a file is there"]]
+    (= (os/dir-exists? (os/crash (l/after w (real-make-dir! path parent))) path) true))
+  {:cpp-profile :linux
+   :proof [(l/obtain [synced-well ends] := (it-ends-with-a-sync w path parent done))
+           (l/have its-dir-now (os/a-dir-now? (l/after w (os/posix-mkdir path 493)) parent)
+             :by [(l/simp [os/a-dir-now?] :at [its-dir :goal])
+                  (l/obtain (or [_ [same _]] [_ made]) := (os/posix-mkdir-elim w path 493))
+                  [(l/obtain [files [_ [dirs _]]] := (same parent)) (l/rw [files dirs]) (l/exact its-dir)]
+                  [(l/obtain [files [_ [dirs _]]] := (made parent)) (l/rw [files dirs]) (l/simp [its-dir])]])
+           (l/rw [ends] :at [there :goal])
+           (l/obtain (or [failed _] [_ synced]) := (raft-sync-dir-now-elim-linux _ parent its-dir-now))
+           [(l/rw [synced-well] :at failed) (l/exact (lean/absurd failed (by l/decide)))]
+           [(l/obtain [_ [_ [now _]]] := (synced path))
+            (l/rw [now] :at there)
+            (l/exact (what-a-synced-directory-has-stays _ path parent there in-it its-dir-now synced-well))]]})
+
+(l/defmutant takes-a-directory-that-is-there-as-synced
+  "What it did before: a node killed between the two calls starts again, and a power cut can
+  take its directory away, with its vote."
+  durable/make-os-dir!
+  {(sync-made! path parent) nil}
+  {:noticed-by [a-directory-that-was-there-stays]})

@@ -514,6 +514,11 @@ namespace lean_kernel {
     return jstr({ view.data(), view.size() });
   }
 
+  jank::runtime::object_ref source_there(jank::runtime::object_ref path) {
+    return jank::runtime::make_box(
+      jank::runtime::module::loader::read_file(to_std(path)).is_ok());
+  }
+
   jank::runtime::object_ref changed_since_start(jank::runtime::object_ref path) {
     auto file{ to_std(path) };
     if(auto const jar{ file.find(".jar:") }; jar != std::string::npos) {
@@ -2539,7 +2544,7 @@ namespace lean_kernel {
         "#define SIG_DFL ((__jank2lean_sighandler_t)0)\n"
         "#define SIG_IGN ((__jank2lean_sighandler_t)1)\n"
         "#define SIG_ERR ((__jank2lean_sighandler_t)-1)\n"
-        "#ifdef __JANK2LEAN_MACOS__\n"
+        "#if defined(__JANK2LEAN_MACOS__) || (defined(__APPLE__) && !defined(__JANK2LEAN_LINUX__))\n"
         "#define SO_NOSIGPIPE 4130\n"
         "#define TCP_RXT_CONNDROPTIME 128\n"
         "#define TCP_KEEPALIVE 16\n"
@@ -2586,7 +2591,7 @@ namespace lean_kernel {
         code += "\n";
       }
       CXIndex idx{ clang_createIndex(0, 0) };
-      std::vector<std::string> arg_storage{ "-std=c++20", "-x", "c++", "-U__APPLE__" };
+      std::vector<std::string> arg_storage{ "-std=c++20", "-x", "c++" };
       std::istringstream iss(defines_str);
       std::string tok;
       while(iss >> tok) { arg_storage.push_back(tok); }

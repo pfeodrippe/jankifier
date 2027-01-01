@@ -72,6 +72,8 @@
 
 (l/defschema raft.bin/read-file [[path :string]] :string)
 (l/defschema raft.durable/os-file-exists? [[path :string]] :bool)
+(l/defschema raft.durable/not-allowed? [[rc :i64]] :bool)
+(l/defschema raft.durable/sync-made! [[path :string] [parent :string]] :nil)
 (l/defschema raft.durable/make-os-dir! [[path :string]] :string)
 (l/defrecursion-fuel raft.durable/make-os-dir! (inc (count path)))
 (l/defstruct-model EngineOpts
@@ -121,25 +123,39 @@
              [(l/simp [durable/file-exists? db-disk/OsDbDisk-Disk-file-exists? durable/os-file-exists? durable/done! exists works disk/later pg/with-fates])])]})
 
 (l/deflemma the-directory-is-there
+  "Nothing is made, as the directory is there. Its name is synced, in the directory that has it,
+  and no file is lost by that."
   [[w :world] [dh DbDiskHandle] [dir :string]]
   (l/given [its-dir [(= dir (:dir (l/deref-in w disk/disk))) "dir equals disk/disk in w.dir"]]
-    (l/exists [fates [:vec Fate]]
-      (= (l/after w (durable/make-dir! dh dir)) (l/reset-in w disk/disk (pg/with-fates (l/deref-in w disk/disk) fates)))))
+    (l/exists [e Disk]
+      (and (= (l/after w (durable/make-dir! dh dir)) (l/reset-in w disk/disk e))
+           (disk/others-stay? (l/deref-in w disk/disk) e []))))
   {:effects #{:throw :uncaught :try}
    :proof [(l/obtain [fates after-is says] := (looking-for-a-file w dh dir))
-           (l/refine [fates ?_])
            (l/if [back (l/returns? w (durable/file-exists? dh dir))]
              [(l/obtain [found v gives _] := (l/returned back))
               (l/have it-is := (Iff/mpr (says back) (Or/inl its-dir)))
               (l/simp [durable/file-exists? db-disk/OsDbDisk-Disk-file-exists?] :at [gives after-is it-is])
               (l/simp [gives] :at [after-is it-is])
-              (l/simp [durable/make-dir! db-disk/OsDbDisk-Disk-make-dir! durable/make-os-dir! gives it-is])
-              (l/exact after-is)]
+              (l/obtain [e synced-to stay done] := (disk/syncing-the-directory v (durable/parent-dir dir)))
+              (l/rcases done [[worked _] failed])
+              [(l/rw [after-is] :at [synced-to stay worked])
+               (l/simp :at [synced-to stay worked])
+               (l/refine [e ?_ stay])
+               (l/simp [durable/make-dir! db-disk/OsDbDisk-Disk-make-dir! durable/make-os-dir! durable/sync-made! durable/not-allowed? durable/done!
+                        gives it-is after-is worked synced-to])]
+              [(l/rw [after-is] :at [synced-to stay failed])
+               (l/simp :at [synced-to stay failed])
+               (l/refine [e ?_ stay])
+               (l/simp [durable/make-dir! db-disk/OsDbDisk-Disk-make-dir! durable/make-os-dir! durable/sync-made! durable/not-allowed? durable/done!
+                        gives it-is after-is failed synced-to])]]
              [(l/obtain [thrown v stops] := (l/threw back))
               (l/simp [durable/file-exists? db-disk/OsDbDisk-Disk-file-exists?] :at [stops after-is])
               (l/simp [stops] :at after-is)
-              (l/simp [durable/make-dir! db-disk/OsDbDisk-Disk-make-dir! durable/make-os-dir! stops])
-              (l/exact after-is)])]})
+              (l/refine [(pg/with-fates (l/deref-in w disk/disk) fates) ?_ ?_])
+              [(l/simp [durable/make-dir! db-disk/OsDbDisk-Disk-make-dir! durable/make-os-dir! stops])
+               (l/exact after-is)]
+              [(l/exact [l/rfl (fn [x] x) (fn [name options other] [(fn [x] x) (fn [x] x)])])]])]})
 
 ;; ---------------------------------------------------------------------------
 ;; The file `files` is read
@@ -759,11 +775,12 @@
                         (= (l/deref-in (l/after w (engine/open! dir opts)) (:state engine)) (reopened state))
                         (flushing/right? (l/after w (engine/open! dir opts)) engine (files-below written (:next-id state)) [state])))))))
   {:effects #{:throw :uncaught :try}
-   :proof [(l/obtain [f1 is1] := (the-directory-is-there w (opts-disk opts) dir (And/left (And/right left))))
+   :proof [(l/obtain [e1 is1 stay1] := (the-directory-is-there w (opts-disk opts) dir (And/left (And/right left))))
+           (l/have left-1 (left-behind? e1 dir written saved) := (still-left-behind _ e1 [] dir written saved left stay1 (by l/simp) (by l/simp)))
            (l/if [back1 (l/returns? w (durable/make-dir! (opts-disk opts) dir))]
              [(l/obtain [d1 v1 did1 _] := (l/returned back1))
               (l/simp [did1] :at is1)
-              (l/have left1 (left-behind? (l/deref-in v1 disk/disk) dir written saved) :by [(l/rw [is1]) (l/exact left)])
+              (l/have left1 (left-behind? (l/deref-in v1 disk/disk) dir written saved) :by [(l/rw [is1]) (l/exact left-1)])
               (l/obtain [e2 is2 left2 there2] := (beginning v1 (opts-disk opts) dir written saved left1))
               (l/if [back2 (l/returns? v1 (engine/begin! (opts-disk opts) dir))]
                 [(l/obtain [d2 v2 did2 _] := (l/returned back2))
@@ -821,7 +838,7 @@
               (l/simp [did1] :at is1)
               (l/simp [opts-disk] :at did1)
               (l/refine [saved ?_ (fn [state in] in) (fn [returned] ?_)])
-              [(l/simp [engine/open! did1 is1]) (l/exact left)]
+              [(l/simp [engine/open! did1 is1]) (l/exact left-1)]
               [(l/simp [engine/open! did1] :at returned)]])]})
 
 (l/defthm opening

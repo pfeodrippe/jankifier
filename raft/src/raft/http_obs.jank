@@ -108,7 +108,6 @@ extern \"C\" long raft_tcp_raw_recv_status();")
 (def ^:private http-next-id (atom 0))
 (def ^:private http-live (atom {}))
 (def ^:private http-bufs (atom {}))
-(def ^:private http-leaving (atom {}))
 
 (defn max-http-header-bytes [] 8192)
 
@@ -126,28 +125,15 @@ extern \"C\" long raft_tcp_raw_recv_status();")
       (throw (ex-info (str "raft http-obs listen failed on port " port) {:port port :rc lfd})))
     (let [sid (swap! http-next-id inc)]
       (swap! http-live assoc sid true)
-      (swap! http-leaving assoc sid [])
       {:port port :listener lfd :clients (atom []) :sid sid})))
 
 (defn poll-http-server-with!
   "Poll HTTP/1.1 observability server, buffering fragmented TCP segments until
-  a full request header arrives and tracking partial-response sockets for clean
-  shutdown."
+  a full request header arrives."
   [http-srv srv extra-metrics]
   (let [c-atom (:clients http-srv)
-        sid (:sid http-srv)
         new-clients (tcp/let-in! (:listener http-srv))]
     (tcp/close-sent!)
-    (let [live (deref http-live)]
-      (when (and (> sid 0) (get live sid false))
-        (let [ls (get (deref http-leaving) sid [])
-              still (reduce (fn [acc fd]
-                              (if (tcp/unsent? fd)
-                                (conj acc fd)
-                                acc))
-                            []
-                            ls)]
-          (swap! http-leaving assoc sid still))))
     (let [cur (into (deref c-atom) new-clients)
           kept (reduce (fn [acc cfd]
                          (let [prev (get (deref http-bufs) cfd "")
@@ -169,11 +155,6 @@ extern \"C\" long raft_tcp_raw_recv_status();")
                                (guests/known! cfd)
                                (tcp/post-bytes! cfd resp)
                                (tcp/close-when-sent! cfd)
-                               (let [unsent? (tcp/unsent? cfd)
-                                     live (deref http-live)]
-                                 (when (and (> sid 0) unsent? (get live sid false))
-                                   (let [ls (get (deref http-leaving) sid [])]
-                                     (swap! http-leaving assoc sid (conj ls cfd)))))
                                acc)
 
                              (or (< st 0) (tcp/gone? cfd))
@@ -202,25 +183,16 @@ extern \"C\" long raft_tcp_raw_recv_status();")
           (deref (:clients http-srv))))
 
 (defn close-http-server!
-  "Idempotently shut down an HTTP observability server, closing all active
-  clients, any partially-drained leaving responses, and the listener exactly
-  once so repeated close never kills a reused OS FD."
+  "Hang up on everybody who came to this HTTP observability server, and listen no more. A
+  second time does nothing: the listener's number may be somebody else's by then."
   [http-srv]
   (let [c-atom (:clients http-srv)
         sid (:sid http-srv)
         live? (if (> sid 0) (get (deref http-live) sid false) true)]
     (when live?
-      (let [leaving (if (> sid 0) (get (deref http-leaving) sid []) [])]
-        (when (> sid 0)
-          (swap! http-live dissoc sid)
-          (swap! http-leaving dissoc sid))
-        (doseq [cfd (deref c-atom)]
-          (swap! http-bufs dissoc cfd)
-          (tcp/close! cfd))
-        (doseq [lfd leaving]
-          (when (>= lfd 0)
-            (swap! http-bufs dissoc lfd)
-            (tcp/close! lfd)))
-        (reset! c-atom [])
-        (tcp/close! (:listener http-srv)))))
+      (swap! http-live dissoc sid)
+      (doseq [cfd (deref c-atom)]
+        (swap! http-bufs dissoc cfd))
+      (reset! c-atom [])
+      (tcp/close-door! (:listener http-srv))))
   nil)

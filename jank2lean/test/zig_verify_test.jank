@@ -15,13 +15,14 @@
     ELF64 x86-64 slicing -> Lean-proved `jank2lean.bin-ingest` decoders +
     universal `∀ crc : u32` Lean 4 machine-code proofs)."
   (:require [clojure.string :as str]
-            [clojure.test :refer [deftest is]]
+            [clojure.test :refer [deftest is testing]]
             [jank2lean :as l :refer [<- by ?_]]
             [jank2lean.bin-ingest :as bi]
             [jank2lean.llvm-verify :as lv]
             [jank2lean.zig :as zig]
             [jank2lean.zig-verify :as zv]
             [jankifier.core :refer [defcprotocol defcstruct]]
+            [jankifier.math :as math]
             [lean.and :as And]
             [zig-codegen-test :as zc :refer [ZEntry ZNode ZExpr]]))
 
@@ -117,11 +118,12 @@
 (l/defthm zig-step-down-transported-always-follower
   "Transports `zc/z-step-down-always-follower` directly onto the parsed Zig function `zig-step-down`."
   [[st ZNode] [new-term :nat]]
-  (let [st' (zig-step-down st new-term)]
-    (and (= (:term st') new-term)
-         (= (:role st') :follower)
-         (= (count (:votes st')) 0)))
-  {:proof [(l/rw [(zig-step-down-equiv st new-term)])
+  (l/given [fits [(<= new-term math/i64-max) "a term that jank can hold"]]
+    (let [st' (zig-step-down st new-term)]
+      (and (= (:term st') new-term)
+           (= (:role st') :follower)
+           (= (count (:votes st')) 0))))
+  {:proof [(l/rw [(zig-step-down-equiv st new-term fits)])
            (l/exact (zc/z-step-down-always-follower st new-term))]})
 
 ;; ---------------------------------------------------------------------------
@@ -534,6 +536,148 @@
   "P5-06 soundness regression: Zig i64 `+%` wraps on overflow while jank `+'` is exact, so unbounded `+'` MUST NOT verify as universally equal."
   z-overflowing-i64-add
   {:expect :error})
+
+;; ---- casts: a value that the target type doesn't hold ----
+
+(l/defthm an-int-cast-does-not-wrap
+  "`@intCast` of 300 to a `u8` is a panic or anything at all, not 44."
+  [] (= (zv/int-cast 300 0 255) 44)
+  {:expect :error :proof [(l/simp [zv/int-cast])]})
+
+(l/defthm an-int-cast-does-not-keep-what-does-not-fit
+  [] (= (zv/int-cast 300 0 255) 300)
+  {:expect :error :proof [(l/simp [zv/int-cast])]})
+
+(defn z-to-u32 [a] a)
+(l/defschema z-to-u32 [[a :i64]] :u32)
+(zv/defzig-equiv zig-to-u32-loses-what-does-not-fit
+  "jank keeps an i64 above 32 bits, and Zig's cast to `u32` can't."
+  zig-verify-test/z-to-u32
+  {:expect :error})
+
+(defn z-nat-to-i64 [a] a)
+(l/defschema z-nat-to-i64 [[a :nat]] :i64)
+(zv/defzig-equiv zig-nat-to-i64-equiv
+  "A natural number that jank can hold is an `i64`."
+  zig-verify-test/z-nat-to-i64)
+
+(defn z-nat-add [a b] (+' a b))
+(l/defschema z-nat-add [[a :nat] [b :nat]] :nat)
+(zv/defzig-equiv zig-nat-add-overflows
+  "The sum of two natural numbers may be more than any `i64`, and Zig adds them as `i64`."
+  zig-verify-test/z-nat-add
+  {:expect :error})
+
+(defn z-nat-half [a] (quot a 2))
+(l/defschema z-nat-half [[a :nat]] :nat)
+(zv/defzig-equiv zig-nat-half-equiv
+  "Half of a natural number needs no more room than the number."
+  zig-verify-test/z-nat-half)
+
+(deftest a-cast-that-may-lose-bits-is-not-proved-of-the-machine-code
+  (when (zig/zig-available?)
+    (let [r (lv/verify-llvm-program! ['zig-verify-test/z-to-u32] {:verify-ns "zig-verify-test"})]
+      (is (not (:ok? r)))
+      (is (empty? (:llvm-proved r))))))
+
+;; LLVM's numbers have no sign: each instruction says how it reads them. These have LLVM code
+;; written by hand, for what an optimizer makes only now and then.
+
+(defn z-low-16 [x]
+  (let [low (mod x 65536)]
+    (if (>= low 32768) (-' low 65536) low)))
+(l/defschema z-low-16 [[x :i64]] :i64)
+
+(defn z-low-8 [x]
+  (let [low (mod x 256)]
+    (if (>= low 128) (-' low 256) low)))
+(l/defschema z-low-8 [[x :i64]] :i64)
+
+(defn z-signed-rem-16 [x] (rem (z-low-16 x) 37))
+(l/defschema z-signed-rem-16 [[x :i64]] :i64)
+(defn z-unsigned-rem-16 [x] (rem (mod x 65536) 37))
+(l/defschema z-unsigned-rem-16 [[x :i64]] :i64)
+(defn z-sum-8 [x] (z-low-8 (+' (z-low-8 x) 100)))
+(l/defschema z-sum-8 [[x :i64]] :i64)
+(defn z-sum-8-that-never-wraps [x] (+' (z-low-8 x) 100))
+(l/defschema z-sum-8-that-never-wraps [[x :i64]] :i64)
+(defn z-negative-16? [x] (< (z-low-16 x) 0))
+(l/defschema z-negative-16? [[x :i64]] :bool)
+(defn z-never-negative? [x] (< (mod x 65536) 0))
+(l/defschema z-never-negative? [[x :i64]] :bool)
+
+(def signed-rem-16 "%2 = trunc i64 %0 to i16\n  %3 = srem i16 %2, 37\n  %4 = sext i16 %3 to i64\n  ret i64 %4")
+(def unsigned-rem-16 "%2 = trunc i64 %0 to i16\n  %3 = urem i16 %2, 37\n  %4 = zext i16 %3 to i64\n  ret i64 %4")
+(def sum-8 "%2 = trunc i64 %0 to i8\n  %3 = add i8 %2, 100\n  %4 = sext i8 %3 to i64\n  ret i64 %4")
+(def negative-16 "%2 = trunc i64 %0 to i16\n  %3 = icmp slt i16 %2, 0\n  ret i1 %3")
+
+(defn proved-of?
+  "Whether the LLVM code `body`, of the type `gives`, is proved to do what the function `f` does."
+  [f gives body]
+  (let [code (str "define " gives " @c_" (zig/zig-fn-name f) "(i64 %0) {\n  " body "\n}\n")
+        r (lv/verify-llvm-program! [(symbol f)] {:verify-ns "zig-verify-test" :mutate (fn [_] code)})]
+    (is (= 1 (+ (count (:llvm-proved r)) (count (:llvm-failed r)))) (pr-str r))
+    (:ok? r)))
+
+;; Too many cases to look at once: these are proved a value at a time
+;; (jank2lean.llvm-verify/value-by-value).
+
+(defn z-spread [now id]
+  (+' 43 (mod (+' (mod now 37) (*' 17 (mod id 37))) 37)))
+(l/defschema z-spread [[now :i64] [id :i32]] :i64)
+
+(defn z-digit [id place]
+  (case place
+    0 (mod id 64)
+    1 (mod (quot id 64) 64)
+    (mod (quot id 4096) 64)))
+(l/defschema z-digit [[id :i64] [place :i64]] :i64)
+
+(defn z-sum-at-most [a b]
+  (let [x (max 0 a)
+        y (max 0 b)]
+    (if (< (-' math/i64-max x) y) math/i64-max (+' x y))))
+(l/defschema z-sum-at-most [[a :i64] [b :i64]] :i64)
+
+(defn z-deadline [now wait id term]
+  (let [place (if (> term 0) (mod (+' (mod term 3) 2) 3) 0)
+        digit (z-digit id place)
+        jitter (mod (+' (mod now 64) (*' 29 digit)) 64)]
+    (z-sum-at-most (z-sum-at-most now wait) jitter)))
+(l/defschema z-deadline [[now :i64] [wait :i64] [id :i32] [term :nat]] :i64)
+
+(deftest what-is-too-much-at-once-is-proved-a-value-at-a-time
+  (when (zig/zig-available?)
+    (let [proved (fn [f from to]
+                   (:llvm-proved (lv/verify-llvm-program!
+                                   [f]
+                                   {:verify-ns "zig-verify-test"
+                                    :mutate (fn [ll]
+                                              (is (str/includes? ll from) (str from " isn't in\n" ll))
+                                              (str/replace ll from to))})))]
+      (testing "the code that Zig makes"
+        (is (= ["zig-verify-test/z-spread"] (proved 'zig-verify-test/z-spread ", 17" ", 17")))
+        (is (some #{"zig-verify-test/z-deadline"} (proved 'zig-verify-test/z-deadline ", 29" ", 29"))))
+      (testing "another number in it"
+        (is (empty? (proved 'zig-verify-test/z-spread ", 17" ", 19")))
+        (is (not-any? #{"zig-verify-test/z-deadline"} (proved 'zig-verify-test/z-deadline ", 29" ", 31")))))
+    (let [r (zv/verify-program! ['zig-verify-test/z-deadline] {:verify-ns "zig-verify-test" :verify-isa? false})]
+      (is (:ok? r) (pr-str (:failed r))))))
+
+(deftest narrow-numbers-are-read-as-each-instruction-says
+  (when (zig/zig-available?)
+    (testing "a remainder with a sign, of a number that may be negative"
+      (is (proved-of? "zig-verify-test/z-signed-rem-16" "i64" signed-rem-16))
+      (is (not (proved-of? "zig-verify-test/z-unsigned-rem-16" "i64" signed-rem-16))))
+    (testing "one without a sign"
+      (is (proved-of? "zig-verify-test/z-unsigned-rem-16" "i64" unsigned-rem-16))
+      (is (not (proved-of? "zig-verify-test/z-signed-rem-16" "i64" unsigned-rem-16))))
+    (testing "a sum of 8 bits wraps at 8 bits"
+      (is (proved-of? "zig-verify-test/z-sum-8" "i64" sum-8))
+      (is (not (proved-of? "zig-verify-test/z-sum-8-that-never-wraps" "i64" sum-8))))
+    (testing "a comparison with a sign"
+      (is (proved-of? "zig-verify-test/z-negative-16?" "i1" negative-16))
+      (is (not (proved-of? "zig-verify-test/z-never-negative?" "i1" negative-16))))))
 
 (deftest zig-automatic-llvm-ir-verification-and-mutants
   (when (zig/zig-available?)

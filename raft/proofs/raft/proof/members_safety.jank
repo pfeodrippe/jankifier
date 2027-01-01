@@ -1,0 +1,551 @@
+(ns raft.proof.members-safety
+  "A confirmed change of who belongs to the cluster lasts.
+
+  Adding or removing a voter or a learner is an entry of Raft's log. Once a node knows that
+  such an entry is committed, no crash, lost or late message or change of leader undoes it: at
+  any later moment, each node that committed as much, and each leader of that term or a later
+  one, has the voters and learners that the change says, unless a later entry changes them.
+
+  This is about what the nodes use, raft.core/learners and `:peers`, in runs of the real server
+  code. That a client hears `:ok` only after the commit is
+  raft.proof.prod-rpc-safety/an-added-learner-is-confirmed-by-its-commit."
+  (:require [jank2lean :as l :refer [<- by ?_]]
+            [raft.core :as core]
+            [raft.sm :as sm]
+            [raft.proof.client-safety :as cl]
+            [raft.proof.commit-safety :as cm]
+            [raft.proof.consensus-safety :as con]
+            [raft.proof.crash :as c :refer [Node]]
+            [raft.proof.crash-safety :as cs]
+            [raft.proof.leader-commits :as who]
+            [raft.proof.logmatch-safety :as lm]
+            [raft.proof.membership :as m]
+            [raft.proof.membership-safety :as ms]
+            [raft.proof.model :refer [AppliedStore Entry RaftState]]
+            [raft.proof.node :as n]
+            [raft.proof.node-safety :as ns]
+            [raft.proof.reads-safety :as reads]
+            [raft.proof.servers :as s]
+            [raft.proof.system-safety :as sys :refer [SysAction]]
+            [raft.proof.world :as w]
+            [lean.and :as And]
+            [lean.eq :as Eq]
+            [lean.iff :as Iff]
+            [lean.int :as Int]
+            [lean.list :as List]
+            [lean.nat :as Nat]
+            [lean.or :as Or]
+            [lean.core :refer [Int absurd if-fails if-holds rfl]]))
+
+;; ---------------------------------------------------------------------------
+;; What the entries of a log say of a learner: the last one that is about it counts
+;; ---------------------------------------------------------------------------
+
+(defn makes-a-learner?
+  "Whether a learner-change makes its node a learner, rather than ending that."
+  [command]
+  (= true (get command :in?)))
+(l/defschema makes-a-learner? [[command :any]] :bool)
+
+(l/defprop about-learner?
+  "The entry `e` says whether the node `id` is a learner."
+  [[id :i32] [e Entry]]
+  (and (= (core/learner-entry? e) true)
+       (= (core/learner-of (:command e)) id)))
+
+(l/defspec marked-after
+  "The nodes marked as learners after the entries `es`, when `ids` were before."
+  [[ids [:vec :i32]] [es [:vec Entry]]] [:vec :i32]
+  (reduce (fn [ids e] (if (core/learner-entry? e) (core/change-learners ids (:command e)) ids)) ids es))
+
+(l/deflemma what-a-change-does
+  [[ids [:vec :i32]] [command :any] [id :i32]]
+  (l/iff (l/in? id (core/change-learners ids command))
+         (or (and (= (core/learner-of command) id) (= (makes-a-learner? command) true))
+             (and (not= (core/learner-of command) id) (l/in? id ids))))
+  {:proof
+   [(l/unfold core/change-learners makes-a-learner?)
+    l/grind]})
+
+(l/deflemma silence-changes-nothing
+  "Entries that aren't about `id` leave it as it was."
+  [[id :i32] [es [:vec Entry]]]
+  (l/given [silent [(l/forall [e :in es] (not (about-learner? id e))) "no entry in es is about the learner id"]]
+    (l/forall [ids [:vec :i32]]
+      (l/iff (l/in? id (marked-after ids es)) (l/in? id ids)))
+    {:proof
+     [(l/unfold marked-after)
+      (l/induction es :ih ih
+        [] [(l/intro ids) (l/simp)]
+        [e & es]
+        [(l/intro ids)
+         (l/simp :only [List/foldl])
+         (l/have rest := (ih (fn [x x-in] (silent x (List/in-rest _ x-in)))))
+         (l/have this := (silent e List/first-is-in))
+         (l/if [change (= (core/learner-entry? e) true)]
+           [(l/have other (not= (core/learner-of (:command e)) id) := (fn [same] (this [change same])))
+            (l/rw [(if-holds change) (rest _) what-a-change-does])
+            (l/simp [other])]
+           [(l/rw [(if-fails change)]) (l/exact (rest ids))])])]}))
+
+(l/deflemma the-last-word
+  "What the last entry about `id` says is how it is."
+  [[id :i32] [ids [:vec :i32]] [before [:vec Entry]] [e Entry] [after [:vec Entry]]]
+  (l/given [about (about-learner? id e)
+            silent [(l/forall [x :in after] (not (about-learner? id x))) "no entry after e is about the learner id"]]
+    (l/iff (l/in? id (marked-after ids (concat before (cons e after))))
+           (= (makes-a-learner? (:command e)) true))
+    {:proof
+     [(l/obtain [change its] := about)
+      (l/have rest := (silence-changes-nothing id after silent))
+      (l/unfold marked-after :at [rest :goal])
+      (l/rw [List/foldl-append])
+      (l/simp :only [List/foldl])
+      (l/rw [(if-holds change) (rest _) what-a-change-does])
+      (l/simp [its])]}))
+
+(l/deflemma the-learners-of-a-store
+  "Applying entries to a store marks the learners that they say."
+  [[es [:vec Entry]]]
+  (l/forall [store AppliedStore]
+    (= (:learners (reduce (fn [store e] (sm/apply-entry w/apply-command store e)) store es))
+       (marked-after (:learners store) es)))
+  {:proof
+   [(l/unfold marked-after)
+    (l/induction es :ih ih
+      [] [(l/intro store) (l/simp)]
+      [e & es]
+      [(l/intro store)
+       (l/simp :only [List/foldl])
+       (l/rw [(ih _)])
+       (l/congr 1)
+       (l/unfold sm/apply-entry)
+       (l/if [change (= (core/learner-entry? e) true)]
+         (l/simp [change])
+         (l/if [asked (= (core/client-entry? e) true)]
+           (l/if [again (= (sm/done? store (:client-id e) (:request-id e)) true)]
+             (l/simp [change asked again])
+             (l/simp [change asked again]))
+           (l/simp [change asked])))])]})
+
+;; ---------------------------------------------------------------------------
+;; What a node says of itself, from its log and its snapshot
+;; ---------------------------------------------------------------------------
+
+(l/deflemma around-an-entry
+  "A log is what comes before its entry number `p`, that entry, and what comes after."
+  [[xs [:vec Entry]] [p :nat]]
+  (l/given [inside (cs/idx-in-bounds? p xs)]
+    (= xs (concat (List/take p xs) (cons (nth xs p) (List/drop (+ p 1) xs))))
+    {:proof
+     [(l/have rest (= (List/drop p xs) (cons (nth xs p) (List/drop (+ p 1) xs)))
+        :by [(l/rw [(List/drop-is-nth-and-rest inside) List/nth-by-lookup (List/lookup-inside inside)]) (l/simp)])
+      (l/rw [(<- rest) List/take-append-drop])]}))
+
+(l/deflemma behind-an-entry
+  "What comes after number `p` has a larger number."
+  [[xs [:vec Entry]] [p :nat] [x Entry]]
+  (l/given [there [(l/in? x (List/drop p xs)) "x is in xs from position p on"]]
+    (l/exists [q :nat] (and (<= p q) (< q (l/len xs)) (= (nth xs q) x)))
+    {:proof
+     [(l/obtain [j small is] := (cl/mem-to-pos _ x there))
+      (l/rw [cm/nth-drop] :at is)
+      (l/rw [List/length-drop] :at small)
+      (l/exact [(+ p j) (by l/omega) (by l/omega) is])]}))
+
+(l/deflemma its-log-says-so
+  "A learner is what the last entry about it in the node's log says."
+  [[st RaftState] [own [:vec Entry]] [p :nat] [id :i32]]
+  (l/given [log-is [(= (:log st) (List/drop (l/nat (l/int (:snapshot-index st))) own)) "the log is what comes after the snapshot in the whole log own"]
+            kept [(<= (l/nat (l/int (:snapshot-index st))) p) "entry p is still in the log"]
+            inside (cs/idx-in-bounds? p own)
+            about (about-learner? id (nth own p))
+            silent [(l/forall [q :nat] (l/implies (< p q) (< q (l/len own)) (not (about-learner? id (nth own q))))) "no later entry of own is about the learner id"]]
+    (l/iff (l/in? id (core/marked-learners st))
+           (= (makes-a-learner? (:command (nth own p))) true))
+    {:proof
+     [(l/have place (= (+ (l/nat (l/int (:snapshot-index st))) (- p (l/nat (l/int (:snapshot-index st))))) p) :by [l/omega])
+      (l/have next (= (+ (l/nat (l/int (:snapshot-index st))) (+ (- p (l/nat (l/int (:snapshot-index st)))) 1)) (+ p 1)) :by [l/omega])
+      (l/have split := (around-an-entry (List/drop (l/nat (l/int (:snapshot-index st))) own)
+                         (- p (l/nat (l/int (:snapshot-index st))))
+                         (by (l/rw [List/length-drop]) l/omega)))
+      (l/rw [cm/nth-drop List/drop-drop place next] :at split)
+      (l/have marks (= (core/marked-learners st) (marked-after (:learners (:snapshot-store st)) (:log st)))
+        :by [(l/simp [core/marked-learners marked-after])])
+      (l/rw [marks log-is split])
+      (l/apply (the-last-word id _ _ _ _ about))
+      (l/intro x x-in)
+      (l/obtain [q after small is] := (behind-an-entry own (+ p 1) x x-in))
+      (l/rw [(<- is)])
+      (l/exact (silent q (by l/omega) small))]}))
+
+(l/deflemma its-snapshot-says-so
+  "So it is when the entry was forgotten, because the snapshot has the learners."
+  [[st RaftState] [history [:vec Entry]] [i :nat] [id :i32]]
+  (l/given [store [(= (sm/committed-store st w/apply-command)
+                      (s/store-after (List/take (l/nat (l/int (:commit-index st))) history))) "the store is what the committed entries make"]
+            known [(< i (l/nat (l/int (:commit-index st)))) "entry i of the history is committed"]
+            inside (cs/idx-in-bounds? i history)
+            about (about-learner? id (nth history i))
+            alone [(= (core/config-entry? (nth history i)) false) "entry i doesn't change the voters, too"]
+            silent [(l/forall [j :nat] (l/implies (< i j) (< j (l/nat (l/int (:commit-index st)))) (< j (l/len history))
+                                         (not (about-learner? id (nth history j))))) "no later committed entry is about the learner id"]
+            log-silent [(l/forall [x :in (:log st)] (not (about-learner? id x))) "no entry still in the log is about the learner id"]]
+    (l/iff (l/in? id (core/marked-learners st))
+           (= (makes-a-learner? (:command (nth history i))) true))
+    {:proof
+     [(l/have marks (= (core/marked-learners st) (marked-after (:learners (:snapshot-store st)) (:log st)))
+        :by [(l/simp [core/marked-learners marked-after])])
+      (l/rw [marks (silence-changes-nothing id _ log-silent _)])
+      (l/have both (= (:learners (sm/committed-store st w/apply-command))
+                      (:learners (s/store-after (List/take (l/nat (l/int (:commit-index st))) history))))
+        :by [(l/rw [store])])
+      (l/unfold sm/committed-store core/committed-store s/store-after :at both)
+      (l/rw [(the-learners-of-a-store _ _) (the-learners-of-a-store _ _)] :at both)
+      (l/have since (l/forall [x :in (core/commands-after-snapshot st)] (not (about-learner? id x)))
+        := (fn [x x-in]
+             (by (l/unfold core/commands-after-snapshot :at x-in)
+                 (l/exact (log-silent x (And/left (Iff/forward List/mem-filter x-in)))))))
+      (l/rw [(<- (silence-changes-nothing id _ since _)) both])
+      (l/have split := (around-an-entry (List/take (l/nat (l/int (:commit-index st))) history) i
+                         (by (l/rw [List/length-take]) l/omega)))
+      (l/rw [(reads/nth-of-the-first _ _ _ known)] :at split)
+      (l/rw [split List/filter-append])
+      (l/simp :only [List/filter-cons])
+      (l/rw [(if-holds (by (l/rw [alone]) l/decide))])
+      (l/apply (the-last-word id _ _ _ _ about))
+      (l/intro x x-in)
+      (l/obtain [q after small is] := (behind-an-entry _ (+ i 1) x (And/left (Iff/forward List/mem-filter x-in))))
+      (l/rw [List/length-take] :at small)
+      (l/rw [(reads/nth-of-the-first _ _ _ (by l/omega))] :at is)
+      (l/rw [(<- is)])
+      (l/exact (silent q (by l/omega) (by l/omega) (by l/omega)))]}))
+
+(l/deflemma the-last-members
+  "The voters are those of the last entry that says who they are."
+  [[st RaftState] [own [:vec Entry]] [p :nat]]
+  (l/given [members (ns/has-the-members-of? st own)
+            inside (cs/idx-in-bounds? p own)
+            says [(= (core/config-entry? (nth own p)) true) "entry p says who the voters are"]
+            silent [(l/forall [q :nat] (l/implies (< p q) (< q (l/len own)) (not (= (core/config-entry? (nth own q)) true)))) "no later entry of own does"]]
+    (= (:peers st) (:config (nth own p)))
+    {:proof
+     [(l/rw [(members [_ (lm/nth-mem own p inside) says])])
+      (l/have split := (around-an-entry own p inside))
+      (l/have rest (l/forall [x :in (List/drop (+ p 1) own)] (not (= (core/config-entry? x) true)))
+        := (fn [x x-in]
+             (by (l/obtain [q after small is] := (behind-an-entry own (+ p 1) x x-in))
+                 (l/rw [(<- is)])
+                 (l/exact (silent q (by l/omega) small)))))
+      (l/have all (= (core/active-config [] (concat (List/take p own) (cons (nth own p) (List/drop (+ p 1) own))))
+                     (:config (nth own p)))
+        :by [(l/rw [ms/active-config-append])
+             (l/have first-one (= (cons (nth own p) (List/drop (+ p 1) own)) (concat [(nth own p)] (List/drop (+ p 1) own))) :by [(l/simp)])
+             (l/rw [first-one ms/active-config-append (ms/active-config-no-cfg _ _ rest)])
+             (l/unfold core/active-config)
+             (l/simp :only [List/foldl])
+             (l/rw [(if-holds says)])])
+      (l/rw [(<- split)] :at all)
+      (l/exact all)]}))
+
+(l/deflemma where-an-entry-is
+  "An entry of a node's whole log is the history's, when it is committed, or else in its log."
+  [[st RaftState] [own [:vec Entry]] [history [:vec Entry]] [q :nat]]
+  (l/given [contig (lm/contig-from? 0 own)
+            log-is [(= (:log st) (List/drop (l/nat (l/int (:snapshot-index st))) own)) "the log is what comes after the snapshot in the whole log own"]
+            below [(<= (l/int (:snapshot-index st)) (l/int (:commit-index st))) "the snapshot has only committed entries"]
+            start [(= (List/drop 1 (List/take (+ (l/nat (l/int (:commit-index st))) 1) own))
+                      (List/take (l/nat (l/int (:commit-index st))) history)) "what own has committed is the history's beginning"]
+            some [(< 0 q) "q isn't the first entry, which every log has"]
+            inside (cs/idx-in-bounds? q own)]
+    (or (and (<= q (l/nat (l/int (:commit-index st))))
+             (= (nth own q) (nth history (- q 1))))
+        (and (< (l/nat (l/int (:commit-index st))) q)
+             (l/in? (nth own q) (:log st))
+             (= (l/int (:index (nth own q))) q)))
+    {:proof
+     [(l/have number := (contig q inside))
+      (l/if [committed (<= q (l/nat (l/int (:commit-index st))))]
+        [(l/refine (Or/left [committed ?_]))
+         (l/have at-place
+           (= (nth (List/drop 1 (List/take (+ (l/nat (l/int (:commit-index st))) 1) own)) (- q 1))
+              (nth (List/take (l/nat (l/int (:commit-index st))) history) (- q 1)))
+           :by [(l/rw [start])])
+         (l/have next (= (+ 1 (- q 1)) q) :by [l/omega])
+         (l/rw [cm/nth-drop next (reads/nth-of-the-first _ _ _ (by l/omega)) (reads/nth-of-the-first _ _ _ (by l/omega))] :at at-place)
+         (l/exact at-place)]
+        [(l/refine (Or/right [(by l/omega) ?_ (by l/omega)]))
+         (l/have there := (lm/nth-mem (List/drop (l/nat (l/int (:snapshot-index st))) own) (- q (l/nat (l/int (:snapshot-index st))))
+                            (by (l/rw [List/length-drop]) l/omega)))
+         (l/have place (= (+ (l/nat (l/int (:snapshot-index st))) (- q (l/nat (l/int (:snapshot-index st))))) q) :by [l/omega])
+         (l/rw [cm/nth-drop place] :at there)
+         (l/rw [log-is])
+         (l/exact there)])]}))
+
+;; ---------------------------------------------------------------------------
+;; The nodes that know of the change
+;; ---------------------------------------------------------------------------
+
+(l/defprop last-about-learner?
+  "Entry number `i` of the history (from 0) says whether `id` is a learner, and the node in the
+  state `st` has no later entry that does: no confirmed one, and none in its log that isn't."
+  [[st RaftState] [history [:vec Entry]] [i :nat] [id :i32]]
+  (and (about-learner? id (nth history i))
+       (= (core/config-entry? (nth history i)) false)
+       (l/forall [j :nat]
+         (l/implies (< i j) (< j (l/nat (l/int (:commit-index st)))) (< j (l/len history))
+           (not (about-learner? id (nth history j)))))
+       (l/forall [x :in (:log st)]
+         (l/implies (< (l/int (:commit-index st)) (l/int (:index x))) (< (+ i 1) (l/int (:index x)))
+           (not (about-learner? id x))))))
+
+(l/defprop last-about-members?
+  "Entry number `i` of the history says who the voters are, and the node has no later one that does."
+  [[st RaftState] [history [:vec Entry]] [i :nat]]
+  (and (= (core/config-entry? (nth history i)) true)
+       (l/forall [j :nat]
+         (l/implies (< i j) (< j (l/nat (l/int (:commit-index st)))) (< j (l/len history))
+           (not (= (core/config-entry? (nth history j)) true))))
+       (l/forall [x :in (:log st)]
+         (l/implies (< (l/int (:commit-index st)) (l/int (:index x))) (< (+ i 1) (l/int (:index x)))
+           (not (= (core/config-entry? x) true))))))
+
+(l/defprop goes-by?
+  "The node in the state `st` goes by entry number `i` of the history. If that is the last
+  one to say whether a node is a learner, the leader sends its log to that node just when the entry
+  says so and the node isn't a voter. If it's the last to say who the voters are, they are those."
+  [[st RaftState] [history [:vec Entry]] [i :nat]]
+  (and (l/forall [id :i32]
+         (l/implies (last-about-learner? st history i id)
+           (l/iff (l/in? id (core/learners st))
+                  (and (= (makes-a-learner? (:command (nth history i))) true)
+                       (not (l/in? id (:peers st)))))))
+       (l/implies (last-about-members? st history i)
+         (= (:peers st) (:config (nth history i))))))
+
+(l/deflemma who-is-a-learner
+  "A leader sends its log to the marked nodes that aren't voters."
+  [[st RaftState] [id :i32]]
+  (l/iff (l/in? id (core/learners st))
+         (and (l/in? id (core/marked-learners st)) (not (l/in? id (:peers st)))))
+  {:proof [(l/unfold core/learners)
+           (l/rw [(<- (con/mem-iff (:peers st) id))])
+           (l/simp)]})
+
+(l/deflemma a-node-that-committed-it-goes-by-it
+  [[st RaftState] [history [:vec Entry]] [i :nat]]
+  (l/given [keeps (ns/keeps? st history)
+            known [(< i (l/nat (l/int (:commit-index st)))) "the node committed entry i of the history"]]
+    (goes-by? st history i)
+    {:proof
+     [(l/obtain [real inside snap below [own contig log-is start members] store] := keeps)
+      (l/have sizes (= (l/len (List/drop 1 (List/take (+ (l/nat (l/int (:commit-index st))) 1) own)))
+                       (l/len (List/take (l/nat (l/int (:commit-index st))) history)))
+        :by [(l/rw [start])])
+      (l/simp :only [List/length-drop List/length-take] :at sizes)
+      (l/have where := (fn [q some q-in] (where-an-entry-is st own history q contig log-is below start some q-in)))
+      (l/have it (= (nth own (+ i 1)) (nth history i))
+        :by [(l/rcases (where (+ i 1) (by l/omega) (by l/omega)) [[_ is] [far _]])
+             [(l/exact is)]
+             [l/omega]])
+      (l/refine [(fn [id last] ?_) (fn [last] ?_)])
+      [(l/obtain [about alone silent fresh] := last)
+       (l/rw [who-is-a-learner])
+       (l/have later (l/forall [q :nat] (l/implies (< (+ i 1) q) (< q (l/len own)) (not (about-learner? id (nth own q)))))
+         :by [(l/intro q after q-in)
+              (l/rcases (where q (by l/omega) q-in) [[early is] [far there number]])
+              [(l/rw [is]) (l/exact (silent (- q 1) (by l/omega) (by l/omega) (by l/omega)))]
+              [(l/exact (fresh _ there (by l/omega) (by l/omega)))]])
+       (l/if [kept (<= (l/nat (l/int (:snapshot-index st))) (+ i 1))]
+         [(l/rw [(its-log-says-so st own (+ i 1) id log-is kept (by l/omega) (by (l/rw [it]) (l/exact about)) later) it])]
+         [(l/rw [(its-snapshot-says-so st history i id store known (by l/omega) about alone silent
+                   (fn [x x-in]
+                     (by (l/rw [log-is] :at x-in)
+                         (l/obtain [q after small is] := (behind-an-entry own _ x x-in))
+                         (l/rw [(<- is)])
+                         (l/exact (later q (by l/omega) small)))))])])]
+      [(l/obtain [says silent fresh] := last)
+       (l/rw [(the-last-members st own (+ i 1) members (by l/omega) (by (l/rw [it]) (l/exact says)) ?_) it])
+       (l/intro q after q-in)
+       (l/rcases (where q (by l/omega) q-in) [[early is] [far there number]])
+       [(l/rw [is]) (l/exact (silent (- q 1) (by l/omega) (by l/omega) (by l/omega)))]
+       [(l/exact (fresh _ there (by l/omega) (by l/omega)))]]]}))
+
+(l/deflemma a-later-leader-has-it
+  "`nodes` as they were when `y` had committed so much, and `nodes2` later. A leader of the term
+  that `y` was in, or of a later one, has all of that in its whole log `own`."
+  [[universe [:vec :i32]] [init [:vec :i32]] [cap :nat] [cap2 :nat] [nodes [:vec Node]] [nodes2 [:vec Node]]
+   [history [:vec Entry]] [least [:fn :nat :nat]] [y Node] [x Node]]
+  (l/given [inv (ns/inv? universe init cap nodes history least)
+            stays [(l/forall [history [:vec Entry] least [:fn :nat :nat]]
+                    (l/implies (ns/inv? universe init cap nodes history least) (ns/inv? universe init cap2 nodes2 history least))) "what holds for nodes still holds for nodes2"]
+            y-in (cs/in-cluster? y nodes)
+            inside [(<= (l/int (:commit-index (:mem y))) (l/len history)) "y committed no more than the history has"]
+            x-in (cs/in-cluster? x nodes2)
+            leads [(= (:role (:mem x)) :leader) "x leads"]
+            later [(<= (:current-term (:mem y)) (:current-term (:mem x))) "x is in the term that y was in, or a later one"]]
+    (l/exists [own [:vec Entry]]
+      (and (lm/contig-from? 0 own)
+           (= (:log (:mem x)) (List/drop (l/nat (l/int (:snapshot-index (:mem x)))) own))
+           (<= (l/int (:snapshot-index (:mem x))) (l/int (:commit-index (:mem x))))
+           (ns/has-the-members-of? (:mem x) own)
+           (l/forall [i :nat]
+             (l/implies (< i (l/nat (l/int (:commit-index (:mem y)))))
+               (and (< (+ i 1) (l/len own))
+                    (= (nth own (+ i 1)) (nth history i)))))))
+    {:proof
+     [(l/have saved := (ns/nodes-synced universe init cap nodes history least inv))
+      (l/have saved2 := (ns/nodes-synced universe init cap2 nodes2 history least (stays history least inv)))
+      (l/obtain [ms near [G lid L kept fixed [tops _ whose]]] := inv)
+      (l/have whose-too := whose)
+      (l/obtain [known _ _ _] := whose-too)
+      (l/have y-saved := (saved y y-in))
+      (l/have x-saved := (saved2 x x-in))
+      (l/unfold ns/synced? :at [x-saved y-saved])
+      (l/obtain [my my-in [_ my-disk _]] := (ns/the-one-beside ms nodes y near y-in))
+      (l/have its := (known my my-in))
+      (l/rw [my-disk (<- y-saved)] :at its)
+      ;; The same history later, with how far the leader of each term got.
+      (l/obtain [ms2 near2 [G2 lid2 L2 kept2 [t xs top ok same] [tops2 at-least [_ _ _ real]]]]
+        := (stays history tops [ms near [G lid L kept fixed [tops (fn [_] (Nat/le-refl _)) whose]]]))
+      (l/obtain [mx mx-in [_ mx-disk _]] := (ns/the-one-beside ms2 nodes2 x near2 x-in))
+      (l/have mx-is (= (:disk mx) (:mem x)) := (by (l/rw [mx-disk x-saved])))
+      (l/obtain [_ ghost _ leaders chains snaps peers _ _ _ _ complete _] := kept2)
+      (l/obtain [contig _ _ snap-in snap-le log-is _ _] := (snaps mx mx-in))
+      (l/obtain [_ _ whole] := (leaders mx mx-in (by (l/rw [mx-is]) (l/exact leads))))
+      (l/have members := (ns/its-members-are-in-its-log init ms2 L2 mx peers mx-in snap-in log-is))
+      (l/refine [(L2 (:id (:disk mx))) contig (by (l/rw [(<- mx-is)]) (l/exact log-is))
+                 (by (l/rw [(<- mx-is)]) (l/exact snap-le))
+                 (by (l/rw [(<- mx-is)]) (l/exact members)) (fn [i i-small] ?_)])
+      (l/obtain (or none [u early far]) := its)
+      [l/omega]
+      (l/have more := (at-least u))
+      (l/obtain [u-ok _ _] := (reads/in-its-own-log init cap2 ms2 G2 lid2 u (tops2 u) ghost (real u (by l/omega))))
+      (l/have long (= (l/len history) (l/len (List/drop 1 (List/take (+ (l/nat (l/int top)) 1) xs)))) := (by (l/rw [same])))
+      (l/simp :only [List/length-drop List/length-take] :at long)
+      (l/have h-ok := (ms/dyn-commit-ok-down init ms2 G2 lid2 t xs top (:commit-index (:mem y)) ok (by l/omega) (by l/omega)))
+      (l/have u-ok-too := (ms/dyn-commit-ok-down init ms2 G2 lid2 u (G2 u) (l/int (tops2 u)) (:commit-index (:mem y)) u-ok (by l/omega) (by l/omega)))
+      (l/have to-u := (ms/dyn-commits-meet init ms2 G2 lid2 _ _ _ _ _ _ (And/left ghost) (And/right chains) complete h-ok u-ok-too (Int/le-refl _)))
+      (l/have to-x := (ms/dyn-commit-agrees-later init ms2 G2 lid2 u (:current-term (:disk mx)) _ _ (And/left ghost) (And/right chains) complete u-ok-too
+                         (by (l/rw [mx-is]) l/omega) (by (l/rw [(<- whole)]) l/omega)))
+      (l/rw [(<- whole)] :at to-x)
+      (l/obtain [in-xs in-x both] := (cm/agree-trans _ _ _ _ to-u to-x))
+      (l/refine [(by l/omega) ?_])
+      (l/have next (= (+ 1 i) (+ i 1)) :by [l/omega])
+      (l/rw [(<- (both (+ i 1) (by l/omega))) same cm/nth-drop next (reads/nth-of-the-first _ _ _ (by l/omega))])]}))
+
+(l/deflemma a-later-leader-goes-by-it
+  "A leader that has the entry, and hasn't committed as much yet, goes by it, too."
+  [[st RaftState] [own [:vec Entry]] [history [:vec Entry]] [i :nat]]
+  (l/given [contig (lm/contig-from? 0 own)
+            log-is [(= (:log st) (List/drop (l/nat (l/int (:snapshot-index st))) own)) "the log is what comes after the snapshot in the whole log own"]
+            below [(<= (l/int (:snapshot-index st)) (l/int (:commit-index st))) "the snapshot has only committed entries"]
+            members (ns/has-the-members-of? st own)
+            inside (cs/idx-in-bounds? (+ i 1) own)
+            it [(= (nth own (+ i 1)) (nth history i)) "own has the history's entry i"]
+            unknown [(<= (l/nat (l/int (:commit-index st))) i) "the node hasn't committed entry i yet"]]
+    (goes-by? st history i)
+    {:proof
+     [(l/have there (l/forall [q :nat] (l/implies (< (+ i 1) q) (< q (l/len own))
+                                         (and (l/in? (nth own q) (:log st)) (= (l/int (:index (nth own q))) q))))
+        :by [(l/intro q after q-in)
+             (l/have number := (contig q q-in))
+             (l/have in-log := (lm/nth-mem (List/drop (l/nat (l/int (:snapshot-index st))) own) (- q (l/nat (l/int (:snapshot-index st))))
+                                 (by (l/rw [List/length-drop]) l/omega)))
+             (l/have place (= (+ (l/nat (l/int (:snapshot-index st))) (- q (l/nat (l/int (:snapshot-index st))))) q) :by [l/omega])
+             (l/rw [cm/nth-drop place (<- log-is)] :at in-log)
+             (l/exact [in-log (by l/omega)])])
+      (l/refine [(fn [id last] ?_) (fn [last] ?_)])
+      [(l/obtain [about _ _ fresh] := last)
+       (l/rw [who-is-a-learner
+              (its-log-says-so st own (+ i 1) id log-is (by l/omega) inside (by (l/rw [it]) (l/exact about))
+                (fn [q after q-in]
+                  (by (l/obtain [in-log number] := (there q after q-in))
+                      (l/exact (fresh _ in-log (by l/omega) (by l/omega))))))
+              it])]
+      [(l/obtain [says _ fresh] := last)
+       (l/rw [(the-last-members st own (+ i 1) members inside (by (l/rw [it]) (l/exact says))
+                (fn [q after q-in]
+                  (by (l/obtain [in-log number] := (there q after q-in))
+                      (l/exact (fresh _ in-log (by l/omega) (by l/omega))))))
+              it])]]}))
+
+(l/defthm a-confirmed-change-of-members-lasts
+  "Some node `y` had committed the first entries of the one history after `before`, whichever node
+  it was and whatever happened until then. Then after any `later` actions, each node that has
+  committed them, and each leader of the term that `y` was in or of a later one, goes by each of them:
+  it has the voters and the learners that the last entry about them says.
+
+  So a change of the members that was confirmed is never undone but by a later change. The actions
+  are any of a cluster of any size: messages that are lost, repeated or late, crashes in the
+  middle of a write, elections, snapshots, and members that come and go."
+  [[w :world] [token [:maybe :string]] [universe [:vec :i32]] [init [:vec :i32]]
+   [before [:vec SysAction]] [later [:vec SysAction]]]
+  (l/given [ok (m/valid-dyn-cluster? universe init)
+            short (sys/short-sys-work? (concat before later))]
+    (l/exists [history [:vec Entry]]
+      (and (ns/numbered? history)
+           (l/forall [k :nat]
+             (= (n/all-keep-to? (l/result w (sys/sys-run-cluster universe init token (List/take k (concat before later)))) history)
+                true))
+           (l/forall [y :in (l/result w (sys/sys-run-cluster universe init token before))
+                      x :in (l/result w (sys/sys-run-cluster universe init token (concat before later)))
+                      i :nat]
+             (l/implies (< i (l/nat (l/int (:commit-index (:mem y)))))
+                        (or (< i (l/nat (l/int (:commit-index (:mem x)))))
+                            (and (= (:role (:mem x)) :leader)
+                                 (<= (:current-term (:mem y)) (:current-term (:mem x)))))
+               (goes-by? (:mem x) history i)))))
+    {:proof
+     [(l/unfold m/valid-dyn-cluster? :at ok)
+      (l/unfold sys/short-sys-work? :at short)
+      (l/have less := (reads/less-work-before before _ later rfl))
+      (l/obtain [so-far so-far-is] := (sys/one-history-for-a-run w token universe init _ ok before rfl (by l/omega)))
+      (l/obtain [more whole-is] := (sys/the-history-of-what-comes-after w token universe init before so-far _ ok so-far-is later rfl short))
+      (l/obtain [inv kept _ _] := so-far-is)
+      (l/obtain [inv2 keep _ _] := whole-is)
+      (l/refine [(concat so-far more)
+                 (ns/history-is-numbered universe init _ _ _ ns/from-nothing (And/right inv2))
+                 (fn [k] (ns/all-seen-to-keep _ _ (fn [n n-in] (And/left (keep k n n-in)))))
+                 (fn [y y-in x x-in i known sees] ?_)])
+      (l/have x-keeps := (keep (l/len (concat before later)) x))
+      (l/rw [List/take-length] :at x-keeps)
+      (l/if [committed (< i (l/nat (l/int (:commit-index (:mem x)))))]
+        (l/exact (a-node-that-committed-it-goes-by-it (:mem x) _ i (And/left (x-keeps x-in)) committed))
+        [(l/have y-keeps := (kept (l/len before) y))
+         (l/rw [List/take-length] :at y-keeps)
+         (l/obtain [[_ inside _] _] := (y-keeps y-in))
+         (l/rcases sees [is [leads after]])
+         [(l/exact (absurd is committed))]
+         [(l/obtain [own contig log-is below members has]
+            := (a-later-leader-has-it universe init _ _ _ _ so-far ns/from-nothing y x (And/right inv)
+                 (fn [history2 least2 now]
+                   (And/right (And/left (reads/what-comes-after w token universe init before history2 least2 _ ok [(And/left inv) now] later rfl short))))
+                 y-in inside x-in leads after))
+          (l/obtain [there it] := (has i known))
+          (l/refine (a-later-leader-goes-by-it (:mem x) own _ i contig log-is below members there ?_ (by l/omega)))
+          (l/rw [it List/nth-by-lookup List/nth-by-lookup (List/lookup-in-first-list (by l/omega))])]])]}))
+
+(l/defmutant the-snapshots-learners-are-forgotten
+  "A node that shortened its log, or got a snapshot, only looks at what is left of the log."
+  core/marked-learners
+  {(:learners (:snapshot-store state)) []}
+  {:noticed-by [a-confirmed-change-of-members-lasts]})
+
+(l/defmutant a-snapshot-has-no-learners
+  "What a node applies, and puts into its snapshot, leaves the learners out."
+  sm/apply-entry
+  {(assoc store :learners (core/change-learners (:learners store) (:command e))) store}
+  {:noticed-by [a-confirmed-change-of-members-lasts]})
+
+(l/defmutant removed-learners-stay
+  "The entry that ends a learner makes it one."
+  core/change-learners
+  {(= true (get command :in?)) true}
+  {:noticed-by [a-confirmed-change-of-members-lasts]})
+
+(l/defmutant voters-are-learners-too
+  "The leader sends its log to a voter twice, as to a learner."
+  core/learners
+  {(not (member? (:peers state) id)) true}
+  {:noticed-by [a-confirmed-change-of-members-lasts]})

@@ -1,8 +1,11 @@
 (ns raft.vote-test
-  "Runtime regression for Raft vote counting. A 5-node cluster has quorum 3;
-  duplicated vote responses from one peer must not elect a leader."
-  (:require [clojure.test :refer [deftest is]]
-            [raft.core :as core]))
+  "Runtime regressions for Raft votes. A 5-node cluster has quorum 3; duplicated vote responses
+  from one peer must not elect a leader. And a promise of a vote that comes late must not take
+  a leader away that the others hear."
+  (:require [clojure.test :refer [deftest is testing]]
+            [raft.core :as core]
+            [raft.server :as server]
+            [raft.transport :as transport]))
 
 (deftest duplicate-vote-responses-do-not-elect-leader
   (let [peers [1 2 3 4 5]
@@ -22,3 +25,87 @@
     (is (= [1 2 3] (:votes s3)))
     (is (= :leader (:role s3)))
     (is (false? (core/majority? peers [1 1 1])))))
+
+(defn- cut! [net pairs]
+  (reset! (:partition net) (set pairs)))
+
+(defn- deliver-all! [servers]
+  (dotimes [_ 12]
+    (doseq [s servers] (server/receive! s))))
+
+(defn- take-promise!
+  "The promise of a vote that waits for `id`. It is on its way for a while now."
+  [net id]
+  (let [waiting (get (deref (:queues net)) id [])]
+    (swap! (:queues net) assoc id [])
+    (first (filter (fn [m] (and (= :pre-vote-response (:type m)) (:granted m))) waiting))))
+
+(defn- three-nodes
+  "Nodes 1, 2 and 3 with the clock `now`. Node 1 went to term 1 without the others. For term 2
+  it asked node 2 for its vote, which said yes, and the answer is still on its way. Meanwhile
+  node 3 became the leader of term 1."
+  [now]
+  (let [net (transport/memory-network)
+        node (fn [id] (server/new-server id [1 2 3] net {:clock (fn [] (deref now)) :election-timeout 200}))
+        [one two three :as nodes] [(node 1) (node 2) (node 3)]]
+    (cut! net [[1 3] [3 1]])
+    (reset! now 200)
+    (server/tick! one)
+    (server/receive! two)
+    (cut! net [[1 2] [2 1] [1 3] [3 1]])
+    (server/receive! one)
+    (cut! net [[1 3] [3 1]])
+    (reset! now 500)
+    (server/tick! one)
+    (server/receive! two)
+    (let [promise (take-promise! net 1)]
+      (cut! net [[1 2] [2 1] [1 3] [3 1]])
+      (server/tick! three)
+      (deliver-all! [two three])
+      {:net net :nodes nodes :promise promise})))
+
+(deftest a-late-promise-takes-no-leader-away
+  (let [now (atom 0)
+        {:keys [net nodes promise]} (three-nodes now)
+        [one two three] nodes]
+    (is (= 2 (:term promise)))
+    (is (server/leader? three))
+    (let [term (:current-term (deref (:state three)))]
+      (doseq [ms (range 550 850 50)]
+        (reset! now ms)
+        (server/tick! three)
+        (deliver-all! [two three]))
+      (testing "the promise comes when the leader leads for long, and node 2 hears it"
+        (cut! net [])
+        (transport/enqueue! net 1 promise)
+        (server/receive! one)
+        (deliver-all! nodes))
+      (is (server/leader? three))
+      (is (= term (:current-term (deref (:state three)))))
+      (is (not (server/leader? one))))))
+
+(deftest a-leader-promises-its-vote-to-nobody
+  (let [now (atom 0)
+        {:keys [net nodes]} (three-nodes now)
+        [_ two three] nodes]
+    (reset! now 800)
+    (server/tick! three)
+    (deliver-all! [two three])
+    (is (server/hears-leader? three))
+    (swap! (:queues net) assoc 1 [])
+    (cut! net [])
+    (server/handle-ext! three {:type :pre-vote :from 1 :to 3 :term 9 :candidate-id 1
+                               :last-log-index 99 :last-log-term 9 :round 0})
+    (is (= [false] (mapv :granted (filter (fn [m] (= :pre-vote-response (:type m)))
+                                          (get (deref (:queues net)) 1 [])))))))
+
+(deftest a-node-that-starts-again-asks-with-a-new-number
+  (let [now (atom 1000)
+        net (transport/memory-network)
+        node (fn [] (server/new-server 1 [1 2 3] net {:clock (fn [] (deref now)) :election-timeout 200}))
+        number (fn [s] (:round (deref (:pre-vote s))))
+        before (node)]
+    (reset! now 1200)
+    (server/tick! before)
+    (is (true? (:active (deref (:pre-vote before)))))
+    (is (< (number before) (number (node))))))

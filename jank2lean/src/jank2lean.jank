@@ -135,7 +135,20 @@
 
 (def ^{:jank2lean/lean "jank_lookup_dissoc"} get-after-dissoc
   "Proof fact: what (get (dissoc m k) j) finds: nothing where j is k, and what (get m j) finds
-  elsewhere."
+  elsewhere. In simp it is also the one of (get (dissoc m k) j default)."
+  nil)
+
+(def ^{:jank2lean/lean "jank_get_lookup"} get-by-lookup
+  "Proof fact: (get m k d) is what (get m k) finds, or d where it finds nothing."
+  nil)
+
+(def ^{:jank2lean/lean "jank_last_index_of_go"} last-index-steps
+  "Proof fact: how str/last-index-of goes through a text, for a simp with a text written out."
+  nil)
+
+(def ^{:jank2lean/lean "jank_last_index_of_append"} last-index-after
+  "Proof fact: where the last `c` of (str a b) is, given that `b` has one at `i`:
+  (last-index-after a b c i has-it) gives (= (str/last-index-of (str a b) c) (+ (count a) i))."
   nil)
 
 (def ^{:jank2lean/lean "jank_count_after_assoc"} count-after-assoc
@@ -278,6 +291,7 @@
 (def ^{:jank2lean/lean "jank_bxor_i64_max"} bxor-i64-max "jank_bxor x (2^63-1) = (2^63-1) - x for 0 <= x <= 2^63-1." nil)
 (def ^{:jank2lean/lean "jank_i64_max_bxor"} i64-max-bxor "jank_bxor (2^63-1) x = (2^63-1) - x for 0 <= x <= 2^63-1." nil)
 (def ^{:jank2lean/lean "jank_fmod_i32_pos"} fmod-i32-pos "jank_fmod a b = if a % b < 0 then a % b + b else a % b for Int32 b > 0." nil)
+(def ^{:jank2lean/lean "jank_fmod_i32_toInt"} fmod-i32-toInt "(jank_fmod a b).toInt = a.toInt % b.toInt for Int32 b > 0." nil)
 (def ^{:jank2lean/lean "apply_ite Int32.toInt"} i32-ite-toInt "Push Int32.toInt inside if-then-else branches." nil)
 (def ^{:jank2lean/lean "jank_nat_cast_ite"} nat-ite-toInt "Push Nat -> Int cast inside if-then-else branches." nil)
 (def ^{:jank2lean/lean "jank_decide_and_eq_ite"} decide-and-eq-ite "Rewrite (decide p && b) as (if p then b else false) so simp +contextual sees p." nil)
@@ -285,8 +299,10 @@
 (def ^{:jank2lean/lean "jank_big_lit_nat"} big-lit-nat "jank_big_lit on Nat simplifies to n." nil)
 (def ^{:jank2lean/lean "Int.add_assoc"} int-add-assoc "Int.add_assoc." nil)
 (def ^{:jank2lean/lean "jank_quot"} jank-quot "jank_quot = Int.tdiv." nil)
+(def ^{:jank2lean/lean "jank_quot_of_nonneg"} quot-of-nonneg "jank_quot a b = a / b for 0 <= a." nil)
 (def ^{:jank2lean/lean "jank_bmod32_emod64"} bmod32-emod64 "(x.bmod 2^32) % 64 = x % 64." nil)
 (def ^{:jank2lean/lean "jank_bmod32_eq"} bmod32-eq "x.bmod 2^32 = (x + 2^31) % 2^32 - 2^31." nil)
+(def ^{:jank2lean/lean "jank_bmod32_fits"} bmod32-fits "x.bmod 2^32 = x for an x that 32 bits hold." nil)
 (def ^{:jank2lean/lean "jank_add_bmod32_emod64"} add-bmod32-emod64 "(a + b.bmod 2^32) % 64 = (a + b) % 64." nil)
 (def ^{:jank2lean/lean "jank_add_mul_emod_cancel"} add-mul-emod-cancel "(a + k * (x % m)) % m = (a + k * x) % m." nil)
 (def ^{:jank2lean/lean "jank_bor_zero_eq_wrap64"} bor-zero-eq-wrap64 "jank_bor x 0 = jank_wrap64 x." nil)
@@ -1826,17 +1842,18 @@
 (defn check-mutant-target!
   "Check theorem/search `t` against the active mutation.
   Specular Proofs D-1 fix:
-  - `:proof-overproved` (every diagnostic is `No goals to be solved`) means earlier
-    steps ALREADY closed every goal of the mutated theorem statement (`:missed`).
+  - `:proof-overproved` (every diagnostic is `No goals to be solved`) means that a step came
+    too late for one goal, in the theorem or in a lemma. Lean stops there, so it says nothing
+    about the goals behind it: they are checked again, where a step that is spent does nothing.
   - When a `:thm` with a custom `:proof` fails with `steps-dont-fit?`, `:proof-failed`,
     or `:unsolved-goals`, re-check the mutated theorem statement with `l/auto`; if
     `l/auto` proves it, the mutation preserved the theorem (`:missed`)."
   [t]
-  (let [r (check-one! t)]
+  (let [first-try (check-one! t)
+        r (if (and (= :thm (:kind t)) (= :ok (:expect t)) (= :proof-overproved (:reason first-try)))
+            (runtime/call-where-spent-steps-pass (fn [] (check-one! t)))
+            first-try)]
     (cond
-      (and (= :thm (:kind t)) (= :ok (:expect t)) (= :proof-overproved (:reason r)))
-        (assoc r :status :ok :reason :proof-overproved)
-
       (and (= :thm (:kind t))
            (= :ok (:expect t))
            (some? (:proof t))
@@ -2177,7 +2194,10 @@
   "Bound named recursion by a Nat fuel expression over the function parameters
   using structural recursion on Nat (zero partial, zero sorry).
 
-    (defrecursion-fuel raft.linearizable/check (+ (count remaining) 1))"
+    (defrecursion-fuel raft.linearizable/check (+ (count remaining) 1))
+
+  `(deref a)` in it is what the global atom `a` holds when the function is called. A bound that
+  is too small proves nothing that isn't true: what a call past it gives is unknown."
   [fname fuel]
   (let [k (if (namespace fname) (str fname) (str *ns* "/" (name fname)))]
     `(do
@@ -2727,8 +2747,8 @@
              :using ~(term-code (get m :using))))))
 
 (defmacro simp-omega
-  "Simplify with conditional rewrite lemmas discharging side conditions via `omega`
-  (`simp (discharger := omega) [...]`)."
+  "Simplify with conditional rewrite lemmas, whose side conditions `omega` proves, with
+  what is known of the size of bit operations (`simp (discharger := jank_fits) [...]`)."
   [& args]
   (let [[pos m] (keyword-opts args #{:only :at :using})
         only (get m :only)
@@ -2742,6 +2762,12 @@
              :discharger-omega true
              :at '~(get m :at)
              :using ~(term-code (get m :using))))))
+
+(defmacro value-by-value
+  "Prove that two programs give the same number one value of theirs at a time. Who proves a
+  compiled program makes the `plan` (`jank2lean.llvm-verify/value-by-value`)."
+  [plan]
+  `(list :value-by-value '~plan))
 
 (defmacro simp-only
   "Simplify the goal using only the given lemmas or local hypotheses."

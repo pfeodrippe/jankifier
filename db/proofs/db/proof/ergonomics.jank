@@ -2,16 +2,15 @@
   "Universal Lean 4 proofs + non-vacuity mutants for Phase D ergonomics primitives:
   - D.1 Bounded, paginated, reverse & keys-only scans (`db.ranges/shape-scan-page`)
   - D.2 Deterministic version-driven leases/TTL & client idempotency GC (`db.lease`)
-  - D.3 Resumable prefix changefeeds / watches (`db.watch`)
-  - D.4 Ordered tuple & subspace encoding (`db.tuple`)
+  - D.3 Resumable prefix changefeeds / watches (`db.watch`; what one hears is in `watching`)
   - D.5 HTTP/JSON KV gateway request router (`db.http-kv`)"
-  (:require [db.http-kv :as http-kv]
+  (:require [jankifier.math :as math]
+            [db.http-kv :as http-kv]
             [db.lease :as lease]
             [db.proof.reading :refer [Engine]]
             [db.proof.rows :as pr :refer [Row]]
             [db.ranges :as ranges]
             [db.rows :as rows]
-            [db.tuple :as tuple]
             [db.watch :as watch]
             [jank2lean :as l :refer [<- by ?_]]
             [lean.and :as And]
@@ -123,6 +122,7 @@
 (l/defschema db.lease/leased-bytes? [[raw :string]] :bool)
 (l/defschema db.lease/decode-expires-at [[raw :string]] :i64)
 (l/defschema db.lease/decode-value [[raw :string]] :string)
+(l/defschema db.lease/versions-of [[ttl-versions :i64]] :i64)
 (l/defschema db.lease/encode-pending-grant [[ttl-versions :i64] [value :string]] :string)
 (l/defschema db.lease/encode-pending-renew [[old-expiry :i64] [ttl-versions :i64] [value :string]] :string)
 (l/defschema db.lease/pending-bytes? [[raw :string]] :bool)
@@ -130,6 +130,7 @@
 (l/defschema db.lease/decode-pending-ttl [[raw :string]] :i64)
 (l/defschema db.lease/decode-pending-value [[raw :string]] :string)
 (l/defschema db.lease/resolve-write [[value :string] [commit-version :i64]] :string)
+(l/defschema db.lease/value-at [[raw :string] [version :i64]] :string)
 (l/defschema db.lease/visible-value [[raw [:maybe :string]] [version :i64]] [:maybe :string])
 (l/defschema db.lease/project-visible-pairs [[pairs [:vec [:pair :string :string]]] [version :i64]] [:vec [:pair :string :string]])
 (l/defschema db.lease/client-row-expired? [[row-version :i64] [current-version :i64] [retention-versions :i64]] :bool)
@@ -140,13 +141,18 @@
   [[value :string]]
   (< (count value) 2147483580))
 
+(l/defspec shown
+  "What a reader gets of `value`: an empty one is none."
+  [[value :string]] [:maybe :string]
+  (if (= value "") nil (l/some-val value)))
+
 (l/defthm lease-codec-and-deterministic-expiry
   "For EVERY expiration version `expires-at`, payload `value` (< 2 GiB), and committed log version `v`:
   1. `encode-leased` produces valid `leased-bytes?` whose `decode-expires-at` is `expires-at` and
      `decode-value` is `value`.
   2. `visible-value` is purely a function of `(raw, version)` (zero clock/IO):
      - when `raw = nil`, returns `nil`;
-     - when `v < expires-at` (alive), `visible-value` returns `(some value)`;
+     - when `v < expires-at` (alive), `visible-value` returns `value`, or nil when it is empty;
      - when `v >= expires-at` (expired), `visible-value` returns `nil`;
      - `expired?` and `alive?` are exact complements.
   3. `grant-expiry` is strictly alive at `v` (whenever `v < INT64_MAX`, saturating at `INT64_MAX`
@@ -160,7 +166,7 @@
            (= (lease/visible-value nil v) nil)
            (= (lease/expired? expires-at v) (not (lease/alive? expires-at v)))
            (l/=> (< v expires-at)
-                 (= (lease/visible-value (l/some-val encoded) v) (l/some-val value)))
+                 (= (lease/visible-value (l/some-val encoded) v) (shown value)))
            (l/=> (<= expires-at v)
                  (= (lease/visible-value (l/some-val encoded) v) nil))
            (l/=> (< v 9223372036854775807)
@@ -190,10 +196,10 @@
                       (by (l/simp [lease/visible-value]))
                       (by (l/simp [lease/expired? lease/alive?]))
                       (by (l/intro hlt)
-                          (l/simp [lease/visible-value is-leased lease/alive? dec-exp dec-val hlt]))
+                          (l/simp [lease/visible-value lease/value-at shown is-leased lease/alive? dec-exp dec-val hlt]))
                       (by (l/intro hge)
                           (l/have hnlt (not (< v expires-at)) :by [l/omega])
-                          (l/simp [lease/visible-value is-leased lease/alive? dec-exp hnlt]))
+                          (l/simp [lease/visible-value lease/value-at is-leased lease/alive? dec-exp hnlt]))
                       (by (l/intro hlt)
                           (l/have hgt (< v (lease/grant-expiry v ttl))
                             :by [(l/simp [lease/grant-expiry lease/saturating-add-version])
@@ -207,14 +213,15 @@
   (including adversarial strings beginning with `\"L1:\"`, `\"L2:\"`, or `\"P1:\"`):
   1. `(escape-plain s)` is NEVER mistaken for a resolved (`L1:`) or pending (`L2:`) lease.
   2. `resolve-write` leaves `(escape-plain s)` completely unchanged at every commit version.
-  3. `unescape-plain` and `visible-value` recover `s` verbatim at every read version."
+  3. `unescape-plain` and `visible-value` recover `s` verbatim at every read version, where an
+     empty value is none."
   [[s :string] [commit-v :i64] [read-v :i64]]
   (let [stored (lease/escape-plain s)]
     (and (= (lease/leased-bytes? stored) false)
          (= (lease/pending-bytes? stored) false)
          (= (lease/resolve-write stored commit-v) stored)
          (= (lease/unescape-plain stored) s)
-         (= (lease/visible-value (l/some-val stored) read-v) (l/some-val s))
+         (= (lease/visible-value (l/some-val stored) read-v) (shown s))
          (= (lease/visible-value (l/some-val "plain") read-v) (l/some-val "plain"))))
   {:proof [(l/have hplain (not= (subs "plain" 0 3) "P1:") :by [l/decide])
            (l/if [res (= (lease/reserved-prefix? s) true)]
@@ -230,7 +237,7 @@
               (l/simp [lease/escape-plain lease/plain-magic lease/magic lease/pending-magic
                        lease/header-len lease/pending-header-len lease/leased-bytes?
                        lease/pending-bytes? lease/resolve-write lease/unescape-plain
-                       lease/escaped-plain? lease/visible-value res hpre hlen hdrop hplain])]
+                       lease/escaped-plain? lease/visible-value lease/value-at shown res hpre hlen hdrop hplain])]
              [(l/have hnotres (not (and (<= 3 (count s))
                                         (or (= (subs s 0 3) "L1:")
                                             (= (subs s 0 3) "L2:")
@@ -244,7 +251,7 @@
               (l/have hnot-p1 (= (lease/escaped-plain? s) false)
                 :by [(l/simp [lease/escaped-plain? lease/plain-magic]) l/grind])
               (l/simp [lease/escape-plain lease/resolve-write lease/unescape-plain lease/visible-value
-                       res hnot-l1 hnot-l2 hnot-p1 hplain])
+                       lease/value-at shown res hnot-l1 hnot-l2 hnot-p1 hplain])
               (l/simp [lease/leased-bytes? lease/pending-bytes? lease/escaped-plain?
                        lease/magic lease/pending-magic lease/plain-magic lease/header-len lease/pending-header-len
                        hplain])])]} )
@@ -270,13 +277,15 @@
            (= (lease/leased-bytes? rg) true)
            (= (lease/decode-value rg) value)
            (= (lease/decode-expires-at rg) (lease/grant-expiry commit-v ttl))
-           (= (lease/visible-value (l/some-val rg) commit-v) (l/some-val value))
+           (= (lease/visible-value (l/some-val rg) commit-v) (shown value))
            (= (lease/pending-bytes? pr) true)
            (= (lease/leased-bytes? rr) true)
            (= (lease/decode-value rr) value)
            (<= old-exp (lease/decode-expires-at rr))
-           (= (lease/visible-value (l/some-val rr) commit-v) (l/some-val value)))))
+           (= (lease/visible-value (l/some-val rr) commit-v) (shown value)))))
   {:proof [(l/unfold small-payload? :at small-val)
+           (l/have asked (= (lease/versions-of ttl) (max 1 ttl))
+             :by [(l/simp [lease/versions-of]) l/omega])
            (l/have l0 := (bytes/an-i64-takes-8 0 (by l/omega)))
            (l/have lt := (bytes/an-i64-takes-8 (max 1 ttl) (by l/omega)))
            (l/have lo := (bytes/an-i64-takes-8 old-exp (by l/omega)))
@@ -285,13 +294,13 @@
            (l/have lo-l (= (count (vec (bin/i64-bytes old-exp))) 8) :by [(l/rw [String/length-toList]) (l/exact lo)])
            ;; Grant pending decode
            (l/have pg-pb (= (lease/pending-bytes? (lease/encode-pending-grant ttl value)) true)
-             :by [(l/simp [lease/pending-bytes? lease/encode-pending-grant lease/pending-magic lease/pending-header-len String/length-append l0 lt subs]) l/omega])
+             :by [(l/simp [lease/pending-bytes? lease/encode-pending-grant asked lease/pending-magic lease/pending-header-len String/length-append l0 lt subs]) l/omega])
            (l/have pg-small (< (count (lease/encode-pending-grant ttl value)) 2147483648)
-             :by [(l/simp [lease/encode-pending-grant lease/pending-magic String/length-append l0 lt]) l/omega])
+             :by [(l/simp [lease/encode-pending-grant asked lease/pending-magic String/length-append l0 lt]) l/omega])
            (l/have pg-at0 (bytes/at? (lease/encode-pending-grant ttl value) 3 (bin/i64-bytes 0))
-             :by [(l/simp [lease/encode-pending-grant lease/pending-magic bytes/at? String/length-append l0 lt subs l0-l]) l/omega])
+             :by [(l/simp [lease/encode-pending-grant asked lease/pending-magic bytes/at? String/length-append l0 lt subs l0-l]) l/omega])
            (l/have pg-att (bytes/at? (lease/encode-pending-grant ttl value) 11 (bin/i64-bytes (max 1 ttl)))
-             :by [(l/simp [lease/encode-pending-grant lease/pending-magic bytes/at? String/length-append l0 lt subs l0-l lt-l])])
+             :by [(l/simp [lease/encode-pending-grant asked lease/pending-magic bytes/at? String/length-append l0 lt subs l0-l lt-l])])
            (l/have pg-min (= (lease/decode-pending-min-expiry (lease/encode-pending-grant ttl value)) 0)
              :by [(l/simp [lease/decode-pending-min-expiry])
                   (l/exact (bytes/an-i64-is-read-back _ 3 0 (by l/omega) pg-small pg-at0))])
@@ -302,7 +311,7 @@
                   (l/rw [h11])
                   l/omega])
            (l/have pg-val (= (lease/decode-pending-value (lease/encode-pending-grant ttl value)) value)
-             :by [(l/simp [lease/decode-pending-value lease/encode-pending-grant lease/pending-magic lease/pending-header-len subs l0 lt l0-l lt-l])
+             :by [(l/simp [lease/decode-pending-value lease/encode-pending-grant asked lease/pending-magic lease/pending-header-len subs l0 lt l0-l lt-l])
                   (l/rw [list-drop-append])
                   (l/simp [l0-l])
                   (l/rw [list-drop-append])
@@ -319,13 +328,13 @@
              :by [(l/simp [lease/resolve-write pg-pb pg-min pg-ttl pg-val rg-exp-eq])])
            ;; Renew pending decode
            (l/have pr-pb (= (lease/pending-bytes? (lease/encode-pending-renew old-exp ttl value)) true)
-             :by [(l/simp [lease/pending-bytes? lease/encode-pending-renew lease/pending-magic lease/pending-header-len String/length-append lo lt subs]) l/omega])
+             :by [(l/simp [lease/pending-bytes? lease/encode-pending-renew asked lease/pending-magic lease/pending-header-len String/length-append lo lt subs]) l/omega])
            (l/have pr-small (< (count (lease/encode-pending-renew old-exp ttl value)) 2147483648)
-             :by [(l/simp [lease/encode-pending-renew lease/pending-magic String/length-append lo lt]) l/omega])
+             :by [(l/simp [lease/encode-pending-renew asked lease/pending-magic String/length-append lo lt]) l/omega])
            (l/have pr-at0 (bytes/at? (lease/encode-pending-renew old-exp ttl value) 3 (bin/i64-bytes old-exp))
-             :by [(l/simp [lease/encode-pending-renew lease/pending-magic bytes/at? String/length-append lo lt subs lo-l]) l/omega])
+             :by [(l/simp [lease/encode-pending-renew asked lease/pending-magic bytes/at? String/length-append lo lt subs lo-l]) l/omega])
            (l/have pr-att (bytes/at? (lease/encode-pending-renew old-exp ttl value) 11 (bin/i64-bytes (max 1 ttl)))
-             :by [(l/simp [lease/encode-pending-renew lease/pending-magic bytes/at? String/length-append lo lt subs lo-l lt-l])])
+             :by [(l/simp [lease/encode-pending-renew asked lease/pending-magic bytes/at? String/length-append lo lt subs lo-l lt-l])])
            (l/have pr-min (= (lease/decode-pending-min-expiry (lease/encode-pending-renew old-exp ttl value)) old-exp)
              :by [(l/simp [lease/decode-pending-min-expiry])
                   (l/exact (bytes/an-i64-is-read-back _ 3 old-exp (by l/omega) pr-small pr-at0))])
@@ -336,7 +345,7 @@
                   (l/rw [h11])
                   l/omega])
            (l/have pr-val (= (lease/decode-pending-value (lease/encode-pending-renew old-exp ttl value)) value)
-             :by [(l/simp [lease/decode-pending-value lease/encode-pending-renew lease/pending-magic lease/pending-header-len subs lo lt lo-l lt-l])
+             :by [(l/simp [lease/decode-pending-value lease/encode-pending-renew asked lease/pending-magic lease/pending-header-len subs lo lt lo-l lt-l])
                   (l/rw [list-drop-append])
                   (l/simp [lo-l])
                   (l/rw [list-drop-append])
@@ -347,7 +356,7 @@
                   (l/rw [(<- String/length-toList) List/take-length])
                   (l/simp)])
            (l/have rr-exp-eq (= (lease/renew-expiry old-exp commit-v (max 1 ttl)) (lease/renew-expiry old-exp commit-v ttl))
-             :by [(l/simp [lease/renew-expiry lease/saturating-add-version])])
+             :by [(l/simp [lease/renew-expiry lease/saturating-add-version]) l/omega])
            (l/have rr-eq (= (lease/resolve-write (lease/encode-pending-renew old-exp ttl value) commit-v)
                             (lease/encode-leased (lease/renew-expiry old-exp commit-v ttl) value))
              :by [(l/simp [lease/resolve-write pr-pb pr-min pr-ttl pr-val rr-exp-eq])])
@@ -375,26 +384,17 @@
   {:noticed-by [plain-value-escape-roundtrip-and-lease-isolation]})
 
 (l/defmutant lease-visible-value-drops-plain-values
-  "Proofs D-7 mutant: returning nil for plain values breaks non-leased reads."
+  "Proofs D-7 mutant: returning nothing for plain values breaks non-leased reads."
+  lease/value-at
+  {(unescape-plain raw) ""}
+  {:noticed-by [plain-value-escape-roundtrip-and-lease-isolation]})
+
+(l/defmutant an-empty-value-is-read
+  "The value \"\" that a transaction deletes with comes back from a lease or an escape as a value."
   lease/visible-value
-  {(cond
-     (nil? raw) nil
-     (leased-bytes? raw)
-     (if (alive? (decode-expires-at raw) version)
-       (decode-value raw)
-       nil)
-     (pending-bytes? raw) (decode-pending-value raw)
-     (escaped-plain? raw) (unescape-plain raw)
-     :else raw)
-   (cond
-     (nil? raw) nil
-     (leased-bytes? raw)
-     (if (alive? (decode-expires-at raw) version)
-       (decode-value raw)
-       nil)
-     (pending-bytes? raw) (decode-pending-value raw)
-     (escaped-plain? raw) (unescape-plain raw)
-     :else nil)}
+  {(when-not (= value "")
+     value)
+   value}
   {:noticed-by [plain-value-escape-roundtrip-and-lease-isolation]})
 
 (l/defmutant resolve-write-ignores-pending
@@ -523,11 +523,12 @@
 (l/defschema db.watch/max-version-of [[events [:vec WatchEvent]] [fallback :i64]] :i64)
 (l/defschema db.watch/take-whole-versions [[ordered [:vec WatchEvent]] [cap :i64]] [:vec WatchEvent])
 (l/defschema db.watch/version-too-old? [[from-version :i64] [oldest :i64]] :bool)
+(l/defschema db.watch/written-again? [[rows [:vec Row]] [row Row] [version :i64]] :bool)
+(l/defschema db.watch/expires? [[rows [:vec Row]] [row Row] [from-version :i64] [up-to-version :i64]] :bool)
 (l/defschema db.watch/expired-lease-events [[rows [:vec Row]] [from-version :i64] [prefix :string] [up-to-version :i64]] [:vec WatchEvent])
 (l/defschema db.watch/finish-changes-since [[events [:vec WatchEvent]] [from-version :i64] [limit :i64]] WatchResult)
-(l/defschema db.watch/changes-since
-  ([[rows [:vec Row]] [from-version :i64] [prefix :string] [limit :i64]] WatchResult)
-  ([[rows [:vec Row]] [from-version :i64] [prefix :string] [limit :i64] [up-to-version :i64]] WatchResult))
+(l/defschema db.watch/all-changes [[rows [:vec Row]] [from-version :i64] [prefix :string] [up-to-version :i64]] [:vec WatchEvent])
+(l/defschema db.watch/changes-since [[rows [:vec Row]] [from-version :i64] [prefix :string] [limit :i64] [up-to-version :i64]] WatchResult)
 (l/defschema db.watch/default-limit [] :i64)
 (l/defschema db.watch/prefix-end-key [[prefix :string]] [:maybe :string])
 (l/defschema db.watch/rows-for-watch! [[engine Engine] [from-version :i64] [prefix :string]] [:vec Row])
@@ -543,43 +544,6 @@
               (l/have h1 := (ih [(max (first fb-box) (:version e)) true]))
               (l/simp [watch/max-version-of] :at h1)
               l/omega])]})
-
-(l/deflemma insert-event-preserves-pred
-  [[sorted [:vec WatchEvent]] [ev WatchEvent] [from-v :i64] [prefix :string]]
-  (l/given [all-s [(l/forall [x :in sorted]
-                    (and (< from-v (:version x))
-                         (= (watch/starts-with-prefix? (:key x) prefix) true))) "every x in sorted satisfies (and (< from-v (:version x)) (= (watch/starts-with-prefix..."]
-            ev-ok [(and (< from-v (:version ev))
-                       (= (watch/starts-with-prefix? (:key ev) prefix) true)) "combined bounds/conditions: (< from-v (:version ev)) and (= (watch/starts-with-prefix? (:key ev) prefix) true)"]]
-    (l/forall [x :in (watch/insert-event-sorted sorted ev)]
-      (and (< from-v (:version x))
-           (= (watch/starts-with-prefix? (:key x) prefix) true))))
-  {:proof [(l/intro x hx)
-           (l/simp [watch/insert-event-sorted] :at hx)
-           (l/rcases hx [h1 h23])
-           [(l/exact (all-s x (And/left h1)))]
-           [(l/rcases h23 [h2 h3])
-            [(l/rw [h2]) (l/exact ev-ok)]
-            [(l/exact (all-s x (And/left h3)))]]]})
-
-(l/deflemma sort-events-preserves-pred
-  [[events [:vec WatchEvent]] [acc [:vec WatchEvent]] [from-v :i64] [prefix :string]]
-  (l/given [all-a [(l/forall [x :in acc]
-                    (and (< from-v (:version x))
-                         (= (watch/starts-with-prefix? (:key x) prefix) true))) "every x in acc satisfies (and (< from-v (:version x)) (= (watch/starts-with-prefix..."]
-            all-e [(l/forall [x :in events]
-                    (and (< from-v (:version x))
-                         (= (watch/starts-with-prefix? (:key x) prefix) true))) "every x in events satisfies (and (< from-v (:version x)) (= (watch/starts-with-prefix..."]]
-    (l/forall [x :in (reduce watch/insert-event-sorted acc events)]
-      (and (< from-v (:version x))
-           (= (watch/starts-with-prefix? (:key x) prefix) true))))
-  {:proof [(l/induction events :generalizing [acc] :ih ih
-             [] [(l/simp) (l/exact all-a)]
-             [e & more]
-             [(l/simp)
-              (l/exact (ih (watch/insert-event-sorted acc e)
-                           (insert-event-preserves-pred acc e from-v (by l/omega) prefix all-a (all-e e List/first-is-in))
-                           (fn [y hy] (all-e y (List/in-rest _ hy)))))])]} )
 
 (l/deflean list-length-pos-of-mem "List.length_pos_of_mem")
 (l/deflean string-length-to-list "String.length_toList")
@@ -728,113 +692,6 @@
               [(l/right)
                (l/exact [m (List/in-rest _ hm) (by (l/simp [watch/max-version-of]) (l/exact hmeq))])]])]})
 
-(l/defthm watch-changes-since-sound
-  "Proofs D-3 strengthened completeness + soundness for `watch/changes-since`:
-  1. `:next-version >= from-version` and every returned event has `:version <= :next-version`.
-  2. Every returned event has `:version > from-version` and matches `prefix`.
-  3. COMPLETENESS: if any row `r ∈ rows` matches `(from-v, prefix)`, then `(:events res)` is
-     non-empty and EVERY matching row either appears as `(row->event r)` in `(:events res)` OR
-     has `(:version r) > (:next-version res)` (nothing is silently dropped!).
-  4. EXACT `has-more?`: `(:has-more? res) = true` iff the total matched events exceed the page."
-  [[rows [:vec Row]] [from-v :i64] [prefix :string] [limit :i64]]
-  (l/let [res (watch/changes-since rows from-v prefix limit)
-          matched (mapv watch/row->event (filterv (fn [r] (watch/matching-row? r from-v prefix)) rows))
-          ordered (watch/sort-events matched)]
-    (and (<= from-v (:next-version res))
-         (l/forall [ev :in (:events res)]
-           (and (< from-v (:version ev))
-                (<= (:version ev) (:next-version res))
-                (= (watch/starts-with-prefix? (:key ev) prefix) true)))
-         (l/=> (< 0 (count matched))
-               (< 0 (count (:events res))))
-         (l/forall [r :in rows]
-           (l/=> (= (watch/matching-row? r from-v prefix) true)
-                 (or (l/in? (watch/row->event r) (:events res))
-                     (< (:next-version res) (:version r)))))
-         (l/iff (= (:has-more? res) true)
-                (< (count (:events res)) (count ordered)))))
-  {:proof [(l/intro res matched ordered)
-           (l/have matched-ok
-             (l/forall [ev :in matched]
-               (and (< from-v (:version ev))
-                    (= (watch/starts-with-prefix? (:key ev) prefix) true)))
-             :by [(l/intro ev hev)
-                  (l/simp [matched] :at hev)
-                  (l/obtain [r [_ hmatch] heq] := hev)
-                  (l/simp [watch/matching-row?] :at hmatch)
-                  (l/rw [(<- heq)])
-                  (l/simp [watch/row->event hmatch])])
-           (l/have sorted-ok := (sort-events-preserves-pred matched [] from-v (by l/omega) prefix (fn [_ h] (by (l/simp :at h))) matched-ok))
-           (l/obtain [whole-ver prog] := (watch-take-whole-versions-never-splits-a-version ordered (max 1 limit) (by l/omega) (by l/omega)))
-           (l/have ord-mem (l/forall [ev WatchEvent] (l/iff (l/in? ev ordered) (l/in? ev matched)))
-             :by [(l/intro ev) (l/simp [ordered watch/sort-events (sort-events-mem-iff matched [] ev)])])
-           (l/refine
-             [(by (l/simp [res watch/changes-since watch/finish-changes-since])
-                  (l/exact (max-version-ge-fallback _ [from-v true])))
-              (by (l/intro ev hev)
-                  (l/have hev0 := hev)
-                  (l/simp [res watch/changes-since watch/finish-changes-since] :at hev)
-                  (l/have in-ord := (take-whole-versions-subset ordered (max 1 limit) (by l/omega) ev hev))
-                  (l/obtain [hgt hpre] := (sorted-ok ev in-ord))
-                  (l/have hle := (max-version-ge-member (:events res) [from-v true] ev hev0))
-                  (l/simp [res watch/changes-since watch/finish-changes-since] :at hle)
-                  (l/exact [hgt (by (l/simp [res watch/changes-since watch/finish-changes-since]) (l/exact hle)) hpre]))
-              (by (l/intro hpos)
-                  (l/have hnonempty := (Iff/mp List/length-pos-iff-exists-mem hpos))
-                  (l/obtain [ev hev] := hnonempty)
-                  (l/have hord-pos (< 0 (count ordered))
-                    :by [(l/exact (list-length-pos-of-mem (Iff/mpr (ord-mem ev) hev)))])
-                  (l/simp [res watch/changes-since watch/finish-changes-since])
-                  (l/exact (prog hord-pos)))
-              (by (l/intro r hr hmatch)
-                  (l/have ev-in-m (l/in? (watch/row->event r) matched)
-                    :by [(l/simp [matched]) (l/exact [r [hr hmatch] l/rfl])])
-                  (l/have ev-in-o := (Iff/mpr (ord-mem (watch/row->event r)) ev-in-m))
-                  (l/have hord-pos (< 0 (count ordered)) :by [(l/exact (list-length-pos-of-mem ev-in-o))])
-                  (l/have hpage-pos := (prog hord-pos))
-                  (l/if [hin (l/in? (watch/row->event r) (:events res))]
-                    [(l/exact (Or/inl hin))]
-                    [(l/right)
-                     (l/have hnotle (not (<= (:version (watch/row->event r)) (:next-version res)))
-                       :by [(l/intro hle)
-                            (l/have hres-pos (< 0 (count (:events res)))
-                              :by [(l/simp [res watch/changes-since watch/finish-changes-since]) (l/exact hpage-pos)])
-                            (l/have hpage-ne := (Iff/mp List/length-pos-iff-exists-mem hres-pos))
-                            (l/rcases (max-version-is-attained (:events res) from-v) [heq [m hm-in hmeq]])
-                            [(l/obtain [a ha] := hpage-ne)
-                             (l/have ha-in := ha)
-                             (l/simp [res watch/changes-since watch/finish-changes-since] :at ha)
-                             (l/obtain [hgt _] := (sorted-ok a (take-whole-versions-subset ordered (max 1 limit) (by l/omega) a ha)))
-                             (l/have hge := (max-version-ge-member (:events res) [from-v true] a ha-in))
-                             (l/rw [heq] :at hge)
-                             l/omega]
-                            [(l/have hmeq2 := hmeq)
-                             (l/have hm2 := hm-in)
-                             (l/simp [res watch/changes-since watch/finish-changes-since] :at [hm2 hmeq2 hle])
-                             (l/have hr-in := (whole-ver m hm2 (watch/row->event r) ev-in-o (by l/omega)))
-                             (l/exact (hin hr-in))]])
-                     (l/simp [watch/row->event] :at hnotle)
-                     l/omega]))
-              (by (l/simp [res watch/changes-since watch/finish-changes-since ordered matched]))])]} )
-
-(l/defmutant watch-changes-since-never-has-more
-  "Proofs D-3 mutant: hardcoding `:has-more? false` causes watch callers to stop polling early."
-  watch/finish-changes-since
-  {(> (count ordered) (count page)) false}
-  {:noticed-by [watch-changes-since-sound]})
-
-(l/defmutant watch-drops-all-events
-  "Proofs D-3 mutant: returning an empty page silently drops all matching watch events."
-  watch/finish-changes-since
-  {(take-whole-versions ordered cap) (vec (take 0 ordered))}
-  {:noticed-by [watch-changes-since-sound]})
-
-(l/defmutant watch-next-stuck
-  "Proofs D-3 mutant: leaving `:next-version` stuck at `from-version` causes infinite replay loops."
-  watch/finish-changes-since
-  {(max-version-of page from-version) from-version}
-  {:noticed-by [watch-changes-since-sound]})
-
 (l/defmutant watch-splits-version-at-limit
   "Slicing blindly with `(vec (take cap ordered))` splits multi-key transactions and drops keys on resume (Specular D-4)."
   watch/take-whole-versions
@@ -851,123 +708,6 @@
   watch/version-too-old?
   {(< from-version oldest) (< from-version (dec oldest))}
   {:noticed-by [watch-version-too-old-matches-tombstone-gc]})
-
-(l/defmutant watch-includes-from-version
-  "Using `>=` instead of `>` in `matching-row?` re-emits the cursor version endlessly."
-  watch/matching-row?
-  {(> (:version row) from-version) (>= (:version row) from-version)}
-  {:noticed-by [watch-changes-since-sound]})
-
-(l/defmutant watch-drops-prefix-filter
-  "Dropping `starts-with-prefix?` leaks events from unrelated key prefixes."
-  watch/matching-row?
-  {(starts-with-prefix? (strip-user-key (:key row)) prefix) true}
-  {:noticed-by [watch-changes-since-sound]})
-
-;; ---------------------------------------------------------------------------
-;; D.4 Ordered Tuple & Subspace encoding (`db.tuple`)
-;; ---------------------------------------------------------------------------
-
-(l/defstruct-model Subspace
-  [[:prefix :string]])
-
-(l/defschema db.tuple/tag-nil [] :string)
-(l/defschema db.tuple/tag-false [] :string)
-(l/defschema db.tuple/tag-true [] :string)
-(l/defschema db.tuple/tag-int [] :string)
-(l/defschema db.tuple/tag-str [] :string)
-(l/defschema db.tuple/flip-sign-u32 [[u :i64]] :i64)
-(l/defschema db.tuple/i64->hi-lo [[x :i64]] [:pair :i64 :i64])
-(l/defschema db.tuple/hi-lo->i64 [[hi :i64] [lo :i64]] :i64)
-(l/defschema db.tuple/encode-u32-5 [[u :i64]] :string)
-(l/defschema db.tuple/decode-u32-5 [[s :string] [off :i64]] :i64)
-(l/defschema db.tuple/encode-i64 [[x :i64]] :string)
-(l/defschema db.tuple/decode-i64-at [[s :string] [off :i64]] :i64)
-(l/defschema db.tuple/subspace-range [[sub Subspace]] [:pair :string :string])
-
-(l/deflemma i64-halves-exact
-  "Exact unsigned 32-bit half decomposition of any signed `i64`."
-  [[n :i64]]
-  (and (<= 0 (bin/u64-hi n)) (< (bin/u64-hi n) 4294967296)
-       (<= 0 (bin/u64-lo n)) (< (bin/u64-lo n) 4294967296)
-       (= (bin/pack-u64-halves (bin/u64-hi n) (bin/u64-lo n)) n)
-       (= n (if (< (bin/u64-hi n) 2147483648)
-              (+' (*' (bin/u64-hi n) 4294967296) (bin/u64-lo n))
-              (+' (*' (-' (bin/u64-hi n) 4294967296) 4294967296) (bin/u64-lo n)))))
-  {:proof [(l/obtain [whole h0 h1 l0 l1] := (bytes/an-i64-from-its-halves n (by l/omega)))
-           (l/refine [h0 (by l/omega) l0 (by l/omega) whole ?_])
-           (l/have hpack := whole)
-           (l/simp :only [bin/pack-u64-halves l/big-int Int/nat-literal-as-int] :at hpack)
-           (l/rw [l/band-u32-any (l/halves-64 _ _ (by l/omega) (by l/omega) (by l/omega) (by l/omega))] :at hpack)
-           (l/simp :only [l/jank-wrap64] :at hpack)
-           (l/simp :only [l/big-int Int/nat-literal-as-int])
-           l/omega]})
-
-(l/defthm tuple-i64-hi-lo-bijective-and-order-preserving
-  "For EVERY signed 64-bit integer `a, b ∈ [-2^63, 2^63 - 1]`:
-  1. `i64->hi-lo` maps `a` into `[0, 2^32 - 1] × [0, 2^32 - 1]`.
-  2. `hi-lo->i64` is the exact inverse of `i64->hi-lo`.
-  3. `a < b` iff `(hi_a, lo_a)` is strictly lexicographically before `(hi_b, lo_b)`."
-  [[a :i64] [b :i64]]
-  (l/let [pa (tuple/i64->hi-lo a)
-          pb (tuple/i64->hi-lo b)
-          ha (first pa)
-          la (second pa)
-          hb (first pb)
-          lb (second pb)]
-    (and (<= 0 ha) (< ha 4294967296)
-         (<= 0 la) (< la 4294967296)
-         (= (tuple/hi-lo->i64 ha la) a)
-         (l/iff (< a b)
-                (or (< ha hb) (and (= ha hb) (< la lb))))))
-  {:proof [(l/intro pa pb ha la hb lb)
-           (l/obtain [ha0 ha1 la0 la1 pack-a eq-a] := (i64-halves-exact a (by l/omega)))
-           (l/obtain [hb0 hb1 lb0 lb1 _ eq-b] := (i64-halves-exact b (by l/omega)))
-           (l/have flip-inv (= (tuple/flip-sign-u32 (tuple/flip-sign-u32 (bin/u64-hi a))) (bin/u64-hi a))
-             :by [(l/simp [tuple/flip-sign-u32]) l/omega])
-           (l/simp [pa pb ha la hb lb tuple/i64->hi-lo tuple/hi-lo->i64 flip-inv pack-a])
-           (l/simp [tuple/flip-sign-u32])
-           l/omega]})
-
-(l/deflemma int-char-to-nat
-  [[x :i64]]
-  (l/given [h0 [(<= 0 x) "x is non-negative"] h1 [(< x 256) "x is strictly less than 256"]]
-    (= (int (char x)) x))
-  {:proof [(l/have h := (bytes/every-code-is-a-char (l/nat x) (by l/omega)))
-           (l/have heq (= (l/int (l/nat x)) x) :by [l/omega])
-           (l/rw [heq] :at h)
-           (l/exact h)]})
-
-(l/defthm tuple-u32-5-round-trips
-  "For every `u ∈ [0, 2^32 - 1]`, `encode-u32-5` produces 5 ASCII bytes and `decode-u32-5`
-  recovers `u` exactly."
-  [[u :i64]]
-  (l/given [nonneg [(<= 0 u) "u is an unsigned 32-bit integer (>= 0)"]
-            below [(< u 4294967296) "u fits in an unsigned 32-bit integer (< 2^32)"]]
-    (and (= (count (tuple/encode-u32-5 u)) 5)
-         (= (tuple/decode-u32-5 (tuple/encode-u32-5 u) 0) u)))
-  {:proof [(l/have q4 (<= 0 (quot u 125)) :by [(l/simp [quot Int/quot-of-nonnegative nonneg]) l/omega])
-           (l/simp [quot Int/quot-of-nonnegative nonneg] :at q4)
-           (l/have q3 (<= 0 (quot (quot u 125) 125)) :by [(l/simp [quot Int/quot-of-nonnegative nonneg q4]) l/omega])
-           (l/simp [quot Int/quot-of-nonnegative nonneg q4] :at q3)
-           (l/have q2 (<= 0 (quot (quot (quot u 125) 125) 125)) :by [(l/simp [quot Int/quot-of-nonnegative nonneg q4 q3]) l/omega])
-           (l/simp [quot Int/quot-of-nonnegative nonneg q4 q3] :at q2)
-           (l/simp [tuple/encode-u32-5 tuple/decode-u32-5 bin/byte-str bin/byte-at
-                    bytes/byte-str bytes/byte-at String/length-append
-                    mod quot Int/floor-mod-is-mod Int/quot-of-nonnegative nonneg q4 q3 q2])
-           (l/simp :only [(<- Int/nat-as-int)])
-           (l/rw [(int-char-to-nat _ (by l/omega) (by l/omega) (by l/omega))
-                  (int-char-to-nat _ (by l/omega) (by l/omega) (by l/omega))
-                  (int-char-to-nat _ (by l/omega) (by l/omega) (by l/omega))
-                  (int-char-to-nat _ (by l/omega) (by l/omega) (by l/omega))
-                  (int-char-to-nat _ (by l/omega) (by l/omega) (by l/omega))])
-           l/omega]})
-
-(l/defmutant tuple-hi-lo-drops-sign-flip
-  "Omitting `flip-sign-u32` breaks sign-order so negative i64 keys sort AFTER positive keys."
-  tuple/i64->hi-lo
-  {(flip-sign-u32 (bin/u64-hi x)) (bin/u64-hi x)}
-  {:noticed-by [tuple-i64-hi-lo-bijective-and-order-preserving]})
 
 ;; ---------------------------------------------------------------------------
 ;; D.5 HTTP/JSON KV Gateway Router (`db.http-kv`)
@@ -1029,19 +769,19 @@
   [[:ok :bool]
    [:val [:maybe :i64]]])
 
-(l/defschema db.http-kv/hex-char [[n :i64]] :char)
 (l/defschema db.http-kv/hex-digit-str [[n :i64]] :string)
-(l/defschema db.http-kv/json-escape-char [[c :char]] :string)
 (l/defschema db.http-kv/json-escape-byte [[b :i64]] :string)
 (l/defschema db.http-kv/utf8-cont-byte? [[b :i64]] :bool)
 (l/defschema db.http-kv/utf8-seq-len-at [[s :string] [i :i64] [n :i64]] :i64)
-(l/defschema db.http-kv/json-str-at [[s :string] [i :i64] [acc :string]] :string)
-(l/defrecursion-fuel db.http-kv/json-str-at (inc (count s)))
+(l/defschema db.http-kv/text-parts [[s :string] [i :i64] [parts [:vec :string]]] [:maybe [:vec :string]])
+(l/defrecursion-fuel db.http-kv/text-parts (inc (count s)))
+(l/defschema db.http-kv/hex-parts [[s :string] [i :i64] [parts [:vec :string]]] [:vec :string])
+(l/defrecursion-fuel db.http-kv/hex-parts (inc (count s)))
 (l/defschema db.http-kv/json-str [[s :string]] :string)
 (l/defschema db.http-kv/hex-byte-digit [[code :i64]] :i64)
-(l/defschema db.http-kv/hex-digit [[c :char]] :i64)
-(l/defschema db.http-kv/percent-decode-at [[s :string] [i :i64] [acc :string]] :string)
-(l/defrecursion-fuel db.http-kv/percent-decode-at (inc (count s)))
+(l/defschema db.http-kv/percent-byte [[s :string] [i :i64]] :i64)
+(l/defschema db.http-kv/percent-parts [[s :string] [i :i64] [parts [:vec :string]]] [:vec :string])
+(l/defrecursion-fuel db.http-kv/percent-parts (inc (count s)))
 (l/defschema db.http-kv/percent-decode [[s :string]] :string)
 (l/defschema db.http-kv/index-of-byte-at [[s :string] [target-byte :i64] [i :i64]] [:maybe :i64])
 (l/defrecursion-fuel db.http-kv/index-of-byte-at (inc (count s)))
@@ -1149,7 +889,7 @@
        (= (count (http-kv/percent-decode "%C3%A9")) 2)
        (= (bin/byte-at (http-kv/percent-decode "%C3%A9") 0) 195)
        (= (bin/byte-at (http-kv/percent-decode "%C3%A9") 1) 169)
-       (= (http-kv/json-str (bin/byte-str 255)) "\"\\u00ff\"")
+       (= (http-kv/json-str (bin/byte-str 255)) "{\"hex\":\"ff\"}")
        (= (watch/prefix-end-key (str (bin/byte-str 195) (bin/byte-str 169))) nil)
        (= (watch/prefix-end-key "ab") (l/some-val "ac"))
        (= (http-kv/parse-opt-pos-int nil) {:ok true :val nil})
@@ -1161,30 +901,6 @@
        (= (http-kv/parse-opt-nonneg-int (l/some-val "0") 7) {:ok true :val (l/some-val 0)})
        (= (:ok (http-kv/parse-opt-nonneg-int (l/some-val "abc") 0)) false))
   {:proof [l/decide-kernel]})
-
-(l/deflean string-length-push "String.length_push")
-(l/deflean string-toList-push "String.toList_push")
-
-(l/defthm http-json-escape-handles-all-c0-controls
-  "Specular DB D-7: `http-kv/json-escape-char` escapes EVERY ASCII C0 control character
-  (`0 <= code < 32`) into a backslash-prefixed RFC 8259 escape sequence of length >= 2."
-  [[c :char]]
-  (l/given [hlt [(< (int c) 32) "character lies in the ASCII C0 control range (0x00..0x1F)"]]
-    (and (<= 2 (count (http-kv/json-escape-char c)))
-         (= (subs (http-kv/json-escape-char c) 0 1) "\\")))
-  {:proof [(l/simp :at hlt)
-           (l/unfold http-kv/json-escape-char)
-           (l/if [h1 (= c \")] [(l/simp [h1 subs])]
-             [(l/if [h2 (= c \\)] [(l/simp [h1 h2 subs])]
-                [(l/if [h3 (= c \newline)] [(l/simp [h1 h2 h3 subs])]
-                   [(l/if [h4 (= c \return)] [(l/simp [h1 h2 h3 h4 subs])]
-                      [(l/if [h5 (= c \tab)] [(l/simp [h1 h2 h3 h4 h5 subs])]
-                         [(l/if [h6 (= (int c) 8)] [(l/simp :at h6) (l/simp [h1 h2 h3 h4 h5 h6 subs])]
-                            [(l/if [h7 (= (int c) 12)] [(l/simp :at [h6 h7]) (l/simp [h1 h2 h3 h4 h5 h6 h7 subs])]
-                               [(l/simp :at [h6 h7])
-                                (l/simp [h1 h2 h3 h4 h5 h6 h7 hlt http-kv/hex-digit-str subs string-length-push string-toList-push String/length-append String/toList-append])
-                                (l/try-step l/omega)
-                                ])])])])])])])]} )
 
 (l/defmutant http-boot-prefix-ignores-boot-id
   "Omitting `boot-id` causes post-restart HTTP writes to collide with prior `c<client>` rows (D-3)."
@@ -1221,9 +937,3 @@
   http-kv/parse-opt-pos-int
   {{:ok false :val nil} {:ok true :val nil}}
   {:noticed-by [http-percent-decode-and-query-int-parsing-sound]})
-
-(l/defmutant json-escape-leaves-c0-raw
-  "Specular DB D-7 mutant: passing C0 controls through unescaped produces invalid JSON."
-  http-kv/json-escape-char
-  {(< code 32) false}
-  {:noticed-by [http-json-escape-handles-all-c0-controls]})

@@ -214,6 +214,56 @@ Found by an example run, when learners were put into the cluster theorem (`raft.
 - **Proved:** every cluster theorem of `raft.proof.node-safety`, now with learners and `promote-learner!` in it, and `outsider-never-counts`: an answer of a node that isn't a member never changes what may be committed.
 - **The mistake to avoid:** counting the learners' answers too. `raft.proof.node/counts-learners` puts it into the real function, and one server then commits 42 while the two others commit 43 in the same place.
 
+## 23. A confirmed learner could be lost (`raft.server`, `raft.ops`, `raft.core`)
+Found by an audit of the learners' own messages, with a TLA+ model of them, and then shown with the real server.
+- **Bug:** the learners had a file, messages and version numbers of their own, beside the log. After the client had heard `:ok`:
+  - a promotion took the learner off the list of every node before its log entry was committed. When the leader crashed then, the new one had it neither as a learner nor as a voter;
+  - `add-peer!` wrote the two files one after the other, and a crash in between lost the learner, too;
+  - a list in the file's older format was ignored by a new leader, and the next change wrote over it.
+
+  And a cluster of one node that started again with learners could never confirm a change of its members.
+- **Why the proofs missed it:** they had a model of that second protocol in which a change of the voters reached every node at once, so the runs that lose a learner weren't in it.
+- **Fix:** a change of the learners is an entry of the Raft log (`core/learner-change`), and the snapshot has them. The file, the two messages and the versions are gone. The reply of each membership request waits for the commit.
+- **Proved:** `raft.proof.members-safety/a-confirmed-change-of-members-lasts`, for voters and learners alike, in any run of the real code: once a node knows that the change is committed, each node that committed as much and each later leader goes by it, until a later change. `raft.proof.prod-rpc-safety/an-added-learner-is-confirmed-by-its-commit` is the reply's part.
+- **The mistakes to avoid:** looking for learners only in what is left of the log, leaving them out of the snapshot, and replying before the commit. Each is a mutant that fails.
+
+## 24. A late promise threw a healthy leader out (`raft.server`, `raft.protocol`)
+Found by an audit of the proofs' own limits, and then shown with the real server (`test/raft/vote_test.jank`).
+- **Bug:** a node asks before an election whether the others would vote for it (PreVote), and whoever hears a leader says no. But a yes that was true once could arrive much later, when a majority heard a leader again. The node counted it, took the others to a new term, and their leader had to go. Four things let it happen:
+  - a promise counted however long ago the node had asked;
+  - a leader whose own timer had run out said yes to others, as nobody sends a leader entries;
+  - a node that started again numbered its questions from 0, so a promise from before counted for the new ones;
+  - a node that had just won kept its old timer, so it was willing to promise its vote at once.
+- **Why the proofs missed it:** they had no clock that goes on for a whole cluster. That a node refuses while it hears a leader was proved, for one node and one moment.
+- **Fix:** a promise counts for one election timeout. A leader hears itself. A node that starts again begins its numbers with the time (`protocol/first-pre-vote`), and a new leader waits its whole timeout.
+- **Proved:** `raft.proof.elections-safety/a-leader-that-is-heard-is-left-alone`, with a clock, in any run of the real code: when a node asks for votes and no leader told it to, each majority of its members has one that heard no leader less than an election timeout before. `raft.proof.server-disk/a-server-that-starts-waits-for-a-leader` is the part of the real `new-server`.
+- **The mistakes to avoid:** each of the first three above, a question that keeps its number, a promise counted for any question, and entries that don't make a node wait. Each is a mutant that fails.
+
+## 25. A server hung up on somebody else (`raft.tcp`, `raft.tls`, `raft.rpc`, `raft.http-obs`)
+Found by an audit, and then shown over real sockets (`test/raft/doors_test.jank`).
+- **Bug:** the system gives the number of a closed connection to whatever the process opens next. Three lists kept such numbers after the connection was closed, and closed them once more later. By then the number could be a file, a link to another node, or another server's client:
+  - the metrics server kept everybody who ever got an answer, until it was closed itself;
+  - whoever was closed while it still waited for the rest of an answer stayed on the list of those who leave;
+  - an RPC server could be closed without its state, and then the requests that waited in it kept their connections' numbers.
+
+  The other way round, a client that had a part of its answer when the server was closed stayed connected, and never heard the end.
+- **Why the proofs missed it:** each was about one connection. None had a system that uses a number again.
+- **Fix:** one record of who came through which door (`guests/who-came-through`), and one way to close a door (`tcp/close-door!`, `tls/close-door!`). Closing takes a number off every list.
+- **Proved** (`raft.proof.doors`), with a system that may give any free number at any time, for whatever happens and in whichever order: `nobody-else-is-hung-up-on`, and `whoever-is-connected-came-through-an-open-door`: a server that is stopped leaves nobody behind. `raft.proof.tls-links` has the same for closing one link and one door with TLS.
+- **The mistakes to avoid:** a closed number that stays on the list of those who leave, or of those inside, and closing only the listener. Each is a mutant that fails.
+
+## 26. One byte now and then kept everybody out (`raft.guests`)
+Found by the same audit.
+- **Bug:** at most 256 who said nothing valid yet may be at a door, each for ten seconds without a word. But any byte started the ten seconds again, so 256 connections that sent one byte now and then kept every client out for good.
+- **Fix:** at a full door, whoever hasn't said anything valid after two seconds has to go, however much it said (`guests/overstays?`).
+- **Proved:** `raft.proof.guests/talking-keeps-no-place`, for any number of words at any times.
+
+## 27. An interrupted write counted as a broken disk (`raft.durable`)
+Found by an audit of what the theorems assume.
+- **Bug:** a signal can interrupt a write before anything is written. The code asked once more, and when that was interrupted too, it gave up as if the disk had failed. The theorem said that a write is whole or fails, and never why it may fail.
+- **Fix:** an interruption is no answer, and the write goes on for as long as it takes.
+- **Proved:** `raft.proof.posix-durable-safety/only-the-disk-stops-a-write`, however often it is interrupted.
+
 ## Typical Workflow
 1. Write or edit the real Raft code in `src/raft/*.jank`.
 2. Run a targeted Lean-side `l/search!` against the broken variant to verify the failure mode produces a concrete counterexample, and `:none-found` on the fix.

@@ -9,6 +9,9 @@
   - `GET /scan?from=<f>&end=<e>&limit=<n>&reverse=true&keys_only=true` -> JSON range scan
   - `GET /watch?from_version=<v>&prefix=<p>&limit=<n>` -> JSON prefix changefeed
 
+  Keys and values can be any bytes. An answer has a string for those that are UTF-8, and
+  {\"hex\":\"00ff\"} for others (json-str).
+
   100% non-blocking on the node's single-threaded event loop: writes queue onto
   `(:new (:requests node))` and respond as soon as Raft commits & applies them."
   (:require [clojure.string :as str]
@@ -31,38 +34,14 @@ extern \"C\" long raft_tcp_raw_recv_status();")
 ;; Pure HTTP query & JSON helpers (Lean-provable)
 ;; ---------------------------------------------------------------------------
 
-(defn hex-char
-  "Lowercase hexadecimal character for `n` in `[0, 15]`."
-  [n]
-  (nth (vec "0123456789abcdef") n))
-
 (defn hex-digit-str
   "Single lowercase ASCII hex digit string for `n` in `[0, 15]` (byte-safe)."
   [n]
   (subs "0123456789abcdef" n (+' n 1)))
 
-(defn json-escape-char
-  "Escape quotes, backslashes, and all C0 control bytes (`< 32`) as valid RFC 8259
-  JSON escape sequences (`\\b`, `\\f`, `\\n`, `\\r`, `\\t`, `\\u00XX`)."
-  [c]
-  (let [code (int c)]
-    (cond
-      (= c \") "\\\""
-      (= c \\) "\\\\"
-      (= c \newline) "\\n"
-      (= c \return) "\\r"
-      (= c \tab) "\\t"
-      (= code 8) "\\b"
-      (= code 12) "\\f"
-      (< code 32) (let [hi (hex-digit-str (quot code 16))
-                        lo (hex-digit-str (mod code 16))]
-                    (str "\\u00" hi lo))
-      :else (str c))))
-
 (defn json-escape-byte
-  "Byte-safe JSON escaper for a single byte `b` in `[0, 255]`: escapes quotes,
-  backslashes, C0 controls `< 32`, DEL `127`, and raw non-UTF-8 bytes `>= 128`
-  as `\\u00XX` without ever invoking UTF-8 codepoint decoding."
+  "How a JSON string says the ASCII byte `b`: quotes, backslashes and those that nobody sees
+  (below 32, and 127) are escaped."
   [b]
   (cond
     (= b 34) "\\\""
@@ -112,26 +91,34 @@ extern \"C\" long raft_tcp_raw_recv_status();")
 
       :else 0)))
 
-(defn json-str-at
-  "Byte-safe JSON string body builder from byte offset `i`: preserves valid UTF-8
-  sequences and escapes C0 controls / invalid non-UTF-8 bytes as `\\u00XX`, never
-  throwing on arbitrary binary payloads."
-  [s i acc]
-  (let [n (count s)]
-    (if (>= i n)
-      acc
-      (let [b (bin/byte-at s i)]
-        (if (< b 128)
-          (json-str-at s (+' i 1) (str acc (json-escape-byte b)))
-          (let [slen (utf8-seq-len-at s i n)]
-            (if (> slen 0)
-              (json-str-at s (+' i slen) (str acc (subs s i (+' i slen))))
-              (json-str-at s (+' i 1) (str acc (json-escape-byte b))))))))))
+(defn text-parts
+  "`parts` and those of the JSON string that says what is in `s` from the byte `i` on, or nil
+  when that isn't UTF-8."
+  [s i parts]
+  (if (>= i (count s))
+    parts
+    (let [b (bin/byte-at s i)
+          n (if (< b 128) 1 (utf8-seq-len-at s i (count s)))]
+      (cond
+        (< b 128) (recur s (+' i 1) (conj parts (json-escape-byte b)))
+        (pos? n) (recur s (+' i n) (conj parts (subs s i (+' i n))))
+        :else nil))))
+
+(defn hex-parts
+  "`parts` and the two digits of each byte of `s` from the byte `i` on."
+  [s i parts]
+  (if (>= i (count s))
+    parts
+    (let [b (bin/byte-at s i)]
+      (recur s (+' i 1) (conj parts (str (hex-digit-str (quot b 16)) (hex-digit-str (mod b 16))))))))
 
 (defn json-str
-  "Encode string `s` (including arbitrary non-UTF-8 bytes) as a valid RFC 8259 JSON string."
+  "What JSON says for the bytes `s`: a string when they are UTF-8. Others are none, so it says
+  them as {\"hex\":\"00ff\"}, and nobody takes them for text."
   [s]
-  (str "\"" (json-str-at s 0 "") "\""))
+  (if-let [parts (text-parts s 0 [])]
+    (str "\"" (str/join parts) "\"")
+    (str "{\"hex\":\"" (str/join (hex-parts s 0 [])) "\"}")))
 
 (defn hex-byte-digit
   "Value of hexadecimal ASCII byte `code` in `[0, 15]`, or `-1` if not a hex digit."
@@ -142,38 +129,30 @@ extern \"C\" long raft_tcp_raw_recv_status();")
     (and (>= code 97) (<= code 102)) (+ 10 (- code 97))
     :else -1))
 
-(defn hex-digit
-  "Value of hexadecimal ASCII char `c` in `[0, 15]`, or `-1` if not a hex digit."
-  [c]
-  (hex-byte-digit (int c)))
+(defn percent-byte
+  "The byte that `%XX` at the byte `i` of `s` says, or -1 when there is none."
+  [s i]
+  (if (and (= (bin/byte-at s i) 37) (< (+' i 2) (count s)))
+    (let [hi (hex-byte-digit (bin/byte-at s (+' i 1)))
+          lo (hex-byte-digit (bin/byte-at s (+' i 2)))]
+      (if (and (>= hi 0) (>= lo 0))
+        (+' (*' 16 hi) lo)
+        -1))
+    -1))
 
-(defn percent-decode-at
-  "Byte-safe recursive helper for `percent-decode` over raw string `s` at byte offset `i`:
-  emits raw bytes via `bin/byte-str` instead of `(char b)` so `%C3%A9` decodes to exact
-  UTF-8 `\"é\"` rather than double-encoded `\"Ã©\"`."
-  [s i acc]
-  (let [n (count s)]
-    (if (>= i n)
-      acc
-      (let [b (bin/byte-at s i)]
-        (cond
-          (= b 43)
-          (percent-decode-at s (+' i 1) (str acc " "))
-
-          (and (= b 37) (< (+' i 2) n))
-          (let [hi (hex-byte-digit (bin/byte-at s (+' i 1)))
-                lo (hex-byte-digit (bin/byte-at s (+' i 2)))]
-            (if (and (>= hi 0) (>= lo 0))
-              (percent-decode-at s (+' i 3) (str acc (bin/byte-str (+' (*' 16 hi) lo))))
-              (percent-decode-at s (+' i 1) (str acc (bin/byte-str b)))))
-
-          :else
-          (percent-decode-at s (+' i 1) (str acc (bin/byte-str b))))))))
+(defn percent-parts
+  "`parts` and the bytes that the part of a query `s` says from the byte `i` on, one by one."
+  [s i parts]
+  (cond
+    (>= i (count s)) parts
+    (= (bin/byte-at s i) 43) (recur s (+' i 1) (conj parts " "))
+    (>= (percent-byte s i) 0) (recur s (+' i 3) (conj parts (bin/byte-str (percent-byte s i))))
+    :else (recur s (+' i 1) (conj parts (bin/byte-str (bin/byte-at s i))))))
 
 (defn percent-decode
-  "Byte-safe URL query percent-decoder (`%XX` -> raw byte, `+` -> space)."
+  "What the part of a query `s` says: `%XX` is a byte, and `+` a space."
   [s]
-  (percent-decode-at s 0 ""))
+  (str/join (percent-parts s 0 [])))
 
 (defn split-path-query
   "Split `target` (e.g. `\"/kv?key=a&limit=5\"`) into `{:path \"/kv\" :query \"key=a&limit=5\"}`."
@@ -223,7 +202,7 @@ extern \"C\" long raft_tcp_raw_recv_status();")
   (cond
     (>= i (count s)) nil
     (= (bin/byte-at s i) target-byte) i
-    :else (index-of-byte-at s target-byte (+' i 1))))
+    :else (recur s target-byte (+' i 1))))
 
 (defn index-of-char
   "Byte index of first occurrence of ASCII char `target` in string `s`, or `nil`
@@ -254,14 +233,14 @@ extern \"C\" long raft_tcp_raw_recv_status();")
   "First non-whitespace byte index in `s` starting from `i`."
   [s i]
   (if (and (< i (count s)) (ascii-ws-byte? (bin/byte-at s i)))
-    (trim-start-byte s (+' i 1))
+    (recur s (+' i 1))
     i))
 
 (defn trim-end-byte
   "Exclusive end byte index after dropping trailing HTTP whitespace from `s` down to `start`."
   [s start end]
   (if (and (> end start) (ascii-ws-byte? (bin/byte-at s (-' end 1))))
-    (trim-end-byte s start (-' end 1))
+    (recur s start (-' end 1))
     end))
 
 (defn ascii-trim

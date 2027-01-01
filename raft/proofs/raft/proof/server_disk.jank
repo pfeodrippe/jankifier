@@ -14,7 +14,7 @@
             [raft.proof.bytes :as bytes]
             [raft.proof.disk :as disk]
             [raft.proof.ffi-models :as ffi]
-            [raft.proof.model :refer [Heard LearnerMeta LearnersRecord PreVoteState]]
+            [raft.proof.model :refer [Heard]]
             [raft.proof.common-schema :refer [ObserverHandle]]
             [raft.proof.runtime-schema :refer [DiskHandle NodeAsked Store]]
             [raft.protocol :as protocol]
@@ -28,17 +28,15 @@
   [server/LiveServerIO]
   {:io-persist! {:state [:atom :any]
                  :store [:maybe Store]
-                 :metrics [:maybe [:atom [:map :keyword :i32]]]}
-   :io-save-learners! {:state [:atom :any]
-                       :store [:maybe Store]
-                       :learners [:maybe [:atom [:vec :i32]]]
-                       :learner-meta [:maybe [:atom LearnerMeta]]}
-   :io-sync-learners! {:state [:atom :any]
-                       :targets [:vec :i32]
-                       :learners [:maybe [:atom [:vec :i32]]]
-                       :learner-meta [:maybe [:atom LearnerMeta]]}})
+                 :metrics [:maybe [:atom [:map :keyword :i32]]]}})
 (l/defschema raft.server/live-server-io [] DiskServerIO)
 (l/defschema raft.cluster/max-room [] :i64)
+
+(l/defstruct-model Questions          ; the :round is a time here, as a clock gives it
+  [[:active :bool]
+   [:next-term :nat]
+   [:round :i64]
+   [:votes [:vec :i32]]])
 
 (l/defstruct-model Server
   [[:id :i32]
@@ -49,9 +47,7 @@
    [:store [:maybe Store]]
    [:alive [:atom :bool]]
    [:state [:atom :any]]
-   [:pre-vote [:atom PreVoteState]]
-   [:learners [:atom [:vec :i32]]]
-   [:learner-meta [:atom LearnerMeta]]
+   [:pre-vote [:atom Questions]]
    [:asked [:atom [:map :i32 NodeAsked]]]
    [:heard [:atom Heard]]
    [:metrics [:maybe [:atom [:map :keyword :i32]]]]
@@ -192,7 +188,6 @@
    [:state [:maybe :any]]
    [:store [:maybe Store]]
    [:apply [:maybe [:fn :any :nat :any]]]
-   [:learners [:maybe [:vec :i32]]]
    [:raft.limits/max-room [:maybe :i64]]
    [:raft.io/observer [:maybe ObserverHandle]]])
 
@@ -204,87 +199,49 @@
 (l/defschema raft.sm/apply-kv-cmd [[kv :any] [cmd :nat]] :any)
 (l/defschema raft.core/new-state [[id :i32] [peers [:vec :i32]]] :any)
 (l/defschema raft.metrics/new-metrics [[id :i32]] [:maybe [:atom [:map :keyword :i32]]])
-(l/defschema raft.protocol/empty-pre-vote [] PreVoteState)
+(l/defschema raft.protocol/no-pre-vote [[round :i64]] Questions)
+(l/defschema raft.protocol/first-pre-vote [[now :i64]] Questions)
+(l/defschema raft.protocol/empty-pre-vote [] Questions)
 (l/defschema raft.protocol/nobody-heard [] Heard)
 (l/defschema raft.tcp/now-ms [] :i64)
 (l/defschema raft.server/default-clock [] :i64)
-(l/defschema raft.ops/empty-learner-meta [] LearnerMeta)
-(l/defschema raft.storage/learners-path [[store Store]] :string)
-(l/defschema raft.storage/save-learners!
-  ([[store Store] [learners [:vec :i32]]] :nil)
-  ([[store Store] [learners [:vec :i32]] [meta [:maybe LearnerMeta]]] :nil))
-(l/defschema raft.storage/extract-learner-ids [[xs :any]] [:vec :i32])
-(l/defschema raft.storage/load-learners-record [[store [:maybe Store]]] LearnersRecord)
-(l/defschema raft.storage/load-learners [[store [:maybe Store]]] [:vec :i32])
 (l/defschema raft.server/first-state [[id :i32] [peers [:vec :i32]] [opts Options]] :any)
 (l/defschema raft.server/new-server [[id :i32] [peers [:vec :i32]] [net :any] [opts Options]] Server)
 
 (ffi/install!)
 
-(l/deflemma read-file-keeps-world
-  "Reading a file leaves the world untouched."
-  [[w :world] [dh DiskHandle] [path :string]]
-  (= (l/after w (durable/read-file dh path)) w)
-  {:proof [(l/cases dh)
-           (l/simp [durable/read-file durable/OsDisk-Disk-read-file bin/read-file disk/read-whole])]})
-
-(l/deflemma load-learners-keeps-saved
-  "Loading the sidecar learners file only reads disk state (and may decrement power counter
-  `calls-left` or throw on power loss); when it returns, the store's `:saved` atom is untouched."
-  [[w :world] [store Store]]
-  (l/given [hret [(l/returns? w (storage/load-learners-record store)) "power stayed on while reading raft.learners so the call returned normally"]]
-    (= (l/deref-in (l/after w (storage/load-learners-record store)) (:store/saved store))
-       (l/deref-in w (:store/saved store))))
-  {:effects #{:throw :uncaught :try}
-   :proof [(l/unfold storage/load-learners-record :at [hret :goal])
-           (l/if [hemp (= (:store/path store) "")]
-             [(l/simp [hemp])]
-             [(l/simp [hemp] :at [hret :goal])
-              (l/obtain [left hafter _] := (disk/looking-for-a-file w (:store/disk store) (storage/learners-path store)))
-              (l/if [hfe (l/returns? w (durable/file-exists? (:store/disk store) (storage/learners-path store)))]
-                [(l/obtain [found after-fe it _] := (l/returned hfe))
-                 (l/have hworld (= after-fe (l/reset-in w disk/calls-left left))
-                   :by [(l/simp [it] :at hafter) (l/exact hafter)])
-                 (l/cases found)
-                 [(l/simp [it hworld])]
-                 [(l/have hrf-w := (read-file-keeps-world after-fe (:store/disk store) (storage/learners-path store)))
-                  (l/simp [it hrf-w])
-                  (l/simp [hworld])]]
-                [(l/obtain [thrown after-fe it] := (l/threw hfe))
-                 (l/simp [it] :at hret)])])]})
-
 (l/defthm a-server-starts-with-what-its-store-has
   "A new server that is given a store, and no state, goes on with the state in the store."
   [[w :world] [id :i32] [peers [:vec :i32]] [net :any] [opts Options] [store Store]]
   (l/given [no-state [(= (:state opts) nil) "caller did not supply an explicit override :state in opts"]
-            its-store [(= (:store opts) store) "caller passed this opened durable store in opts"]
-            started [(l/returns? w (server/new-server id peers net opts)) "new-server returned normally without a disk read failure while loading raft.learners"]]
+            its-store [(= (:store opts) store) "caller passed this opened durable store in opts"]]
     (= (l/deref-in (l/after w (server/new-server id peers net opts))
                    (:state (l/result w (server/new-server id peers net opts))))
        (l/result w (storage/state store))))
-  {:effects #{:throw :uncaught :try}
-   :proof [(l/have hkeep := (load-learners-keeps-saved w store))
-           (l/if [hlr (l/returns? w (storage/load-learners-record store))]
-             [(l/obtain [lr after-lr it _] := (l/returned hlr))
-              (l/have hsaved := (hkeep hlr))
-              (l/simp [it] :at hsaved)
-              (l/simp [server/new-server server/first-state no-state its-store it storage/state metrics/new-metrics hsaved])]
-             [(l/obtain [thrown after-lr it] := (l/threw hlr))
-              (l/simp [server/new-server its-store it] :at started)])]})
-
-(l/defthm load-learners-projects-record
-  "Universal projection: `raft.storage/load-learners` returns the `:learners` field of
-  `raft.storage/load-learners-record` whenever reading completes."
-  [[w :world] [store [:maybe Store]]]
-  (l/given [hret [(l/returns? w (storage/load-learners-record store)) "disk read did not abort with a power-loss exception"]]
-    (= (l/result w (storage/load-learners store))
-       (:learners (l/result w (storage/load-learners-record store)))))
-  {:effects #{:throw :uncaught :try}
-   :proof [(l/obtain [lr after-lr it _] := (l/returned hret))
-           (l/simp [storage/load-learners it])]})
+  {:proof [(l/simp [server/new-server server/first-state no-state its-store storage/state metrics/new-metrics])]})
 
 (l/defmutant a-server-starts-anew
   "The store was opened, and the server didn't look at it."
   server/first-state
   {(storage/state (:store opts)) (core/new-state id peers)}
   {:noticed-by [a-server-starts-with-what-its-store-has]})
+
+(l/defthm a-server-that-starts-waits-for-a-leader
+  "A new server asks nobody yet: it waits its whole timeout for a leader first. The number of
+  its first question is a time that no question had before it stopped."
+  [[w :world] [id :i32] [peers [:vec :i32]] [net :any] [opts Options]]
+  (l/let [srv (l/result w (server/new-server id peers net opts))
+          after (l/after w (server/new-server id peers net opts))]
+    (and (= (l/deref-in after (:pre-vote srv)) (protocol/first-pre-vote ((:clock srv))))
+         (= (l/deref-in after (:election-deadline srv)) (+' ((:clock srv)) (:election-timeout srv)))
+         (= (l/deref-in after (:next-heartbeat srv)) ((:clock srv)))
+         (= (l/deref-in after (:heard srv)) (protocol/nobody-heard))
+         (= (l/deref-in after (:asked srv)) {})))
+  {:proof [(l/simp [server/new-server server/first-state metrics/new-metrics])
+           (l/then l/split (l/try-step l/split) (l/simp [storage/state]))]})
+
+(l/defmutant a-server-starts-with-an-old-question
+  "It numbers its questions from 0 each time that it starts."
+  server/new-server
+  {(protocol/first-pre-vote (clock)) (protocol/empty-pre-vote)}
+  {:noticed-by [a-server-that-starts-waits-for-a-leader]})

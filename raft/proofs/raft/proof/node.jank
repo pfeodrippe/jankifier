@@ -6,9 +6,9 @@
   server/submit-batch!, and the timer (server/tick!), clients, compaction and
   membership changes are raft.proof.membership's.
 
-  An action says which learners the node has: any, since server/add-learner!, which
-  changes nothing else (learners-only), can be asked for any at any time. A learner is
-  a node of `universe` that isn't in the configuration.
+  Learners are nodes of `universe` that aren't in the configuration. Which nodes are learners
+  is what the commands in the log say (raft.core/learners), so a change of them is a command
+  that a leader is asked to take (server/change-learner!).
 
   Only what has no jank code is a model: the network (every message sent may
   arrive late, twice or never), the clock, and the disk (it gives back the last
@@ -30,9 +30,6 @@
 
 (l/defschema raft.server/handle-ext! [[server Server] [msg Message]] :nil)
 (l/defschema raft.server/transfer-leadership! [[server Server] [target :i32]] :bool)
-(l/defschema raft.server/add-learner!
-  ([[server Server] [peer :i32]] [:vec :i32])
-  ([[server Server] [peer :i32] [seq :i64]] [:vec :i32]))
 (l/defschema raft.server/promote-learner! [[server Server] [peer :i32]] :bool)
 
 (defn take-message
@@ -48,17 +45,17 @@
 (l/defschema take-message [[st RaftState] [msg Message] [asked [:map :i32 w/Asked]] [waits Waits]] Handled)
 
 (defn on-time
-  "The timer of a node in state `st` with these learners fires."
-  [st learners asked waits]
+  "The timer of a node in state `st` fires."
+  [st asked waits]
   (reset! w/events [])
   (let [srv (w/model-server st)]
     (reset! (:asked srv) asked)
-    (reset! (:learners srv) learners)
+    (reset! (:pre-vote srv) (:pre-vote waits))
     (reset! (:election-deadline srv) (:deadline waits))
     (reset! (:heard srv) (:heard waits))
     (server/tick! srv)
     {:events (deref w/events) :state (deref (:state srv))}))
-(l/defschema on-time [[st RaftState] [learners [:vec :i32]] [asked [:map :i32 w/Asked]] [waits Waits]] Handled)
+(l/defschema on-time [[st RaftState] [asked [:map :i32 w/Asked]] [waits Waits]] Handled)
 
 (defn hand-over
   "A node in state `st` is asked to make `target` the leader."
@@ -70,15 +67,14 @@
 (l/defschema hand-over [[st RaftState] [target :i32]] Handled)
 
 (defn promote
-  "A node in state `st` with these learners is asked to make `peer` a member."
-  [st peer learners asked]
+  "A node in state `st` is asked to make its learner `peer` a member."
+  [st peer asked]
   (reset! w/events [])
   (let [srv (w/model-server st)]
     (reset! (:asked srv) asked)
-    (reset! (:learners srv) learners)
     (server/promote-learner! srv peer)
     {:events (deref w/events) :state (deref (:state srv))}))
-(l/defschema promote [[st RaftState] [peer :i32] [learners [:vec :i32]] [asked [:map :i32 w/Asked]]] Handled)
+(l/defschema promote [[st RaftState] [peer :i32] [asked [:map :i32 w/Asked]]] Handled)
 
 (defn submit-batch
   "A node in state `st` is asked to take these commands."
@@ -95,9 +91,9 @@
   [st step]
   (case (:kind step)
     :deliver (take-message st (:msg step) (:asked step) (:waits step))
-    :tick (on-time st (:learners step) (:asked step) (:waits step))
+    :tick (on-time st (:asked step) (:waits step))
     :transfer (hand-over st (:peer step))
-    :promote (promote st (:peer step) (:learners step) (:asked step))
+    :promote (promote st (:peer step) (:asked step))
     :submit-batch (submit-batch st (:commands step) (:asked step))
     (c/act st step false)))
 (l/defschema act [[st RaftState] [step Step]] Handled)
@@ -148,7 +144,7 @@
         (let [msg (nth net (:pick a))]
           (step-and-restart nodes (:to msg) {:kind :deliver :msg msg :crash (:crash a) :cut (:cut a)
                                              :asked (:asked a) :command 0 :client-id 0 :request-id 0
-                                             :compact-index 0 :peer 0 :learners [] :commands []
+                                             :compact-index 0 :peer 0 :commands []
                                              :waits (:waits a)}))
         nodes))
     (step-and-restart nodes (:node a) (step-of a))))
@@ -178,7 +174,7 @@
 
 (defn keeps-to?
   "Whether what the node committed is the beginning of `history`: its log has those
-  entries, and its store is what their commands make."
+  entries, and its store and its learners are what their commands make."
   [node history]
   (let [s (:mem node)
         committed (:commit-index s)]
@@ -188,8 +184,10 @@
                        (< committed (:index e))
                        (= (nth history (dec (:index e))) e)))
                  (:log s))
-         (= (:contents (sm/committed-store s w/apply-command))
-            (:contents (s/store-after (take committed history)))))))
+         (let [has (sm/committed-store s w/apply-command)
+               made (s/store-after (take committed history))]
+           (and (= (:contents has) (:contents made))
+                (= (:learners has) (:learners made)))))))
 (l/defschema keeps-to? [[node Node] [history [:vec Entry]]] :bool)
 
 (defn all-keep-to? [nodes history]
@@ -365,27 +363,32 @@
   {(core/start-election state) (core/become-leader state)}
   {:noticed-by [search-just-handed-over handle-timeout-now-advances-term-via-election]})
 
-(defn replicate-to
-  "The step in which node `id`'s timer fires while it has these learners."
-  [id learners]
-  (told (assoc (m/dtick id) :learners learners)))
+(defn timer-of
+  "The step in which node `id`'s timer fires."
+  [id]
+  (told (m/dtick id)))
+
+(defn learner-to
+  "The step in which node `id` is asked to make `peer` a learner, as server/change-learner! does."
+  [id peer]
+  (told (m/dsub id (core/learner-change peer true))))
 
 (defn promote-to
   "The step in which node `id` is asked to make `peer`, one of its learners, a member."
-  [id peer learners]
-  (told (assoc (m/dtick id) :kind :promote :peer peer :learners learners)))
+  [id peer]
+  (told (assoc (m/dtick id) :kind :promote :peer peer)))
 
 (def learner-behind-run
-  "Server 1 leads and commits 42 with 2's help. Its learner 4 lacks the entries before
+  "Server 1 leads and commits with 2's help that 4 is a learner, and 42. 4 lacks the entries before
   what the next heartbeat brings, so 1 sends it the whole log. It is asked to make 4 a
   member before it has 4's answer."
-  (vec (concat (elects 1 [2]) [(told (m/dsub 1 42))] (sends 1 2)
-               [(replicate-to 1 [4])] (sends 1 4)
-               [(gets 4 :append-entries 1) (promote-to 1 4 [4])])))
+  (vec (concat (elects 1 [2]) [(learner-to 1 4) (told (m/dsub 1 42))] (sends 1 2)
+               [(timer-of 1)] (sends 1 4)
+               [(gets 4 :append-entries 1) (promote-to 1 4)])))
 
 (def learner-joins-run
   "The same, and it is asked again when it has the answer."
-  (into learner-behind-run [(gets 1 :append-entries-response 4) (promote-to 1 4 [4])]))
+  (into learner-behind-run [(gets 1 :append-entries-response 4) (promote-to 1 4)]))
 
 (defn has-member?
   "Whether `peer` is a member in the configuration of node `id`."
@@ -411,7 +414,7 @@
 (def learner-has-it-run
   "Only the learner 4 has 42, which 1 took as leader of term 1. Then 2 leads term 2 with
   3's vote, and both have 43 in the same place."
-  (vec (concat (elects 1 [2]) [(told (m/dsub 1 42)) (replicate-to 1 [4])] (sends 1 4) (sends 1 4)
+  (vec (concat (elects 1 [2]) [(learner-to 1 4) (told (m/dsub 1 42)) (timer-of 1)] (sends 1 4) (sends 1 4)
                (elects 2 [3]) [(told (m/dsub 2 43))] (sends 2 3))))
 
 (l/defsearch search-learner-has-it
@@ -499,14 +502,15 @@
 
 (def early-change-run
   "Server 1 commits 42 and starts to remove 4. Then 4 leads term 2 and removes 1 and 2,
-  with nothing of its own term committed. In term 3, 1 wins with 2's vote, and 3, to which 4
-  hands over, with 4's."
+  with nothing of its own term committed. 1 hears of term 2, and wins term 3 with 2's vote,
+  and so does 3, to which 4 hands over, with 4's."
   (vec (concat (elects 1 [2 3]) [(told (m/dsub 1 42))] (sends 1 2) (sends 1 3)
                [(told (m/dtick 1))] (sends 1 4) ; 4 hears that 42 is committed
                [(told (m/drem 1 4))]
                (starts 4 [2 3]) [(gets 1 :request-vote 4)] (votes-of 4 [2 3])
                [(told (m/drem 4 1))] (sends 4 3)
                [(told (m/drem 4 2))] (sends 4 3)
+               (sends 1 2) ; 2 doesn't take it, and 1 hears that there is a newer term
                (elects 1 [2])
                [(hand-to 4 3) (gets 3 :timeout-now 4)] (votes-of 3 [4]))))
 

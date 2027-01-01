@@ -352,7 +352,8 @@ because its vote for itself is on its disk.
 
 PreVote needed no new facts either. What starts an election is any server's timer in the smaller model, which can fire at
 any moment, so it doesn't matter who agreed to it. The questions and answers change nothing. That a server does ask first has
-its own theorem, `a-node-asks-before-an-election`.
+its own theorem, `a-node-asks-before-an-election`. That a promise which comes late takes no leader away needs a clock, which
+this proof leaves out: that is `raft.proof.elections-safety/a-leader-that-is-heard-is-left-alone`.
 
 Handing over the leadership needed no new facts. The server that gets a TimeoutNow starts an election in the
 term after the sender's. It ends up exactly like a server whose timer fired once for each term it was behind, and
@@ -438,8 +439,10 @@ It's a strong theorem, but it isn't about everything:
   theorems are about that, such as `cluster-commit-liveness`, with fixed members.
 - **It trusts the disk.** After a crash, a server reads back exactly what it last saved. That the code does so
   has its own theorems, in `raft.proof.disk`.
-- **It compares servers at one moment.** It doesn't say that what is committed now is still there later.
-- **It leaves out learners**, servers that get the log but don't vote.
+- **It compares servers at one moment.** That what is committed now is still there later is
+  `raft.proof.system-safety/one-history`.
+- **It leaves out who belongs to the cluster.** That a confirmed change of the voters or the learners
+  lasts is `raft.proof.members-safety/a-confirmed-change-of-members-lasts`.
 - **It compares only what is still in the logs.** `same-store`, right after it in the file, compares what the
   committed commands made of the store, including the compacted ones. And `cluster-does-every-command-once`
   says that each command was done once, with fixed members.

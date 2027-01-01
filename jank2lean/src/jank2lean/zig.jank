@@ -1459,6 +1459,30 @@
 ;; 5. Schema Type Inference Over Analyzer IR
 ;; ---------------------------------------------------------------------------
 
+(defn- reduce-step-schema
+  "The type of what the function `f` of a reduce gives, when what it has so far is an `acc-t` and
+  the next item an `item-t`; nil if that isn't known."
+  [f acc-t item-t env]
+  (let [f (unwrap-ir f)
+        kind (when (map? f) (get f "kind"))]
+    (cond
+      (= kind "var_deref") (:ret (fn-schema-info (str (get f "qualified_name")) 2))
+      (= kind "function")
+        (when-let [arity (some (fn [a] (when (= 2 (count (get a "params"))) a)) (get f "arities"))]
+          (let [[acc item] (get arity "params")]
+            (infer-ir-schema (get arity "body")
+                             (-> (dissoc env :expect)
+                                 (assoc-in [:local-types (name acc)] acc-t)
+                                 (assoc-in [:local-types (name item)] item-t)))))
+      :else nil)))
+
+(defn- counted-schema
+  "The type of the number that a reduce with `f` starts at a constant of the type `init-t`: it has
+  to hold the constant, and what `f` gives."
+  [f init-t item-t env]
+  (let [step-t (reduce-step-schema f init-t item-t env)]
+    (if (int-schema? step-t) (wider-int-schema init-t step-t) init-t)))
+
 (defn infer-ir-schema
   "Infer the `jank2lean.schema` type of Analyzer IR node `e` in `env`."
   [e env]
@@ -1698,7 +1722,12 @@
                                             (when (= 2 (count cargs))
                                               (infer-ir-schema (second cargs) fenv))))))))]
                             [:vec (or inferred-et :i32)])
-                          (infer-ir-schema init-ir env)))
+                          (let [init-t (infer-ir-schema init-ir env)]
+                            (if (and (int-schema? init-t) (ir-is-comptime-const? init-ir))
+                              (counted-schema (first args) init-t
+                                              (or (vec-elem-schema (infer-ir-schema (nth args 2) (dissoc env :expect))) :i32)
+                                              env)
+                              init-t))))
                       (or (vec-elem-schema (infer-ir-schema (second args) (dissoc env :expect))) :i32))
                   (contains? #{"first" "second" "last" "peek"} op)
                     (let [xs-t (infer-ir-schema (first args) (dissoc env :expect))]
@@ -2023,13 +2052,24 @@
                            (map vector params arg-pairs))
               [bcode bty] (emit-expr (get ar "body") (if expected-ret (assoc fenv :expect expected-ret) fenv))]
           [(coerce-zig bcode bty expected-ret) (or expected-ret bty)])
-      (= kind "set")
-        (let [items (vec (get f-ir "items"))
-              [a0 t0] (first arg-pairs)]
-          (if (empty? items)
-            [(coerce-zig "false" :bool expected-ret) (or expected-ret :bool)]
-            (let [checks (mapv (fn [it] (str "jankEql(" a0 ", " (emit-typed it env t0) ")")) items)]
-              [(coerce-zig (str "(" (str/join " or " checks) ")") :bool expected-ret) (or expected-ret :bool)])))
+      ;; A set gives the item itself when it has it: nil and false, which it may have too, are a no.
+      (or (= kind "set") (and (= kind "primitive_literal") (set? (get f-ir "data"))))
+        (let [items (if (= kind "set")
+                      (vec (get f-ir "items"))
+                      (mapv (fn [x] {"kind" "primitive_literal" "data" x}) (sort-by pr-str (get f-ir "data"))))
+              falsy? (fn [it] (and (= "primitive_literal" (get it "kind")) (not (get it "data"))))
+              [a0 t0] (first arg-pairs)
+              checks (mapv (fn [it] (str "jankEql(" a0 ", " (emit-typed it env t0) ")")) (remove falsy? items))
+              has-it (cond
+                       (empty? checks) "false"
+                       (or (= t0 :bool) (= t0 :any) (maybe-schema? t0))
+                         (str "(" (coerce-zig a0 t0 :bool) " and (" (str/join " or " checks) "))")
+                       :else (str "(" (str/join " or " checks) ")"))]
+          (if (= expected-ret :bool)
+            [has-it :bool]
+            (let [gives (if (= t0 :any) :any (maybe-of t0))
+                  code (str "(if (" has-it ") " (coerce-zig a0 t0 gives) " else " (zero-value-zig gives) ")")]
+              [(coerce-zig code gives expected-ret) (or expected-ret gives)])))
       (= kind "local_reference")
         (let [[fc ft] (emit-expr f-ir (dissoc env :expect))]
           (if (fn-schema? ft)
@@ -2239,7 +2279,9 @@
   [op args env]
   (cond
     (< (count args) 2)
-      ["true" :bool]
+      [(if (= op "not=") "false" "true") :bool]
+    (and (= op "not=") (> (count args) 2))
+      [(str "(!" (first (emit-cmp "=" args env)) ")") :bool]
     (> (count args) 2)
       (let [parts (mapv (fn [[x y]] (first (emit-cmp op [x y] env)))
                         (partition 2 1 args))]
@@ -2455,8 +2497,8 @@
                         (if inferred-kv
                           [:map (first inferred-kv) (second inferred-kv)]
                           it))
-                    (and (int-schema? it) (int-schema? elt) (ir-is-comptime-const? init-ir))
-                      (wider-int-schema it elt)
+                    (and (int-schema? it) (ir-is-comptime-const? init-ir))
+                      (counted-schema (first args) (if (int-schema? elt) (wider-int-schema it elt) it) elt env)
                     :else (or it :i64)))
                 elt)
         fbip-step (when (and (:fbip? env) empty-vec-init? (vec-schema? acc-t) (not (set-schema? acc-t)))
@@ -7921,7 +7963,7 @@ namespace jank::runtime {
       (let [fn-nss (set (map :ns fn-order))
             all-source-files
             (merge (into {} (keep (fn [ns-str]
-                                    (when-let [p (host/source-path ns-str)]
+                                    (when-let [p (host/loaded-source-path ns-str)]
                                       [ns-str p]))
                                   fn-nss))
                    (deref rt/source-files))

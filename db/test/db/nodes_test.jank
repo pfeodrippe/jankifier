@@ -1,0 +1,230 @@
+(ns db.nodes-test
+  "Nodes that come and go while the database runs, on real sockets and disks, all in one process:
+  each has its turn in `turns!`."
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is]]
+            [db.backup :as backup]
+            [db.copy :as copy]
+            [db.disk :as disk]
+            [db.engine :as engine]
+            [db.node :as node]
+            [db.requests :as requests]
+            [db.txn :as txn]
+            [jankifier.core :refer [defcstruct]]
+            [raft.core :as core]
+            [raft.durable :as durable]
+            [raft.metrics :as metrics]
+            [raft.server :as server]
+            [raft.tcp :as tcp]
+            [raft.transport :as transport]))
+
+(cpp/raw "#include <cstdlib>
+extern \"C\" long db_nodes_random(long n) { return (long)(arc4random_uniform((uint32_t)n)); }")
+
+(defn free?
+  "Whether nobody listens on `port`."
+  [port]
+  (let [fd (tcp/listen! port)]
+    (when-not (neg? fd)
+      (tcp/close! fd))
+    (not (neg? fd))))
+
+(defn new-place
+  "A directory, and ten ports in a row that nobody else uses, for the nodes of one test."
+  []
+  (loop []
+    (let [port (+' 20000 (*' 10 (cpp/db_nodes_random 3000)))]
+      (if (every? free? (range port (+' port 10)))
+        {:dir (str "/tmp/db-nodes-" (random-uuid)) :port port}
+        (recur)))))
+
+(defn address [{:keys [port]} id]
+  ["127.0.0.1" (+' port id) (+' port id 5)])
+
+(def heard
+  "The events that nodes told of."
+  (atom []))
+
+(defcstruct Listener
+  "Keeps what nodes tell of."
+  []
+  metrics/Observer
+  (on-event! :void [[this Listener] [level :string] [node-id :i32] [event :string] [fields :string]]
+    (swap! heard conj event)
+    nil)
+  (on-compact! :void [[this Listener] [node-id :i32]]
+    nil))
+
+(def quiet {:db.limits/kept-entries 2 :db.limits/most-kept 4 :election-timeout 150
+            :raft.io/observer (Listener)})
+
+(defn start! [{:keys [dir] :as place} id known members]
+  (let [its-dir (str dir "/" id)]
+    (when-not (node/made? its-dir)
+      (node/make! id members its-dir))
+    (node/start! id (into {} (map (fn [k] [k (address place k)]) known)) its-dir quiet)))
+
+(defn turns!
+  "Let `nodes` run until `(done?)`, at most `n` turns. Whether it came to that."
+  [nodes n done?]
+  (loop [left n]
+    (cond
+      (done?) true
+      (zero? left) false
+      :else (do
+              (doseq [node nodes]
+                (node/step! node)
+                (node/wait! node 1))
+              (recur (dec left))))))
+
+(defn commit! [leader version key value]
+  (server/submit! (:server leader) {:client (str "c-" key "-" version) :request 1 :seen 0
+                                    :keys [] :ranges [] :writes {key value}}))
+
+(defn state-of [node]
+  (deref (:state (:server node))))
+
+(defn leader-says-ok?
+  "Whether the node that leads, if any, says ok to `(ask node)`. On a busy machine another one
+  may lead at any time, so a client asks on."
+  [nodes ask]
+  (boolean (some (fn [node] (and (requests/leader? node) (:ok (ask node)))) nodes)))
+
+(defn leads-again?
+  "Whether `node` leads. Another one that does is asked to hand over."
+  [node nodes]
+  (doseq [other nodes]
+    (when (and (not= (:id (:server other)) (:id (:server node))) (requests/leader? other))
+      (requests/hand-over! (:server other) (:peer-applied other))))
+  (requests/leader? node))
+
+(defn nodes-in
+  "The members and the learners, as `node` knows them."
+  [node]
+  [(vec (sort (:peers (state-of node)))) (vec (core/learners (state-of node)))])
+
+(defn value-in [node key]
+  (let [engine (deref (:engine node))]
+    (txn/read! engine key (engine/applied engine))))
+
+(deftest a-database-grows-and-shrinks
+  (let [place (new-place)
+        one (start! place 1 [1] [1])]
+    (is (turns! [one] 500 (fn [] (requests/leader? one))))
+    (doseq [i (range 20)]
+      (commit! one i (str "k" i) (str "v" i)))
+    (is (turns! [one] 500 (fn [] (= "v19" (value-in one "k19")))))
+    (engine/flush! (deref (:engine one)))
+    (let [two (start! place 2 [1 2] [])
+          three (start! place 3 [1 3] [])
+          all [one two three]
+          add (fn [id] (fn [node] (requests/add-node! node id (address place id))))]
+      (is (turns! all 4000 (fn [] (leader-says-ok? all (add 2)))))
+      ;; 3 was only told of 1, so 1 has to lead
+      (is (turns! all 4000 (fn [] (and (leads-again? one all) (:ok ((add 3) one))))))
+      (is (turns! all 1000 (fn [] (= [[1 2 3] []] (nodes-in one)))))
+      (is (turns! all 1000 (fn [] (= ["v19" "v19"] [(value-in two "k19") (value-in three "k19")]))))
+      ;; and knows where 2 is from the log
+      (is (turns! all 1000 (fn [] (= (take 2 (address place 2)) (transport/peer-address (:net three) 2)))))
+      (is (turns! all 4000 (fn [] (leader-says-ok? all (fn [node] (requests/remove-node! node 3))))))
+      (is (turns! all 1000 (fn [] (= [[1 2] []] (nodes-in one)))))
+      (doseq [n all] (node/stop! n)))))
+
+(deftest another-leader-adds-nodes-too
+  (let [place (new-place)
+        one (start! place 1 [1] [1])]
+    (is (turns! [one] 500 (fn [] (requests/leader? one))))
+    (let [two (start! place 2 [1 2] [])
+          three (start! place 3 [1 2 3] [])
+          all [one two three]
+          add (fn [id] (fn [node] (requests/add-node! node id (address place id))))]
+      (is (turns! all 4000 (fn [] (leader-says-ok? all (add 2)))))
+      ;; one that doesn't lead says who does, and adds nobody
+      (is (turns! all 4000 (fn [] (and (leads-again? two all)
+                                       (= {:ok false :error :not-leader :leader ["127.0.0.1" (nth (address place 2) 2)]}
+                                          ((add 3) one))))))
+      (is (= [[1 2] []] (nodes-in one)))
+      (is (turns! all 4000 (fn [] (and (leads-again? two all) (:ok ((add 3) two))))))
+      (is (turns! all 1000 (fn [] (= [[1 2 3] []] (nodes-in one)))))
+      (doseq [n all] (node/stop! n)))))
+
+(deftest a-node-that-never-came-can-be-taken-back
+  (let [place (new-place)
+        one (start! place 1 [1] [1])]
+    (is (turns! [one] 500 (fn [] (requests/leader? one))))
+    (is (turns! [one] 500 (fn [] (= [2] (do (requests/add-node! one 2 (address place 2))
+                                            (vec (core/learners (state-of one))))))))
+    (is (= {:ok false :error :not-yet} (requests/add-node! one 2 (address place 2))))
+    (is (turns! [one] 500 (fn [] (:ok (requests/remove-node! one 2)))))
+    (node/stop! one)
+    (let [again (start! place 1 [1] [1])]
+      (is (= [] (vec (core/learners (state-of again)))))
+      (is (turns! [again] 500 (fn [] (requests/leader? again))))
+      (is (= [] (vec (core/learners (state-of again)))))
+      (node/stop! again))))
+
+(deftest an-address-that-the-log-lost-is-forgotten
+  (let [place (new-place)
+        one (start! place 1 [1] [1])]
+    (is (turns! [one] 500 (fn [] (requests/leader? one))))
+    (requests/register-node-addr! one 7 ["10.0.0.7" 1 2])
+    (is (= ["10.0.0.7" 1] (transport/peer-address (:net one) 7)))
+    (node/step! one)
+    (is (nil? (transport/peer-address (:net one) 7)))
+    (is (nil? (requests/lookup-node one 7)))
+    (node/stop! one)))
+
+(deftest nobody-to-hand-over-to
+  (let [place (new-place)
+        one (start! place 1 [1] [1])]
+    (is (turns! [one] 500 (fn [] (requests/leader? one))))
+    (is (false? (requests/hand-over! (:server one) (:peer-applied one))))
+    (reset! heard [])
+    (node/hand-off-before-stop! one 30)
+    (is (= [] (filterv (fn [event] (str/includes? event "handoff")) (deref heard))))
+    (node/stop! one)))
+
+(defn rows-dir-with! [dir value]
+  (let [engine (copy/open! dir {:db.limits/copy-part-size 100})]
+    (doseq [i (range 10)]
+      (txn/apply! engine (inc i) {:client "c" :request (inc i) :seen i :keys [] :ranges []
+                                  :writes {(str "k" i) (str/join (repeat 30 value))}}))
+    (engine/flush! engine)
+    engine))
+
+(defn answer-of! [engine question]
+  (copy/get-ready! engine question)
+  (copy/answer! engine question))
+
+(deftest a-source-that-is-made-again-in-the-middle-of-a-copy
+  (let [base (str "/tmp/db-nodes-" (random-uuid))
+        source (atom (rows-dir-with! (str base "/node") "a"))
+        to (str base "/copy")
+        asked (atom 0)]
+    (durable/make-dir! disk/os-disk to)
+    (let [copy (copy/copy-all! (copy/new-copy to 1)
+                               (fn [question]
+                                 (when (= 4 (swap! asked inc))
+                                   (disk/delete-dir! disk/os-disk (:engine/dir (deref source)))
+                                   (disk/delete-file! disk/os-disk (copy/number-path (str base "/node")))
+                                   (reset! source (rows-dir-with! (str base "/node") "b")))
+                                 (answer-of! (deref source) question)))
+          engine (engine/open-read-only! to)]
+      (is (< 6 (deref asked)))
+      (is (= (:incarnation copy) (:engine/incarnation (deref source))))
+      (is (nil? (backup/check! engine)))
+      (doseq [i (range 10)]
+        (is (= (str/join (repeat 30 "b")) (txn/read! engine (str "k" i) 10)))))))
+
+(deftest a-backup-of-something-else-is-no-backup-until-it-is-done
+  (let [dir (str "/tmp/db-nodes-" (random-uuid))
+        d disk/os-disk]
+    (durable/make-dir! d dir)
+    (durable/replace! d (engine/files-path dir) "files")
+    (backup/write-saved-source! d dir "/data/rows-1" "one")
+    (backup/forget-other-source! d dir "/data/rows-1" "one")
+    (is (= {:of "/data/rows-1" :incarnation "one"} (backup/read-saved-source d dir)))
+    (is (durable/file-exists? d (engine/files-path dir)))
+    (backup/forget-other-source! d dir "/data/rows-1" "two")
+    (is (nil? (backup/read-saved-source d dir)))
+    (is (not (durable/file-exists? d (engine/files-path dir))))))

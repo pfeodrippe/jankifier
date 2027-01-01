@@ -1007,9 +1007,27 @@
     (strip-as-casts (:expr e))
     e))
 
+(declare zexpr-schema-hint)
+
+(defn- zarith-type
+  "The integer type that Zig does `lhs op rhs` in. A bare literal takes the other side's
+  type. Two different widths are refused: the emitter always casts both sides to one."
+  [bop lhs rhs ctx]
+  (let [side (fn [e] (when-not (= (:op e) :lit-int) (zexpr-schema-hint e ctx)))
+        ts (vec (distinct (filterv zig/int-schema? [(side lhs) (side rhs)])))]
+    (when (> (count ts) 1)
+      (throw (ex-info (str "jank2lean.zig-verify: `" bop "` on two integer types " (pr-str ts))
+                      {:lhs lhs :rhs rhs})))
+    (first ts)))
+
 (defn- zexpr-schema-hint [e ctx]
   (when (map? e)
     (case (:op e)
+      :bin (let [bop (:bop e)]
+             (cond
+               (contains? #{"==" "!=" "<" "<=" ">" ">=" "and" "or"} bop) :bool
+               (contains? #{"+" "+%" "-" "-%" "*" "*%"} bop) (zarith-type bop (:lhs e) (:rhs e) ctx)
+               :else nil))
       :lit-int :i32
       :lit-bool :bool
       :lit-str :string
@@ -1081,6 +1099,97 @@
         m (mod x w)]
     (if (>= m h) (-' m w) m)))
 (l/defschema wrap-i64 [[x :i64]] :i64)
+
+(defn wrap-u64
+  "Exact unsigned 64-bit modular wrapping (`mod x 2^64`) for Zig `u64` casts/truncations."
+  [x]
+  (mod x (*' math/u32-mod math/u32-mod)))
+(l/defschema wrap-u64 [[x :i64]] :i64)
+
+(defn wrap-u32
+  "Exact unsigned 32-bit modular wrapping (`mod x 2^32`) for Zig `u32` casts/truncations."
+  [x]
+  (mod x math/u32-mod))
+(l/defschema wrap-u32 [[x :i64]] :u32)
+
+(defn wrap-i32
+  "Exact signed 32-bit two's-complement wrapping for Zig `i32` casts/truncations."
+  [x]
+  (let [m (mod x math/u32-mod)]
+    (if (>= m math/u31-mod) (-' m math/u32-mod) m)))
+(l/defschema wrap-i32 [[x :i64]] :i64)
+
+(defn wrap-u16
+  "Exact unsigned 16-bit modular wrapping (`mod x 2^16`)."
+  [x]
+  (mod x 65536))
+(l/defschema wrap-u16 [[x :i64]] :i64)
+
+(defn wrap-u8
+  "Exact unsigned 8-bit modular wrapping (`mod x 2^8`)."
+  [x]
+  (mod x 256))
+(l/defschema wrap-u8 [[x :i64]] :u8)
+
+(l/defunknown int-cast-that-does-not-fit
+  "What Zig's `@intCast` gives for a value outside its target type: a panic in a safe
+  build, anything at all in `ReleaseFast`. No proof may depend on it."
+  [[x :i64]] :i64)
+
+(defn int-cast
+  "Zig's `@intCast` of `x` to a type that holds `lo` to `hi`: `x` itself where it fits,
+  and nothing we know of where it doesn't. It never wraps, as `@truncate` does."
+  [x lo hi]
+  (if (<= lo x hi) x (int-cast-that-does-not-fit x)))
+(l/defschema int-cast [[x :i64] [lo :i64] [hi :i64]] :i64)
+
+(l/deflemma int-cast-that-fits
+  "`@intCast` gives the value itself where the target type holds it."
+  [[x Int] [lo Int] [hi Int]]
+  (l/given [hlo [(<= lo x) "the value is not below the target type"]
+            hhi [(<= x hi) "the value is not above the target type"]]
+    (= (int-cast x lo hi) x))
+  {:proof [(l/simp [int-cast]) l/omega]})
+
+(l/deflemma wrap-u32-eq-self
+  "Unsigned 32-bit wrapping is the identity on any value in `[0, 2^32 - 1]`."
+  [[x Int]]
+  (l/given [hlo [(<= 0 x) "unsigned 32-bit value is non-negative"]
+            hhi [(<= x math/u32-max) "unsigned 32-bit value fits below 2^32"]]
+    (= (wrap-u32 x) x))
+  {:proof [(l/unfold wrap-u32) (l/simp [l/mod-eq-emod-of-pos]) l/omega]})
+
+(l/deflemma wrap-u64-eq-self
+  "Unsigned 64-bit wrapping is the identity on any value in `[0, 2^64 - 1]`."
+  [[x Int]]
+  (l/given [hlo [(<= 0 x) "unsigned 64-bit value is non-negative"]
+            hhi [(< x (*' math/u32-mod math/u32-mod)) "unsigned 64-bit value fits below 2^64"]]
+    (= (wrap-u64 x) x))
+  {:proof [(l/unfold wrap-u64) (l/simp [l/mod-eq-emod-of-pos]) l/omega]})
+
+(l/deflemma wrap-u16-eq-self
+  "Unsigned 16-bit wrapping is the identity on any value in `[0, 2^16 - 1]`."
+  [[x Int]]
+  (l/given [hlo [(<= 0 x) "unsigned 16-bit value is non-negative"]
+            hhi [(<= x 65535) "unsigned 16-bit value fits below 2^16"]]
+    (= (wrap-u16 x) x))
+  {:proof [(l/unfold wrap-u16) (l/simp [l/mod-eq-emod-of-pos]) l/omega]})
+
+(l/deflemma wrap-u8-eq-self
+  "Unsigned 8-bit wrapping is the identity on any value in `[0, 255]`."
+  [[x Int]]
+  (l/given [hlo [(<= 0 x) "unsigned 8-bit value is non-negative"]
+            hhi [(<= x 255) "unsigned 8-bit value fits below 2^8"]]
+    (= (wrap-u8 x) x))
+  {:proof [(l/unfold wrap-u8) (l/simp [l/mod-eq-emod-of-pos]) l/omega]})
+
+(l/deflemma wrap-i32-eq-self
+  "Signed 32-bit wrapping is the identity on any value in `[-2^31, 2^31 - 1]`."
+  [[x Int]]
+  (l/given [hlo [(<= math/i32-min x) "signed 32-bit value does not underflow INT32_MIN"]
+            hhi [(<= x math/i32-max) "signed 32-bit value does not overflow INT32_MAX"]]
+    (= (wrap-i32 x) x))
+  {:proof [(l/unfold wrap-i32) (l/simp [l/mod-eq-emod-of-pos]) (l/split) [l/omega] [l/omega]]})
 
 (l/deflemma wrap-i64-eq-self
   "Signed 64-bit wrapping is the identity on any value already within `[-2^63, 2^63 - 1]`."
@@ -1178,6 +1287,29 @@
     (l/have hc (math/u32? (int c)) :by [l/omega])
     (l/exact (wrap-i64-mul-add-lt31 a b (int c) ha hb hc))]})
 
+(def fits-lemmas
+  "A value that its machine type holds goes through a cast or a wrap unchanged."
+  `[int-cast-that-fits wrap-i64-eq-self wrap-u64-eq-self wrap-u32-eq-self wrap-i32-eq-self
+    wrap-u16-eq-self wrap-u8-eq-self])
+
+(def wrap-lemmas
+  "`fits-lemmas`, and the wraps that a later `mod` or a bound on the factors takes away."
+  (into fits-lemmas
+        `[wrap-i64-emod-64 wrap-i64-add-emod-64-r wrap-i64-add-emod-64-l wrap-i64-mul-lt31
+          wrap-i64-mul-add-lt31 wrap-i64-add-mul-lt31 wrap-i64-mul-add-char-lt31]))
+
+(def machine-arithmetic
+  "What the automatic proofs rewrite the arithmetic of a machine with."
+  (into wrap-lemmas `[l/quot-of-nonneg l/fmod-i32-toInt l/bmod32-fits]))
+
+(defn- zarith->jank
+  "Zig arithmetic at `wt`, which the emitter does in `i64` or `i32` only."
+  [bop i32-op op cl cr wt]
+  (case wt
+    :i64 (list 'jank2lean.zig-verify/wrap-i64 (list op cl cr))
+    :i32 (list i32-op cl cr)
+    (throw (ex-info (str "jank2lean.zig-verify: `" bop "` in " wt " isn't modeled") {:lhs cl :rhs cr}))))
+
 (defn- zbin->jank [bop lhs rhs ctx expect]
   (let [lt (or (zexpr-schema-hint lhs ctx) expect)
         rt (or (zexpr-schema-hint rhs ctx) expect)
@@ -1189,9 +1321,9 @@
         cl (zexpr->jank lhs ctx (when (contains? #{"+" "+%" "-" "-%" "*" "*%" "&" "|" "^"} bop) wt))
         cr (zexpr->jank rhs ctx (when (contains? #{"+" "+%" "-" "-%" "*" "*%" "&" "|" "^"} bop) wt))]
     (case bop
-      ("+" "+%") (if (= wt :i64) (list 'jank2lean.zig-verify/wrap-i64 (list '+' cl cr)) (list '+ cl cr))
-      ("-" "-%") (if (= wt :i64) (list 'jank2lean.zig-verify/wrap-i64 (list '-' cl cr)) (list '- cl cr))
-      ("*" "*%") (if (= wt :i64) (list 'jank2lean.zig-verify/wrap-i64 (list '*' cl cr)) (list '* cl cr))
+      ("+" "+%") (zarith->jank bop '+ '+' cl cr wt)
+      ("-" "-%") (zarith->jank bop '- '-' cl cr wt)
+      ("*" "*%") (zarith->jank bop '* '*' cl cr wt)
       "&" (list 'bit-and cl cr)
       "|" (list 'bit-or cl cr)
       "^" (list 'bit-xor cl cr)
@@ -1963,16 +2095,77 @@
       :else
       (throw (ex-info (str "jank2lean.zig-verify: unsupported Zig call " cn) {:callee cn :expr e})))))
 
+(defn- wrap-cast-to
+  "Apply exact Zig integer width truncation/wrapping when casting `expr` from `src-t` to `dst-t`."
+  [expr src-t dst-t]
+  (let [as-int (if (= src-t :nat) (list 'jank2lean/int expr) expr)]
+    (case dst-t
+      :u32 (list 'jank2lean.zig-verify/wrap-u32 as-int)
+      :i32 (list 'jank2lean.zig-verify/wrap-i32 as-int)
+      :u16 (list 'jank2lean.zig-verify/wrap-u16 as-int)
+      :u8  (list 'jank2lean.zig-verify/wrap-u8 as-int)
+      :u64 (list 'jank2lean.zig-verify/wrap-u64 as-int)
+      :i64 (list 'jank2lean.zig-verify/wrap-i64 as-int)
+      :nat (if (= src-t :nat)
+             expr
+             (list 'jank2lean/nat (list 'jank2lean.zig-verify/wrap-u64 as-int)))
+      (throw (ex-info (str "jank2lean.zig-verify: unsupported cast to " (pr-str dst-t)) {:expr expr})))))
+
+(def ^:private int-type-bounds
+  "The smallest and largest value of each Zig integer type."
+  {:i8  ['jankifier.math/i8-min 'jankifier.math/i8-max]
+   :i16 ['jankifier.math/i16-min 'jankifier.math/i16-max]
+   :i32 ['jankifier.math/i32-min 'jankifier.math/i32-max]
+   :i64 ['jankifier.math/i64-min 'jankifier.math/i64-max]
+   :u8  [0 'jankifier.math/u8-max]
+   :u16 [0 'jankifier.math/u16-max]
+   :u32 [0 'jankifier.math/u32-max]
+   :u64 [0 'jankifier.math/u64-max]
+   :nat [0 'jankifier.math/u64-max]})
+
+(defn- fit-cast-to
+  "`@intCast` of `expr` from `src-t` to `dst-t`."
+  [expr src-t dst-t]
+  (let [as-int (if (= src-t :nat) (list 'jank2lean/int expr) expr)
+        [lo hi] (or (get int-type-bounds dst-t)
+                    (throw (ex-info (str "jank2lean.zig-verify: unsupported @intCast to " (pr-str dst-t)) {:expr expr})))
+        cast (list 'jank2lean.zig-verify/int-cast as-int lo hi)]
+    (if (= dst-t :nat) (list 'jank2lean/nat cast) cast)))
+
 (defn- zbuiltin->jank [e ctx expect]
   (let [bn (:name e)
         as (:args e)]
     (cond
-      (or (= bn "@intCast") (= bn "@truncate") (= bn "@bitCast"))
+      (= bn "@truncate")
         (let [inner (first as)
-              it (zexpr-schema-hint inner ctx)]
-          (if (and (= it :char) (zig/int-schema? expect))
-            (list 'int (zexpr->jank inner ctx :char))
-            (zexpr->jank inner ctx expect)))
+              it (zexpr-schema-hint inner ctx)
+              inner-j (zexpr->jank inner ctx (or it :i64))]
+          (wrap-cast-to inner-j it expect))
+      (= bn "@bitCast")
+        (let [inner (first as)
+              it (zexpr-schema-hint inner ctx)
+              inner-j (zexpr->jank inner ctx (or it expect))]
+          (if (and (zig/int-schema? it) (zig/int-schema? expect) (not= it expect))
+            (wrap-cast-to inner-j it expect)
+            inner-j))
+      (= bn "@intCast")
+        (let [inner (first as)
+              it (zexpr-schema-hint inner ctx)
+              wide? (contains? #{:i64 :u64 :nat} expect)]
+          (cond
+            (= it :char)
+              (let [code (list 'int (zexpr->jank inner ctx :char))]
+                (if (or wide? (contains? #{:i32 :u32} expect)) code (fit-cast-to code :i64 expect)))
+            ;; The length of a slice fits every 64-bit type.
+            (and wide? (= (:op inner) :field) (= (:field inner) "len"))
+              (zexpr->jank inner ctx expect)
+            (and (some? it) (= it expect))
+              (zexpr->jank inner ctx expect)
+            ;; Where the type of the value isn't known, it is read as one of the target type,
+            ;; and still has to be shown to fit.
+            :else
+              (let [src (or it expect)]
+                (fit-cast-to (zexpr->jank inner ctx src) src expect))))
       (= bn "@min")
         (list 'min (zexpr->jank (first as) ctx expect) (zexpr->jank (second as) ctx expect))
       (= bn "@max")
@@ -2188,13 +2381,17 @@
       (or (= op :try) (= op :deref) (= op :addr) (= op :unwrap)) (zexpr->jank (:expr e) ctx expect)
       (= op :as)
         (let [ty (ztype->schema-hint (:type e))
+              inner (:expr e)
+              cast-builtin? (and (= (:op inner) :builtin)
+                                 (contains? #{"@truncate" "@intCast" "@bitCast"} (:name inner)))
               eff (cond
+                    (and cast-builtin? (some? ty))
+                      (if (and (= ty :u64) (= expect :nat)) :nat ty)
                     (= expect :keyword) :keyword
                     (= expect :nat) :nat
                     (zig/set-schema? expect) expect
                     (some? ty) ty
                     :else expect)
-              inner (:expr e)
               it (zexpr-schema-hint inner ctx)]
           (if (and (= it :char) (zig/int-schema? eff))
             (list 'int (zexpr->jank inner ctx :char))
@@ -2419,15 +2616,16 @@
                                      (list 'jank2lean/result wsym rhs)))
                     :else
                       (list '= lhs rhs))
+         thm-prop (lv/with-size-bounds params thm-prop)
          all-simp-syms (vec (distinct (concat (:all-mirror-syms info) (:all-orig-syms info)
                                               ['jank2lean/mod-eq-emod-of-pos])))
          base-simp (list 'jank2lean/simp all-simp-syms)
          default-proof [base-simp
-                        (list 'jank2lean/try-step (list 'jank2lean/simp-omega :only ['jank2lean.zig-verify/wrap-i64-eq-self
-                                                                                     'jank2lean.zig-verify/wrap-i64-emod-64]))
-                        (list 'jank2lean/try-step (list 'jank2lean/simp-omega :only ['jank2lean.zig-verify/wrap-i64-eq-self
-                                                                                     'jank2lean.zig-verify/wrap-i64-emod-64]))
+                        (list 'jank2lean/try-step (list 'jank2lean/simp-omega :only machine-arithmetic))
+                        (list 'jank2lean/try-step (list 'jank2lean/simp-omega :only machine-arithmetic))
                         (list 'jank2lean/try-step (list 'jank2lean/simp ['jank2lean/mod-eq-emod-of-pos]))
+                        ;; Now that the numbers in it are plain ones, more of it fits.
+                        (list 'jank2lean/try-step (list 'jank2lean/simp-omega :only machine-arithmetic))
                         (list 'jank2lean/try-step 'jank2lean/rfl)
                         (list 'jank2lean/try-step 'jank2lean/omega)
                         (list 'jank2lean/try-step 'jank2lean/grind)]
@@ -2436,12 +2634,12 @@
                     (update :effects (fn [es] (into #{:throw :uncaught} (or es #{}))))
                     (:after-simp opts)
                     (assoc :proof (into [base-simp
-                                         (list 'jank2lean/try-step (list 'jank2lean/simp-omega :only ['jank2lean.zig-verify/wrap-i64-eq-self]))]
+                                         (list 'jank2lean/try-step (list 'jank2lean/simp-omega :only fits-lemmas))]
                                         (:after-simp opts)))
                     (and (not (contains? opts :proof)) (not (:after-simp opts)))
                     (assoc :proof default-proof)
                     true
-                    (update :uses (fn [us] (vec (distinct (conj (vec (or us [])) 'jank2lean.zig-verify/wrap-i64-eq-self))))))]
+                    (update :uses (fn [us] (vec (distinct (into (vec us) wrap-lemmas))))))]
      `(jank2lean/defthm ~thm-name
         ~doc
         ~thm-sig
@@ -2796,6 +2994,7 @@
                                                  (list 'jank2lean/result wsym rhs)))
                                 :else
                                   (list '= lhs rhs))
+                     thm-prop (lv/with-size-bounds params thm-prop)
                      f-sub-order (zig/collect-fn-order [base-k])
                      callee-pure-thms (vec (keep (fn [sf]
                                                    (when (not= (:key sf) fkey)
@@ -2836,16 +3035,7 @@
                      ;; so `omega` never splits exponential nested wrap disjunctions!
                      self-simp-syms (vec (distinct (concat [msym target-q] f-const-syms callee-pure-thms generic-lemmas)))
                      all-simp-syms (vec (distinct (concat f-mirror-syms f-orig-syms callee-pure-thms generic-lemmas)))
-                     wrap-elim (list 'jank2lean/try-step (list 'jank2lean/simp-omega :only ['jank2lean/decide-and-eq-ite
-                                                                                           'jank2lean/decide-or-eq-ite
-                                                                                           'jank2lean.zig-verify/wrap-i64-eq-self
-                                                                                           'jank2lean.zig-verify/wrap-i64-emod-64
-                                                                                           'jank2lean.zig-verify/wrap-i64-add-emod-64-r
-                                                                                           'jank2lean.zig-verify/wrap-i64-add-emod-64-l
-                                                                                           'jank2lean.zig-verify/wrap-i64-mul-lt31
-                                                                                           'jank2lean.zig-verify/wrap-i64-mul-add-lt31
-                                                                                           'jank2lean.zig-verify/wrap-i64-add-mul-lt31
-                                                                                           'jank2lean.zig-verify/wrap-i64-mul-add-char-lt31]))
+                     wrap-elim (list 'jank2lean/try-step (list 'jank2lean/simp-omega :only (into ['jank2lean/decide-and-eq-ite 'jank2lean/decide-or-eq-ite] machine-arithmetic)))
                      post-wrap-simp (list 'jank2lean/try-step (list 'jank2lean/simp ['jank2lean/mod-eq-emod-of-pos]))
                      proof-steps [(list 'jank2lean/try-step (list 'jank2lean/simp ['lean.int/ofNat-eq-natCast] :at ['jank2lean.zig-verify/wrap-i64-mul-add-char-lt31]))
                                   (list 'jank2lean/try-step (list 'jank2lean/simp self-simp-syms))
@@ -2861,25 +3051,35 @@
                                   (list 'jank2lean/try-step 'jank2lean/omega)
                                   (list 'jank2lean/try-step 'jank2lean/grind)]
                      thm-sym (symbol (str prefix "__thm_" zfn))
-                     thm-uses (vec (distinct (into (vec callee-pure-thms)
-                                                   ['jank2lean.zig-verify/wrap-i64-eq-self
-                                                    'jank2lean.zig-verify/wrap-i64-emod-64
-                                                    'jank2lean.zig-verify/wrap-i64-add-emod-64-r
-                                                    'jank2lean.zig-verify/wrap-i64-add-emod-64-l
-                                                    'jank2lean.zig-verify/wrap-i64-mul-lt31
-                                                    'jank2lean.zig-verify/wrap-i64-mul-add-lt31
-                                                    'jank2lean.zig-verify/wrap-i64-add-mul-lt31
-                                                    'jank2lean.zig-verify/wrap-i64-mul-add-char-lt31])))
-                     thm-opts (cond-> {:proof proof-steps :uses thm-uses}
-                                throws? (assoc :effects #{:throw :uncaught}))
-                     thm-val (binding [*ns* (find-ns (symbol target-ns))]
-                               (eval (list 'jank2lean/defthm thm-sym
-                                           (str "Automatic jank<=>zig equivalence for " fkey)
-                                           thm-sig
-                                           thm-prop
-                                           thm-opts))
-                               (deref (resolve thm-sym)))
-                     res (rt/check-named! thm-val)]
+                     thm-uses (vec (distinct (into (vec callee-pure-thms) wrap-lemmas)))
+                     check (fn [thm how uses]
+                             (rt/check-named!
+                               (binding [*ns* (find-ns (symbol target-ns))]
+                                 (eval (list 'jank2lean/defthm thm
+                                             (str "Automatic jank<=>zig equivalence for " fkey)
+                                             thm-sig
+                                             thm-prop
+                                             (cond-> {:proof how :uses uses}
+                                               throws? (assoc :effects #{:throw :uncaught}))))
+                                 (deref (resolve thm)))))
+                     at-once (check thm-sym proof-steps thm-uses)
+                     by-value-sym (symbol (str thm-sym "_by_value"))
+                     by-value? (and (not= :ok (:status at-once))
+                                    (not stateful?)
+                                    (lv/fn-eligible-for-llvm-verify? f alloc-fns throw-fns))
+                     res (if by-value?
+                           (check by-value-sym
+                                  (lv/value-by-value
+                                    {:mirror msym
+                                     :params params
+                                     :ret (:ret mi)
+                                     :key base-k
+                                     :rules (vec (concat fits-lemmas f-const-syms callee-pure-thms
+                                                         (remove (fn [s] (= s target-q)) f-orig-syms)))
+                                     :general ['jank2lean.zig-verify/wrap-i64]})
+                                  thm-uses)
+                           at-once)
+                     thm-sym (if by-value? by-value-sym thm-sym)]
                  (if (= :ok (:status res))
                    (do
                      (swap! zig-proved conj fkey)

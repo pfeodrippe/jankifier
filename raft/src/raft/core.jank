@@ -1,6 +1,7 @@
 (ns raft.core
   "Pure Raft state machine: terms, votes, log matching, commit advancement."
-  (:require [raft.bin :as bin]))
+  (:require [jankifier.math :as math]
+            [raft.bin :as bin]))
 
 (defn entry [term index command]
   ;; Every entry carries its client fields and configuration payload;
@@ -38,10 +39,10 @@
   {})
 
 (defn empty-store
-  "What a node has applied before any entry: `:contents` is the user's, and `:done` has
-  the last request of each client."
+  "What a node has applied before any entry: `:contents` is the user's, `:done` has the last
+  request of each client, and `:learners` the nodes that change-learners marked."
   []
-  {:contents nil :done {}})
+  {:contents nil :done {} :learners []})
 
 (defn new-state [id peers]
   {:id id
@@ -114,6 +115,60 @@
 
 (defn member? [xs x]
   (pos? (count (filter (fn [v] (= v x)) xs))))
+
+;; ---------------------------------------------------------------------------
+;; Learners: nodes that get the log and have no vote
+;; ---------------------------------------------------------------------------
+
+(defn learner-change
+  "The command that makes the node `id` a learner, or no longer one. A leader puts it into its
+  log like any other command, so it is as sure as those are: once committed, no crash, lost
+  message or change of leader undoes it. The key `:raft/learner` is raft's: no command of the
+  user's may be a map that has it."
+  [id learner?]
+  {:raft/learner id :in? learner?})
+
+(defn learner-change?
+  "Whether `command` is a learner-change of a node's id."
+  [command]
+  (and (map? command)
+       (int? (get command :raft/learner))
+       (<= 1 (int (get command :raft/learner)) math/i32-max)))
+
+(defn learner-of
+  "The id of the node that the learner-change `command` is about."
+  [command]
+  (int (get command :raft/learner)))
+
+(defn learner-entry?
+  "Whether the entry `e` changes who is a learner. What a client asked never does."
+  [e]
+  (and (not (client-entry? e))
+       (learner-change? (:command e))))
+
+(defn change-learners
+  "The marked nodes `ids` after the learner-change `command`."
+  [ids command]
+  (let [id (learner-of command)
+        others (filterv (fn [n] (not= n id)) ids)]
+    (if (= true (get command :in?))
+      (conj others id)
+      others)))
+
+(defn marked-learners
+  "The nodes that the log says are learners, committed or not. One that became a member keeps
+  its mark: when a new leader's log lacks that change, it is a learner again."
+  [state]
+  (reduce (fn [ids e]
+            (if (learner-entry? e) (change-learners ids (:command e)) ids))
+          (:learners (:snapshot-store state))
+          (:log state)))
+
+(defn learners
+  "The nodes without a vote that a leader sends its log to."
+  [state]
+  (filterv (fn [id] (not (member? (:peers state) id)))
+           (marked-learners state)))
 
 (defn add-vote [votes id]
   (if (member? votes id)
@@ -505,6 +560,12 @@
                          (not (config-entry? e))))
             (:log state))))
 
+(defn users-entries
+  "The committed entries with a command of the user's that the snapshot doesn't have yet."
+  [state]
+  (filterv (fn [e] (not (learner-entry? e)))
+           (commands-after-snapshot state)))
+
 (defn committed-store
   "The store after every committed entry. `apply-entry` gives the one after an entry,
   of the one before it and the entry."
@@ -525,7 +586,8 @@
        (bin/encodable? (:contents store) (bin/max-levels))
        (bin/encodable? (:done store) (bin/max-levels))
        (bin/encodable? (:command e) (bin/max-levels))
-       (<= (+' (bin/size (:contents store)) (bin/size (:done store)) (*' 9 (count config))
+       (<= (+' (bin/size (:contents store)) (bin/size (:done store))
+               (*' 9 (count (:learners store))) (*' 9 (count config))
                (bin/size (:command e)) (*' 9 (count (:config e))))
            (max-snapshot-bytes))))
 

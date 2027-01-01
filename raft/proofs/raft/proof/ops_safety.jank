@@ -9,9 +9,9 @@
   - Leadership transfer liveness: on a 3-node cluster, leader 1 transfers
     leadership to caught-up follower 2 and peer 3's grant elects node 2
     (timeout-now-liveness).
-  - Non-voting learner quorum invariance & safe promotion: adding/removing
-    learners never alters :peers or quorum, and promotion requires caught-up
-    state + core/can-add-peer? (learner-quorum-and-promotion-safety).
+  - Learners: a change of them leaves the members, and with them every majority, as they
+    are (a-learner-change-leaves-the-members), and only a learner that has all that is
+    committed becomes a member (a-learner-joins-with-all-that-is-committed).
   - Commands in a batch: `core/append-commands` puts exactly them at the end of a
     leader's log, in order, and preserves term, vote and role (append-commands-safety).
   - Includes Lean-side l/search! mutant check for unguarded non-member TimeoutNow."
@@ -28,11 +28,6 @@
             [lean.or :as Or]
             [lean.core :refer [Int Bool if-holds if-fails ite-false ite-true rfl]]))
 
-(l/defstruct-model PromoteResult
-  [[:state RaftState]
-   [:learners [:vec :i32]]
-   [:promoted :bool]])
-
 (l/defschema raft.ops/next-index-64 [[idx :nat]] :nat)
 (l/defschema raft.ops/can-transfer-leadership? [[state RaftState] [target :i32]] :bool)
 (l/defschema raft.ops/can-transfer-to? [[state RaftState] [heard raft.proof.model/Heard] [target :i32]] :bool)
@@ -43,11 +38,6 @@
 (l/defschema raft.ops/timeout-now-msg [[leader RaftState] [target :i32]] Message)
 (l/defschema raft.ops/timeout-now-accepted? [[state RaftState] [msg Message]] :bool)
 (l/defschema raft.ops/handle-timeout-now [[state RaftState] [msg Message]] RaftState)
-(l/defschema raft.ops/add-learner [[state RaftState] [learners [:vec :i32]] [peer :i32]] [:vec :i32])
-(l/defschema raft.ops/remove-learner [[learners [:vec :i32]] [peer :i32]] [:vec :i32])
-(l/defschema raft.ops/learner-caught-up? [[state RaftState] [learner :i32]] :bool)
-(l/defschema raft.ops/can-promote-learner? [[state RaftState] [learners [:vec :i32]] [learner :i32]] :bool)
-(l/defschema raft.ops/promote-learner [[state RaftState] [learners [:vec :i32]] [learner :i32]] PromoteResult)
 
 ;; ---------------------------------------------------------------------------
 ;; Lean-side search: unguarded TimeoutNow on a removed non-member server.
@@ -135,24 +125,34 @@
   {:by l/decide})
 
 ;; ---------------------------------------------------------------------------
-;; Theorem 4: Non-voting learner quorum invariance & safe promotion.
+;; Theorem 4: Learners.
 ;; ---------------------------------------------------------------------------
 
-(l/defthm learner-quorum-and-promotion-safety
-  "Learner promotion safety: learners never modify voting :peers or quorum until
-  promotion, and promotion succeeds only when the learner is registered, caught
-  up to :commit-index, and satisfies §4.1 `core/can-add-peer?`."
-  [[state RaftState] [learners [:vec :i32]] [peer :i32]]
-  (let [r (ops/promote-learner state learners peer)]
-    (and (l/=> (= (:promoted r) true)
-               (and (core/member? learners peer)
-                    (ops/learner-caught-up? state peer)
-                    (core/can-add-peer? state peer)
-                    (= (:state r) (core/append-add-peer state peer))))
-         (l/=> (= (:promoted r) false)
-               (and (= (:state r) state)
-                    (= (:learners r) learners)))))
-  {:by (l/grind-with ops/promote-learner ops/can-promote-learner?)})
+(l/defthm a-learner-change-leaves-the-members
+  "A leader that takes a change of the learners has the members that it had, so what is a
+  majority stays the same."
+  [[state RaftState] [id :i32] [in? :bool]]
+  (= (:peers (core/append-command state (core/learner-change id in?))) (:peers state))
+  {:proof [(l/simp [core/append-command core/advance-commit core/advance-commit-to])]})
+
+(l/defthm a-learner-joins-with-all-that-is-committed
+  "Only a node that is a learner, and has answered that it has every committed entry, can
+  become a member, and only when the members may change (core/can-add-peer?)."
+  [[state RaftState] [id :i32]]
+  (l/given [can [(= (ops/can-promote-learner? state id) true) "the promotion is accepted"]]
+    (and (= (core/member? (core/learners state) id) true)
+         (= (core/member? (:peers state) id) false)
+         (<= (:commit-index state) (get (:match state) id 0))
+         (= (core/can-add-peer? state id) true)))
+  {:proof [(l/simp [ops/can-promote-learner? ops/learner-caught-up? core/learners core/member?] :at can)
+           (l/simp [core/learners core/member?])
+           l/grind]})
+
+(l/defmutant a-learner-joins-behind-the-others
+  "A learner becomes a member whatever it lacks."
+  ops/can-promote-learner?
+  {(learner-caught-up? state learner) true}
+  {:noticed-by [a-learner-joins-with-all-that-is-committed]})
 
 ;; ---------------------------------------------------------------------------
 ;; Theorem 5: Commands in a batch.

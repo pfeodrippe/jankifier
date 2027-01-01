@@ -31,6 +31,7 @@
 (l/defstruct-model Copy
   [[:copy/disk DbDiskHandle]
    [:from :i32] [:to :string] [:least :i64] [:of :string]
+   [:incarnation [:maybe :string]]
    [:told :any]
    [:have [:map :i64 :i64]]
    [:asked-at :i64]])
@@ -40,12 +41,12 @@
 (l/defschema copy/question [[copy Copy]] [:maybe Question])
 (l/defschema copy/answer! [[engine Engine] [question Question]] [:maybe Reply])
 (l/defschema copy/with-reply! [[copy Copy] [reply Reply]] [:maybe Copy])
-(l/defschema copy/with-files [[copy Copy] [of :string] [told :any]] [:maybe Copy])
+(l/defschema copy/with-files [[copy Copy] [of :string] [incarnation [:maybe :string]] [told :any]] [:maybe Copy])
 (l/defschema copy/lacking [[have [:map :i64 :i64]] [id :i64] [at :i64] [size :i64]] [:maybe NextPart])
 (l/defschema copy/first-lacking [[have [:map :i64 :i64]] [entries [:vec :any]]] [:maybe NextPart])
 (l/defschema copy/next-part [[copy Copy]] [:maybe NextPart])
 (l/defschema copy/write-part! [[copy Copy] [id :i64] [bytes :string]] Copy)
-(l/defschema copy/with-part! [[copy Copy] [of :string] [id :i64] [at :i64] [bytes :string]] [:maybe Copy])
+(l/defschema copy/with-part! [[copy Copy] [of :string] [incarnation [:maybe :string]] [id :i64] [at :i64] [bytes :string]] [:maybe Copy])
 (l/defschema copy/keep-files! [[copy Copy]] :nil)
 
 (l/defprop tells-of?
@@ -369,13 +370,23 @@
         (and (= (l/deref-in q disk/disk) (l/deref-in p disk/disk))
              (= next (assoc copy :asked-at at))))))
 
+(l/defprop its-source?
+  "Whether what `copy` has is of the directory that the engine `e` has: the same one, not one
+  that was made there before or after."
+  [[copy Copy] [e Engine]]
+  (and (= (:engine/dir e) (:of copy))
+       (= (:engine/incarnation e) (:incarnation copy))))
+
 (l/defspec with-those-files
   "`copy` when the node with the engine `e` told that it has the files of `state`."
   [[copy Copy] [e Engine] [state State]] Copy
   (assoc copy
          :told (engine/told state)
          :of (:engine/dir e)
-         :have (if (= (:engine/dir e) (:of copy)) (:have copy) {})))
+         :incarnation (:engine/incarnation e)
+         :have (if (and (= (:engine/dir e) (:of copy)) (= (:engine/incarnation e) (:incarnation copy)))
+                 (:have copy)
+                 {})))
 
 (l/deflemma when-it-tells-its-files
   [[v :world] [w :world] [e Engine] [least :i64] [reply Reply] [copy Copy] [next Copy]]
@@ -399,7 +410,7 @@
   (l/given [says [(= (l/some-val reply) (l/result v (copy/answer! e {:say :part? :of of :id id :at at}))) "(l/some-val reply) equals (l/result v (copy/answer! e {:say :part? :of of :id id :a..."]]
     (l/exists [bytes :string]
       (and (= bytes (l/result v (copy/part-of! e of id at)))
-           (= reply {:say :part :of of :id id :at at :bytes bytes}))))
+           (= reply {:say :part :of of :incarnation (:engine/incarnation e) :id id :at at :bytes bytes}))))
   {:effects #{:throw :uncaught :try}
    :proof [(l/simp [copy/answer!] :at says)
            (l/exact [_ l/rfl says])]})
@@ -417,15 +428,16 @@
 
 (l/defprop comes-from?
   "Whether all that `copy` has is from the other node: each file was one that counted there in
-  the directory `:of` when it was asked, and so were the files that it told."
+  that incarnation of the directory `:of` when it was asked, and so were the files that it told."
   [[worlds [:fn :nat :world]] [engines [:fn :nat [:maybe Engine]]] [now :nat] [copy Copy] [text [:fn :i64 [:vec :char]]]]
   (and (l/forall [id :i64]
          (l/=> (not= (get (:have copy) id 0) 0)
                (l/exists [t :nat e Engine]
-                 (and (<= t now) (= (engines t) (l/some-val e)) (has-a-file-with? (worlds t) e (:of copy) id (text id))))))
+                 (and (<= t now) (= (engines t) (l/some-val e)) (= (:engine/incarnation e) (:incarnation copy))
+                      (has-a-file-with? (worlds t) e (:of copy) id (text id))))))
        (or (= (:told copy) nil)
            (l/exists [t :nat e Engine]
-             (and (<= t now) (= (engines t) (l/some-val e)) (= (:of copy) (:engine/dir e))
+             (and (<= t now) (= (engines t) (l/some-val e)) (its-source? copy e)
                   (<= (l/int (:least copy)) (l/int (:flushed (l/deref-in (worlds t) (:state e)))))
                   (= (:told copy) (engine/told (l/deref-in (worlds t) (:state e)))))))))
 
@@ -438,12 +450,13 @@
           (l/exists [written [:fn :i64 [:vec [:vec Row]]] saved [:vec State]] (flushing/right? (worlds t) e written saved)))))
 
 (l/defprop files-never-change-until?
-  "Whether a file that counts at two moments up to `now`, in the same directory, has the same
-  bytes at both."
+  "Whether a file that counts at two moments up to `now`, in the same incarnation of the same
+  directory, has the same bytes at both. Nothing is said about a directory that was made again."
   [[worlds [:fn :nat :world]] [engines [:fn :nat [:maybe Engine]]] [now :nat]]
   (l/forall [s :nat e Engine t :nat other Engine of :string id :i64 data [:vec :char] text [:vec :char]]
     (l/=> (<= s now) (= (engines s) (l/some-val e)) (has-a-file-with? (worlds s) e of id data)
           (<= t now) (= (engines t) (l/some-val other)) (has-a-file-with? (worlds t) other of id text)
+          (= (:engine/incarnation e) (:engine/incarnation other))
           (= data text))))
 
 (l/deflemma a-text-that-is-not-empty [[text :string]]
@@ -471,35 +484,42 @@
            (l/exact (a-lacking-part-is-behind-what-is-here have _ _ _ part its))]})
 
 (l/defthm what-an-answer-does
-  "Only the part that is lacking next is written, whatever answers come, and however late."
-  [[w :world] [copy Copy] [of :string] [id :i64] [at :i64] [bytes :string] [next Copy]]
-  (l/given [is [(= (l/some-val next) (l/result w (copy/with-part! copy of id at bytes))) "with-part! accepted the reply and returned next copy state"]
-            back [(l/returns? w (copy/with-part! copy of id at bytes)) "applying the part reply succeeded without disk I/O fault"]]
+  "Only the part that is lacking next is written, whatever answers come, and however late, and
+  only from the incarnation of the directory that the rest is from."
+  [[w :world] [copy Copy] [of :string] [incarnation [:maybe :string]] [id :i64] [at :i64] [bytes :string] [next Copy]]
+  (l/given [is [(= (l/some-val next) (l/result w (copy/with-part! copy of incarnation id at bytes))) "with-part! accepted the reply and returned next copy state"]
+            back [(l/returns? w (copy/with-part! copy of incarnation id at bytes)) "applying the part reply succeeded without disk I/O fault"]]
     (or (and (= next (assoc copy :told nil))
-             (= (l/after w (copy/with-part! copy of id at bytes)) w))
+             (= (l/after w (copy/with-part! copy of incarnation id at bytes)) w))
         (and (= (:of copy) of)
+             (= (:incarnation copy) incarnation)
              (= (get (:have copy) id 0) at)
              (not= bytes "")
              (l/returns? w (copy/write-part! copy id bytes))
              (= next (l/result w (copy/write-part! copy id bytes)))
-             (= (l/after w (copy/with-part! copy of id at bytes)) (l/after w (copy/write-part! copy id bytes))))))
+             (= (l/after w (copy/with-part! copy of incarnation id at bytes)) (l/after w (copy/write-part! copy id bytes))))))
   {:effects #{:throw :uncaught :try}
    :proof [(l/if [its-dir (= (:of copy) of)]
              [(l/subst its-dir)
               (l/if [its-part (= (copy/next-part copy) (l/some-val {:id id :at at}))]
                 [(l/have here := (the-next-part-is-behind-what-is-here (:have copy) _ {:id id :at at} its-part))
-                 (l/if [none (= bytes "")]
-                   [(l/simp [copy/with-part! its-part none] :at is)
+                 (l/if [made-again (not= (:incarnation copy) incarnation)]
+                   [(l/simp [copy/with-part! its-part made-again] :at is)
                     (l/refine (Or/inl [is ?_]))
-                    (l/simp [copy/with-part! its-part none])]
-                   [(l/if [written (l/returns? w (copy/write-part! copy id bytes))]
-                      [(l/obtain [v after-it gives _] := (l/returned written))
-                       (l/simp [copy/with-part! its-part none gives] :at is)
-                       (l/refine (Or/inr [l/rfl here none written ?_ ?_]))
-                       [(l/simp [gives is])]
-                       [(l/simp [copy/with-part! its-part none gives])]]
-                      [(l/obtain [thrown after-it stops] := (l/threw written))
-                       (l/simp [copy/with-part! its-part none stops] :at back)])])]
+                    (l/simp [copy/with-part! its-part made-again])]
+                   [(l/simp :at made-again)
+                    (l/if [none (= bytes "")]
+                      [(l/simp [copy/with-part! its-part made-again none] :at is)
+                       (l/refine (Or/inl [(by (l/simp [is made-again])) ?_]))
+                       (l/simp [copy/with-part! its-part made-again none])]
+                      [(l/if [written (l/returns? w (copy/write-part! copy id bytes))]
+                         [(l/obtain [v after-it gives _] := (l/returned written))
+                          (l/simp [copy/with-part! its-part made-again none gives] :at is)
+                          (l/refine (Or/inr [l/rfl made-again here none written ?_ ?_]))
+                          [(l/simp [gives is])]
+                          [(l/simp [copy/with-part! its-part made-again none gives])]]
+                         [(l/obtain [thrown after-it stops] := (l/threw written))
+                          (l/simp [copy/with-part! its-part made-again none stops] :at back)])])])]
                 [(l/simp [copy/with-part! its-part] :at is)])]
              [(l/simp [copy/with-part! its-dir] :at is)])]})
 
@@ -527,22 +547,24 @@
              [(l/obtain [sound its-dir its-parent files parts] := right)
               (l/rw [after-it is])
               (l/refine [sound its-dir its-parent files ?_])
-              (l/if [same-dir (= (:engine/dir e) (:of copy))]
+              (l/if [same-dir (and (= (:engine/dir e) (:of copy)) (= (:engine/incarnation e) (:incarnation copy)))]
                 [(l/simp :only [with-those-files same-dir])
                  (l/exact parts)]
-                [(l/simp [with-those-files same-dir])
-                 (l/intro id least most)
+                [(l/simp :only [with-those-files same-dir lean/ite-false])
+                 (l/intro id range)
                  (l/exact [0 (by (l/simp)) (Or/inl l/rfl)])])]
              [(l/rw [is])
-              (l/refine [?_ (Or/inr [t e before runs l/rfl enough l/rfl])])
-              (l/if [same-dir (= (:engine/dir e) (:of copy))]
+              (l/refine [?_ (Or/inr [t e before runs [l/rfl l/rfl] enough l/rfl])])
+              (l/if [same-dir (and (= (:engine/dir e) (:of copy)) (= (:engine/incarnation e) (:incarnation copy)))]
                 [(l/simp :only [with-those-files same-dir])
                  (l/exact each)]
-                [(l/simp [with-those-files same-dir])])]]
+                [(l/simp :only [with-those-files same-dir lean/ite-false])
+                 (l/intro id range some)
+                 (l/exact (lean/absurd (by (l/simp)) some))])]]
             [(l/obtain [bytes bytes-is reply-is] := (when-it-sends-a-part (worlds t) p e of id (by l/omega) at (by l/omega) reply copy says))
              (l/subst reply-is)
              (l/simp :only [copy/with-reply! lean/ite-true] :at [back next-is after-it])
-             (l/rcases (what-an-answer-does p copy of id (by l/omega) at (by l/omega) bytes next next-is back) [[is stays] [of-is here some back-too is is-written]])
+             (l/rcases (what-an-answer-does p copy of (:engine/incarnation e) id (by l/omega) at (by l/omega) bytes next next-is back) [[is stays] [of-is inc-is here some back-too is is-written]])
              [(l/exact [text (by (l/rw [after-it stays is]) (l/exact right)) (by (l/rw [is]) (l/exact [each (Or/inl l/rfl)])) (by (l/rw [is])) (by (l/rw [is]))])]
             [(l/obtain [_ _ _ _ parts] := right-too)
              (l/obtain [have have-is _] := (parts id (by l/omega)))
@@ -555,8 +577,9 @@
              (l/rw [(<- bytes-is)] :at [some piece not-more])
              (l/have its-text (l/=> (not= have 0) (= (text id) data))
                :by [(l/intro something)
-                    (l/obtain [s other before-too runs-too had-it] := (each id (by l/omega) (by (l/rw [have-is]) l/omega)))
-                    (l/exact (same s other t e (:of copy) id (by l/omega) (text id) data before-too runs-too had-it before runs has-it))])
+                    (l/obtain [s other before-too runs-too its-inc had-it] := (each id (by l/omega) (by (l/rw [have-is]) l/omega)))
+                    (l/exact (same s other t e (:of copy) id (by l/omega) (text id) data before-too runs-too had-it before runs has-it
+                                   (Eq/trans its-inc inc-is)))])
              (l/have right-now := (a-part-more p copy text id (by l/omega) _ have data right have-is its-text piece (a-text-that-is-not-empty _ some) (by l/omega) back-too))
              (l/have has-then := (what-a-copy-has-then p copy id (by l/omega) _ back-too))
              (l/refine [(with-text text id data) (by (l/rw [after-it is-written is]) (l/exact right-now)) ?_ (by (l/rw [is has-then])) (by (l/rw [is has-then]))])
@@ -564,13 +587,13 @@
              (l/refine [(fn [other in-range has-some] ?_) told])
              (l/if [this-one (= other id)]
                [(l/subst this-one)
-                (l/refine [t e before runs ?_])
+                (l/refine [t e before runs (Eq/symm inc-is) ?_])
                 (l/simp [with-text])
                 (l/exact has-it)]
                [(l/simp [l/get-after-assoc this-one] :at has-some)
-                (l/obtain [s earlier before-too runs-too had-it] := (each other in-range has-some))
+                (l/obtain [s earlier before-too runs-too its-inc had-it] := (each other in-range has-some))
                 (l/simp [with-text this-one])
-                (l/exact [s before-too earlier runs-too had-it])])]]]
+                (l/exact [s before-too earlier runs-too its-inc had-it])])]]]
            [(l/exact [text (by (l/rw [stays next-is]) (l/exact right)) (by (l/rw [next-is]) (l/exact [each told])) (by (l/rw [next-is])) (by (l/rw [next-is]))])]]})
 
 (l/deflemma after-each-message
@@ -630,15 +653,17 @@
             before [(<= t now) "t is at most now"]
             runs [(= (engines t) (l/some-val e)) "(engines t) resolves to e"]
             engine-ok (flushing/right? (worlds t) e written saved)
-            its-dir [(= (:of copy) (:engine/dir e)) "copy.of equals e.engine/dir"]
+            source (its-source? copy e)
             says (tells-of? copy (l/deref-in (worlds t) (:state e)))
             none [(= (copy/next-part copy) nil) "(copy/next-part copy) is absent"]
             each [(l/forall [id :i64]
                    (l/=> (not= (get (:have copy) id 0) 0)
                          (l/exists [s :nat other Engine]
-                           (and (<= s now) (= (engines s) (l/some-val other)) (has-a-file-with? (worlds s) other (:of copy) id (text id)))))) "universally quantified invariant holds for all id"]]
+                           (and (<= s now) (= (engines s) (l/some-val other)) (= (:engine/incarnation other) (:incarnation copy))
+                                (has-a-file-with? (worlds s) other (:of copy) id (text id)))))) "universally quantified invariant holds for all id"]]
     (good-files? (l/deref-in (worlds t) (:state e)) written text))
-  {:proof [(l/obtain [_ _ _ _ _ _ on-disk numbers _] := engine-ok)
+  {:proof [(l/obtain [its-dir its-inc] := source)
+           (l/obtain [_ _ _ _ _ _ on-disk numbers _] := engine-ok)
            (l/obtain [files order some-rows] := (on-disk (l/deref-in (worlds t) (:state e)) (by (l/simp))))
            (l/have all-here := (all-parts-are-here copy _ says none))
            (l/have at-most := (And/right (And/left numbers)))
@@ -646,9 +671,10 @@
            (l/obtain [[data kept whole] from-0 below] := (files run in))
            (l/obtain [not-empty length] := (a-file-has-bytes _ run _ whole))
            (l/have here := (all-here run in))
-           (l/obtain [s other before-too runs-too had-it] := (each (:id run) (by l/omega) (by l/omega)))
+           (l/obtain [s other before-too runs-too other-inc had-it] := (each (:id run) (by l/omega) (by l/omega)))
            (l/have is-that := (same t e s other (:of copy) (:id run) (by l/omega) data (text (:id run)) before runs
-                                    [its-dir (by (l/rw [its-dir]) (l/exact kept)) [run in l/rfl]] before-too runs-too had-it))
+                                    [(Eq/symm its-dir) (by (l/rw [(<- its-dir)]) (l/exact kept)) [run in l/rfl]] before-too runs-too had-it
+                                    (Eq/trans its-inc (Eq/symm other-inc))))
            (l/rw [(<- is-that)])
            (l/exact [whole from-0 below])]})
 
@@ -698,8 +724,21 @@
 (l/defmutant parts-of-another-directory-are-kept
   "The other node copied, too, and has other files with the same numbers now."
   copy/with-files
-  {(if (= of (:of copy)) (:have copy) {}) (:have copy)}
+  {(= of (:of copy)) true}
   {:noticed-by [one-message-more]})
+
+(l/defmutant files-of-a-directory-that-was-made-again-are-kept
+  "The database was deleted and made again in the same place: its first file isn't the one that
+  was copied."
+  copy/with-files
+  {(= incarnation (:incarnation copy)) true}
+  {:noticed-by [one-message-more]})
+
+(l/defmutant parts-of-a-directory-that-was-made-again-are-written
+  "One file has its beginning from the database that was, and its end from the one that is."
+  copy/with-part!
+  {(not= (:incarnation copy) incarnation) false}
+  {:noticed-by [what-an-answer-does]})
 
 (l/defmutant late-answers-are-written
   "One that came twice is in the file twice."
@@ -743,7 +782,7 @@
 (l/defschema copy/next-dir-number [[n :i64]] :i64)
 (l/defschema copy/new-dir! [[d DbDiskHandle] [dir :string]] :string)
 (l/defschema copy/reply-for-copy? [[copy [:maybe Copy]] [msg PeerReplyMsg]] :bool)
-(l/defschema copy/copy-all! [[copy Copy] [ask! [:sefn Question Reply]]] :nil)
+(l/defschema copy/copy-all! [[copy Copy] [ask! [:sefn Question Reply]]] Copy)
 (l/defrecursion-fuel db.copy/copy-all! 64)
 
 (l/defthm only-the-asked-peer-can-update-copy
@@ -762,14 +801,14 @@
               (by (l/intro same) (l/simp [copy/reply-for-copy? same]))])]})
 
 (l/defthm stale-or-foreign-part-is-ignored
-  "A `:part` reply from another directory or for anything other than `(next-part copy)`
+  "A `:part` reply from another directory, whatever its incarnation, or for anything other than `(next-part copy)`
   (duplicate, reordered, or stale) is rejected with nil and leaves the disk untouched."
-  [[w :world] [copy Copy] [of :string] [id :i64] [at :i64] [bytes :string]]
+  [[w :world] [copy Copy] [of :string] [incarnation [:maybe :string]] [id :i64] [at :i64] [bytes :string]]
   (l/given [wrong [(or (not= (:of copy) of)
                        (not= (copy/next-part copy) (l/some-val {:id id :at at})))
                    "part reply comes from another directory or does not match next-part"]]
-    (and (= (l/result w (copy/with-reply! copy {:say :part :of of :id id :at at :bytes bytes})) nil)
-         (= (l/after w (copy/with-reply! copy {:say :part :of of :id id :at at :bytes bytes})) w)))
+    (and (= (l/result w (copy/with-reply! copy {:say :part :of of :incarnation incarnation :id id :at at :bytes bytes})) nil)
+         (= (l/after w (copy/with-reply! copy {:say :part :of of :incarnation incarnation :id id :at at :bytes bytes})) w)))
   {:effects #{:throw :uncaught :try}
    :proof [(l/rcases wrong [diff-dir diff-part])
            [(l/simp [copy/with-reply! copy/with-part! diff-dir])]
@@ -802,8 +841,9 @@
               (l/simp [copy/new-dir! is1] :at back)])]})
 
 (l/defthm copy-all-keeps-files-when-complete
-  "When nothing remains to ask (`(copy/question copy) = nil`), `copy-all!` calls `keep-files!`
-  and leaves a valid, openable database directory with the exact copied rows."
+  "When nothing remains to ask (`(copy/question copy) = nil`), `copy-all!` calls `keep-files!`,
+  leaves a valid, openable database directory with the exact copied rows, and returns that
+  very copy, which says from where they are."
   [[w :world] [copy Copy] [ask! [:sefn Question Reply]] [text [:fn :i64 [:vec :char]]]
    [state State] [written [:fn :i64 [:vec [:vec Row]]]]]
   (l/given [right (right-so-far? (l/deref-in w disk/disk) copy text)
@@ -811,12 +851,18 @@
             good (good-files? state written text)
             done [(= (copy/question copy) nil) "no further files or parts remain to ask the source node for"]
             back [(l/returns? w (copy/copy-all! copy ask!)) "copy-all! completed and persisted the manifest without I/O fault"]]
-    (opening/left-behind? (l/deref-in (l/after w (copy/copy-all! copy ask!)) disk/disk) (:to copy) written [state]))
+    (and (opening/left-behind? (l/deref-in (l/after w (copy/copy-all! copy ask!)) disk/disk) (:to copy) written [state])
+         (= (l/result w (copy/copy-all! copy ask!)) copy)))
   {:effects #{:throw :uncaught :try}
    :proof [(l/obtain [_ no-part] := (nothing-to-ask copy done))
-           (l/simp [copy/copy-all! done] :at back)
-           (l/simp [copy/copy-all! done])
-           (l/exact (files-that-count w copy text state written right says good no-part back))]})
+           (l/if [kept (l/returns? w (copy/keep-files! copy))]
+             [(l/have there := (files-that-count w copy text state written right says good no-part kept))
+              (l/obtain [_ after-it gives _] := (l/returned kept))
+              (l/simp [gives] :at there)
+              (l/simp [copy/copy-all! done gives])
+              (l/exact there)]
+             [(l/obtain [_ _ stops] := (l/threw kept))
+              (l/simp [copy/copy-all! done stops] :at back)])]})
 
 (l/defmutant foreign-peer-reply-accepted
   "Accepting copy replies from a peer other than `(:from copy)` lets another node corrupt the copy."
@@ -1030,3 +1076,113 @@
   backup/write-saved-source!
   {{:of of :incarnation incarnation} {:source of :incarnation incarnation}}
   {:noticed-by [saved-source-roundtrip]})
+
+(l/defschema backup/forget-source! [[d DbDiskHandle] [dir :string]] :nil)
+(l/defschema backup/forget-other-source!
+  [[d DbDiskHandle] [dir :string] [of [:maybe :string]] [incarnation [:maybe :string]]] :nil)
+
+(l/deflemma deleting-says-whether-it-worked
+  [[w :world] [path :string]]
+  (l/exists [e Disk]
+    (and (= (l/after w (disk/delete-file path)) (l/reset-in w disk/disk e))
+         (= (:dir e) (:dir (l/deref-in w disk/disk)))
+         (or (and (= (l/result w (disk/delete-file path)) 0)
+                  (= (:files e) (disk/removed (:files (l/deref-in w disk/disk)) path)))
+             (= (l/result w (disk/delete-file path)) -5))))
+  {:proof [(l/if [works (= (:works (disk/next-fate (l/deref-in w disk/disk))) true)]
+             [(l/refine [(disk/renaming (disk/later (l/deref-in w disk/disk)) (disk/removed (:files (l/deref-in w disk/disk)) path)) ?_ l/rfl (Or/inl [?_ l/rfl])])
+              (l/all-goals (l/simp [disk/delete-file works]))]
+             [(l/refine [(disk/later (l/deref-in w disk/disk)) ?_ l/rfl (Or/inr ?_)])
+              (l/all-goals (l/simp [disk/delete-file works]))])]})
+
+(l/deflemma a-name-that-is-gone-is-gone-for-good
+  [[d Disk] [name :string]]
+  (l/given [gone [(= (List/lookup name (disk/names (:files d))) l/none-val) "no file has the name now"]]
+    (disk/here? d name [l/none-val]))
+  {:proof [(l/intro dir in-dirs)
+           (l/have is := (Iff/mp List/mem-singleton in-dirs))
+           (l/subst is)
+           (l/exact (Or/inl [gone List/first-is-in]))]})
+
+(l/defthm nothing-says-that-it-is-a-backup
+  "Once `forget-source!` returns, neither the note about the source nor the list of files is in
+  the directory, and no power loss brings one back. If a file can't be deleted it throws, so
+  that nobody writes files from elsewhere beside a note that speaks for others."
+  [[w :world] [dh DbDiskHandle] [dir :string]]
+  (l/given [its-own (disk/in-dir? dir (l/deref-in w disk/disk))
+            back [(l/returns? w (backup/forget-source! dh dir)) "it says that it is done"]]
+    (l/exists [e Disk]
+      (and (= (l/after w (backup/forget-source! dh dir)) (l/reset-in w disk/disk e))
+           (disk/on-disk? e (backup/source-path dir) [l/none-val])
+           (disk/on-disk? e (engine/files-path dir) [l/none-val]))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [e1 is1 dir1 said1] := (deleting-says-whether-it-worked w (backup/source-path dir)))
+           (l/obtain [e2 is2 dir2 said2] := (deleting-says-whether-it-worked (l/reset-in w disk/disk e1) (engine/files-path dir)))
+           (l/obtain [e3 is3 stay said3] := (disk/naming (l/reset-in (l/reset-in w disk/disk e1) disk/disk e2) dh dir))
+           (l/rcases said1 [[done1 files1] failed1])
+           [(l/rcases said2 [[done2 files2] failed2])
+            [(l/have synced (l/returns? (l/reset-in (l/reset-in w disk/disk e1) disk/disk e2) (durable/sync-dir! dh dir)) :by
+               [(l/if [works (l/returns? (l/reset-in (l/reset-in w disk/disk e1) disk/disk e2) (durable/sync-dir! dh dir))]
+                  [(l/exact works)]
+                  [(l/obtain [_ _ throws] := (l/threw works))
+                   (l/simp :at throws)
+                   (l/simp [backup/forget-source! db-disk/delete-file! db-disk/OsDbDisk-DbDisk-delete-file! durable/done! is1 is2 done1 done2 throws] :at back)])])
+             (l/have no-note (= (List/lookup (backup/source-path dir) (disk/names (:files e2))) l/none-val)
+               :by [(l/rw [files2 disk/the-names-without])
+                    (l/simp [files1 disk/the-names-without])])
+             (l/have no-list (= (List/lookup (engine/files-path dir) (disk/names (:files e2))) l/none-val)
+               :by [(l/rw [files2 disk/the-names-without]) (l/simp)])
+             (l/have same-dir (= dir (:dir e2)) :by [(l/rw [dir2 dir1]) (l/exact its-own)])
+             (l/refine [e3 ?_ (said3 same-dir synced _ _ (a-name-that-is-gone-is-gone-for-good e2 _ no-note))
+                        (said3 same-dir synced _ _ (a-name-that-is-gone-is-gone-for-good e2 _ no-list))])
+             (l/obtain [_ _ gives _] := (l/returned synced))
+             (l/simp :at gives)
+             (l/simp [gives] :at is3)
+             (l/simp [backup/forget-source! db-disk/delete-file! db-disk/OsDbDisk-DbDisk-delete-file! durable/done! is1 is2 done1 done2 gives is3])]
+            [(l/simp [backup/forget-source! db-disk/delete-file! db-disk/OsDbDisk-DbDisk-delete-file! durable/done! is1 is2 done1 failed2] :at back)]]
+           [(l/simp [backup/forget-source! db-disk/delete-file! db-disk/OsDbDisk-DbDisk-delete-file! durable/done! is1 failed1] :at back)]]})
+
+(l/defthm only-files-from-the-same-source-are-kept
+  "Before files come into a directory, its note is read. Unless it names the same incarnation of
+  the same directory, `forget-source!` has to be done with it first."
+  [[w :world] [dh DbDiskHandle] [dir :string] [of [:maybe :string]] [inc [:maybe :string]]]
+  (l/given [read [(l/returns? w (backup/read-saved-source dh dir)) "the note can be read, or there is none"]]
+    (l/let [note (l/result w (backup/read-saved-source dh dir))
+            then (l/after w (backup/read-saved-source dh dir))]
+      (if (backup/same-source? (:of note) of (:incarnation note) inc)
+        (= (l/after w (backup/forget-other-source! dh dir of inc)) then)
+        (and (= (l/after w (backup/forget-other-source! dh dir of inc)) (l/after then (backup/forget-source! dh dir)))
+             (l/=> (l/returns? w (backup/forget-other-source! dh dir of inc))
+                   (l/returns? then (backup/forget-source! dh dir)))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/if [same (= (backup/same-source? (:of (l/result w (backup/read-saved-source dh dir))) of
+                                               (:incarnation (l/result w (backup/read-saved-source dh dir))) inc) true)]
+             [(l/obtain [_ _ is _] := (l/returned read))
+              (l/simp [is] :at same)
+              (l/simp [is backup/forget-other-source! same])]
+             [(l/obtain [_ after-note is _] := (l/returned read))
+              (l/simp [is] :at same)
+              (l/if [works (l/returns? after-note (backup/forget-source! dh dir))]
+                [(l/obtain [_ _ gives _] := (l/returned works))
+                 (l/simp [is backup/forget-other-source! gives same])]
+                [(l/obtain [_ _ throws] := (l/threw works))
+                 (l/simp [is backup/forget-other-source! throws same])])])]})
+
+(l/defmutant files-from-elsewhere-come-beside-the-note
+  "To keep the note about the source whatever comes."
+  backup/forget-other-source!
+  {(forget-source! d dir) nil}
+  {:noticed-by [only-files-from-the-same-source-are-kept]})
+
+(l/defmutant a-note-that-can-t-be-deleted-stays
+  "Not to look whether the note is gone: files from elsewhere come beside it, and the next backup
+  takes them for those that the note tells of."
+  backup/forget-source!
+  {(durable/done! (disk/delete-file! d path) "delete" path) (disk/delete-file! d path)}
+  {:noticed-by [nothing-says-that-it-is-a-backup]})
+
+(l/defmutant a-power-loss-brings-the-note-back
+  "Not to sync the directory."
+  backup/forget-source!
+  {(durable/sync-dir! d dir) nil}
+  {:noticed-by [nothing-says-that-it-is-a-backup]})

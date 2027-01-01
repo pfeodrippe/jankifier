@@ -6,10 +6,10 @@
             [jank2lean.schema :as schema]
             [jank2lean.lean-core :refer [analyze-code-fn effect-names fresh-result-types ir-fresh ir-last-name join-str lean-ident lean-name model-key name-map named-fuels var-key]]
             [jank2lean.slicing :refer [collect-free core-stdlib-registry cpp-model-key kw-field-name model-primitives resolved-key source-of]]
-            [jank2lean.expr :refer [absent->lean arithmetic-fns collection-form-type fn-value-ret-type int-dec-note int-inc-note ir-collection-kind ir-jankval-wrap item-type keyword->lean lean-map-key-type lean-map-type? lean-map-value-type list-element-type list-of literal? map-value-type note-int! of-two-kinds? option-inner option-type? pair-component-type pair-split pair-type? ref-value-type scalar-lean-types seq-type strip-outer-parens sum-type unique-struct-for-keys]]))
+            [jank2lean.expr :refer [absent->lean arithmetic-fns collection-form-type fn-value-ret-type int-dec-note int-inc-note ir-collection-kind ir-jankval-unwrap ir-jankval-wrap item-type keyword->lean lean-map-key-type lean-map-type? lean-map-value-type list-element-type list-of literal? map-value-type note-int! of-two-kinds? option-inner option-type? pair-component-type pair-split pair-type? ref-value-type scalar-lean-types seq-type strip-outer-parens sum-type unique-struct-for-keys]]))
 
 (declare closure-type-info ir-any? ir-arithmetic-fn? ir-atom-def? ir-call-op ir-case-branch ir-empty-collection? ir-ends-in-local?)
-(declare ir-expand-args ir-field-name ir-find-throw ir-fn-result-type ir-form-name ir-global-atoms ir-heap-op ir-jankval-unwrap)
+(declare ir-expand-args ir-field-name ir-find-throw ir-fn-result-type ir-form-name ir-global-atoms ir-heap-op)
 (declare ir-let-types ir-let-value ir-local-use-type ir-map-key-set ir-map-value-type ir-mapv-shape ir-mark-local-atoms ir-nil-node?)
 (declare ir-nonlit-type ir-num-lit? ir-op-name ir-option-alias-name ir-recur-nodes ir-reduce-shape ir-some-shape ir-state-value-type)
 (declare ir-tail-recur? ir-tested-local? ir-type proof-script-source? struct-field-type)
@@ -391,8 +391,21 @@
             (ir-with-field-named e))))
       e)))
 
-(defn ir-analyze [src ctx]
+(def character-0
+  "Not as a literal: compiled ahead of time, jank writes a string in C++ with this character as it
+  is, and there the string ends."
+  (str (char 0)))
+
+(defn cut-when-compiled? [x]
+  (and (string? x) (str/includes? x character-0)))
+
+(defn ir-analyze
+  "jank's analysis of the source `src`, in the namespace `ctx`."
+  [src ctx]
   (let [f (deref analyze-code-fn)
+        ;; A form that was printed has the character 0 of a string as it is, where jank's reader
+        ;; never returns. It is written as a source has it.
+        src (str/replace src character-0 "\\u0000")
         n (if ctx (find-ns (symbol ctx)) nil)]
     (if (and f n)
       (binding [*ns* n] (ir-say-more (ir-fold-truthy-ifs (first (f src)))))
@@ -690,6 +703,12 @@
           q (or (get source "value_form") (get source "qualified_name"))]
       (when q (ir-last-name q)))))
 
+(defn ir-to-nat?
+  "A call of `l/nat`: an integer as a natural number."
+  [e]
+  (let [source (when (map? e) (get e "source"))]
+    (= "jank2lean/nat" (str (when (map? source) (get source "qualified_name"))))))
+
 (defn ir-map-normalized-value [e]
   (when (and (map? e) (= (get e "kind") "if_"))
     (let [c (get e "condition")
@@ -986,6 +1005,7 @@
                                         (ir-global-atom-op? x globals)
                                         (ir-heap-call? x globals)
                                         (and op (contains? pure-jank-ops op))
+                                        (ir-to-nat? x)
                                         (and q (contains? (deref schema/adt-ctors) (str q)))
                                         (and q (contains? (deref schema/record-ctors) (str q)))
                                         (and q (contains? (deref schema/multimethods) (str q)))
@@ -1374,6 +1394,12 @@
         key (cond
               q (resolved-key (if (symbol? q) q (symbol (str q))) (:ns env))
               (and (= kind "cpp_call") vf) (cpp-model-key vf (count args))
+              ;; The function itself, which the analyzer has as a local.
+              (and (:current-key env)
+                   (= "local_reference" (get (get e "source") "kind"))
+                   (= (str (get (get e "source") "name")) (ir-last-name (:current-key env)))
+                   (nil? (get (:local-types env) (str (get (get e "source") "name")))))
+                (:current-key env)
               :else nil)]
     (cond
       (and (or (= key "clojure.core/assoc") (= key "clojure.core/assoc!"))
@@ -1574,17 +1600,6 @@
          (or (not (contains? #{"not-any?" "any?"} op))
              (= "Bool" (ir-some-type f (or (list-element-type (ir-type (as-walked coll env) env)) "Int32") env))))))
 
-(defn ir-number-as
-  "The Lean code `s`, a whole number of the type `ty`, as one of the type `wanted`."
-  [s ty wanted]
-  (cond
-    (and (= ty "Nat") (= wanted "Int32")) (str "(Int32.ofNat " s ")")
-    (and (= ty "Nat") (= wanted "Int")) (str "(Int.ofNat " s ")")
-    (and (= ty "Int") (= wanted "Int32")) (str "(Int32.ofInt " s ")")
-    (and (= ty "Int32") (= wanted "Int")) (str "((" s ").toInt)")
-    (and (= ty "JankVal") (contains? #{"Int" "Int32" "Nat"} wanted)) (ir-jankval-unwrap s wanted)
-    :else s))
-
 (defn ir-failing-var-value?
   "f is a function that may throw, passed by name."
   [f env]
@@ -1721,7 +1736,7 @@
               (ir-num-lit? init)
                 (if (and (not= numbers "Int")
                          (some (fn [ty] (= "Int" ty))
-                               (ir-recur-arg-types body i here)))
+                               (ir-recur-arg-types body i (dissoc here :expect))))
                   "Int"
                   numbers)
               (list? passed) passed
@@ -1747,11 +1762,28 @@
       (str "Option " (schema/paren-type ty))
       ty)))
 
-(defn ir-jankint?
-  "True when an operand is an Int: jank integer arithmetic on it follows
-  jank's exact rules (T6). Width schemas other than :i32 model as Int."
+(defn ir-whole-numbers
+  "The type that the whole numbers `args` are worked on as: the one they all have, `Int` where
+  they have more than one, nil where all are literals or none is a number."
   [args env]
-  (boolean (some (fn [a] (= "Int" (ir-type a env))) args)))
+  (let [found (set (filter (fn [t] (contains? #{"Int" "Int32" "Nat"} t))
+                           (map (fn [a] (ir-nonlit-type a env)) args)))]
+    (if (next found) "Int" (first found))))
+
+(defn ir-jankint?
+  "Whether jank's rules for 64-bit integers go for `args`: one is an Int (as all width schemas
+  but :i32 are), or they are an i32 and a number from 0 on, which can be past 32 bits."
+  [args env]
+  (or (= "Int" (ir-whole-numbers args env))
+      (boolean (some (fn [a] (= "Int" (ir-type a env))) args))))
+
+(def ir-exact-ops
+  "They never wrap: past 32 and past 64 bits jank goes on."
+  #{"+'" "-'" "*'"})
+
+(def ir-below-zero-ops
+  "What gives a number below 0 of numbers from 0 on."
+  #{"sub" "-" "-'" "dec" "bit_not"})
 
 (def ir-int-ops
   #{"add" "+" "+'" "sub" "-" "-'" "mul" "*" "*'" "quot" "rem" "mod" "inc" "dec"
@@ -1918,11 +1950,14 @@
     (when (contains? #{"Int" "Int32" "Nat"} ty) ty)))
 
 (defn ir-wider-number
-  "The type that both branches of an `if` have when they are whole numbers of two types, or nil
-  when neither is known to be one."
+  "The type that both branches of an `if` have when they are whole numbers: the one that the
+  place wants, or else the wider one's. It's nil when neither is known to be a number."
   [then else env]
-  (let [found (set [(ir-number-type then env) (ir-number-type else env)])]
-    (some found ["Int" "Int32" "Nat"])))
+  (let [found (set [(ir-number-type then env) (ir-number-type else env)])
+        wider (some found ["Int" "Int32" "Nat"])]
+    (if (and wider (contains? #{"Int" "Int32" "Nat"} (:expect env)))
+      (:expect env)
+      wider)))
 
 (defn ir-dynamic-local? [e env]
   (cond
@@ -2006,12 +2041,17 @@
                 (:fields sdef)))
       :else nil)))
 
+(defn ir-bound-env
+  "The `env` for what a let binds: the number that the place wants of the let is not asked of it."
+  [env]
+  (if (contains? #{"Int" "Int32" "Nat"} (:expect env)) (dissoc env :expect) env))
+
 (defn ir-let-types
   "`env` with the types of what the `pairs` of a let bind."
   [pairs body env]
   (if (empty? pairs)
     env
-    (let [ty (ir-type (ir-let-value pairs body env) (dissoc env :pair-vec?))]
+    (let [ty (ir-type (ir-let-value pairs body env) (dissoc (ir-bound-env env) :pair-vec?))]
       (ir-let-types (rest pairs) body
                     (if ty
                       (assoc-in env [:local-types (name (get (first pairs) 0))] ty)
@@ -2214,6 +2254,19 @@
         (ir-type init env)
         (:expect env))))
 
+(defn ir-int-op-type
+  "The type of what the operation `op` on the whole numbers `args` gives, nil for literals alone."
+  [op args env]
+  (let [natural? (= "Nat" (:expect env))]
+    (if (ir-jankint? args env)
+      "Int"
+      (case (ir-whole-numbers args env)
+        ;; (Where an i32 is asked for, it's one that fits, or nothing is known of it.)
+        "Int32" (if (and (contains? ir-exact-ops op) (not= "Int32" (:expect env))) "Int" "Int32")
+        "Nat" (if (and (contains? ir-below-zero-ops op) (not natural?)) "Int" "Nat")
+        (when (and (contains? ir-exact-ops op) (seq args) (every? ir-num-lit? args) (not natural?))
+          "Int")))))
+
 (defn ir-type [e env]
   (cond
     (not (map? e)) nil
@@ -2385,7 +2438,13 @@
               (and (= opn "atom") (not (get e "jank_local_atom")) (= 1 (count args)))
                 (str "JankRef " (schema/paren-type (or (ir-type (first args) env) "Int32")))
               (= opn "char") "Char"
+              (and (contains? #{"int" "to_int" "long"} opn)
+                   (= "JankVal" (ir-type (first args) (dissoc env :expect))))
+                (if (= (:expect env) "Int32") "Int32" "Int")
+              (and (or (= opn "int") (= opn "to_int")) (= "Int32" (:expect env))
+                   (= "Int" (ir-type (first args) (dissoc env :expect)))) "Int32"
               (and (or (= opn "int") (= opn "to_int")) (= "Char" (ir-type (first args) env))) "Int"
+              (ir-to-nat? e) "Nat"
               (and (= opn "vec") (= "String" (ir-type (first args) env))) "List Char"
               (or (= opn "assoc") (= opn "assoc_in_place") (= opn "assoc!")
                   (= opn "dissoc") (= opn "dissoc_in_place") (= opn "dissoc!")
@@ -2427,6 +2486,7 @@
                 "Prop"
               (or (= opn "f64-nan?") (= opn "f64-inf?") (= opn "f64-finite?")) "Bool"
               (= opn "f64-abs") "Float"
+              (and (contains? #{"keys" "vals"} opn) (ir-any? (first args) env)) "List JankVal"
               (= opn "vals")
                 (when-let [vt (ir-map-value-type (first args) env)] (list-of vt))
               (= opn "range") "List Int"
@@ -2512,11 +2572,7 @@
                 (item-type (ir-type (first args) env) opn)
               ;; T6: jank integer arithmetic on Int stays Int; Int32 arithmetic stays Int32.
               (contains? ir-int-ops opn)
-                (cond
-                  (ir-jankint? args env) "Int"
-                  (some (fn [a] (= "Int32" (ir-nonlit-type a env))) args) "Int32"
-                  (some (fn [a] (= "Nat" (ir-nonlit-type a env))) args) "Nat"
-                  :else nil)
+                (ir-int-op-type opn args env)
               :else nil)))
     :else nil))
 
@@ -2564,53 +2620,6 @@
                 (= "transient" (ir-op-name e))
                 (= 1 (count (get e "args")))
                 (ir-empty-collection? (first (get e "args")))))))
-
-(defn ir-jankval-unwrap
-  "Unwrap a dynamic `JankVal` Lean expression `s` into a known typed Lean type `ty`.
-  Purely structural and kernel-reducible (zero axioms), matching runtime EDN/TLV decoding."
-  [s ty]
-  (cond
-    (or (nil? ty) (= ty "JankVal")) s
-    (= ty "Bool") (str "(match " s " with | JankVal.vbool __jb => __jb | _ => jank_absent)")
-    (= ty "Int") (str "((match " s " with | JankVal.vint __ji => __ji | _ => jank_absent) : Int)")
-    (= ty "Int32") (str "((match " s " with | JankVal.vint __ji => Int32.ofInt __ji | _ => jank_absent) : Int32)")
-    (= ty "Nat") (str "((match " s " with | JankVal.vint __ji => __ji.toNat | _ => jank_absent) : Nat)")
-    (= ty "JankKw") (str "(match " s " with | JankVal.vkw __jk => __jk | _ => jank_absent)")
-    (= ty "String") (str "(match " s " with | JankVal.vstr __js => __js | _ => jank_absent)")
-    (= ty "List JankVal") (str "(match " s " with | JankVal.vvec __jl => __jl | JankVal.vnil => [] | _ => jank_absent)")
-    (and ty (option-type? ty))
-      (let [inner (option-inner ty)]
-        (str "(match " s " with | JankVal.vnil => none | __jv => some " (ir-jankval-unwrap "__jv" inner) ")"))
-    (and ty (contains? (deref schema/structs) ty))
-      (let [sdef (get (deref schema/structs) ty)]
-        (str "(" ty ".mk "
-             (join-str " "
-                       (map (fn [[f t]]
-                              (let [ft (schema/lean-type-name t)]
-                                (ir-jankval-unwrap
-                                  (str "(jank_val_get " s " (JankVal.vkw " (keyword->lean (keyword f)) "))")
-                                  ft)))
-                            (:fields sdef)))
-             ")"))
-    (and ty (lean-map-type? ty))
-      (let [kt (lean-map-key-type ty)
-            vt (lean-map-value-type ty)]
-        ;; A map of jank has each key once, so putting its entries into {} gives it again.
-        (if (and (= kt "JankVal") (= vt "JankVal"))
-          (str "(match " s " with | JankVal.vmap __jm => jank_map_into [] __jm | JankVal.vnil => [] | _ => jank_absent)")
-          (str "(match " s " with | JankVal.vmap __jm => jank_map_into [] (List.map (fun (__jp : JankVal × JankVal) => ("
-               (ir-jankval-unwrap "__jp.1" kt) ", "
-               (ir-jankval-unwrap "__jp.2" vt) ")) __jm) | JankVal.vnil => [] | _ => jank_absent)")))
-    (and ty (pair-type? ty))
-      (let [[a b] (pair-split ty)
-            pair (str "(jank_val_pair " s ")")]
-        (if (= "JankVal" a b)
-          pair
-          (str "(" (ir-jankval-unwrap (str pair ".1") a) ", " (ir-jankval-unwrap (str pair ".2") b) ")")))
-    (and ty (str/starts-with? ty "List "))
-      (let [elt (strip-outer-parens (subs ty 5))]
-        (str "(match " s " with | JankVal.vvec __jl => List.map (fun __jv => " (ir-jankval-unwrap "__jv" elt) ") __jl | JankVal.vnil => [] | _ => jank_absent)"))
-    :else (absent->lean ty)))
 
 (defn ir-jankval-guard
   "Recognize a type-guard on a JankVal local `v` in an if/cond condition:
@@ -2758,13 +2767,14 @@
   in the equality test it uses for hashed cases; the tested value is the
   branch itself, so unwrap that generated if."
   [e]
-  (let [body (get e "body")
-        xs (if (= (get e "kind") "let")
+  (let [b (ir-unwrap-box e)
+        body (ir-unwrap-box (get b "body"))
+        xs (if (= (get b "kind") "let")
              (if (= (get body "kind") "do_") (get body "body") [body])
-             [])]
-    (if (and (= 1 (count xs))
-             (= (get (first xs) "kind") "if_"))
-      (get (first xs) "then")
+             [])
+        x (ir-unwrap-box (first xs))]
+    (if (and (= 1 (count xs)) (= (get x "kind") "if_"))
+      (get x "then")
       e)))
 
 (defn ir-local-use-type

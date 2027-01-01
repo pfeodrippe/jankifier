@@ -56,6 +56,77 @@ def axiomsOf (env : Environment) (n : Name) : Array Name :=
   let r : CollectedAxioms := (collectAxiomsCore n : StateM Environment CollectedAxioms).run' env
   r.axioms
 
+/-- The largest value of a machine integer type, and whether it has negative ones. -/
+def machineIntMax : Name → Option (Nat × Bool)
+  | ``Int8 => some (2^7 - 1, true)
+  | ``Int16 => some (2^15 - 1, true)
+  | ``Int32 => some (2^31 - 1, true)
+  | ``Int64 => some (2^63 - 1, true)
+  | ``UInt8 => some (2^8 - 1, false)
+  | ``UInt16 => some (2^16 - 1, false)
+  | ``UInt32 => some (2^32 - 1, false)
+  | ``UInt64 => some (2^64 - 1, false)
+  | _ => none
+
+/-- `(type, n)` when `e` is the number `n` written at a machine integer type. -/
+def machineNumeral? (e : Expr) : Option (Name × Nat) :=
+  if e.isAppOfArity ``OfNat.ofNat 3 then
+    match e.appFn!.appFn!.appArg!, e.appFn!.appArg! with
+    | .const t _, .lit (.natVal n) => if (machineIntMax t).isSome then some (t, n) else none
+    | _, _ => none
+  else none
+
+/-- Whether `e` is a number that its type can't hold, which Lean wraps without a word:
+`4294967296 : Int32` is 0. The smallest value of a signed type is `-(max + 1)`. -/
+def wrappedNumber? (e : Expr) : Option (Name × Nat) :=
+  if e.isAppOfArity ``Neg.neg 3 then
+    match machineNumeral? e.appArg! with
+    | some (t, n) => match machineIntMax t with
+      | some (_, false) => if n > 0 then some (t, n) else none
+      | _ => none
+    | none => none
+  else match machineNumeral? e with
+    | some (t, n) => match machineIntMax t with
+      | some (max, _) => if n > max then some (t, n) else none
+      | none => none
+    | none => none
+
+/-- `e` without the smallest value of each signed type, `-(max + 1)`. -/
+def withoutSmallest (e : Expr) : Expr :=
+  e.replace fun x =>
+    if x.isAppOfArity ``Neg.neg 3 then
+      match machineNumeral? x.appArg! with
+      | some (t, n) => match machineIntMax t with
+        | some (max, true) => if n == max + 1 then some (.const t []) else none
+        | _ => none
+      | none => none
+    else none
+
+/-- A number that doesn't fit its type, in the statement of `thm` or in a definition that
+the statement calls: the definition, the type and the number. What a proof writes is not
+looked at: the kernel checks that. -/
+def wrappedNumberOf (env : Environment) (thm : Name) : Option (Name × Name × Nat) := Id.run do
+  let mut seen : NameSet := {}
+  let mut todo := #[thm]
+  while !todo.isEmpty do
+    let n := todo.back!
+    todo := todo.pop
+    if seen.contains n then continue
+    seen := seen.insert n
+    -- Lean's own library says what it means.
+    if (env.getModuleIdxFor? n).isSome then continue
+    let some info := env.find? n | continue
+    let parts := match info with
+      | .defnInfo d => #[d.type, d.value]
+      | .opaqueInfo o => #[o.type, o.value]
+      | i => #[i.type]
+    for e in parts do
+      if (e.find? fun x => (wrappedNumber? x).isSome).isSome then
+        if let some x := (withoutSmallest e).find? fun x => (wrappedNumber? x).isSome then
+          if let some (t, k) := wrappedNumber? x then return some (n, t, k)
+      todo := todo ++ e.getUsedConstants
+  return none
+
 /-- The checked theorem of a generated source: `<namespace>.jank_proved`, where
 the source starts with `namespace <name>`. -/
 def checkTheoremName (source : String) : Option Name :=
@@ -190,7 +261,7 @@ on the outer `namespace`/`end` wrapper; if the check body itself mentions
 exact equality (`storedKey == canonicalKey`) so hash collisions are impossible.
 Set `JANK2LEAN_NO_DISK_CACHE=1` to bypass disk caching completely. -/
 
-def diskCacheVersion : String := "jankhost-disk-cache-v2"
+def diskCacheVersion : String := "jankhost-disk-cache-v3"
 def nsPlaceholder : String := "__JANK_CHECK_NS__"
 
 def encodeCacheKey (parts : List String) : String :=
@@ -535,7 +606,12 @@ unsafe def jankElabHost (request : String) : IO String := do
         let badDiag := if bad.isEmpty then #[] else
             #[{ severity := "error",
                 message := s!"soundness audit: {thm} depends on disallowed axioms {bad.toList}" }]
-        (skip ++ spoof ++ badDiag, axioms)
+        let wrapped : Array JankDiagnostic := match wrappedNumberOf newEnv thm with
+          | none => #[]
+          | some (d, t, n) =>
+            #[{ severity := "error",
+                message := s!"soundness audit: the number {n} does not fit {t}, in {d}" }]
+        (skip ++ spoof ++ badDiag ++ wrapped, axioms)
   let (auditDiags, axioms) := audit
   let diagnostics := diagnostics ++ auditDiags
   let failed := hasError || !auditDiags.isEmpty

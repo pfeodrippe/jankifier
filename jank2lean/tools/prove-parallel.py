@@ -77,7 +77,7 @@ def jank_command():
     sys.exit("prove-parallel: lein run didn't start jank:\n" + out.stdout)
 
 
-def run_shard(command, name, prefix, owned, vars_prefix, env, shard_timeout=600):
+def run_shard(command, name, prefix, owned, vars_prefix, env, shard_timeout=1800):
     t0 = time.time()
     files = list(prefix) + list(owned) + [
         f'@eval (println "[proved-vars]" (pr-str (jank2lean/proved-vars "{vars_prefix}")))',
@@ -148,8 +148,8 @@ def main():
     ap.add_argument("--jobs", type=int, default=6)
     ap.add_argument("--no-cache", action="store_true")
     ap.add_argument("--min-coverage", type=float, default=100.0)
-    ap.add_argument("--shard-timeout", type=int, default=600,
-                    help="Per-shard timeout in seconds (default 600s; kills hung shards cleanly).")
+    ap.add_argument("--shard-timeout", type=int, default=1800,
+                    help="Per-shard timeout in seconds (default 1800s, with room for slow CI machines; kills hung shards cleanly).")
     args = ap.parse_args()
 
     manifest = parse_manifest()

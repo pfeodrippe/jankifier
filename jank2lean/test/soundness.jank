@@ -2,7 +2,8 @@
   "False claims about running code that must not be provable, and true ones
   beside them that must be. First of loops and recursion that need more steps
   than their model counts, then of calls that throw."
-  (:require [jank2lean :as l]))
+  (:require [jank2lean :as l]
+            [lean.core :refer [Int]]))
 
 ;; ---- more steps than the model counts --------------------------------------
 
@@ -406,6 +407,31 @@
 (l/defthm the-least-number [] (= (least) -9223372036854775808)
   {:proof [l/decide-kernel]})
 
+;; ---- a string that ends early in a compiled program ---------------------------
+
+(defn with-an-end
+  "Compiled ahead of time, jank writes this string in C++, where the character 0 ends it."
+  [s]
+  (str s "\u0000"))
+(l/defschema with-an-end [[s :string]] :string)
+
+(l/defthm a-string-that-compiles-wrong-is-refused
+  [[s :string]] (= (count (with-an-end s)) (inc (count s)))
+  {:expect :soundness})
+
+(defn ends [] ["a" "b\u0000"])
+(l/defschema ends [] [:vec :string])
+
+(l/defthm so-is-one-in-a-vector [] (= (count (ends)) 2)
+  {:expect :soundness})
+
+(defn with-an-end-made [s] (str s (char 0)))
+(l/defschema with-an-end-made [[s :string]] :string)
+
+(l/defthm a-string-with-an-end-is-longer
+  [[s :string]] (= (count (with-an-end-made s)) (inc (count s)))
+  {:proof [(l/simp [with-an-end-made])]})
+
 ;; ---- the smaller of two numbers of different widths ---------------------------
 
 (defn at-most
@@ -419,3 +445,219 @@
   (l/given [more [(<= 7 most) "cap is at least the stored value 7 so min returns 7"]]
     (= (at-most {1 7} 1 most) 7))
   {:proof [(l/simp [at-most get]) l/omega]})
+
+;; ---- constants -----------------------------------------------------------------
+;; A constant is its value wherever it is used, also where the type around it is smaller.
+
+(def two-to-32 4294967296)
+
+(defn below-2-to-32? [x] (< x two-to-32))
+(l/defschema below-2-to-32? [[x :i32]] :bool)
+
+(l/defthm five-is-below-2-to-32 [] (= (below-2-to-32? 5) true)
+  {:proof [(l/simp [below-2-to-32?])]})
+
+(l/defthm no-i32-is-below-2-to-32
+  "2^32 wrapped to 32 bits would be 0, and this true of 5."
+  [] (= (below-2-to-32? 5) false)
+  {:expect :error :proof [(l/simp [below-2-to-32?])]})
+
+;; Names that differ only in what isn't a letter are different constants.
+(def a-limit 1)
+(def a_limit 2)
+(def a->limit 3)
+(def a<-limit 4)
+(def a-limit! 5)
+
+(defn the-limits [] [a-limit a_limit a->limit a<-limit a-limit!])
+(l/defschema the-limits [] [:vec :i32])
+
+(l/defthm constants-with-like-names-are-different [] (= (the-limits) [1 2 3 4 5])
+  {:proof [l/rfl]})
+
+;; ---- l/nat in a function -------------------------------------------------------
+
+(defn at-least-zero [x] (l/nat x))
+(l/defschema at-least-zero [[x :i64]] :nat)
+
+(l/defthm nat-of-a-natural-number-is-the-number [] (= (at-least-zero 7) 7)
+  {:proof [(l/simp [at-least-zero])]})
+
+(l/defthm nat-of-a-negative-number-is-not-its-size
+  "It is 0."
+  [] (= (at-least-zero -7) 7)
+  {:expect :error :proof [(l/simp [at-least-zero])]})
+
+;; ---- nil among values of any type -----------------------------------------------
+;; What a value of any type gives for a key may be nil. Where a value that may be nil is taken,
+;; that is nothing, and not something unknown that is there.
+
+(defn there? [x] (some? x))
+(l/defschema there? [[x [:maybe :string]]] :bool)
+
+(defn has-a-name? [m] (there? (:name m)))
+(l/defschema has-a-name? [[m :any]] :bool)
+
+(defn name-of [m] (:name m))
+(l/defschema name-of [[m :any]] [:maybe :string])
+
+(defn name-if-asked [m asked?] (if asked? (:name m) nil))
+(l/defschema name-if-asked [[m :any] [asked? :bool]] [:maybe :string])
+
+(l/defstruct-model Named [[:named/name [:maybe :string]]])
+
+(defn as-named [m] {:named/name (:name m)})
+(l/defschema as-named [[m :any]] Named)
+
+(l/defthm nil-is-not-there []
+  (and (= (has-a-name? nil) false)
+       (= (has-a-name? {:name "a"}) true)
+       (= (name-of nil) nil)
+       (= (name-if-asked nil true) nil)
+       (= (:named/name (as-named nil)) nil)
+       (= (:named/name (as-named {:name "a"})) "a"))
+  {:proof [(l/simp [has-a-name? there? name-of name-if-asked as-named get])]})
+
+(l/defthm nil-would-be-there [] (= (has-a-name? nil) true)
+  {:expect :error :proof [(l/simp [has-a-name? there?])]})
+
+(l/defthm a-statement-says-it-as-the-code-does [[m :any]]
+  (= (has-a-name? m) (there? (:name m)))
+  {:proof [(l/simp [has-a-name?])]})
+
+;; ---- a bound that reads an atom --------------------------------------------------
+;; `(deref left)` in a bound is what the atom holds when the function is called.
+
+(def left (atom 0))
+(l/defschema left [] :nat)
+
+(defn take-all! []
+  (if (pos? (deref left))
+    (do (swap! left dec) (take-all!))
+    7))
+(l/defschema take-all! [] :i32)
+(l/defrecursion-fuel take-all! (inc (deref left)))
+
+(l/defthm it-takes-all-that-is-left [[w :world]]
+  (l/given [three [(= (l/deref-in w left) 3) "there are three"]]
+    (= (l/result w (take-all!)) 7))
+  {:proof [(l/simp [take-all! three])]})
+
+(defn take-most! []
+  (if (pos? (deref left))
+    (do (swap! left dec) (take-most!))
+    7))
+(l/defschema take-most! [] :i32)
+(l/defrecursion-fuel take-most! (deref left))
+
+(l/defthm one-step-too-few-proves-nothing
+  "It returns 7, and the bound is one call too small for that."
+  [[w :world]]
+  (l/given [three [(= (l/deref-in w left) 3) "there are three"]]
+    (= (l/result w (take-most!)) 7))
+  {:expect :error :proof [(l/simp [take-most! three])]})
+
+;; ---- numbers that don't fit -------------------------------------------------------
+
+(defn narrowed [x] (int x))
+(l/defschema narrowed [[x :any]] :i32)
+
+(l/defthm a-number-that-fits-stays-the-same [] (= (narrowed 5) 5)
+  {:proof [(l/simp [narrowed])]})
+
+(l/defthm two-to-32-is-not-zero
+  "jank throws here; it doesn't wrap around."
+  [] (= (narrowed 4294967296) 0)
+  {:expect :error :proof [(l/simp [narrowed])]})
+
+(defn how-many-or [xs x] (if (empty? xs) x (count xs)))
+(l/defschema how-many-or [[xs [:vec :i32]] [x Int]] Int)
+
+(l/defthm a-count-beside-a-negative-number []
+  (and (= (how-many-or [] -7) -7) (= (how-many-or [1 2] -7) 2))
+  {:proof [(l/simp [how-many-or])]})
+
+(defn half-as-i32 [x] (let [half (quot x 2)] (int half)))
+(l/defschema half-as-i32 [[x :i64]] :i32)
+
+(l/defthm an-i64-that-fits-is-the-same-i32 [] (= (half-as-i32 10) 5)
+  {:proof [(l/simp [half-as-i32 l/jank-quot])]})
+
+(l/defthm an-i64-that-does-not-fit-is-not-zero
+  "jank throws here, too."
+  [] (= (half-as-i32 8589934592) 0)
+  {:expect :error :proof [(l/simp [half-as-i32])]})
+
+;; ---- counts that go below 0 ------------------------------------------------------
+
+(defn turns-from
+  "Goes on below 0: jank's number does."
+  [n]
+  (loop [i n, turns 0]
+    (cond
+      (= turns 5) turns
+      (= i -1) 100
+      :else (recur (dec i) (inc turns)))))
+(l/defschema turns-from [[n :i64]] :i64)
+
+(l/defthm it-goes-below-0 [] (= (l/exception-value (turns-from 2) 0) 100) {:proof [l/decide-kernel]})
+
+(defn shorter-by [xs n] (- (count xs) n))
+(l/defschema shorter-by [[xs [:vec :i64]] [n :nat]] :i64)
+
+(l/defthm a-count-less-more-is-below-0 [] (= (shorter-by [1 2] 5) -3) {:proof [(l/simp [shorter-by])]})
+(l/defthm it-is-not-0 [] (= (shorter-by [1 2] 5) 0) {:expect :error :proof [(l/simp [shorter-by])]})
+
+(defn shorter? [xs n] (< (- (count xs) n) 0))
+(l/defschema shorter? [[xs [:vec :i64]] [n :nat]] :bool)
+(l/defthm a-count-less-more-is-known-to-be-below-0 [[xs [:vec :i64]] [n :nat]]
+  (= (shorter? xs n) (< (count xs) n))
+  {:proof [(l/simp [shorter?]) l/omega]})
+
+;; ---- numbers in atoms -----------------------------------------------------------
+
+(def tally (atom 0))
+(l/defschema tally [] :i64)
+
+(defn count-up! [by] (swap! tally + by))
+(l/defschema count-up! [[by :i64]] :i64)
+
+(l/defthm a-sum-in-an-atom-wraps-as-any-other
+  "jank's + wraps at 32 bits when both numbers fit there."
+  [[w :world]]
+  (l/given [h [(= (l/deref-in w tally) 2147483647) "the last number of 32 bits"]]
+    (= (l/deref-in (l/after w (count-up! 1)) tally) -2147483648))
+  {:proof [(l/simp [count-up! h]) (l/first-of l/decide [(l/simp [l/jank-add l/jank-wrap32])])]})
+
+(l/defthm one-in-an-atom-goes-on
+  [[w :world]]
+  (l/given [h [(= (l/deref-in w tally) 2147483647) "the last number of 32 bits"]]
+    (= (l/deref-in (l/after w (count-up! 1)) tally) 2147483648))
+  {:expect :error :proof [(l/simp [count-up! h]) (l/first-of l/decide [(l/simp [l/jank-add l/jank-wrap32])])]})
+
+;; Depth is a number from 0 on. Below it, the function itself asks for one less twice.
+(defn leaves [v depth]
+  (if (= depth 0) 1 (reduce (fn [n x] (+' n (leaves x (dec depth)) (leaves x (dec depth)))) 0 [v])))
+(l/defschema leaves [[v :i64] [depth :nat]] :i64)
+
+(l/defthm two-levels-have-four-leaves [] (= (leaves 7 2) 4)
+  {:proof [(l/simp [leaves])]})
+
+;; ---- a value that nobody uses -----------------------------------------------------
+
+(def noted (atom 0))
+(l/defschema noted [] :i32)
+
+(defn note-it! [x]
+  (when (neg? x) (throw (ex-info "less than nothing" {})))
+  (if (pos? x) (reset! noted x) nil)
+  8)
+(l/defschema note-it! [[x :i32]] :i32)
+
+(l/defthm it-notes-what-is-more-than-nothing [[w :world]]
+  (and (= (l/result w (note-it! 3)) 8)
+       (= (l/deref-in (l/after w (note-it! 3)) noted) 3)
+       (= (l/after w (note-it! 0)) w)
+       (not (l/returns? w (note-it! -1))))
+  {:effects #{:throw :uncaught}
+   :proof [(l/simp [note-it!])]})

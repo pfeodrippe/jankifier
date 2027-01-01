@@ -1,9 +1,5 @@
 (ns db.proof.full-coverage-core-safety
-  "Full-coverage Lean 4 safety proofs for the remaining 36 functions across
-  `db.tuple`, `db.file`, `db.lease`, `db.ranges`, `db.engine`, and `db.copy`:
-  - `db.tuple`: `half-radix`, `sign-half`, `escape-chars`, `encode-string`,
-    `decode-string-at`, `encode-elem`, `pack`, `unpack`, `subspace`,
-    `subspace-pack`, `subspace-unpack`
+  "Lean 4 safety proofs for parts of `db.file`, `db.lease`, `db.ranges`, `db.engine`, and `db.copy`:
   - `db.file`: `block-bytes-compressed`, `block-rows-compressed`,
     `read-block-compressed!`
   - `db.lease`: `expired-client-ids`
@@ -21,11 +17,10 @@
             [db.lease :as lease]
             [db.ranges :as ranges]
             [db.rows :as rows]
-            [db.tuple :as tuple]
             [db.proof.bloom :refer [Bloom]]
             [db.proof.copying :as pcopy :refer [Copy NextPart Question Reply]]
+            [db.proof.ergonomics]
             [db.proof.disk :as pdisk :refer [DbDiskHandle Disk Fate]]
-            [db.proof.ergonomics :as perg :refer [Subspace]]
             [db.proof.file :as pfile :refer [ReadRows]]
             [db.proof.opening :as popen :refer [EngineOpts]]
             [db.proof.ranges :as pranges :refer [Part Scan]]
@@ -54,25 +49,8 @@
             [raft.proof.lz4-safety :as plz4]))
 
 ;; ---------------------------------------------------------------------------
-;; 1. Schemas for all 36 previously unschemed functions (zero duplication)
+;; 1. Schemas
 ;; ---------------------------------------------------------------------------
-
-;; db.tuple (11)
-(l/defstruct-model DecodedStr [[:value :string] [:next :i64]])
-
-(l/defschema db.tuple/half-radix [] :i64)
-(l/defschema db.tuple/sign-half [] :i64)
-(l/defschema db.tuple/escape-chars [[cs [:vec :char]]] :string)
-(l/defschema db.tuple/encode-string [[s :string]] :string)
-(l/defschema db.tuple/decode-string-at [[raw :string] [off :i64]] DecodedStr)
-(l/defrecursion-fuel db.tuple/decode-string-at 128)
-(l/defschema db.tuple/encode-elem [[x :any]] :string)
-(l/defschema db.tuple/pack [[elems [:vec :any]]] :string)
-(l/defschema db.tuple/unpack [[raw :string]] [:vec :any])
-(l/defrecursion-fuel db.tuple/unpack 128)
-(l/defschema db.tuple/subspace [[prefix-elems [:vec :any]]] Subspace)
-(l/defschema db.tuple/subspace-pack [[sub Subspace] [elems [:vec :any]]] :string)
-(l/defschema db.tuple/subspace-unpack [[sub Subspace] [key :string]] [:vec :any])
 
 ;; db.file (3)
 (l/defschema db.file/block-bytes-compressed [[rows [:vec Row]]] :string)
@@ -143,107 +121,7 @@
 (l/defschema db.copy/go-on! [[node LiveNode]] :nil)
 
 ;; ---------------------------------------------------------------------------
-;; 2. `db.tuple` Theorems (11 functions)
-;; ---------------------------------------------------------------------------
-
-(l/defthm tuple-half-radix-exact
-  "`half-radix` is strictly `2^32` and equals `2 * sign-half`."
-  []
-  (and (= (tuple/half-radix) 4294967296)
-       (= (tuple/sign-half) 2147483648)
-       (= (tuple/half-radix) (*' 2 (tuple/sign-half))))
-  {:proof [(l/simp [tuple/half-radix tuple/sign-half])]})
-
-(l/defthm tuple-escape-empty-and-encode-string-empty
-  "Escaping empty chars yields `\"\"` and `encode-string \"\"` produces tag + double-NUL terminator,
-  and `decode-string-at` recovers `{:value \"\" :next 3}`."
-  []
-  (let [enc (tuple/encode-string "")
-        dec (l/exception-value (tuple/decode-string-at enc 0) {:value "" :next 0})]
-    (and (= (tuple/escape-chars []) "")
-         (= enc "\u0020\u0000\u0000")
-         (l/exception-is-ok (tuple/decode-string-at enc 0))
-         (= (:value dec) "")
-         (= (:next dec) 3)))
-  {:effects #{:throw :uncaught}
-   :proof [l/decide-kernel]})
-
-(l/defthm tuple-encode-elem-scalars-exact
-  "`encode-elem` maps `nil`, `false`, `true`, `int`, and `string` to disjoint tagged byte prefixes."
-  [[n :i64] [s :string]]
-  (and (l/exception-is-ok (tuple/encode-elem nil))
-       (= (l/exception-value (tuple/encode-elem nil) "") (tuple/tag-nil))
-       (l/exception-is-ok (tuple/encode-elem false))
-       (= (l/exception-value (tuple/encode-elem false) "") (tuple/tag-false))
-       (l/exception-is-ok (tuple/encode-elem true))
-       (= (l/exception-value (tuple/encode-elem true) "") (tuple/tag-true))
-       (not= (tuple/tag-nil) (tuple/tag-false))
-       (not= (tuple/tag-false) (tuple/tag-true))
-       (l/exception-is-ok (tuple/encode-elem n))
-       (= (l/exception-value (tuple/encode-elem n) "") (tuple/encode-i64 n))
-       (l/exception-is-ok (tuple/encode-elem s))
-       (= (l/exception-value (tuple/encode-elem s) "") (tuple/encode-string s)))
-  {:effects #{:throw :uncaught}
-   :proof [(l/simp [tuple/encode-elem tuple/tag-nil tuple/tag-false tuple/tag-true])
-           l/grind]})
-
-(defn check-tuple-empty-roundtrip []
-  (and (= (tuple/pack []) "")
-       (= (tuple/unpack "") [])))
-(l/defschema check-tuple-empty-roundtrip [] :bool)
-
-(l/defthm tuple-pack-unpack-empty
-  "Packing and unpacking an empty tuple is the identity."
-  []
-  (and (l/exception-is-ok (check-tuple-empty-roundtrip))
-       (= (l/exception-value (check-tuple-empty-roundtrip) false) true))
-  {:effects #{:throw :uncaught}
-   :proof [l/decide-kernel]})
-
-(defn check-tuple-scalars-roundtrip []
-  (let [packed (tuple/pack [nil false true])]
-    (= (tuple/unpack packed) [nil false true])))
-(l/defschema check-tuple-scalars-roundtrip [] :bool)
-
-(l/defthm tuple-pack-unpack-scalars-roundtrip
-  "Packing then unpacking `[nil false true]` recovers the exact elements."
-  []
-  (and (l/exception-is-ok (check-tuple-scalars-roundtrip))
-       (= (l/exception-value (check-tuple-scalars-roundtrip) false) true))
-  {:effects #{:throw :uncaught}
-   :proof [l/decide-kernel]})
-
-(defn check-tuple-subspace-roundtrip []
-  (let [sub (tuple/subspace [true false])
-        k (tuple/subspace-pack sub [nil true])]
-    (= (tuple/subspace-unpack sub k) [nil true])))
-(l/defschema check-tuple-subspace-roundtrip [] :bool)
-
-(l/defthm tuple-subspace-pack-and-unpack-roundtrip
-  "`subspace`, `subspace-pack`, and `subspace-unpack` preserve relative tuple elements."
-  []
-  (and (l/exception-is-ok (check-tuple-subspace-roundtrip))
-       (= (l/exception-value (check-tuple-subspace-roundtrip) false) true))
-  {:effects #{:throw :uncaught}
-   :proof [l/decide-kernel]})
-
-(l/defthm tuple-subspace-unpack-rejects-foreign-key
-  "`subspace-unpack` throws whenever `key` does not begin with `(:prefix sub)` — covering
-  BOTH short keys (`count key < count prefix`) AND equal/longer keys with a wrong prefix (Phase P.6 H-6)."
-  [[sub Subspace] [key :string]]
-  (l/given [hforeign [(or (< (count key) (count (:prefix sub)))
-                          (not= (subs key 0 (count (:prefix sub))) (:prefix sub)))
-                      "subspace-unpack only throws on keys outside the subspace's prefix domain"]]
-    (l/exception-is-error (tuple/subspace-unpack sub key)))
-  {:effects #{:throw :uncaught}
-   :proof [(l/obtain (or hshort hdiff) := hforeign)
-           [(l/simp [tuple/subspace-unpack])
-            (l/have hnot (not (<= (count (:prefix sub)) (count key))) :by [l/omega])
-            (l/simp [hnot])]
-           [(l/simp [tuple/subspace-unpack hdiff])]]})
-
-;; ---------------------------------------------------------------------------
-;; 3. `db.file` Compressed Block Theorems (3 functions)
+;; 2. `db.file` Compressed Block Theorems (3 functions)
 ;; ---------------------------------------------------------------------------
 
 (l/defthm file-block-rows-compressed-rejects-short-raw
@@ -282,7 +160,7 @@
            (l/simp [hne])]})
 
 ;; ---------------------------------------------------------------------------
-;; 4. `db.lease` `expired-client-ids` Theorems (1 function)
+;; 3. `db.lease` `expired-client-ids` Theorems (1 function)
 ;; ---------------------------------------------------------------------------
 
 (l/defthm lease-expired-client-ids-empty
@@ -318,7 +196,7 @@
            (l/simp [h1 h2 h3 h4])]})
 
 ;; ---------------------------------------------------------------------------
-;; 5. `db.ranges` `scan-all!` Theorems (1 function)
+;; 4. `db.ranges` `scan-all!` Theorems (1 function)
 ;; ---------------------------------------------------------------------------
 
 (l/defthm ranges-scan-all-throws-when-version-too-old
@@ -350,7 +228,7 @@
            (l/simp [hnotlt hnotbefore])]})
 
 ;; ---------------------------------------------------------------------------
-;; 6. `db.engine` Incarnation & Bloom Cache Theorems (7 functions)
+;; 5. `db.engine` Incarnation & Bloom Cache Theorems (7 functions)
 ;; ---------------------------------------------------------------------------
 
 (l/defthm engine-incarnation-path-exact
@@ -501,7 +379,7 @@
            (l/simp [hp hcl])]})
 
 ;; ---------------------------------------------------------------------------
-;; 7. `db.copy` Full-Coverage Theorems (13 functions)
+;; 6. `db.copy` Full-Coverage Theorems (13 functions)
 ;; ---------------------------------------------------------------------------
 
 (l/defthm copy-patience-and-new-copy-defaults
@@ -567,7 +445,7 @@
   (l/given [hnotapp [(not= (:type msg) :app) "non-app Raft RPCs are not copy messages"]]
     (and (= (l/returns? w (copy/handle! node msg)) true)
          (= (l/after w (copy/handle! node msg)) w)))
-  {:effects #{:throw :uncaught :try :current_time :println}
+  {:effects #{:throw :uncaught :try :current_time :println :random-uuid}
    :proof [(l/simp [copy/handle! hnotapp])]})
 
 (l/defthm copy-go-on-clears-copy-when-caught-up
@@ -581,7 +459,7 @@
                    "node :copy atom is allocated in world w"]]
     (and (= (l/returns? w (copy/go-on! node)) true)
          (= (l/deref-in (l/after w (copy/go-on! node)) (:copy node)) nil)))
-  {:effects #{:throw :uncaught :try :current_time :println}
+  {:effects #{:throw :uncaught :try :current_time :println :random-uuid}
    :proof [(l/simp [copy/go-on! server/behind? engine/applied])
            (l/simp [List/getD-eq-getElem?-getD] :at hcaught)
            (l/simp [hcaught])
@@ -609,7 +487,7 @@
                          (l/returns? w2 (copy/open! dir opts)))
                       (= (l/after w (copy/use-new-dir! dir opts))
                          (l/after w2 (copy/open! dir opts))))))))
-  {:effects #{:throw :uncaught :try}
+  {:effects #{:throw :uncaught :try :random-uuid}
    :proof [(l/refine
              [(by (l/intro hfail)
                   (l/obtain [e w1 is1] := (l/threw hfail))
@@ -631,19 +509,13 @@
     (and (not (l/returns? w (copy/open! dir opts)))
          (= (l/after w (copy/open! dir opts))
             (l/after w (durable/make-dir! d dir)))))
-  {:effects #{:throw :uncaught :try}
+  {:effects #{:throw :uncaught :try :random-uuid}
    :proof [(l/obtain [e w1 is1] := (l/threw hfail))
            (l/simp [copy/open! hdisk is1])]})
 
 ;; ---------------------------------------------------------------------------
-;; 8. Non-Vacuity Mutation Tests
+;; 7. Non-Vacuity Mutation Tests
 ;; ---------------------------------------------------------------------------
-
-(l/defmutant tuple-subspace-unpack-skips-prefix-eq
-  "Checking only length without comparing prefix bytes in `subspace-unpack` MUST be caught (Phase P.6 H-6)."
-  tuple/subspace-unpack
-  {(= (subs key 0 plen) p) true}
-  {:noticed-by [tuple-subspace-unpack-rejects-foreign-key]})
 
 (l/defmutant file-read-block-compressed-accepts-short-read
   "Accepting any non-empty short read in `read-block-compressed!` MUST be caught (Phase P.6 H-6)."

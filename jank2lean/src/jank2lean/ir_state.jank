@@ -2,11 +2,12 @@
   "Stateful (`ir-state-pair`) and stateful-except (`ir-state-except`) Analyzer IR -> Lean 4
   lowering, lazy-seq soundness, and `ir-def->lean`. Part of the TCB."
   (:require [clojure.string :as str]
+            [clojure.walk :as walk]
             [jank2lean.schema :as schema]
             [jank2lean.lean-core :refer [cpp-model-notes cpp-raw-decls fresh-result-types heap-types ir-counter ir-fresh ir-last-name join-str lean-fns lean-ident lean-name loop-proof-obligations named-fuels state-fn-lower-hook unknown-fns unsupported!]]
             [jank2lean.slicing :refer [cpp-fn-unread-why cpp-model-key expand-in-ns fn-clauses kw-field-name resolved-key]]
-            [jank2lean.expr :refer [absent->lean def->lean default-for-type expr->lean heap-field infer-type ir-bind ir-call-name ir-initial-state ir-jankval-wrap jank-val-literal lean-map-type? list-element-type list-of nil-for option-inner option-type? pair-type? param-type params->lean placed->lean plain-int-def->lean ref-value-type scalar-lean-types strip-outer-parens termination-clause unique-struct-for-keys]]
-            [jank2lean.ir-common :refer [active-fn-arities as-walked cpp-cast fn-arity-map ir-arity-fueled? ir-call-op ir-call-param-types ir-case-branch ir-doseq-shape ir-effect-allowed? ir-empty-collection? ir-expand-args ir-failing-var-value? ir-find-throw ir-fn-result-type ir-found ir-function-value ir-global-atom-arg? ir-global-atoms ir-global-target ir-has-except-call? ir-has-state-op? ir-heap-op ir-info ir-jankval-guard ir-jankval-unwrap ir-loop-exit-type ir-loop-var-types ir-map-key-set ir-map? ir-mapv-shape ir-nil-literal? ir-number-as ir-op-name ir-project-struct ir-pure-except-call? ir-reduce-shape ir-skip-key? ir-some-shape ir-some-type ir-state-fn-call-info ir-state-value-type ir-stateful-call-key ir-stateful-some? ir-stateful-var-value? ir-throws ir-try-type ir-tuple-expr ir-type ir-untyped-int-lit? ir-unwrap-box mutual-recursion? nil-allowed? reduced-from]]
+            [jank2lean.expr :refer [absent->lean def->lean default-for-type expr->lean heap-field infer-type ir-bind ir-call-name ir-initial-state ir-jankval-unwrap ir-jankval-wrap ir-number-as ir-there->lean jank-val-literal lean-map-type? list-element-type list-of nil-for option-inner option-type? pair-type? param-type params->lean placed->lean plain-int-def->lean ref-value-type scalar-lean-types strip-outer-parens termination-clause unique-struct-for-keys]]
+            [jank2lean.ir-common :refer [active-fn-arities as-walked cpp-cast cut-when-compiled? fn-arity-map ir-arity-fueled? ir-call-op ir-call-param-types ir-case-branch ir-doseq-shape ir-effect-allowed? ir-empty-collection? ir-expand-args ir-failing-var-value? ir-find-throw ir-fn-result-type ir-found ir-function-value ir-global-atom-arg? ir-global-atoms ir-global-target ir-has-except-call? ir-has-state-op? ir-heap-op ir-info ir-jankval-guard ir-loop-exit-type ir-loop-var-types ir-map-key-set ir-map? ir-mapv-shape ir-nil-literal? ir-op-name ir-project-struct ir-pure-except-call? ir-reduce-shape ir-skip-key? ir-some-shape ir-some-type ir-state-fn-call-info ir-state-value-type ir-stateful-call-key ir-stateful-some? ir-stateful-var-value? ir-throws ir-try-type ir-tuple-expr ir-type ir-untyped-int-lit? ir-unwrap-box mutual-recursion? nil-allowed? reduced-from]]
             [jank2lean.ir-pure :refer [ir-adt-case-with ir-allow-uncaught? ir-callers-closure ir-calls-closure? ir-case-arm-key ir-case-exact? ir-case-key ir-case-literal ir-catch-covers? ir-catch-kind ir-catch-payload-type ir-check-loop-tests! ir-common-throw-type ir-condition-with-bound ir-direct-stateful ir-do-body ir-escaping-throw-types ir-except ir-except-loop-shape ir-explicit-fuel-shape ir-explicit-loop-fuel ir-explicit-loop-measure ir-explicit-loop-shape ir-expr->lean ir-failing-keys ir-fn->lean ir-fuel-loop-shape ir-global-fields ir-global-mutation ir-has-literal? ir-if-shape ir-let-adt-case ir-let-binding ir-local-statement ir-lookup->lean ir-loop-shape ir-partial-loop-shape ir-readonly-stateful-keys ir-runs? ir-stateful-call ir-subst-locals ir-swap-call ir-tested-for-nil ir-tested-if ir-throw-value ir-unconditional-throw? ir-uses-local? ir-value->lean ir-vector->lean ir-with-truth least-number? unknown-fn->lean]]))
 
 (declare ir-contains-recur? ir-fold-step ir-refuse-late-reads! ir-state-case ir-state-except ir-state-except-args ir-state-except-case ir-state-except-doseq)
@@ -30,8 +31,9 @@
       (and (= exp "JankVal") (map? x) (= (get x "kind") "map")) "JankVal"
       (and (option-type? exp) t (not (option-type? t))
            (= (strip-outer-parens (option-inner exp)) (strip-outer-parens t))) exp
-      (and (= t "Nat") (contains? #{"Int" "Int32"} exp)
-           (not (ir-stateful-call-key x env))) exp
+      (and (= t "Nat")
+           (or (= exp "Int")
+               (and (= exp "Int32") (not (ir-stateful-call-key x env))))) exp
       :else t)))
 
 (defn ir-state-args
@@ -665,7 +667,9 @@
                       ;; A value of any type where the schema says which: read as it.
                       from-jv? (and (not discard?) want (= ret-t "JankVal")
                                     (not (contains? #{"JankVal" "Option JankVal" "Unit"} want)))
-                      wrap-some? (and (not discard?) (option-type? want) (= (option-inner want) ret-t))]
+                      wrap-some? (and (not discard?) (option-type? want) (= (option-inner want) ret-t))
+                      ;; Each natural number is an integer.
+                      widen? (and (not discard?) (= "Int" want) (= "Nat" ret-t))]
                   (cond
                     se?
                       (do (unsupported! (str "soundness: a call of " ckey
@@ -683,6 +687,10 @@
                       (let [rv (ir-fresh "jank_v")
                             rsv (ir-fresh "jank_sv")]
                         (str (ir-bind rv rsv) call-s "; (some " rv ", " rsv "))"))
+                    widen?
+                      (let [rv (ir-fresh "jank_v")
+                            rsv (ir-fresh "jank_sv")]
+                        (str (ir-bind rv rsv) call-s "; ((" rv " : Int), " rsv "))"))
                     (and (or discard? (= (:ret env) "Unit")) (not= ret-t "Unit"))
                       (let [rv (ir-fresh "jank_v")
                             rsv (ir-fresh "jank_sv")]
@@ -768,6 +776,8 @@
                              (str "Option " (schema/paren-type then-t))
                            (and no-concrete-ret? (ends-nil? then) (= else-t "JankVal")) "JankVal"
                            (and no-concrete-ret? (ends-nil? else) (= then-t "JankVal")) "JankVal"
+                           (and (nil? (:expect env)) (nil? (:ret env)) (= #{"Nat" "Int"} (set [then-t else-t])))
+                             "Int"
                            (and (nil? (:expect env)) (nil? (:ret env))
                                 (not (ir-empty-collection? then))
                                 then-t (not= then-t "Unit") (not= then-t "Prop"))
@@ -920,6 +930,37 @@
               (str "(" (ir-value->lean e env sname) ", " s ")")
               (str "(" (ir-value->lean e env (or (:expect env) (:ret env))) ", " s ")")))))))
 
+(defn ir-for-its-effect
+  "The expression `e` where nobody uses its value: each of its arms gives nil."
+  [e]
+  (let [kind (when (map? e) (get e "kind"))
+        a-nil {"kind" "primitive_literal" "form" nil "data" nil}]
+    (cond
+      (or (nil? e) (= kind "throw_") (and (= kind "primitive_literal") (nil? (get e "data")))) e
+      (= kind "if_") (assoc e "then" (ir-for-its-effect (get e "then"))
+                            "else" (ir-for-its-effect (get e "else")))
+      (= kind "case_") (assoc e
+                              "pairs" (mapv (fn [[test arm]] [test (ir-for-its-effect arm)]) (get e "pairs"))
+                              "default" (ir-for-its-effect (get e "default")))
+      (and (= kind "do_") (seq (get e "body")))
+        (let [body (vec (get e "body"))]
+          (assoc e "body" (conj (pop body) (ir-for-its-effect (peek body)))))
+      (and (= kind "let") (not= (get e "loop_kind") "loop_with_recur"))
+        (assoc e "body" (ir-for-its-effect (get e "body")))
+      :else {"kind" "do_" "form" (get e "form") "body" [e a-nil]})))
+
+(defn ir-arms-of-other-types?
+  "Whether one arm of the `if` that `e` is gives nothing, and the other a value."
+  [e env]
+  (and (map? e) (= (get e "kind") "if_")
+       (let [env (dissoc env :expect :ret)
+             gives-nothing? (fn [arm]
+                              (or (nil? arm)
+                                  (= "Unit" (ir-state-value-type arm env))
+                                  (and (map? arm) (= (get arm "kind") "if_") (nil? (get arm "else")))))
+             [then else] [(gives-nothing? (get e "then")) (gives-nothing? (get e "else"))]]
+         (and (get e "else") (not= then else)))))
+
 (defn ir-state-except-seq [forms env]
   (let [s (:state-var env)]
     (cond
@@ -956,6 +997,8 @@
                                   (= (get inner-f0 "kind") "if_")
                                   (or (nil-node? (get inner-f0 "else"))
                                       (nil-node? (get inner-f0 "then"))))
+                  f0 (if (and (not unit-when?) (ir-arms-of-other-types? inner-f0 env)) (ir-for-its-effect f0) f0)
+                  unit-when? (or unit-when? (ir-arms-of-other-types? inner-f0 env))
                   ;; Nobody uses its value, which needn't be of the type returned here.
                   own-type (when (and (map? f0) (not unit-when?))
                              (ir-state-value-type f0 (dissoc env :expect :ret)))
@@ -1203,7 +1246,7 @@
                       " | .error " err " => Except.error " err ")"))]
     (cond
       (nil? ty) call
-      (and (option-type? wanted) (not= ty "Unit") (not (option-type? ty))) (answer (str "some " v))
+      (and (option-type? wanted) (not= ty "Unit") (not (option-type? ty))) (answer (ir-there->lean v ty wanted))
       (and wanted (option-type? ty) (= wanted (option-inner ty))) (answer (str "(Option.getD " v " default)"))
       (and (= wanted "JankVal") (not= ty "JankVal")) (answer (ir-jankval-wrap v ty))
       (and (nil? (:expect env)) (= ty "JankVal") wanted (not= wanted "JankVal") (not= wanted "Unit")) (answer (ir-jankval-unwrap v wanted))
@@ -2129,6 +2172,27 @@
           (when (ir-transient-producer? body)
             (unsupported! "soundness: function returns an un-persisted transient (must call persistent!)")))))))
 
+(defn fuel->lean
+  "The bound `form` of a function with defrecursion-fuel. `(deref a)` in it is what the
+  global atom `a` holds in `world`, the world that the function is called in; nil for a
+  function that touches no atom. A bound that is too small makes nothing provable that
+  isn't true: a call past it is unknown."
+  [form env world]
+  (let [reads? (fn [x] (and (seq? x) (contains? #{'deref 'clojure.core/deref} (first x))))
+        w (when world (symbol world))
+        read-in-world (fn [x]
+                        (cond
+                          (not (reads? x)) x
+                          w (list 'jank2lean/deref-in w (second x))
+                          :else (unsupported! (str "the bound of a function that touches no atom reads one: "
+                                                   (pr-str x)))))]
+    (expr->lean (walk/postwalk read-in-world form)
+                (if w
+                  (-> env
+                      (update :bound conj w)
+                      (assoc-in [:local-types world] "JankState"))
+                  env))))
+
 (defn ir-def->lean [key src ir env]
   (let [form (expand-in-ns (read-string src) (:ns env))
         source-value (last form)
@@ -2201,8 +2265,9 @@
                               :else (state-ret ret))
                 term-s (if fuel-form "" (termination-clause key params (rest src-clause) env))
                 def-s (if fuel-form
-                        (let [fuel-s (expr->lean fuel-form (assoc env2 :ret "Nat" :ns fuel-ns))
-                              sv (or (:state-var env2) "__jank_state")
+                        (let [sv (or (:state-var env2) "__jank_state")
+                              fuel-s (fuel->lean fuel-form (assoc env2 :ret "Nat" :ns fuel-ns)
+                                                 (when stateful? sv))
                               ;; No steps left: the call has a result, and the model
                               ;; doesn't know it. It depends on the arguments and the world.
                               here (ir-tuple-expr (concat (when stateful? [sv])
@@ -2306,8 +2371,9 @@
                                  dyn-param (if (contains? (or (:dynamic-keys env) #{}) key)
                                              "(__dyn : JankDyn) " "")
                                  def-s (if fuel-form
-                                         (let [fuel-s (expr->lean fuel-form (assoc env2 :ret "Nat" :ns named-fuel-ns))
-                                               sv (or (:state-var env2) "__jank_state")
+                                         (let [sv (or (:state-var env2) "__jank_state")
+                                               fuel-s (fuel->lean fuel-form (assoc env2 :ret "Nat" :ns named-fuel-ns)
+                                                                  (when stateful? sv))
                                                here (ir-tuple-expr (concat (when stateful? [sv])
                                                                            (when (not (empty? dyn-param)) ["__dyn"])
                                                                            (map (fn [p] (lean-ident (name p))) params)))
@@ -2561,6 +2627,11 @@
                                 [(unsupported! (str "soundness: " key " has the number -9223372036854775808, which"
                                                     " jank compiled ahead of time reads as another one:"
                                                     " write (dec -9223372036854775807)"))
+                                 nil]
+                              (ir-has-literal? cut-when-compiled? ir)
+                                [(unsupported! (str "soundness: " key " has a string with the character 0, where"
+                                                    " jank compiled ahead of time ends the string:"
+                                                    " write (str (char 0))"))
                                  nil]
                               ir (ir-def->lean key src ir env2)
                               :else (def->lean key src env2))]

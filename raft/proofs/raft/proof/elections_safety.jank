@@ -1,0 +1,2325 @@
+(ns raft.proof.elections-safety
+  "A leader that a majority hears is left alone. Who starts an election takes the others to a
+  new term, and their leader leads no longer. So a node asks before whether a majority would
+  vote for it (PreVote), and whoever hears a leader says no. But a message can come late: a yes
+  that was true once says little when it arrives.
+
+  The clock is part of the model here, as time decides who hears a leader. A run is any number
+  of acts of any nodes, each some time after the one before: a node takes any message that was
+  ever sent to it, however late and however often, its timer fires, somebody asks it for
+  something, or it starts again. What it then does is raft.server's own code."
+  (:require [jank2lean :as l :refer [by <- ?_]]
+            [raft.cluster :as cluster]
+            [raft.core :as core]
+            [raft.metrics :as metrics]
+            [raft.ops :as ops]
+            [raft.protocol :as protocol]
+            [raft.server :as server]
+            [raft.sm :as sm]
+            [raft.proof.consensus-safety :as qs]
+            [raft.proof.crash-safety :as cs]
+            [raft.proof.model :refer [Entry Heard Message PreVoteState RaftState]]
+            [raft.proof.node :as n]
+            [raft.proof.node-safety :as ns]
+            [raft.proof.world :as w :refer [Asked Server WorldEvent]]
+            [lean.and :as And]
+            [lean.core :refer [Int absurd ite-false ite-true rfl]]
+            [lean.eq :as Eq]
+            [lean.iff :as Iff]
+            [lean.int :as Int]
+            [lean.list :as List]
+            [lean.or :as Or]))
+
+;; ---------------------------------------------------------------------------
+;; A node and what it waits for
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model Timed
+  [[:state RaftState]
+   [:pre-vote PreVoteState]
+   [:election-deadline :i64]
+   [:election-timeout :i64]
+   [:next-heartbeat :i64]
+   [:asked [:map :i32 Asked]]
+   [:heard Heard]])
+
+(defn server-of
+  "The server that `n` is at the time `now`."
+  [n now]
+  {:id (:id (:state n))
+   :peers (:peers (:state n))
+   :net nil
+   :clock (fn [] now)
+   :store nil
+   :apply w/apply-command
+   :state (atom (:state n))
+   :pre-vote (atom (:pre-vote n))
+   :metrics nil
+   :election-deadline (atom (:election-deadline n))
+   :election-timeout (:election-timeout n)
+   :next-heartbeat (atom (:next-heartbeat n))
+   :asked (atom (:asked n))
+   :heard (atom (:heard n))
+   :alive (atom true)
+   :raft.limits/max-room (cluster/max-room)
+   :raft.io/observer metrics/stdout-observer
+   :raft.io/io w/world-server-io})
+(l/defschema server-of [[n Timed] [now :i64]] Server)
+
+(l/defstruct-model Act
+  [[:what :keyword]          ; :message, :tick, :restart, or what somebody asks the node for
+   [:node :i32]
+   [:wait :nat]              ; how many ms after the act before
+   [:pick :nat]              ; the message that it takes, of all that were sent
+   [:commands [:vec :any]]
+   [:client-id :i64]
+   [:request-id :i64]
+   [:command :any]
+   [:index :i64]
+   [:peer :i32]
+   [:learner? :bool]
+   [:disk RaftState]         ; what a node that starts again finds
+   [:timeout :nat]])         ; and how long it waits for a leader, in ms after the first
+
+(defn does!
+  "What raft.server does in the act `a`. The message that it takes is `msg`."
+  [srv a msg]
+  (let [what (:what a)]
+    (cond
+      (= what :message) (server/handle-ext! srv msg)
+      (= what :tick) (server/tick! srv)
+      (= what :submit) (do (server/submit-batch! srv (:commands a)) nil)
+      (= what :submit-client) (do (server/submit-client! srv (:client-id a) (:request-id a) (:command a)) nil)
+      (= what :compact) (server/compact! srv (:index a))
+      (= what :add-peer) (do (server/add-peer! srv (:peer a)) nil)
+      (= what :remove-peer) (do (server/remove-peer! srv (:peer a)) nil)
+      (= what :change-learner) (do (server/change-learner! srv (:peer a) (:learner? a)) nil)
+      (= what :remove-node) (do (server/remove-node! srv (:peer a)) nil)
+      (= what :promote) (do (server/promote-learner! srv (:peer a)) nil)
+      (= what :transfer) (do (server/transfer-leadership! srv (:peer a)) nil)
+      :else nil)))
+(l/defschema does! [[srv Server] [a Act] [msg Message]] :nil)
+
+;; ---------------------------------------------------------------------------
+;; What a step says about votes
+;; ---------------------------------------------------------------------------
+
+(defn about-votes?
+  "Whether the message asks for a vote or for the promise of one, or answers about a promise. A
+  node that its leader told to take over asks with another `:round` than 0."
+  [msg]
+  (or (= (:type msg) :pre-vote)
+      (= (:type msg) :pre-vote-response)
+      (and (= (:type msg) :request-vote) (= (:round msg) 0))))
+(l/defschema about-votes? [[msg Message]] :bool)
+
+(l/defspec talk
+  "What was said about votes in these events."
+  [[events [:vec WorldEvent]]] [:vec Message]
+  (filter about-votes? (mapcat :msgs events)))
+
+(l/defprop silent?
+  "Between the worlds `a` and `b` nothing was said about votes, and no node changed its state,
+  its question or its timers."
+  [[a :world] [b :world]]
+  (and (= (talk (l/deref-in b w/events)) (talk (l/deref-in a w/events)))
+       (= (l/heap b RaftState) (l/heap a RaftState))
+       (= (l/heap b PreVoteState) (l/heap a PreVoteState))
+       (= (l/heap b :i64) (l/heap a :i64))))
+
+(l/deflemma entries-are-not-about-votes
+  [[s RaftState] [p :i32] [room Int] [r :nat]]
+  (= (about-votes? (assoc (cluster/replicate-msg s p room) :round r)) false)
+  {:proof
+   [(l/simp [about-votes? cluster/replicate-msg cluster/install-snapshot-msg cluster/append-msg])
+    (l/then l/split (l/simp [core/append-request core/install-snapshot-request]))]})
+
+(l/deflemma room-changes-nothing
+  [[a :world] [srv Server] [p :i32]]
+  (= (l/after a (server/room srv p)) a)
+  {:proof
+   [(l/simp [server/room server/owes-answer?])
+    (l/split) [l/rfl] [l/rfl]]})
+
+(l/deflemma sending-entries-is-silent
+  [[a :world] [srv Server] [s RaftState] [p :i32]]
+  (silent? a (l/after a (server/send-entries! srv s p)))
+  {:proof
+   [(l/simp [server/send-entries! server/note-asked! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event
+             (room-changes-nothing a srv p) silent? talk])
+    (l/exact (entries-are-not-about-votes s p _ _))]})
+
+(l/deflemma appending-is-silent
+  [[a :world] [srv Server]]
+  (and (silent? a (l/after a (server/broadcast-append! srv)))
+       (silent? a (l/after a (server/broadcast-learners! srv))))
+  {:proof
+   [(l/have there (l/forall [x :world] (silent? x x)) :by [(l/intro x) (l/simp [silent?])])
+    (l/have on (l/forall [x :world y :world z :world]
+                 (l/implies (silent? x y) (silent? y z) (silent? x z)))
+      :by [(l/intro x y z h1 h2) (l/simp [silent?] :at [h1 h2 :goal]) l/grind])
+    (l/refine [?_ ?_])
+    [(l/unfold server/broadcast-append!)
+     l/dsimp
+     (l/apply (l/doseq-preserves silent? there on))
+     (l/intro acc p)
+     l/dsimp
+     l/split
+     [(l/exact (sending-entries-is-silent _ srv _ p))]
+     [(l/exact (there _))]]
+    [(l/unfold server/broadcast-learners!)
+     l/dsimp
+     l/split
+     [(l/apply (l/doseq-preserves silent? there on))
+      (l/intro acc p)
+      l/dsimp
+      l/split
+      [(l/exact (sending-entries-is-silent _ srv _ p))]
+      [(l/exact (there _))]]
+     [(l/exact (there _))]]]})
+
+(l/deflemma talk-goes-on
+  [[events [:vec WorldEvent]] [e WorldEvent]]
+  (= (talk (concat events [e])) (concat (talk events) (filter about-votes? (:msgs e))))
+  {:proof [(l/simp [talk])]})
+
+;; ---------------------------------------------------------------------------
+;; An act of a node
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model Done
+  [[:node Timed]
+   [:events [:vec WorldEvent]]])
+
+(defn act
+  "What the node `n` does at the time `now`, and what it is afterwards."
+  [n a msg now]
+  (reset! w/events [])
+  (let [srv (server-of n now)]
+    (does! srv a msg)
+    {:node {:state (deref (:state srv))
+            :pre-vote (deref (:pre-vote srv))
+            :election-deadline (deref (:election-deadline srv))
+            :election-timeout (:election-timeout n)
+            :next-heartbeat (deref (:next-heartbeat srv))
+            :asked (deref (:asked srv))
+            :heard (deref (:heard srv))}
+     :events (deref w/events)}))
+(l/defschema act [[n Timed] [a Act] [msg Message] [now :i64]] Done)
+
+(l/defprop asks-nobody?
+  "The act says nothing about votes, and leaves the question of the node and its time for it as
+  they were."
+  [[n Timed] [done Done]]
+  (and (= (talk (:events done)) [])
+       (= (:id (:state (:node done))) (:id (:state n)))
+       (= (:pre-vote (:node done)) (:pre-vote n))
+       (= (:election-deadline (:node done)) (:election-deadline n))
+       (<= (:next-heartbeat n) (:next-heartbeat (:node done)))))
+
+(l/defprop leads-or-stays?
+  "Only a leader changes its members here, and nobody becomes one."
+  [[n Timed] [done Done]]
+  (or (= (:role (:state n)) :leader)
+      (and (not= (:role (:state (:node done))) :leader)
+           (= (:peers (:state (:node done))) (:peers (:state n))))))
+
+(l/deflemma appending-keeps
+  "What appending-is-silent says, piece by piece."
+  [[v :world] [srv Server]]
+  (and (= (talk (l/deref-in (l/after v (server/broadcast-append! srv)) w/events)) (talk (l/deref-in v w/events)))
+       (= (l/heap (l/after v (server/broadcast-append! srv)) RaftState) (l/heap v RaftState))
+       (= (l/heap (l/after v (server/broadcast-append! srv)) PreVoteState) (l/heap v PreVoteState))
+       (= (l/heap (l/after v (server/broadcast-append! srv)) :i64) (l/heap v :i64))
+       (= (talk (l/deref-in (l/after v (server/broadcast-learners! srv)) w/events)) (talk (l/deref-in v w/events)))
+       (= (l/heap (l/after v (server/broadcast-learners! srv)) RaftState) (l/heap v RaftState))
+       (= (l/heap (l/after v (server/broadcast-learners! srv)) PreVoteState) (l/heap v PreVoteState))
+       (= (l/heap (l/after v (server/broadcast-learners! srv)) :i64) (l/heap v :i64)))
+  {:proof
+   [(l/obtain [app lrn] := (appending-is-silent v srv))
+    (l/unfold silent? :at [app lrn])
+    l/grind]})
+
+(l/deflemma a-node-keeps-its-id
+  "Whatever it does to its log or its members, it is the same node."
+  []
+  (and (l/forall [st RaftState commands [:vec :any]] (= (:id (core/append-commands st commands)) (:id st)))
+       (l/forall [st RaftState client-id Int request-id Int command :any]
+         (= (:id (core/append-client-entry st client-id request-id command)) (:id st)))
+       (l/forall [st RaftState peer :i32] (= (:id (core/append-add-peer st peer)) (:id st)))
+       (l/forall [st RaftState peer :i32] (= (:id (core/append-remove-peer st peer)) (:id st)))
+       (l/forall [st RaftState index Int] (= (:id (sm/compact! st index w/apply-command)) (:id st))))
+  {:proof
+   [(l/have one (l/forall [s RaftState c :any] (= (:id (core/append-command s c)) (:id s)))
+      :by [(l/intro s c)
+           (l/simp [core/append-command (And/left (cs/advance-commit-keeps _))])])
+    (l/refine [?_ ?_ ?_ ?_ ?_])
+    [(l/intro st commands)
+     (l/unfold core/append-commands)
+     (l/induction commands :generalizing [st] :ih ih
+       [] (l/simp)
+       [c & more] [(l/simp :only [List/foldl]) (l/exact (Eq/trans (ih _) (one st c)))])]
+    [(l/intro st client-id request-id command)
+     (l/simp [core/append-client-entry (And/left (cs/advance-commit-keeps _))])]
+    [(l/intro st peer)
+     (l/unfold core/append-add-peer) (l/split) [(l/simp [(And/left (cs/advance-commit-keeps _))])] [l/rfl]]
+    [(l/intro st peer)
+     (l/unfold core/append-remove-peer) (l/split) [(l/simp [(And/left (cs/advance-commit-keeps _))])] [l/rfl]]
+    [(l/intro st index)
+     (l/exact (And/left (cs/compact-keeps st index)))]]})
+
+(l/defprop asked-for-something?
+  "Neither a message nor the timer: somebody asks the node for something, or nothing is done."
+  [[a Act]]
+  (and (not= (:what a) :message) (not= (:what a) :tick)))
+
+(l/deflemma a-request-asks-nobody
+  [[w :world] [n Timed] [a Act] [msg Message] [now Int]]
+  (l/given [other (asked-for-something? a)]
+    (asks-nobody? n (l/result w (act n a msg now)))
+    {:proof
+     [(l/obtain [no-message no-tick] := other)
+      (l/obtain [batch client add remove compact] := (a-node-keeps-its-id))
+      (l/have silence (= (talk []) []) :by [(l/simp [talk])])
+      (l/have single (l/forall [e WorldEvent] (= (talk [e]) (filter about-votes? (:msgs e)))) :by [(l/intro e) (l/simp [talk])])
+      (l/when [is (= (:what a) :submit)]
+        [(l/simp [asks-nobody? act does! server-of server/hears-leader? is server/submit-batch!])
+         (l/split) [(l/simp [single silence])]
+         (l/split) [(l/simp [single silence])]
+         [(l/simp [metrics/inc-counter! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event appending-keeps talk-goes-on batch single silence])]])
+      (l/when [is (= (:what a) :submit-client)]
+        [(l/if [yes (= (cluster/takes? (:state n) [(:command a)]) true)]
+           [(l/if [new (= (core/new-client-request? (:state n) (:client-id a) (:request-id a)) true)]
+              [(l/simp [asks-nobody? act does! server-of server/hears-leader? is server/submit-client! yes new metrics/inc-counter! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event appending-keeps talk-goes-on client single silence])]
+              [(l/simp [asks-nobody? act does! server-of server/hears-leader? is server/submit-client! yes new silence])])]
+           [(l/simp [asks-nobody? act does! server-of server/hears-leader? is server/submit-client! yes silence])])])
+      (l/when [is (= (:what a) :compact)]
+        [(l/simp [asks-nobody? act does! server-of server/hears-leader? is server/compact! metrics/on-compact! metrics/inc-counter! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event talk-goes-on compact single silence])])
+      (l/when [is (= (:what a) :add-peer)]
+        [(l/if [yes (= (core/can-add-peer? (:state n) (:peer a)) true)]
+           [(l/simp [asks-nobody? act does! server-of server/hears-leader? is server/add-peer! yes metrics/inc-counter! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event appending-keeps talk-goes-on add single silence])]
+           [(l/simp [asks-nobody? act does! server-of server/hears-leader? is server/add-peer! yes single silence])])])
+      (l/when [is (= (:what a) :remove-peer)]
+        [(l/if [yes (= (core/can-remove-peer? (:state n) (:peer a)) true)]
+           [(l/simp [asks-nobody? act does! server-of server/hears-leader? is server/remove-peer! yes metrics/inc-counter! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event appending-keeps talk-goes-on remove single silence])]
+           [(l/simp [asks-nobody? act does! server-of server/hears-leader? is server/remove-peer! yes single silence])])])
+      (l/when [is (= (:what a) :promote)]
+        [(l/if [yes (= (ops/can-promote-learner? (:state n) (:peer a)) true)]
+           [(l/simp [asks-nobody? act does! server-of server/hears-leader? is server/promote-learner! server/alive? yes metrics/inc-counter! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event appending-keeps talk-goes-on add single silence])]
+           [(l/simp [asks-nobody? act does! server-of server/hears-leader? is server/promote-learner! server/alive? yes single silence])])])
+      (l/when [is (= (:what a) :transfer)]
+        [(l/if [yes (= (ops/can-transfer-to? (:state n) (:heard n) (:peer a)) true)]
+           [(l/simp [asks-nobody? act does! server-of server/hears-leader? is server/transfer-leadership! server/alive? yes metrics/inc-counter! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event ops/timeout-now-msg about-votes? talk-goes-on single silence])]
+           [(l/simp [asks-nobody? act does! server-of server/hears-leader? is server/transfer-leadership! server/alive? yes single silence])])])
+      (l/when [is (= (:what a) :change-learner)]
+        [(l/if [can (= (ops/can-change-learner? (:state n) (:peer a) (:learner? a)) true)]
+           [(l/if [yes (= (cluster/takes? (:state n) [(core/learner-change (:peer a) (:learner? a))]) true)]
+              [(l/simp [asks-nobody? act does! server-of server/hears-leader? is server/change-learner! server/alive? server/submit! server/submit-batch! can yes metrics/inc-counter! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event appending-keeps talk-goes-on batch single silence])]
+              [(l/simp [asks-nobody? act does! server-of server/hears-leader? is server/change-learner! server/alive? server/submit! server/submit-batch! can yes single silence])])]
+           [(l/simp [asks-nobody? act does! server-of server/hears-leader? is server/change-learner! server/alive? can single silence])])])
+      (l/when [is (= (:what a) :remove-node)]
+        [(l/if [can (= (core/can-remove-peer? (:state n) (:peer a)) true)]
+           [(l/if [marked (= (core/member? (core/marked-learners (:state n)) (:peer a)) true)]
+              [(l/if [may (= (ops/can-change-learner? (:state n) (:peer a) false) true)]
+                 [(l/if [takes (= (cluster/takes? (:state n) [(core/learner-change (:peer a) false)]) true)]
+                 [(l/if [again (= (core/can-remove-peer? (core/append-commands (:state n) [(core/learner-change (:peer a) false)]) (:peer a)) true)]
+                    [(l/simp [asks-nobody? act does! server-of server/hears-leader? is server/remove-node! server/change-learner! server/remove-peer! server/alive? server/submit! server/submit-batch!
+                              can marked may takes again metrics/inc-counter! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event
+                              appending-keeps talk-goes-on batch remove single silence])]
+                    [(l/simp [asks-nobody? act does! server-of server/hears-leader? is server/remove-node! server/change-learner! server/remove-peer! server/alive? server/submit! server/submit-batch!
+                              can marked may takes again metrics/inc-counter! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event
+                              appending-keeps talk-goes-on batch remove single silence])])]
+                    [(l/simp [asks-nobody? act does! server-of server/hears-leader? is server/remove-node! server/change-learner! server/remove-peer! server/alive? server/submit! server/submit-batch!
+                              can marked may takes metrics/inc-counter! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event
+                              appending-keeps talk-goes-on batch remove single silence])])]
+                 [(l/simp [asks-nobody? act does! server-of server/hears-leader? is server/remove-node! server/change-learner! server/remove-peer! server/alive? server/submit! server/submit-batch!
+                           can marked may metrics/inc-counter! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event
+                           appending-keeps talk-goes-on batch remove single silence])])]
+              [(l/simp [asks-nobody? act does! server-of server/hears-leader? is server/remove-node! server/change-learner! server/remove-peer! server/alive? server/submit! server/submit-batch!
+                        can marked metrics/inc-counter! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event
+                        appending-keeps talk-goes-on batch remove single silence])])]
+           [(l/if [there (= (core/member? (:peers (:state n)) (:peer a)) true)]
+              [(l/simp [asks-nobody? act does! server-of server/hears-leader? is server/remove-node! server/change-learner! server/remove-peer! server/alive? server/submit! server/submit-batch!
+                        can there metrics/inc-counter! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event
+                        appending-keeps talk-goes-on batch remove single silence])]
+              [(l/if [marked (= (core/member? (core/marked-learners (:state n)) (:peer a)) true)]
+                 [(l/if [may (= (ops/can-change-learner? (:state n) (:peer a) false) true)]
+                    [(l/if [takes (= (cluster/takes? (:state n) [(core/learner-change (:peer a) false)]) true)]
+                       [(l/simp [asks-nobody? act does! server-of server/hears-leader? is server/remove-node! server/change-learner! server/remove-peer! server/alive? server/submit! server/submit-batch!
+                                 can there marked may takes metrics/inc-counter! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event
+                                 appending-keeps talk-goes-on batch remove single silence])]
+                       [(l/simp [asks-nobody? act does! server-of server/hears-leader? is server/remove-node! server/change-learner! server/remove-peer! server/alive? server/submit! server/submit-batch!
+                                 can there marked may takes metrics/inc-counter! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event
+                                 appending-keeps talk-goes-on batch remove single silence])])]
+                    [(l/simp [asks-nobody? act does! server-of server/hears-leader? is server/remove-node! server/change-learner! server/remove-peer! server/alive? server/submit! server/submit-batch!
+                              can there marked may metrics/inc-counter! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event
+                              appending-keeps talk-goes-on batch remove single silence])])]
+                 [(l/simp [asks-nobody? act does! server-of server/hears-leader? is server/remove-node! server/change-learner! server/remove-peer! server/alive? server/submit! server/submit-batch!
+                           can there marked metrics/inc-counter! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event
+                           appending-keeps talk-goes-on batch remove single silence])])])])])
+      (l/simp* [asks-nobody? act does! server-of server/hears-leader?])]}))
+
+(l/deflemma only-a-leader-does-what-is-asked
+  "Asked for something, a node that doesn't lead keeps its members, and leads no more than before."
+  [[w :world] [n Timed] [a Act] [msg Message] [now Int]]
+  (l/given [other (asked-for-something? a)]
+    (leads-or-stays? n (l/result w (act n a msg now)))
+    {:proof
+     [(l/obtain [no-message no-tick] := other)
+      (l/if [leads (= (:role (:state n)) :leader)]
+        [(l/exact (Or/left leads))]
+        [(l/refine (Or/right ?_))
+         (l/obtain [_ _ _ role peers] := (cs/compact-keeps (:state n) (:index a)))
+         (l/have add (= (core/can-add-peer? (:state n) (:peer a)) false)
+           :by [(l/simp [core/can-add-peer? core/can-change-config? leads])])
+         (l/have remove (= (core/can-remove-peer? (:state n) (:peer a)) false)
+           :by [(l/simp [core/can-remove-peer? core/can-change-config? leads])])
+         (l/have promote (= (ops/can-promote-learner? (:state n) (:peer a)) false)
+           :by [(l/simp [ops/can-promote-learner? add])])
+         (l/have transfer (= (ops/can-transfer-to? (:state n) (:heard n) (:peer a)) false)
+           :by [(l/simp [ops/can-transfer-to? ops/can-transfer-leadership? leads])])
+         (l/have learner (l/forall [in? :bool] (= (ops/can-change-learner? (:state n) (:peer a) in?) false))
+           :by [(l/intro in?) (l/simp [ops/can-change-learner? leads])])
+         (l/if [is (= (:what a) :compact)]
+           [(l/simp [act does! server-of server/hears-leader? server/compact! metrics/on-compact! is role peers leads
+                     metrics/inc-counter! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event])]
+           [(l/simp* [act does! server-of server/hears-leader? server/alive? cluster/takes?
+                     server/submit-batch! server/submit! server/submit-client! server/compact! metrics/on-compact!
+                     server/add-peer! server/remove-peer! server/promote-learner! server/transfer-leadership!
+                     server/change-learner! server/remove-node! metrics/inc-counter! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event])])])]}))
+
+(l/deflemma talk-of-sends
+  "Of the messages that a node sends one by one, those about votes."
+  [[srv Server] [st RaftState] [msgs [:vec Message]]]
+  (= (talk (map (fn [m] (cs/send-event srv st m)) msgs)) (filter about-votes? msgs))
+  {:proof
+   [(l/unfold talk)
+    (l/induction msgs :ih ih
+      [] (l/simp)
+      [m & more] [(l/simp :only [List/map-cons List/flatMap-cons List/filter-append])
+                  (l/rw [ih])
+                  (l/simp [cs/send-event])
+                  (l/rw [(<- List/filter-append)])
+                  (l/rfl)])]})
+
+(l/deflemma talk-of-both
+  [[a [:vec WorldEvent]] [b [:vec WorldEvent]]]
+  (= (talk (concat a b)) (concat (talk a) (talk b)))
+  {:proof [(l/simp [talk])]})
+
+(l/deflemma its-requests
+  "What a candidate asks the others: for votes, of its own accord."
+  [[srv Server] [st RaftState]]
+  (l/forall [m :in (cs/vote-msgs srv st)]
+    (and (= (:type m) :request-vote) (= (about-votes? m) true)))
+  {:proof
+   [(l/intro m m-in)
+    (l/unfold cs/vote-msgs :at m-in)
+    (l/obtain [p _ is] := (Iff/forward List/mem-map m-in))
+    (l/rw [(<- is)])
+    (l/simp [cluster/request-vote-msg core/vote-request about-votes?])]})
+
+(l/deflemma its-questions
+  "What a node asks before an election."
+  [[st RaftState] [round :nat]]
+  (l/forall [m :in (ns/questions-round st round)]
+    (and (= (:type m) :pre-vote) (= (:from m) (:id st)) (= (:round m) round)))
+  {:proof
+   [(l/intro m m-in)
+    (l/unfold ns/questions-round :at m-in)
+    (l/obtain [p _ is] := (Iff/forward List/mem-map m-in))
+    (l/rw [(<- is)])
+    (l/simp [protocol/pre-vote-request-round])]})
+
+;; ---------------------------------------------------------------------------
+;; What an act may do
+;; ---------------------------------------------------------------------------
+
+(l/defprop sane?
+  "What holds of a node at any time `now`. The number of its question isn't ahead of the time.
+  It asks only when it was long enough without a leader, never as a leader itself, and who
+  promised it a vote is one of its members."
+  [[n Timed] [now Int]]
+  (and (< 0 (:election-timeout n))
+       (<= (:round (:pre-vote n)) (+' now 1))
+       (l/implies (= (:active (:pre-vote n)) true)
+         (and (<= (:election-deadline n) now)
+              (<= (:round (:pre-vote n)) now)
+              (< (:round (:pre-vote n)) (:next-heartbeat n))
+              (not= (:role (:state n)) :leader)
+              (= (core/member? (:peers (:state n)) (:id (:state n))) true)))
+       (l/implies (= (:active (:pre-vote n)) false)
+         (and (= (:votes (:pre-vote n)) [])
+              (or (<= (:round (:pre-vote n)) (:election-deadline n))
+                  (<= (:round (:pre-vote n)) (:next-heartbeat n)))))
+       (l/forall [v :in (:votes (:pre-vote n))] (l/in? v (:peers (:state n))))))
+
+(l/defprop goes-on-asking?
+  "The node asks the same question as before, or the next one has a number that none had."
+  [[old PreVoteState] [since Int] [new PreVoteState] [new-since Int]]
+  (or (and (= (:round new) (:round old)) (= new-since since)
+           (l/implies (= (:active old) true) (= (:active new) true)))
+      (and (= (:active old) false) (<= (:round old) (:round new)))
+      (< (:round old) (:round new))))
+
+(l/defprop a-new-promise?
+  "`msg` is the promise of a vote that the node `n` waits for."
+  [[n Timed] [a Act] [msg Message]]
+  (and (= (:what a) :message)
+       (= (:type msg) :pre-vote-response)
+       (= (:granted msg) true)
+       (= (:active (:pre-vote n)) true)
+       (= (:round msg) (:round (:pre-vote n)))))
+
+(l/defprop promised?
+  "The node `v` is the node `n` itself, or promised it a vote for the question that it asks."
+  [[n Timed] [a Act] [msg Message] [v :i32]]
+  (or (= v (:id (:state n)))
+      (l/in? v (:votes (:pre-vote n)))
+      (and (= v (:from msg)) (a-new-promise? n a msg))))
+
+(l/defprop fair-votes?
+  "Who the node counts: itself, and who promised it a vote for the same question."
+  [[n Timed] [a Act] [msg Message] [done Done]]
+  (l/forall [v :in (:votes (:pre-vote (:node done)))]
+    (or (= v (:id (:state n)))
+        (and (= (:round (:pre-vote (:node done))) (:round (:pre-vote n)))
+             (= (:election-deadline (:node done)) (:election-deadline n))
+             (promised? n a msg v)))))
+
+(l/defprop hears-nobody?
+  "The node leads nobody, and waited long enough for a leader."
+  [[n Timed] [now Int]]
+  (and (not= (:role (:state n)) :leader) (<= (:election-deadline n) now)))
+
+(l/defspec from-leader?
+  "The act is that the node of `st` gets something from a leader of its term, or of a later one."
+  [[st RaftState] [a Act] [msg Message]] :bool
+  (and (= (:what a) :message)
+       (or (= (:type msg) :append-entries) (= (:type msg) :install-snapshot))
+       (<= (:current-term st) (:term msg))))
+
+(l/defprop waits-for-its-leader?
+  "Whoever hears a leader waits its whole timeout from then on, and nothing else makes a wait
+  shorter than that. (A deadline ends with the last :i64.)"
+  [[n Timed] [a Act] [msg Message] [now Int] [done Done]]
+  (and (l/implies (= (from-leader? (:state n) a msg) true)
+         (<= (+' now (:election-timeout n)) (:election-deadline (:node done))))
+       (or (<= (:election-deadline n) (:election-deadline (:node done)))
+           (<= (+' now (:election-timeout n)) (:election-deadline (:node done)))
+           (<= 9223372036854775807 (:election-deadline (:node done))))))
+
+(l/defprop fair-request?
+  "The node asks for votes when a majority of its members promised them lately, and it hears no
+  leader."
+  [[n Timed] [a Act] [msg Message] [now Int] [done Done]]
+  (and (hears-nobody? n now)
+       (= (:peers (:state (:node done))) (:peers (:state n)))
+       (l/exists [voters [:vec :i32]]
+         (and (= (core/majority? (:peers (:state n)) voters) true)
+              (l/forall [v :in voters]
+                (and (l/in? v (:peers (:state n)))
+                     (or (= v (:id (:state n)))
+                         (and (< now (+' (:election-deadline n) (:election-timeout n)))
+                              (promised? n a msg v)))))))))
+
+(l/defprop fair-word?
+  "What the node says about votes."
+  [[n Timed] [a Act] [msg Message] [now Int] [done Done] [m Message]]
+  (and (l/implies (= (:type m) :pre-vote)
+         (and (= (:from m) (:id (:state n)))
+              (= (:round m) (:round (:pre-vote (:node done))))
+              (= (:active (:pre-vote (:node done))) true)))
+       (l/implies (= (:type m) :pre-vote-response) (= (:granted m) true)
+         (and (hears-nobody? n now)
+              (= (:what a) :message)
+              (= (:type msg) :pre-vote)
+              (= (:from m) (:id (:state n)))
+              (= (:to m) (:from msg))
+              (= (:round m) (:round msg))))
+       (l/implies (= (:type m) :request-vote)
+         (fair-request? n a msg now done))))
+
+(l/defprop fair?
+  "What holds of an act of the node `n` at the time `now`."
+  [[n Timed] [a Act] [msg Message] [now Int] [done Done]]
+  (and (= (:id (:state (:node done))) (:id (:state n)))
+       (= (:election-timeout (:node done)) (:election-timeout n))
+       (sane? (:node done) now)
+       (waits-for-its-leader? n a msg now done)
+       (goes-on-asking? (:pre-vote n) (:election-deadline n) (:pre-vote (:node done)) (:election-deadline (:node done)))
+       (fair-votes? n a msg done)
+       (l/forall [m :in (talk (:events done))] (fair-word? n a msg now done m))))
+
+(l/defprop says-nothing?
+  "An act without a word about votes."
+  [[done Done]]
+  (= (talk (:events done)) []))
+
+(l/deflemma nothing-is-fair
+  "An act that says nothing about votes, and leaves the question as it was."
+  [[n Timed] [a Act] [msg Message] [now Int] [done Done]]
+  (l/given [sane (sane? n now)
+            other [(= (from-leader? (:state n) a msg) false) "no leader sent it anything"]
+            same [(= (:election-timeout (:node done)) (:election-timeout n)) "how long it waits is a setting"]
+            quiet (asks-nobody? n done)
+            stays (leads-or-stays? n done)]
+    (fair? n a msg now done)
+    {:proof
+     [(l/obtain [silent id pv since later] := quiet)
+      (l/obtain [waits past asking idle members] := sane)
+      (l/have nobody (l/implies (= (:role (:state n)) :leader) (= (:votes (:pre-vote n)) []))
+        :by [(l/intro leads)
+             (l/if [asks (= (:active (:pre-vote n)) true)]
+               [(l/obtain [_ _ _ not-leader _] := (asking asks)) (l/exact (absurd leads not-leader))]
+               [(l/simp :at asks) (l/exact (And/left (idle asks)))])])
+      (l/refine [id same ?_ [(by (l/simp [other])) (Or/left (by l/omega))] ?_ ?_ ?_])
+      [(l/refine [?_ ?_ ?_ ?_ ?_])
+       [(l/rw [same]) (l/exact waits)]
+       [(l/rw [pv]) (l/exact past)]
+       [(l/rw [pv since])
+        (l/intro asks)
+        (l/obtain [due begun before not-leader member] := (asking asks))
+        (l/obtain (or leads [stays peers]) := stays)
+        [(l/exact (absurd leads not-leader))]
+        [(l/refine [due begun (by l/omega) stays ?_])
+         (l/rw [peers id])
+         (l/exact member)]]
+       [(l/rw [pv since])
+        (l/intro asks)
+        (l/obtain [none bound] := (idle asks))
+        (l/refine [none ?_])
+        l/omega]
+       [(l/rw [pv])
+        (l/intro v v-in)
+        (l/obtain (or leads [_ peers]) := stays)
+        [(l/rw [(nobody leads)] :at v-in) (l/simp :at v-in)]
+        [(l/rw [peers]) (l/exact (members v v-in))]]]
+      [(l/rw [pv since]) (l/exact (Or/left [rfl rfl (fn [x] x)]))]
+      [(l/intro v v-in)
+       (l/rw [pv] :at v-in)
+       (l/exact (Or/right [(by (l/rw [pv])) since (Or/right (Or/left v-in))]))]
+      [(l/intro m m-in)
+       (l/rw [silent] :at m-in)
+       (l/simp :at m-in)]]}))
+
+(l/defprop asks-no-longer?
+  "The node asks nobody now, and its next question gets a number that none had."
+  [[n Timed] [now Int] [done Done]]
+  (and (= (:active (:pre-vote (:node done))) false)
+       (= (:votes (:pre-vote (:node done))) [])
+       (<= (:round (protocol/clear-pre-vote (:pre-vote n))) (:round (:pre-vote (:node done))))
+       (<= (:round (:pre-vote (:node done))) (+' now 1))
+       (or (<= (:round (:pre-vote (:node done))) (:election-deadline (:node done)))
+           (<= (:round (:pre-vote (:node done))) (:next-heartbeat (:node done))))))
+
+(l/deflemma asking-no-longer-is-fair
+  "An act after which the node asks nobody."
+  [[n Timed] [a Act] [msg Message] [now Int] [done Done]]
+  (l/given [sane (sane? n now)
+            same [(= (:election-timeout (:node done)) (:election-timeout n)) "how long it waits is a setting"]
+            id [(= (:id (:state (:node done))) (:id (:state n))) "it is the same node"]
+            silent (says-nothing? done)
+            wait (waits-for-its-leader? n a msg now done)
+            over (asks-no-longer? n now done)]
+    (fair? n a msg now done)
+    {:proof
+     [(l/obtain [waits _ _ _ _] := sane)
+      (l/obtain [off none next past bound] := over)
+      (l/refine [id same ?_ wait ?_ ?_ ?_])
+      [(l/refine [?_ past ?_ ?_ ?_])
+       [(l/rw [same]) (l/exact waits)]
+       [(l/rw [off]) (l/intro no) (l/simp :at no)]
+       [(l/intro _) (l/exact [none bound])]
+       [(l/rw [none]) (l/intro v v-in) (l/simp :at v-in)]]
+      [(l/if [asks (= (:active (:pre-vote n)) true)]
+         [(l/simp [protocol/clear-pre-vote protocol/no-pre-vote asks] :at next)
+          (l/exact (Or/right (Or/right (by l/omega))))]
+         [(l/simp :at asks)
+          (l/simp [protocol/clear-pre-vote protocol/no-pre-vote asks] :at next)
+          (l/exact (Or/right (Or/left [asks next])))])]
+      [(l/intro v v-in) (l/rw [none] :at v-in) (l/simp :at v-in)]
+      [(l/intro m m-in) (l/rw [silent] :at m-in) (l/simp :at m-in)]]}))
+
+(l/deflemma after-clearing
+  "Its next question has a new number, and none that is ahead of the time."
+  [[n Timed] [now Int]]
+  (l/given [sane (sane? n now)]
+    (and (= (:active (protocol/clear-pre-vote (:pre-vote n))) false)
+         (= (:votes (protocol/clear-pre-vote (:pre-vote n))) [])
+         (<= (:round (protocol/clear-pre-vote (:pre-vote n))) (+' now 1))
+         (or (<= (:round (protocol/clear-pre-vote (:pre-vote n))) (:election-deadline n))
+             (<= (:round (protocol/clear-pre-vote (:pre-vote n))) (:next-heartbeat n))))
+    {:proof
+     [(l/obtain [_ past asking idle _] := sane)
+      (l/if [asks (= (:active (:pre-vote n)) true)]
+        [(l/obtain [_ begun before _ _] := (asking asks))
+         (l/simp [protocol/clear-pre-vote protocol/no-pre-vote asks])
+         l/omega]
+        [(l/simp :at asks)
+         (l/obtain [_ bound] := (idle asks))
+         (l/simp [protocol/clear-pre-vote protocol/no-pre-vote asks])
+         l/omega])]}))
+
+(l/deflemma waiting-anew-is-fair
+  "An act after which the node waits for a leader again, and asks nobody."
+  [[n Timed] [a Act] [msg Message] [now Int] [done Done]]
+  (l/given [sane (sane? n now)
+            silent (says-nothing? done)
+            id [(= (:id (:state (:node done))) (:id (:state n))) "it is the same node"]
+            same [(= (:election-timeout (:node done)) (:election-timeout n)) "how long it waits is a setting"]
+            pv [(= (:pre-vote (:node done)) (protocol/clear-pre-vote (:pre-vote n))) "it asks no longer"]
+            later [(= (:election-deadline (:node done)) (+' now (:election-timeout n))) "it waits for a leader from now on"]]
+    (fair? n a msg now done)
+    {:proof
+     [(l/obtain [off none past _] := (after-clearing n now sane))
+      (l/have waits := (And/left sane))
+      (l/refine (asking-no-longer-is-fair n a msg now done sane same id silent [(fn [_] (by l/omega)) (Or/right (Or/left (by l/omega)))] ?_))
+      (l/unfold asks-no-longer?)
+      (l/rw [pv])
+      (l/exact [off none (by l/omega) past (Or/left (by l/omega))])]}))
+
+(l/deflemma an-election-is-fair
+  "An act in which the node asks for votes, and for nothing else."
+  [[n Timed] [a Act] [msg Message] [now Int] [done Done]]
+  (l/given [quiet (fair? n a msg now (assoc done :events []))
+            words [(l/forall [m :in (talk (:events done))] (= (:type m) :request-vote)) "it asks for nothing else"]
+            asks (fair-request? n a msg now done)]
+    (fair? n a msg now done)
+    {:proof
+     [(l/obtain [id same sane wait on votes _] := quiet)
+      (l/refine [id same sane wait on votes ?_])
+      (l/intro m m-in)
+      (l/have is := (words m m-in))
+      (l/simp [fair-word? is])
+      (l/exact asks)]}))
+
+(l/defprop asks-on?
+  "The node, which leads nobody and waited long enough, asks its members whether they would vote
+  for it: the same question as before, or a new one from now on."
+  [[n Timed] [now Int] [round :nat] [done Done]]
+  (and (not= (:role (:state n)) :leader)
+       (= (core/member? (:peers (:state n)) (:id (:state n))) true)
+       (<= (:election-deadline n) now)
+       (<= (:next-heartbeat n) now)
+       (< now (:next-heartbeat (:node done)))
+       (= (:state (:node done)) (:state n))
+       (= (:pre-vote (:node done)) (protocol/start-pre-vote-round (:state n) round))
+       (or (and (= round (:round (:pre-vote n)))
+                (= (:election-deadline (:node done)) (:election-deadline n)))
+           (and (= round (:round (protocol/clear-pre-vote (:pre-vote n))))
+                (= (:election-deadline (:node done)) now)))
+       (l/forall [m :in (talk (:events done))]
+         (and (= (:type m) :pre-vote) (= (:from m) (:id (:state n))) (= (:round m) round)))))
+
+(l/deflemma asking-is-fair
+  [[n Timed] [a Act] [msg Message] [now Int] [round :nat] [done Done]]
+  (l/given [sane (sane? n now)
+            same [(= (:election-timeout (:node done)) (:election-timeout n)) "how long it waits is a setting"]
+            other [(= (from-leader? (:state n) a msg) false) "no leader sent it anything"]
+            asks (asks-on? n now round done)]
+    (fair? n a msg now done)
+    {:proof
+     [(l/have bound := (after-clearing n now sane))
+      (l/obtain [waits past asking idle members] := sane)
+      (l/obtain [not-leader member due beat later state pv question words] := asks)
+      (l/have pv' (= (:pre-vote (:node done)) {:active true :next-term (+ (:current-term (:state n)) 1) :round round :votes [(:id (:state n))]})
+        :by [(l/rw [pv]) (l/simp [protocol/start-pre-vote-round member])])
+      (l/have begun (<= (:round (protocol/clear-pre-vote (:pre-vote n))) now)
+        :by [(l/obtain [_ _ _ bound] := bound) l/omega])
+      (l/have not-less (<= (:round (:pre-vote n)) (:round (protocol/clear-pre-vote (:pre-vote n))))
+        :by [(l/simp [protocol/clear-pre-vote protocol/no-pre-vote]) (l/split) [l/omega] [l/omega]])
+      (l/refine [(by (l/rw [state])) same ?_ [(by (l/simp [other])) (Or/left (by l/omega))] ?_ ?_ ?_])
+      [(l/unfold sane?)
+       (l/rw [pv' state same])
+       (l/refine [waits ?_ ?_ ?_ ?_])
+       [(l/simp) l/omega]
+       [(l/intro _) (l/refine [?_ ?_ ?_ not-leader member])
+        [l/omega]
+        [(l/simp) l/omega]
+        [(l/simp) l/omega]]
+       [(l/intro no) (l/simp :at no)]
+       [(l/intro v v-in)
+        (l/simp :at v-in)
+        (l/rw [v-in])
+        (l/simp [core/member?] :at member)
+        (l/exact member)]]
+      [(l/rw [pv'])
+       (l/obtain (or [r d] [r d]) := question)
+       [(l/exact (Or/left [(by (l/simp [r])) d (fn [_] rfl)]))]
+       [(l/if [asked (= (:active (:pre-vote n)) true)]
+          [(l/exact (Or/right (Or/right (by (l/simp [r protocol/clear-pre-vote protocol/no-pre-vote asked])))))]
+          [(l/simp :at asked)
+           (l/exact (Or/right (Or/left [asked (by (l/simp [r protocol/clear-pre-vote protocol/no-pre-vote asked]))])))])]]
+      [(l/intro v v-in)
+       (l/rw [pv'] :at v-in)
+       (l/simp :at v-in)
+       (l/exact (Or/left v-in))]
+      [(l/intro m m-in)
+       (l/obtain [is from number] := (words m m-in))
+       (l/unfold fair-word?)
+       (l/rw [pv'])
+       (l/simp [is from number])]]}))
+
+;; ---------------------------------------------------------------------------
+;; The timer
+;; ---------------------------------------------------------------------------
+
+(l/deflemma the-timer-of-a-leader
+  [[w :world] [n Timed] [a Act] [msg Message] [now Int]]
+  (l/given [sane (sane? n now)
+            tick [(= (:what a) :tick) "the timer fires"]
+            leads (cs/leader-role? (:state n))]
+    (fair? n a msg now (l/result w (act n a msg now)))
+    {:proof
+     [(l/have silence (= (talk []) []) :by [(l/simp [talk])])
+      (l/have single (l/forall [e WorldEvent] (= (talk [e]) (filter about-votes? (:msgs e)))) :by [(l/intro e) (l/simp [talk])])
+      (l/have waits (< 0 (:election-timeout n)) :by [(l/exact (And/left sane))])
+      (l/if [gone (= (protocol/should-step-down-removed? (:state n)) true)]
+        [(l/apply (waiting-anew-is-fair n a msg now _ sane))
+         [(l/simp [says-nothing? act does! server-of server/hears-leader? tick server/tick! server/alive? server/step-aside! server/reset-deadline! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event gone appending-keeps talk-goes-on single silence])]
+         [(l/simp [act does! server-of server/hears-leader? tick server/tick! server/alive? server/step-aside! server/reset-deadline! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event gone appending-keeps protocol/step-down-live])]
+         [(l/simp [act does! server-of])]
+         [(l/simp [act does! server-of server/hears-leader? tick server/tick! server/alive? server/step-aside! server/reset-deadline! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event gone appending-keeps])]
+         [(l/simp [act does! server-of server/hears-leader? tick server/tick! server/alive? server/step-aside! server/reset-deadline! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event gone appending-keeps])]]
+        [(l/if [cut (= (protocol/cut-off? (:state n) (:heard n) now) true)]
+           [(l/apply (waiting-anew-is-fair n a msg now _ sane))
+            [(l/simp [says-nothing? act does! server-of server/hears-leader? tick server/tick! server/alive? server/step-aside! server/reset-deadline! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event gone cut appending-keeps talk-goes-on single silence])]
+            [(l/simp [act does! server-of server/hears-leader? tick server/tick! server/alive? server/step-aside! server/reset-deadline! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event gone cut appending-keeps protocol/step-down-live])]
+            [(l/simp [act does! server-of])]
+            [(l/simp [act does! server-of server/hears-leader? tick server/tick! server/alive? server/step-aside! server/reset-deadline! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event gone cut appending-keeps])]
+            [(l/simp [act does! server-of server/hears-leader? tick server/tick! server/alive? server/step-aside! server/reset-deadline! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event gone cut appending-keeps])]]
+           [(l/apply (nothing-is-fair n a msg now _ sane (by (l/simp [from-leader? tick]))))
+            [(l/simp [act does! server-of])]
+            [(l/if [early (< now (:next-heartbeat n))]
+               [(l/have not-due (= (<= (:next-heartbeat n) now) false) :by [(l/simp) l/omega])
+                (l/simp [asks-nobody? act does! server-of server/hears-leader? tick server/tick! server/alive? server/step-aside! server/reset-deadline! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event gone cut server/heartbeat-or-election! server/tick-at! leads early not-due silence])]
+               [(l/have due (<= (:next-heartbeat n) now) :by [l/omega])
+                (l/simp [asks-nobody? act does! server-of server/hears-leader? tick server/tick! server/alive? server/step-aside! server/reset-deadline! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event gone cut server/heartbeat-or-election! server/tick-at! leads early due
+                         appending-keeps talk-goes-on single silence])
+                l/omega])]
+            [(l/exact (Or/left leads))]])])]}))
+
+(l/defprop a-whole-wait?
+  "From `now` to `deadline` it is at least `timeout`, or the clock ends before."
+  [[now Int] [timeout Int] [deadline Int]]
+  (or (<= (+' now timeout) deadline) (<= 9223372036854775807 deadline)))
+
+(l/deflemma its-new-deadline
+  "A node that asks for votes waits a while before it asks again."
+  [[now Int] [timeout Int] [id :i32] [term :nat]]
+  (l/given [runs [(and (<= 0 now) (< now 9223372036854775807)) "a clock of jank ends there, in 292 million years"]
+            waits [(< 0 timeout) "it waits at least 1 ms for a leader"]]
+    (and (< now (protocol/next-election-deadline-for-term now timeout id term))
+         (a-whole-wait? now timeout (protocol/next-election-deadline-for-term now timeout id term)))
+    {:proof
+     [(l/unfold a-whole-wait?)
+      (l/unfold protocol/next-election-deadline-for-term)
+      l/dsimp
+      (l/have some (l/forall [x Int] (<= 0 (mod x 64))) :by [(l/intro x) (l/simp [mod Int/fmod-eq-emod]) l/omega])
+      (l/simp [protocol/saturating-add-i64])
+      l/omega]}))
+
+(l/deflemma it-asks-again-later
+  [[timeout Int] [id :i32]]
+  (< 0 (protocol/pre-election-retry-ms timeout id))
+  {:proof [(l/simp [protocol/pre-election-retry-ms mod Int/fmod-eq-emod]) l/omega]})
+
+(l/defprop runs?
+  "A clock of jank ends with its last :i64, in 292 million years."
+  [[now Int]]
+  (and (<= 0 now) (< now 9223372036854775807)))
+
+(l/deflemma who-follows-is-not-cut-off
+  [[st RaftState] [heard Heard] [now Int]]
+  (l/given [follows [(not= (:role st) :leader) "it leads nobody"]]
+    (and (= (protocol/cut-off? st heard now) false)
+         (= (protocol/should-step-down-removed? st) false)))
+  {:proof [(l/simp [protocol/cut-off? protocol/should-step-down-removed? follows])]})
+
+(l/deflemma the-timer-before-its-time
+  [[w :world] [n Timed] [a Act] [msg Message] [now Int]]
+  (l/given [sane (sane? n now)
+            tick [(= (:what a) :tick) "the timer fires"]
+            follows [(not= (:role (:state n)) :leader) "it leads nobody"]
+            early [(or (< now (:next-heartbeat n)) (< now (:election-deadline n))) "it asked lately, or hears a leader"]]
+    (fair? n a msg now (l/result w (act n a msg now)))
+    {:proof
+     [(l/obtain [there not-rem] := (who-follows-is-not-cut-off (:state n) (:heard n) now follows))
+      (l/have silence (= (talk []) []) :by [(l/simp [talk])])
+      (l/apply (nothing-is-fair n a msg now _ sane (by (l/simp [from-leader? tick]))))
+      [(l/simp [act does! server-of])]
+      [(l/if [beat (< now (:next-heartbeat n))]
+         [(l/simp [asks-nobody? act does! server-of server/hears-leader? tick server/tick! server/alive? server/heartbeat-or-election! server/tick-at! server/start-pre-election! server/promises-old? metrics/inc-counter! follows there not-rem beat silence])]
+         [(l/have hears (< now (:election-deadline n)) :by [l/omega])
+          (l/have not-due (= (<= (:election-deadline n) now) false) :by [(l/simp) l/omega])
+          (l/simp [asks-nobody? act does! server-of server/hears-leader? tick server/tick! server/alive? server/heartbeat-or-election! server/tick-at! server/start-pre-election! server/promises-old? metrics/inc-counter! follows there not-rem beat hears not-due silence])])]
+      [(l/if [beat (< now (:next-heartbeat n))]
+         [(l/simp [leads-or-stays? act does! server-of server/hears-leader? tick server/tick! server/alive? server/heartbeat-or-election! server/tick-at! server/start-pre-election! server/promises-old? metrics/inc-counter! follows there not-rem beat])]
+         [(l/have not-due (= (<= (:election-deadline n) now) false) :by [(l/simp) l/omega])
+          (l/simp [leads-or-stays? act does! server-of server/hears-leader? tick server/tick! server/alive? server/heartbeat-or-election! server/tick-at! server/start-pre-election! server/promises-old? metrics/inc-counter! follows there not-rem beat not-due])])]]}))
+
+(l/defprop time-to-ask?
+  "The timer of a node that leads nobody fires, and it waited long enough for a leader."
+  [[n Timed] [a Act] [now Int]]
+  (and (= (:what a) :tick)
+       (not= (:role (:state n)) :leader)
+       (<= (:next-heartbeat n) now)
+       (<= (:election-deadline n) now)))
+
+(l/defspec round-to-ask
+  "The number of the question that `n` asks at the time `now`: a new one when it asked for as
+  long as its election timeout."
+  [[n Timed] [now Int]] :nat
+  (if (<= (+' (:election-deadline n) (:election-timeout n)) now)
+    (:round (protocol/clear-pre-vote (:pre-vote n)))
+    (:round (:pre-vote n))))
+
+(l/deflemma who-is-no-member-asks-nobody
+  [[w :world] [n Timed] [a Act] [msg Message] [now Int]]
+  (l/given [sane (sane? n now)
+            time (time-to-ask? n a now)
+            alien [(= (core/member? (:peers (:state n)) (:id (:state n))) false) "it was removed"]]
+    (fair? n a msg now (l/result w (act n a msg now)))
+    {:proof
+     [(l/obtain [tick follows beat due] := time)
+      (l/have ticks (= (< now (:next-heartbeat n)) false) :by [(l/simp) l/omega])
+      (l/obtain [there not-rem] := (who-follows-is-not-cut-off (:state n) (:heard n) now follows))
+      (l/have fields := sane)
+      (l/obtain [_ past asking idle _] := fields)
+      (l/have silence (= (talk []) []) :by [(l/simp [talk])])
+      (l/have again := (it-asks-again-later (:election-timeout n) (:id (:state n))))
+      (l/have off (= (:active (:pre-vote n)) false)
+        :by [(l/if [asks (= (:active (:pre-vote n)) true)]
+               [(l/obtain [_ _ _ _ member] := (asking asks)) (l/simp [alien] :at member)]
+               [(l/simp :at asks) (l/exact asks)])])
+      (l/obtain [_ bound] := (idle off))
+      (l/apply (asking-no-longer-is-fair n a msg now _ sane))
+      [(l/simp [act does! server-of])]
+      [(l/if [old (<= (+' (:election-deadline n) (:election-timeout n)) now)]
+         [(l/simp [act does! server-of server/hears-leader? tick server/tick! server/alive? server/heartbeat-or-election! server/tick-at! server/start-pre-election! server/promises-old? metrics/inc-counter! follows there not-rem ticks beat due old alien off protocol/start-pre-vote-round protocol/clear-pre-vote protocol/no-pre-vote])]
+         [(l/simp [act does! server-of server/hears-leader? tick server/tick! server/alive? server/heartbeat-or-election! server/tick-at! server/start-pre-election! server/promises-old? metrics/inc-counter! follows there not-rem ticks beat due old alien off protocol/start-pre-vote-round protocol/clear-pre-vote protocol/no-pre-vote])])]
+      [(l/if [old (<= (+' (:election-deadline n) (:election-timeout n)) now)]
+         [(l/simp [says-nothing? act does! server-of server/hears-leader? tick server/tick! server/alive? server/heartbeat-or-election! server/tick-at! server/start-pre-election! server/promises-old? metrics/inc-counter! follows there not-rem ticks beat due old alien off protocol/start-pre-vote-round protocol/clear-pre-vote protocol/no-pre-vote silence])]
+         [(l/simp [says-nothing? act does! server-of server/hears-leader? tick server/tick! server/alive? server/heartbeat-or-election! server/tick-at! server/start-pre-election! server/promises-old? metrics/inc-counter! follows there not-rem ticks beat due old alien off protocol/start-pre-vote-round protocol/clear-pre-vote protocol/no-pre-vote silence])])]
+      [(l/if [old (<= (+' (:election-deadline n) (:election-timeout n)) now)]
+         [(l/simp [waits-for-its-leader? from-leader? act does! server-of server/hears-leader? tick server/tick! server/alive? server/heartbeat-or-election! server/tick-at! server/start-pre-election! server/promises-old? metrics/inc-counter! follows there not-rem ticks beat due old alien off protocol/start-pre-vote-round protocol/clear-pre-vote protocol/no-pre-vote])]
+         [(l/simp [waits-for-its-leader? from-leader? act does! server-of server/hears-leader? tick server/tick! server/alive? server/heartbeat-or-election! server/tick-at! server/start-pre-election! server/promises-old? metrics/inc-counter! follows there not-rem ticks beat due old alien off protocol/start-pre-vote-round protocol/clear-pre-vote protocol/no-pre-vote])])]
+      [(l/if [old (<= (+' (:election-deadline n) (:election-timeout n)) now)]
+         [(l/simp [asks-no-longer? act does! server-of server/hears-leader? tick server/tick! server/alive? server/heartbeat-or-election! server/tick-at! server/start-pre-election! server/promises-old? metrics/inc-counter! follows there not-rem ticks beat due old alien off protocol/start-pre-vote-round protocol/clear-pre-vote protocol/no-pre-vote]) l/omega]
+         [(l/simp [asks-no-longer? act does! server-of server/hears-leader? tick server/tick! server/alive? server/heartbeat-or-election! server/tick-at! server/start-pre-election! server/promises-old? metrics/inc-counter! follows there not-rem ticks beat due old alien off protocol/start-pre-vote-round protocol/clear-pre-vote protocol/no-pre-vote]) l/omega])]]}))
+
+(l/deflemma its-questions-said
+  "Of messages that a node sends, those about votes are among them."
+  [[srv Server] [st RaftState] [round :nat]]
+  (l/forall [m :in (talk (map (fn [m] (cs/send-event srv st m)) (ns/questions-round st round)))]
+    (and (= (:type m) :pre-vote) (= (:from m) (:id st)) (= (:round m) round)))
+  {:proof
+   [(l/intro m m-in)
+    (l/rw [(talk-of-sends srv st (ns/questions-round st round))] :at m-in)
+    (l/exact (its-questions st round m (And/left (Iff/forward List/mem-filter m-in))))]})
+
+(l/deflemma who-is-not-alone-asks-the-others
+  [[w :world] [n Timed] [a Act] [msg Message] [now Int]]
+  (l/given [sane (sane? n now)
+            time (time-to-ask? n a now)
+            member [(= (core/member? (:peers (:state n)) (:id (:state n))) true) "it belongs to the cluster"]
+            others [(= (core/majority? (:peers (:state n)) [(:id (:state n))]) false) "it is no majority alone"]]
+    (fair? n a msg now (l/result w (act n a msg now)))
+    {:proof
+     [(l/obtain [tick follows beat due] := time)
+      (l/have ticks (= (< now (:next-heartbeat n)) false) :by [(l/simp) l/omega])
+      (l/obtain [there not-rem] := (who-follows-is-not-cut-off (:state n) (:heard n) now follows))
+      (l/have later := (it-asks-again-later (:election-timeout n) (:id (:state n))))
+      (l/have active (l/forall [r :nat] (= (:active (protocol/start-pre-vote-round (:state n) r)) true))
+        :by [(l/intro r) (l/simp [protocol/start-pre-vote-round member])])
+      (l/have number (l/forall [r :nat] (= (:round (protocol/start-pre-vote-round (:state n) r)) r))
+        :by [(l/intro r) (l/simp [protocol/start-pre-vote-round member])])
+      (l/have lost (l/forall [r :nat] (= (protocol/pre-vote-won? (:state n) (protocol/start-pre-vote-round (:state n) r)) false))
+        :by [(l/intro r) (l/simp [protocol/pre-vote-won? protocol/start-pre-vote-round member others])])
+      (l/apply (asking-is-fair n a msg now (round-to-ask n now) _ sane))
+      [(l/simp [act does! server-of])]
+      [(l/simp [from-leader? tick])]
+      [(l/unfold asks-on? round-to-ask)
+       (l/if [old (<= (+' (:election-deadline n) (:election-timeout n)) now)]
+         [(l/simp [act does! server-of server/hears-leader? tick server/tick! server/alive? server/heartbeat-or-election! server/tick-at! server/start-pre-election! server/promises-old? metrics/inc-counter! follows there not-rem ticks beat due old member active number lost ns/broadcast-pre-vote-world])
+          (l/refine [(by l/omega) ?_])
+          (l/intro m m-in)
+          (l/exact (its-questions-said _ _ _ m m-in))]
+         [(l/simp [act does! server-of server/hears-leader? tick server/tick! server/alive? server/heartbeat-or-election! server/tick-at! server/start-pre-election! server/promises-old? metrics/inc-counter! follows there not-rem ticks beat due old member active number lost ns/broadcast-pre-vote-world])
+          (l/refine [(by l/omega) ?_])
+          (l/intro m m-in)
+          (l/exact (its-questions-said _ _ _ m m-in))])]]}))
+
+(l/deflemma its-requests-said
+  [[srv Server] [st RaftState]]
+  (l/forall [m :in (talk (map (fn [m] (cs/send-event srv st m)) (cs/vote-msgs srv st)))]
+    (= (:type m) :request-vote))
+  {:proof
+   [(l/intro m m-in)
+    (l/rw [(talk-of-sends srv st (cs/vote-msgs srv st))] :at m-in)
+    (l/exact (And/left (its-requests srv st m (And/left (Iff/forward List/mem-filter m-in)))))]})
+
+(l/defprop asks-for-votes?
+  "The node `n` starts an election at the time `now`: its question had the number `round`, and
+  what it says about votes is only that it wants them."
+  [[n Timed] [now Int] [round :nat] [done Done]]
+  (and (= (:state (:node done)) (core/start-election (:state n)))
+       (= (:pre-vote (:node done)) (protocol/no-pre-vote (+ round 1)))
+       (< now (:election-deadline (:node done)))
+       (a-whole-wait? now (:election-timeout n) (:election-deadline (:node done)))
+       (= (:election-timeout (:node done)) (:election-timeout n))
+       (l/forall [m :in (talk (:events done))] (= (:type m) :request-vote))))
+
+(l/deflemma who-is-alone-asks-for-votes
+  [[w :world] [n Timed] [a Act] [msg Message] [now Int]]
+  (l/given [clock (runs? now)
+            waits [(< 0 (:election-timeout n)) "it waits at least 1 ms for a leader"]
+            time (time-to-ask? n a now)
+            member [(= (core/member? (:peers (:state n)) (:id (:state n))) true) "it belongs to the cluster"]
+            alone [(= (core/majority? (:peers (:state n)) [(:id (:state n))]) true) "it is a majority alone"]]
+    (asks-for-votes? n now (round-to-ask n now) (l/result w (act n a msg now)))
+    {:proof
+     [(l/obtain [tick follows beat due] := time)
+      (l/have ticks (= (< now (:next-heartbeat n)) false) :by [(l/simp) l/omega])
+      (l/have waits-for (= (< now (:election-deadline n)) false) :by [(l/simp) l/omega])
+      (l/obtain [there not-rem] := (who-follows-is-not-cut-off (:state n) (:heard n) now follows))
+      (l/have active (l/forall [r :nat] (= (:active (protocol/start-pre-vote-round (:state n) r)) true))
+        :by [(l/intro r) (l/simp [protocol/start-pre-vote-round member])])
+      (l/have won (l/forall [r :nat] (= (protocol/pre-vote-won? (:state n) (protocol/start-pre-vote-round (:state n) r)) true))
+        :by [(l/intro r) (l/simp [protocol/pre-vote-won? protocol/start-pre-vote-round member alone follows])])
+      (l/have cleared (l/forall [r :nat] (= (protocol/clear-pre-vote (protocol/start-pre-vote-round (:state n) r)) (protocol/no-pre-vote (+ r 1))))
+        :by [(l/intro r) (l/simp [protocol/clear-pre-vote protocol/start-pre-vote-round member])])
+      (l/have silence (= (talk []) []) :by [(l/simp [talk])])
+      (l/have single (l/forall [e WorldEvent] (= (talk [e]) (filter about-votes? (:msgs e)))) :by [(l/intro e) (l/simp [talk])])
+      (l/have later (l/forall [term :nat] (< now (protocol/next-election-deadline-for-term now (:election-timeout n) (:id (:state n)) term)))
+        :by [(l/intro term) (l/exact (And/left (its-new-deadline now (:election-timeout n) (:id (:state n)) term clock waits)))])
+      (l/have long := (fn [term] (And/right (its-new-deadline now (:election-timeout n) (:id (:state n)) term clock waits))))
+      (l/unfold asks-for-votes? round-to-ask)
+      (l/if [old (<= (+' (:election-deadline n) (:election-timeout n)) now)]
+        [(l/if [leads (= (:role (core/start-election (:state n))) :leader)]
+           [(l/simp [act does! server-of server/hears-leader? tick server/tick! server/alive? server/heartbeat-or-election! server/tick-at! server/start-pre-election! server/promises-old? metrics/inc-counter! follows there not-rem ticks waits-for beat due member active won cleared server/start-election! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event old leads appending-keeps later long single silence])]
+           [(l/simp [act does! server-of server/hears-leader? tick server/tick! server/alive? server/heartbeat-or-election! server/tick-at! server/start-pre-election! server/promises-old? metrics/inc-counter! follows there not-rem ticks waits-for beat due member active won cleared server/start-election! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event old leads cs/broadcast-vote-world later long talk-of-both single])
+            (l/exact (its-requests-said _ _))])]
+        [(l/if [leads (= (:role (core/start-election (:state n))) :leader)]
+           [(l/simp [act does! server-of server/hears-leader? tick server/tick! server/alive? server/heartbeat-or-election! server/tick-at! server/start-pre-election! server/promises-old? metrics/inc-counter! follows there not-rem ticks waits-for beat due member active won cleared server/start-election! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event old leads appending-keeps later long single silence])]
+           [(l/simp [act does! server-of server/hears-leader? tick server/tick! server/alive? server/heartbeat-or-election! server/tick-at! server/start-pre-election! server/promises-old? metrics/inc-counter! follows there not-rem ticks waits-for beat due member active won cleared server/start-election! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event old leads cs/broadcast-vote-world later long talk-of-both single])
+            (l/exact (its-requests-said _ _))])])]}))
+
+(l/defprop enough-promised?
+  "A majority of the members of `n` promised it their votes, less than its election timeout ago."
+  [[n Timed] [a Act] [msg Message] [now Int]]
+  (l/exists [voters [:vec :i32]]
+    (and (= (core/majority? (:peers (:state n)) voters) true)
+         (l/forall [v :in voters]
+           (and (l/in? v (:peers (:state n)))
+                (or (= v (:id (:state n)))
+                    (and (< now (+' (:election-deadline n) (:election-timeout n)))
+                         (promised? n a msg v))))))))
+
+(l/deflemma who-was-promised-enough-is-fair
+  [[n Timed] [a Act] [msg Message] [now Int] [round :nat] [done Done]]
+  (l/given [sane (sane? n now)
+            member [(= (core/member? (:peers (:state n)) (:id (:state n))) true) "it belongs to the cluster"]
+            number [(<= (:round (protocol/clear-pre-vote (:pre-vote n))) (+ round 1)) "it is the number of its last question, or a later one"]
+            past [(<= round now) "a number is never ahead of the time"]
+            enough (enough-promised? n a msg now)
+            hears (hears-nobody? n now)
+            other [(= (from-leader? (:state n) a msg) false) "no leader sent it anything"]
+            asks (asks-for-votes? n now round done)]
+    (fair? n a msg now done)
+    {:proof
+     [(l/obtain [state pv later long same words] := asks)
+      (l/obtain [id _ _ peers] := (cs/start-election-spec (:state n) member))
+      (l/apply (an-election-is-fair n a msg now _))
+      [(l/apply (asking-no-longer-is-fair n a msg now _ sane))
+       [(l/exact same)]
+       [(l/simp [state id])]
+       [(l/simp [says-nothing? talk])]
+       [(l/refine [(by (l/simp [other])) (Or/right long)])]
+       [(l/unfold asks-no-longer?)
+        (l/simp [pv protocol/no-pre-vote])
+        (l/refine [number (by l/omega) (Or/left (by l/omega))])]]
+      [(l/exact words)]
+      [(l/refine [hears (by (l/simp [state peers])) ?_])
+       (l/exact enough)]]}))
+
+(l/deflemma the-timer-is-fair
+  "What a node does when its timer fires, leader or not."
+  [[w :world] [n Timed] [a Act] [msg Message] [now Int]]
+  (l/given [sane (sane? n now)
+            clock (runs? now)
+            tick [(= (:what a) :tick) "the timer fires"]]
+    (fair? n a msg now (l/result w (act n a msg now)))
+    {:proof
+     [(l/if [leads (= (:role (:state n)) :leader)]
+        [(l/exact (the-timer-of-a-leader w n a msg now sane tick leads))]
+        [(l/if [early (or (< now (:next-heartbeat n)) (< now (:election-deadline n)))]
+           [(l/exact (the-timer-before-its-time w n a msg now sane tick leads early))]
+           [(l/have time (time-to-ask? n a now) :by [(l/refine [tick leads (by l/omega) (by l/omega)])])
+            (l/if [member (= (core/member? (:peers (:state n)) (:id (:state n))) true)]
+              [(l/if [alone (= (core/majority? (:peers (:state n)) [(:id (:state n))]) true)]
+                 [(l/have after := (after-clearing n now sane))
+                  (l/have fields := sane)
+                  (l/obtain [waits past asking idle _] := fields)
+                  (l/have bounds (and (<= (:round (protocol/clear-pre-vote (:pre-vote n))) (+ (round-to-ask n now) 1))
+                                      (<= (round-to-ask n now) now))
+                    :by [(l/obtain [_ _ _ _] := time)
+                         (l/unfold round-to-ask)
+                         (l/if [asks (= (:active (:pre-vote n)) true)]
+                           [(l/obtain [_ begun before _ _] := (asking asks))
+                            (l/simp [protocol/clear-pre-vote protocol/no-pre-vote asks])
+                            (l/split) [l/omega] [l/omega]]
+                           [(l/simp :at asks)
+                            (l/obtain [_ bound] := (idle asks))
+                            (l/simp [protocol/clear-pre-vote protocol/no-pre-vote asks])
+                            l/omega])])
+                  (l/refine (who-was-promised-enough-is-fair n a msg now (round-to-ask n now) _ sane member
+                              (And/left bounds) (And/right bounds) ?_ [leads (by l/omega)] (by (l/simp [from-leader? tick]))
+                              (who-is-alone-asks-for-votes w n a msg now clock waits time member alone)))
+                  (l/refine [_ alone ?_])
+                  (l/intro v v-in)
+                  (l/simp :at v-in)
+                  (l/refine [?_ (Or/left v-in)])
+                  (l/rw [v-in])
+                  (l/simp [core/member?] :at member)
+                  (l/exact member)]
+                 [(l/simp :at alone)
+                  (l/exact (who-is-not-alone-asks-the-others w n a msg now sane time member alone))])]
+              [(l/simp :at member)
+               (l/exact (who-is-no-member-asks-nobody w n a msg now sane time member))])])])]}))
+
+;; ---------------------------------------------------------------------------
+;; A message comes
+;; ---------------------------------------------------------------------------
+
+(l/defprop keeps-its-members?
+  "Of the state `st` the node made `s`: it is the same node, and only a leader may have changed
+  its members, or lead now."
+  [[st RaftState] [s RaftState]]
+  (and (= (:id s) (:id st))
+       (or (= (:role st) :leader)
+           (and (not= (:role s) :leader) (= (:peers s) (:peers st))))))
+
+(l/deflemma a-vote-request-keeps-members
+  [[st RaftState] [msg Message]]
+  (keeps-its-members? st (:state (core/handle-request-vote st msg)))
+  {:proof
+   [(l/refine [(And/left (cs/request-vote-extends st msg)) ?_])
+    (l/if [leads (= (:role st) :leader)]
+      [(l/exact (Or/left leads))]
+      [(l/refine (Or/right ?_))
+       (l/simp [core/handle-request-vote core/request-vote-state core/vote-advance-state])
+       (l/then l/split (l/try-step l/split) (l/simp [leads]))])]})
+
+(l/deflemma an-answer-to-entries-keeps-members
+  [[st RaftState] [msg Message]]
+  (keeps-its-members? st (core/handle-append-response st msg))
+  {:proof
+   [(l/refine [(And/left (cs/append-response-extends st msg)) ?_])
+    (l/if [leads (= (:role st) :leader)]
+      [(l/exact (Or/left leads))]
+      [(l/refine (Or/right ?_))
+       (l/simp [core/handle-append-response core/append-response-state])
+       (l/if [newer (< (:current-term st) (:term msg))]
+         [(l/simp [newer])]
+         [(l/simp [newer leads])])])]})
+
+(l/deflemma an-answer-to-a-candidate-keeps-members
+  [[st RaftState] [msg Message]]
+  (l/given [same [(= (server/became-leader? (:role st) (:role (core/handle-vote-response st msg))) false) "it became no leader"]]
+    (keeps-its-members? st (core/handle-vote-response st msg))
+    {:proof
+     [(l/refine [(And/left (cs/vote-response-extends st msg)) ?_])
+      (l/if [leads (= (:role st) :leader)]
+        [(l/exact (Or/left leads))]
+        [(l/refine (Or/right ?_))
+         (l/simp [server/became-leader? leads] :at same)
+         (l/refine [same ?_])
+         (l/simp [core/handle-vote-response core/vote-response-state core/step-down])
+         (l/intro _ _ _ _)
+         (l/simp [cs/become-leader-keeps])])]}))
+
+(l/deflemma an-old-leader-changes-nothing
+  [[st RaftState] [msg Message]]
+  (l/given [old [(< (:term msg) (:current-term st)) "it is from an old term"]]
+    (and (= (:state (core/handle-append-entries st msg)) st)
+         (= (:state (core/handle-install-snapshot st msg)) st))
+    {:proof
+     [(l/simp [core/handle-append-entries core/append-entries-state core/handle-install-snapshot core/install-snapshot-state old])]}))
+
+(l/deflemma what-it-records
+  "A promise that the node waits for adds a vote to its question, and nothing else does."
+  [[st RaftState] [pv PreVoteState] [msg Message]]
+  (and (= (:active (protocol/record-pre-vote st pv msg)) (:active pv))
+       (= (:round (protocol/record-pre-vote st pv msg)) (:round pv))
+       (l/forall [v :in (:votes (protocol/record-pre-vote st pv msg))]
+         (or (l/in? v (:votes pv))
+             (and (= v (:from msg))
+                  (l/in? v (:peers st))
+                  (= (:type msg) :pre-vote-response)
+                  (= (:granted msg) true)
+                  (= (:active pv) true)
+                  (= (:round msg) (:round pv))))))
+  {:proof
+   [(l/unfold protocol/record-pre-vote)
+    l/split
+    [(l/rename taken)
+     (l/simp [core/member?] :at taken)
+     (l/refine [rfl rfl ?_])
+     (l/intro v v-in)
+     (l/obtain (or before new) := (Iff/forward (qs/add-vote-mem (:votes pv) (:from msg) v) v-in))
+     [(l/exact (Or/left before))]
+     [(l/refine (Or/right ?_))
+      (l/simp* [new])]]
+    [(l/exact [rfl rfl (fn [v v-in] (Or/left v-in))])]]})
+
+(l/defprop takes?
+  "The act is that the node takes a message of this type."
+  [[a Act] [msg Message] [type :keyword]]
+  (and (= (:what a) :message) (= (:type msg) type)))
+
+(l/deflemma said-by
+  "What an act of one or two events says."
+  []
+  (and (= (talk []) [])
+       (l/forall [e WorldEvent] (= (talk [e]) (filter about-votes? (:msgs e))))
+       (l/forall [e WorldEvent f WorldEvent]
+         (= (talk [e f]) (concat (filter about-votes? (:msgs e)) (filter about-votes? (:msgs f))))))
+  {:proof [(l/simp [talk])]})
+
+(l/deflemma who-is-asked-for-a-vote
+  [[w :world] [n Timed] [a Act] [msg Message] [now Int]]
+  (l/given [sane (sane? n now)
+            takes (takes? a msg :request-vote)]
+    (fair? n a msg now (l/result w (act n a msg now)))
+    {:proof
+     [(l/obtain [comes kind] := takes)
+      (l/obtain [silence one two] := (said-by))
+      (l/have waits (< 0 (:election-timeout n)) :by [(l/exact (And/left sane))])
+      (l/obtain [id keeps] := (a-vote-request-keeps-members (:state n) msg))
+      (l/have reply (= (:type (:reply (core/handle-request-vote (:state n) msg))) :request-vote-response)
+        :by [(l/simp [core/handle-request-vote core/reply-vote])])
+      (l/if [refused (and (or (= (:role (:state n)) :leader) (< now (:election-deadline n))) (= (:round msg) 0))]
+        [(l/apply (nothing-is-fair n a msg now _ sane (by (l/simp [from-leader? kind]))))
+         [(l/simp [act does! server-of])]
+         [(l/simp [asks-nobody? act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? refused server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event silence one two about-votes? core/reply-vote])]
+         [(l/simp [leads-or-stays? act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? refused server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event])
+          l/grind]]
+        [(l/if [granted (= (:granted (:reply (core/handle-request-vote (:state n) msg))) true)]
+           [(l/apply (waiting-anew-is-fair n a msg now _ sane))
+            [(l/simp [says-nothing? act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? refused granted server/reset-deadline! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event silence one two about-votes? reply])]
+            [(l/simp [act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? refused granted server/reset-deadline! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event id])]
+            [(l/simp [act does! server-of])]
+            [(l/simp [act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? refused granted server/reset-deadline! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event])]
+            [(l/simp [act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? refused granted server/reset-deadline! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event])]]
+           [(l/apply (nothing-is-fair n a msg now _ sane (by (l/simp [from-leader? kind]))))
+            [(l/simp [act does! server-of])]
+            [(l/simp [asks-nobody? act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? refused granted server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event silence one two about-votes? reply id])]
+            [(l/simp [leads-or-stays? act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? refused granted server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event])
+             (l/exact keeps)]])])]}))
+
+(l/deflemma who-hears-of-entries
+  [[w :world] [n Timed] [a Act] [msg Message] [now Int]]
+  (l/given [sane (sane? n now)
+            takes [(or (takes? a msg :append-entries) (takes? a msg :install-snapshot)) "a leader sends what it has"]]
+    (fair? n a msg now (l/result w (act n a msg now)))
+    {:proof
+     [(l/obtain [silence one two] := (said-by))
+      (l/have waits (< 0 (:election-timeout n)) :by [(l/exact (And/left sane))])
+      (l/have id1 := (And/left (cs/append-entries-extends (:state n) msg)))
+      (l/have id2 := (And/left (cs/install-snapshot-extends (:state n) msg)))
+      (l/have reply1 := (And/left (cs/append-entries-reply-shape (:state n) msg)))
+      (l/have reply2 := (And/left (cs/install-snapshot-reply-shape (:state n) msg)))
+      (l/obtain (or [comes kind] [comes kind]) := takes)
+      (l/all-goals
+        (l/if [old (< (:term msg) (:current-term (:state n)))]
+          [(l/obtain [same1 same2] := (an-old-leader-changes-nothing (:state n) msg old))
+           (l/have late (= (<= (:current-term (:state n)) (:term msg)) false) :by [(l/simp) l/omega])
+           (l/apply (nothing-is-fair n a msg now _ sane (by (l/simp [from-leader? late]))))
+           [(l/simp [act does! server-of])]
+           [(l/simp [asks-nobody? act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? server/should-reset-deadline? late server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event silence one two about-votes? reply1 reply2 id1 id2])]
+           [(l/simp [leads-or-stays? act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? server/should-reset-deadline? late server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event same1 same2])
+            l/grind]]
+          [(l/have in-time (<= (:current-term (:state n)) (:term msg)) :by [l/omega])
+           (l/apply (waiting-anew-is-fair n a msg now _ sane))
+           [(l/simp [says-nothing? act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? server/should-reset-deadline? in-time server/reset-deadline! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event silence one two about-votes? reply1 reply2])]
+           [(l/simp [act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? server/should-reset-deadline? in-time server/reset-deadline! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event id1 id2])]
+           [(l/simp [act does! server-of])]
+           [(l/simp [act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? server/should-reset-deadline? in-time server/reset-deadline! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event])]
+           [(l/simp [act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? server/should-reset-deadline? in-time server/reset-deadline! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event])]]))]}))
+
+(l/deflemma sending-keeps
+  "What sending-entries-is-silent says, piece by piece."
+  [[v :world] [srv Server] [s RaftState] [p :i32]]
+  (and (= (talk (l/deref-in (l/after v (server/send-entries! srv s p)) w/events)) (talk (l/deref-in v w/events)))
+       (= (l/heap (l/after v (server/send-entries! srv s p)) RaftState) (l/heap v RaftState))
+       (= (l/heap (l/after v (server/send-entries! srv s p)) PreVoteState) (l/heap v PreVoteState))
+       (= (l/heap (l/after v (server/send-entries! srv s p)) :i64) (l/heap v :i64)))
+  {:proof
+   [(l/have quiet := (sending-entries-is-silent v srv s p))
+    (l/unfold silent? :at quiet)
+    l/grind]})
+
+(l/deflemma noting-keeps
+  "Who answered, and what about, says nothing about votes."
+  [[v :world] [srv Server] [msg Message]]
+  (and (= (l/deref-in (l/after v (server/note-answer! srv msg)) w/events) (l/deref-in v w/events))
+       (= (l/heap (l/after v (server/note-answer! srv msg)) RaftState) (l/heap v RaftState))
+       (= (l/heap (l/after v (server/note-answer! srv msg)) PreVoteState) (l/heap v PreVoteState))
+       (= (l/heap (l/after v (server/note-answer! srv msg)) :i64) (l/heap v :i64)))
+  {:proof
+   [(l/simp [server/note-answer!])]})
+
+(l/deflemma who-is-answered-about-entries
+  [[w :world] [n Timed] [a Act] [msg Message] [now Int]]
+  (l/given [sane (sane? n now)
+            takes (takes? a msg :append-entries-response)]
+    (fair? n a msg now (l/result w (act n a msg now)))
+    {:proof
+     [(l/obtain [comes kind] := takes)
+      (l/obtain [silence one two] := (said-by))
+      (l/obtain [id keeps] := (an-answer-to-entries-keeps-members (:state n) msg))
+      (l/apply (nothing-is-fair n a msg now _ sane (by (l/simp [from-leader? kind]))))
+      [(l/simp [act does! server-of])]
+      [(l/simp [asks-nobody? act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event])
+       (l/split)
+       [(l/simp [sending-keeps room-changes-nothing noting-keeps silence one id])]
+       [(l/simp [sending-keeps room-changes-nothing noting-keeps silence one id])]]
+      [(l/simp [leads-or-stays? act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event])
+       (l/split)
+       [(l/simp [sending-keeps room-changes-nothing noting-keeps]) (l/exact keeps)]
+       [(l/simp [sending-keeps room-changes-nothing noting-keeps]) (l/exact keeps)]]]}))
+
+(l/deflemma who-is-answered-about-a-vote
+  [[w :world] [n Timed] [a Act] [msg Message] [now Int]]
+  (l/given [sane (sane? n now)
+            takes (takes? a msg :request-vote-response)]
+    (fair? n a msg now (l/result w (act n a msg now)))
+    {:proof
+     [(l/obtain [comes kind] := takes)
+      (l/obtain [silence one two] := (said-by))
+      (l/have waits (< 0 (:election-timeout n)) :by [(l/exact (And/left sane))])
+      (l/have id := (And/left (cs/vote-response-extends (:state n) msg)))
+      (l/if [won (= (server/became-leader? (:role (:state n)) (:role (core/handle-vote-response (:state n) msg))) true)]
+        [(l/apply (waiting-anew-is-fair n a msg now _ sane))
+         [(l/simp [says-nothing? act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? won server/reset-deadline! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event appending-keeps silence one])]
+         [(l/simp [act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? won server/reset-deadline! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event appending-keeps id])]
+         [(l/simp [act does! server-of])]
+         [(l/simp [act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? won server/reset-deadline! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event appending-keeps])]
+         [(l/simp [act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? won server/reset-deadline! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event appending-keeps])]]
+        [(l/simp :at won)
+         (l/obtain [_ keeps] := (an-answer-to-a-candidate-keeps-members (:state n) msg won))
+         (l/apply (nothing-is-fair n a msg now _ sane (by (l/simp [from-leader? kind]))))
+         [(l/simp [act does! server-of])]
+         [(l/simp [asks-nobody? act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? won server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event silence one id])]
+         [(l/simp [leads-or-stays? act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? won server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event])
+          (l/exact keeps)]])]}))
+
+(l/deflemma talk-begins
+  [[e WorldEvent] [events [:vec WorldEvent]]]
+  (= (talk (cons e events)) (concat (filter about-votes? (:msgs e)) (talk events)))
+  {:proof [(l/simp [talk])]})
+
+(l/deflemma a-transfer-is-no-disturbance
+  "Who is told to take over asks with another number than who asks of its own accord."
+  [[srv Server] [st RaftState]]
+  (= (talk (map (fn [m] (cs/send-event srv st m)) (ns/transfer-vote-msgs srv st))) [])
+  {:proof
+   [(l/rw [(talk-of-sends srv st (ns/transfer-vote-msgs srv st))])
+    (l/apply (Iff/backward List/filter-eq-nil-iff))
+    (l/intro m m-in)
+    (l/unfold ns/transfer-vote-msgs :at m-in)
+    (l/obtain [p _ is] := (Iff/forward List/mem-map m-in))
+    (l/rw [(<- is)])
+    (l/simp [cluster/request-vote-msg core/vote-request about-votes?])]})
+
+(l/deflemma who-is-told-to-take-over
+  [[w :world] [n Timed] [a Act] [msg Message] [now Int]]
+  (l/given [sane (sane? n now)
+            takes (takes? a msg :timeout-now)]
+    (fair? n a msg now (l/result w (act n a msg now)))
+    {:proof
+     [(l/obtain [comes kind] := takes)
+      (l/obtain [silence one two] := (said-by))
+      (l/have waits (< 0 (:election-timeout n)) :by [(l/exact (And/left sane))])
+      (l/if [accepted (= (ops/timeout-now-accepted? (:state n) msg) true)]
+        [(l/have member (= (core/member? (:peers (:state n)) (:id (:state n))) true)
+           :by [(l/simp [ops/timeout-now-accepted?] :at accepted) l/grind])
+         (l/have id (= (:id (ops/handle-timeout-now (:state n) msg)) (:id (:state n)))
+           :by [(l/simp [ops/handle-timeout-now accepted (And/left (cs/start-election-spec (:state n) member))])])
+         (l/if [leads (= (:role (ops/handle-timeout-now (:state n) msg)) :leader)]
+           [(l/apply (waiting-anew-is-fair n a msg now _ sane))
+            [(l/simp [says-nothing? act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? accepted leads server/reset-deadline! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event appending-keeps silence one])]
+            [(l/simp [act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? accepted leads server/reset-deadline! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event appending-keeps id])]
+            [(l/simp [act does! server-of])]
+            [(l/simp [act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? accepted leads server/reset-deadline! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event appending-keeps])]
+            [(l/simp [act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? accepted leads server/reset-deadline! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event appending-keeps])]]
+           [(l/apply (waiting-anew-is-fair n a msg now _ sane))
+            [(l/simp [says-nothing? act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? accepted leads server/reset-deadline! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event ns/broadcast-transfer-vote-world a-transfer-is-no-disturbance talk-begins])]
+            [(l/simp [act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? accepted leads server/reset-deadline! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event ns/broadcast-transfer-vote-world id])]
+            [(l/simp [act does! server-of])]
+            [(l/simp [act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? accepted leads server/reset-deadline! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event ns/broadcast-transfer-vote-world])]
+            [(l/simp [act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? accepted leads server/reset-deadline! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event ns/broadcast-transfer-vote-world])]])]
+        [(l/apply (nothing-is-fair n a msg now _ sane (by (l/simp [from-leader? kind]))))
+         [(l/simp [act does! server-of])]
+         [(l/simp [asks-nobody? act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? accepted silence])]
+         [(l/simp [leads-or-stays? act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? accepted])
+          l/grind]])]}))
+
+;; ---------------------------------------------------------------------------
+;; Questions and promises
+;; ---------------------------------------------------------------------------
+
+(l/deflemma an-answer-is-fair
+  "An act in which the node says whether it would vote for the one that asks, and nothing else."
+  [[n Timed] [a Act] [msg Message] [now Int] [done Done]]
+  (l/given [quiet (fair? n a msg now (assoc done :events []))
+            words [(l/forall [m :in (talk (:events done))]
+                     (and (= (:type m) :pre-vote-response)
+                          (l/implies (= (:granted m) true)
+                            (and (hears-nobody? n now)
+                                 (= (:what a) :message)
+                                 (= (:type msg) :pre-vote)
+                                 (= (:from m) (:id (:state n)))
+                                 (= (:to m) (:from msg))
+                                 (= (:round m) (:round msg))))))
+                   "it promises a vote only when it hears no leader"]]
+    (fair? n a msg now done)
+    {:proof
+     [(l/obtain [id same sane wait on votes _] := quiet)
+      (l/refine [id same sane wait on votes ?_])
+      (l/intro m m-in)
+      (l/obtain [is yes] := (words m m-in))
+      (l/simp [fair-word? is])
+      (l/exact yes)]}))
+
+(l/deflemma who-is-asked-for-a-promise
+  [[w :world] [n Timed] [a Act] [msg Message] [now Int]]
+  (l/given [sane (sane? n now)
+            takes (takes? a msg :pre-vote)]
+    (fair? n a msg now (l/result w (act n a msg now)))
+    {:proof
+     [(l/obtain [comes kind] := takes)
+      (l/obtain [silence one two] := (said-by))
+      (l/apply (an-answer-is-fair n a msg now _))
+      [(l/apply (nothing-is-fair n a msg now _ sane (by (l/simp [from-leader? kind]))))
+       [(l/simp [act does! server-of])]
+       [(l/simp [asks-nobody? act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? server/answer-pre-vote! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event silence])]
+       [(l/simp [leads-or-stays? act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? server/answer-pre-vote! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event])
+        l/grind]]
+      [(l/if [hears (or (= (:role (:state n)) :leader) (< now (:election-deadline n)))]
+         [(l/simp [act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? server/answer-pre-vote! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event hears one about-votes? protocol/reply-pre-vote])]
+         [(l/simp [act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? server/answer-pre-vote! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event hears one about-votes? protocol/handle-pre-vote protocol/reply-pre-vote])
+          (l/intro _)
+          (l/refine [(fn [leads] (hears (Or/left leads))) (by l/omega)])])]]}))
+
+(l/defprop only-counts?
+  "In the act the node counts the answer `msg` for its question, says nothing, and changes
+  nothing else."
+  [[n Timed] [msg Message] [done Done]]
+  (and (= (:state (:node done)) (:state n))
+       (= (:pre-vote (:node done)) (protocol/record-pre-vote (:state n) (:pre-vote n) msg))
+       (= (:election-deadline (:node done)) (:election-deadline n))
+       (= (:next-heartbeat (:node done)) (:next-heartbeat n))
+       (= (:election-timeout (:node done)) (:election-timeout n))
+       (= (talk (:events done)) [])))
+
+(l/deflemma a-new-vote-is-fair
+  "The node counts a promise, and says nothing."
+  [[n Timed] [a Act] [msg Message] [now Int] [done Done]]
+  (l/given [sane (sane? n now)
+            takes (takes? a msg :pre-vote-response)
+            counts (only-counts? n msg done)]
+    (fair? n a msg now done)
+    {:proof
+     [(l/obtain [comes kind] := takes)
+      (l/obtain [state pv since beat same silent] := counts)
+      (l/obtain [active round votes] := (what-it-records (:state n) (:pre-vote n) msg))
+      (l/obtain [waits past asking idle members] := sane)
+      (l/refine [(by (l/rw [state])) same ?_ [(by (l/simp [from-leader? kind])) (Or/left (by l/omega))] ?_ ?_ ?_])
+      [(l/unfold sane?)
+       (l/rw [pv state since beat same active round])
+       (l/refine [waits past asking ?_ ?_])
+       [(l/intro off)
+        (l/obtain [none bound] := (idle off))
+        (l/refine [?_ bound])
+        (l/simp [protocol/record-pre-vote off])
+        (l/exact none)]
+       [(l/intro v v-in)
+        (l/obtain (or before [_ member _ _ _ _]) := (votes v v-in))
+        [(l/exact (members v before))]
+        [(l/exact member)]]]
+      [(l/rw [pv since])
+       (l/exact (Or/left [round rfl (fn [on] (Eq/trans active on))]))]
+      [(l/intro v v-in)
+       (l/rw [pv] :at v-in)
+       (l/refine (Or/right [(by (l/rw [pv]) (l/exact round)) since ?_]))
+       (l/obtain (or before [is _ type granted on number]) := (votes v v-in))
+       [(l/exact (Or/right (Or/left before)))]
+       [(l/exact (Or/right (Or/right [is comes type granted on number])))]]
+      [(l/intro m m-in) (l/rw [silent] :at m-in) (l/simp :at m-in)]]}))
+
+(l/deflemma who-is-refused-and-behind
+  "The one that refuses is in a later term, and the node goes there."
+  [[w :world] [n Timed] [a Act] [msg Message] [now Int]]
+  (l/given [sane (sane? n now)
+            takes (takes? a msg :pre-vote-response)
+            alone (hears-nobody? n now)
+            refused [(= (:granted msg) false) "it gets no vote there"]
+            behind [(< (:current-term (:state n)) (:term msg)) "the other is in a later term"]]
+    (fair? n a msg now (l/result w (act n a msg now)))
+    {:proof
+     [(l/obtain [comes kind] := takes)
+      (l/obtain [silence one two] := (said-by))
+      (l/obtain [follows due] := alone)
+      (l/obtain [off none past bound] := (after-clearing n now sane))
+      (l/apply (asking-no-longer-is-fair n a msg now _ sane))
+      [(l/simp [act does! server-of])]
+      [(l/simp [act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? due refused behind follows server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event protocol/step-up-from-pre-vote-reject core/step-down])]
+      [(l/simp [says-nothing? act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? due refused behind follows server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event silence one])]
+      [(l/simp [waits-for-its-leader? from-leader? act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? due refused behind follows server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! w/event])]
+      [(l/simp [asks-no-longer? act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? due refused behind follows server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event off none past bound])]]}))
+
+(l/defprop goes-there?
+  "The answer refuses a vote and is from a later term."
+  [[n Timed] [msg Message]]
+  (and (= (:granted msg) false) (< (:current-term (:state n)) (:term msg))))
+
+(l/deflemma who-wins-asks-for-votes
+  [[w :world] [n Timed] [a Act] [msg Message] [now Int]]
+  (l/given [clock (runs? now)
+            waits [(< 0 (:election-timeout n)) "it waits at least 1 ms for a leader"]
+            takes (takes? a msg :pre-vote-response)
+            alone (hears-nobody? n now)
+            counts [(not (goes-there? n msg)) "the answer is no refusal from a later term"]
+            member [(= (core/member? (:peers (:state n)) (:id (:state n))) true) "it belongs to the cluster"]
+            lately [(< now (+' (:election-deadline n) (:election-timeout n))) "its question isn't old"]
+            won [(= (protocol/pre-vote-won? (:state n) (protocol/record-pre-vote (:state n) (:pre-vote n) msg)) true) "a majority promised its votes"]]
+    (asks-for-votes? n now (:round (:pre-vote n)) (l/result w (act n a msg now)))
+    {:proof
+     [(l/obtain [comes kind] := takes)
+      (l/obtain [silence one two] := (said-by))
+      (l/obtain [follows due] := alone)
+      (l/obtain [active round _] := (what-it-records (:state n) (:pre-vote n) msg))
+      (l/have on (= (:active (protocol/record-pre-vote (:state n) (:pre-vote n) msg)) true)
+        :by [(l/simp [protocol/pre-vote-won?] :at won) l/grind])
+      (l/have cleared (= (protocol/clear-pre-vote (protocol/clear-pre-vote (protocol/record-pre-vote (:state n) (:pre-vote n) msg)))
+                         (protocol/no-pre-vote (+ (:round (:pre-vote n)) 1)))
+        :by [(l/simp [protocol/clear-pre-vote protocol/no-pre-vote on round])])
+      (l/have fresh (= (<= (+' (:election-deadline n) (:election-timeout n)) now) false) :by [(l/simp) l/omega])
+      (l/have later (l/forall [term :nat] (< now (protocol/next-election-deadline-for-term now (:election-timeout n) (:id (:state n)) term)))
+        :by [(l/intro term) (l/exact (And/left (its-new-deadline now (:election-timeout n) (:id (:state n)) term clock waits)))])
+      (l/have long := (fn [term] (And/right (its-new-deadline now (:election-timeout n) (:id (:state n)) term clock waits))))
+      (l/unfold goes-there? :at counts)
+      (l/unfold asks-for-votes?)
+      (l/if [leads (= (:role (core/start-election (:state n))) :leader)]
+        [(l/simp [act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? due follows counts won member server/promises-old? fresh cleared server/start-election! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event leads appending-keeps later long one silence])]
+        [(l/simp [act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? due follows counts won member server/promises-old? fresh cleared server/start-election! server/persist! w/cproto-WorldIO-ServerIO-io-persist! w/WorldServerIO-ServerIO-io-persist! server/send! w/cproto-WorldIO-ServerIO-io-send! w/WorldServerIO-ServerIO-io-send! w/event leads cs/broadcast-vote-world later long talk-begins])
+         (l/exact (its-requests-said _ _))])]}))
+
+(l/defprop wins?
+  "With the answer `msg` a majority promised its votes, all since the node asks."
+  [[n Timed] [msg Message] [now Int]]
+  (and (< now (+' (:election-deadline n) (:election-timeout n)))
+       (= (protocol/pre-vote-won? (:state n) (protocol/record-pre-vote (:state n) (:pre-vote n) msg)) true)))
+
+(l/deflemma who-hears-a-leader-only-counts
+  [[w :world] [n Timed] [a Act] [msg Message] [now Int]]
+  (l/given [takes (takes? a msg :pre-vote-response)
+            hears [(or (= (:role (:state n)) :leader) (< now (:election-deadline n))) "it hears a leader, or leads"]]
+    (only-counts? n msg (l/result w (act n a msg now)))
+    {:proof
+     [(l/obtain [comes kind] := takes)
+      (l/have silence := (And/left (said-by)))
+      (l/if [leads (= (:role (:state n)) :leader)]
+        [(l/simp [only-counts? act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? leads silence])]
+        [(l/have soon (= (<= (:election-deadline n) now) false) :by [(l/simp) l/grind])
+         (l/simp [only-counts? act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? leads soon silence])])]}))
+
+(l/deflemma who-has-not-won-only-counts
+  [[w :world] [n Timed] [a Act] [msg Message] [now Int]]
+  (l/given [takes (takes? a msg :pre-vote-response)
+            alone (hears-nobody? n now)
+            here [(not (goes-there? n msg)) "the answer is no refusal from a later term"]
+            lost [(not (wins? n msg now)) "no majority promised its votes, or it asks since long"]]
+    (only-counts? n msg (l/result w (act n a msg now)))
+    {:proof
+     [(l/obtain [comes kind] := takes)
+      (l/obtain [follows due] := alone)
+      (l/have silence := (And/left (said-by)))
+      (l/unfold goes-there? :at here)
+      (l/unfold wins? :at lost)
+      (l/if [old (<= (+' (:election-deadline n) (:election-timeout n)) now)]
+        [(l/simp [only-counts? act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? due follows here server/promises-old? old silence])]
+        [(l/have lately (< now (+' (:election-deadline n) (:election-timeout n))) :by [l/omega])
+         (l/have no (= (protocol/pre-vote-won? (:state n) (protocol/record-pre-vote (:state n) (:pre-vote n) msg)) false)
+           :by [(l/simp :using (fn [won] (lost [lately won])))])
+         (l/simp [only-counts? act does! server-of comes server/handle-ext! server/handle! kind server/hears-leader? due follows here server/promises-old? old no silence])])]}))
+
+(l/deflemma who-is-answered-about-a-promise
+  [[w :world] [n Timed] [a Act] [msg Message] [now Int]]
+  (l/given [sane (sane? n now)
+            clock (runs? now)
+            takes (takes? a msg :pre-vote-response)]
+    (fair? n a msg now (l/result w (act n a msg now)))
+    {:proof
+     [(l/if [hears (or (= (:role (:state n)) :leader) (< now (:election-deadline n)))]
+        [(l/exact (a-new-vote-is-fair n a msg now _ sane takes (who-hears-a-leader-only-counts w n a msg now takes hears)))]
+        [(l/have alone (hears-nobody? n now)
+           :by [(l/refine [(fn [leads] (hears (Or/left leads))) (by l/omega)])])
+         (l/if [there (goes-there? n msg)]
+           [(l/obtain [refused behind] := there)
+            (l/exact (who-is-refused-and-behind w n a msg now sane takes alone refused behind))]
+           [(l/if [won (wins? n msg now)]
+              [(l/obtain [lately majority] := won)
+               (l/have comes := (And/left takes))
+               (l/obtain [active round votes] := (what-it-records (:state n) (:pre-vote n) msg))
+               (l/obtain [on many] (and (= (:active (:pre-vote n)) true)
+                                        (= (core/majority? (:peers (:state n)) (:votes (protocol/record-pre-vote (:state n) (:pre-vote n) msg))) true))
+                 := (by (l/simp [protocol/pre-vote-won? active] :at majority) l/grind))
+               (l/have fields := sane)
+               (l/obtain [waits past asking _ members] := fields)
+               (l/obtain [due begun _ follows member] := (asking on))
+               (l/refine (who-was-promised-enough-is-fair n a msg now (:round (:pre-vote n)) _ sane member
+                           (by (l/simp [protocol/clear-pre-vote protocol/no-pre-vote on])) begun ?_ alone (by (l/simp [from-leader? (And/right takes)]))
+                           (who-wins-asks-for-votes w n a msg now clock waits takes alone there member lately majority)))
+               (l/refine [_ many ?_])
+               (l/intro v v-in)
+               (l/obtain (or before [is there' type granted on' number]) := (votes v v-in))
+               [(l/exact [(members v before) (Or/right [lately (Or/right (Or/left before))])])]
+               [(l/exact [there' (Or/right [lately (Or/right (Or/right [is comes type granted on' number]))])])]]
+              [(l/exact (a-new-vote-is-fair n a msg now _ sane takes (who-has-not-won-only-counts w n a msg now takes alone there won)))])])])]}))
+
+(l/deflemma another-message-is-fair
+  [[w :world] [n Timed] [a Act] [msg Message] [now Int]]
+  (l/given [sane (sane? n now)
+            comes [(= (:what a) :message) "the node takes a message"]
+            other [(and (not= (:type msg) :request-vote) (not= (:type msg) :pre-vote) (not= (:type msg) :pre-vote-response)
+                        (not= (:type msg) :timeout-now) (not= (:type msg) :request-vote-response) (not= (:type msg) :append-entries)
+                        (not= (:type msg) :append-entries-response) (not= (:type msg) :install-snapshot))
+                   "no node of raft sends it"]]
+    (fair? n a msg now (l/result w (act n a msg now)))
+    {:proof
+     [(l/obtain [k1 k2 k3 k4 k5 k6 k7 k8] := other)
+      (l/have silence := (And/left (said-by)))
+      (l/apply (nothing-is-fair n a msg now _ sane (by (l/simp [from-leader? k6 k8]))))
+      [(l/simp [act does! server-of])]
+      [(l/simp [asks-nobody? act does! server-of comes server/handle-ext! server/handle! server/hears-leader? k1 k2 k3 k4 k5 k6 k7 k8 silence])]
+      [(l/simp [leads-or-stays? act does! server-of comes server/handle-ext! server/handle! server/hears-leader? k1 k2 k3 k4 k5 k6 k7 k8])
+       l/grind]]}))
+
+(l/deflemma every-act-is-fair
+  "What a node does, whatever it is, is fair."
+  [[w :world] [n Timed] [a Act] [msg Message] [now Int]]
+  (l/given [sane (sane? n now)
+            clock (runs? now)]
+    (fair? n a msg now (l/result w (act n a msg now)))
+    {:proof
+     [(l/when [tick (= (:what a) :tick)]
+        [(l/exact (the-timer-is-fair w n a msg now sane clock tick))])
+      (l/when [comes (= (:what a) :message)]
+        [(l/when [k (= (:type msg) :request-vote)] [(l/exact (who-is-asked-for-a-vote w n a msg now sane [comes k]))])
+         (l/when [k2 (= (:type msg) :pre-vote)] [(l/exact (who-is-asked-for-a-promise w n a msg now sane [comes k2]))])
+         (l/when [k3 (= (:type msg) :pre-vote-response)] [(l/exact (who-is-answered-about-a-promise w n a msg now sane clock [comes k3]))])
+         (l/when [k4 (= (:type msg) :timeout-now)] [(l/exact (who-is-told-to-take-over w n a msg now sane [comes k4]))])
+         (l/when [k5 (= (:type msg) :request-vote-response)] [(l/exact (who-is-answered-about-a-vote w n a msg now sane [comes k5]))])
+         (l/when [k6 (= (:type msg) :append-entries)] [(l/exact (who-hears-of-entries w n a msg now sane (Or/left [comes k6])))])
+         (l/when [k7 (= (:type msg) :append-entries-response)] [(l/exact (who-is-answered-about-entries w n a msg now sane [comes k7]))])
+         (l/when [k8 (= (:type msg) :install-snapshot)] [(l/exact (who-hears-of-entries w n a msg now sane (Or/right [comes k8])))])
+         (l/exact (another-message-is-fair w n a msg now sane comes [k k2 k3 k4 k5 k6 k7 k8]))])
+      (l/have asked (asked-for-something? a) :by [(l/exact [comes tick])])
+      (l/exact (nothing-is-fair n a msg now _ sane (by (l/simp [from-leader? comes])) rfl
+                 (a-request-asks-nobody w n a msg now asked)
+                 (only-a-leader-does-what-is-asked w n a msg now asked)))]}))
+
+;; ---------------------------------------------------------------------------
+;; A cluster and its clock
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model Did                 ; what a node did
+  [[:at :i64]
+   [:node :i32]
+   [:members [:vec :i32]]              ; who the node thought belongs to the cluster
+   [:timeout :i64]
+   [:heard-leader? :bool]              ; whether it led, or a leader was heard within its timeout
+   [:said [:vec Message]]])
+
+(l/defstruct-model Run
+  [[:now :nat]
+   [:nodes [:fn :i32 Timed]]
+   [:last [:fn :i32 :i64]]             ; when a node got something from a leader the last time
+   [:past [:vec Did]]])
+
+(l/defspec mail
+  "All that was ever sent to `node`. Nothing is lost for good, or taken only once."
+  [[past [:vec Did]] [node :i32]] [:vec Message]
+  (filter (fn [m] (= (:to m) node)) (mapcat :said past)))
+
+(l/defspec starts-again
+  "The node `i` after a start at the time `now`, with anything on its disk. That
+  raft.server/new-server makes it so is
+  raft.proof.server-disk/a-server-that-starts-waits-for-a-leader."
+  [[i :i32] [a Act] [now :nat]] Timed
+  {:state (assoc (core/restarted (:disk a)) :id i)
+   :pre-vote (protocol/first-pre-vote now)
+   :election-deadline (+' now (+' 1 (:timeout a)))
+   :election-timeout (+' 1 (:timeout a))
+   :next-heartbeat now
+   :asked {}
+   :heard (protocol/nobody-heard)})
+
+(l/defspec with-node
+  "The nodes, with `n` as the node `i`."
+  [[nodes [:fn :i32 Timed]] [i :i32] [n Timed]] [:fn :i32 Timed]
+  (fn [j] (if (= j i) n (nodes j))))
+
+(l/defspec hears-its-leader?
+  "The node `n` leads, or got something from a leader, the last time at `last`, less than its
+  own timeout ago."
+  [[n Timed] [last :i64] [now :i64]] :bool
+  (or (= (:role (:state n)) :leader)
+      (< now (+' last (:election-timeout n)))))
+
+(l/defspec after-act
+  "The cluster after its node `i` did `done` at the time `now`, in the act `a` with the message
+  `msg`."
+  [[r Run] [i :i32] [a Act] [msg Message] [now :nat] [done Done]] Run
+  {:now now
+   :nodes (with-node (:nodes r) i (:node done))
+   :last (fn [j] (if (and (= j i) (= (from-leader? (:state ((:nodes r) i)) a msg) true)) now ((:last r) j)))
+   :past (conj (:past r)
+               {:at now
+                :node i
+                :members (:peers (:state (:node done)))
+                :timeout (:election-timeout (:node done))
+                :heard-leader? (hears-its-leader? ((:nodes r) i) ((:last r) i) now)
+                :said (mapcat :msgs (:events done))})})
+
+(l/defspec next-run
+  "The cluster after one more act."
+  [[w :world] [r Run] [a Act]] Run
+  (let [i (:node a)
+        now (+ (:now r) (:wait a))
+        letters (mail (:past r) i)]
+    (cond
+      (= (:what a) :restart)
+      {:now now :nodes (with-node (:nodes r) i (starts-again i a now)) :last (:last r) :past (:past r)}
+
+      (and (= (:what a) :message) (<= (count letters) (:pick a)))
+      {:now now :nodes (:nodes r) :last (:last r) :past (:past r)}
+
+      :else
+      (let [msg (nth letters (:pick a))]
+        (after-act r i a msg now (l/result w (act ((:nodes r) i) a msg now)))))))
+
+(l/defspec run
+  "The cluster after these acts, one after another."
+  [[w :world] [r Run] [acts [:vec Act]]] Run
+  (reduce (fn [r2 a] (next-run w r2 a)) r acts))
+
+(l/defprop just-started?
+  "The node `i` started at the time `now`, and waits for a leader."
+  [[n Timed] [i :i32] [now :nat]]
+  (and (= (:id (:state n)) i)
+       (< 0 (:election-timeout n))
+       (= (:pre-vote n) (protocol/first-pre-vote now))
+       (= (:election-deadline n) (+' now (:election-timeout n)))))
+
+(l/defprop new-cluster?
+  "All nodes of the cluster just started, and none of them said anything yet."
+  [[r Run]]
+  (and (= (:past r) [])
+       (l/forall [i :i32] (and (just-started? ((:nodes r) i) i (:now r)) (<= ((:last r) i) (:now r))))))
+
+;; ---------------------------------------------------------------------------
+;; What holds of the cluster at any time
+;; ---------------------------------------------------------------------------
+
+(l/defprop question?
+  "A node asks whether it would get a vote."
+  [[m Message]]
+  (= (:type m) :pre-vote))
+
+(l/defprop promise?
+  "A node says that it would vote for the one that asked."
+  [[m Message]]
+  (and (= (:type m) :pre-vote-response) (= (:granted m) true)))
+
+(l/defprop own-request?
+  "A node asks for votes of its own accord. When its leader told it to, :round isn't 0."
+  [[m Message]]
+  (and (= (:type m) :request-vote) (= (:round m) 0)))
+
+(l/defprop heard-no-leader-since?
+  "At some moment not before `since`, and not after `until`, the node `v` heard no leader."
+  [[past [:vec Did]] [v :i32] [since Int] [until Int]]
+  (l/exists [d :in past]
+    (and (= (:node d) v) (= (:heard-leader? d) false) (<= since (:at d)) (<= (:at d) until))))
+
+(l/defprop known-questions?
+  "The question that a node asks now is its last one, and all it asked since its deadline."
+  [[past [:vec Did]] [nodes [:fn :i32 Timed]]]
+  (l/forall [d :in past, m :in (:said d)]
+    (l/implies (question? m)
+      (and (<= (:round m) (:at d))
+           (<= (:round m) (:round (:pre-vote (nodes (:from m)))))
+           (l/implies (= (:round m) (:round (:pre-vote (nodes (:from m)))))
+             (and (= (:active (:pre-vote (nodes (:from m)))) true)
+                  (<= (:election-deadline (nodes (:from m))) (:at d))))))))
+
+(l/defprop honest-promises?
+  "Who promised a vote was asked before, and heard no leader then."
+  [[past [:vec Did]]]
+  (l/forall [d :in past, m :in (:said d)]
+    (l/implies (promise? m)
+      (and (= (:heard-leader? d) false)
+           (= (:from m) (:node d))
+           (l/exists [d2 :in past, q :in (:said d2)]
+             (and (question? q) (= (:from q) (:to m)) (= (:round q) (:round m)) (<= (:at d2) (:at d))))))))
+
+(l/defprop counted-promises?
+  "Whom a node counts heard no leader at some moment since the node asks."
+  [[past [:vec Did]] [nodes [:fn :i32 Timed]] [now Int]]
+  (l/forall [i :i32 v :in (:votes (:pre-vote (nodes i)))]
+    (or (= v i) (heard-no-leader-since? past v (:election-deadline (nodes i)) now))))
+
+(l/defprop leaves-leaders-alone?
+  "Whenever a node asked for votes of its own accord, each majority of its members had one that
+  heard no leader at some moment less than an election timeout before."
+  [[past [:vec Did]]]
+  (l/forall [d :in past, m :in (:said d)]
+    (l/implies (own-request? m)
+      (l/forall [others [:vec :i32]]
+        (l/implies (l/forall [v :in others] (l/in? v (:members d)))
+                   (= (core/majority? (:members d) others) true)
+          (l/exists [v :in others]
+            (heard-no-leader-since? past v (+' (-' (:at d) (:timeout d)) 1) (:at d))))))))
+
+(l/defprop waits-for-leaders?
+  "Whoever hears a leader waits its whole timeout from then on."
+  [[nodes [:fn :i32 Timed]] [last [:fn :i32 :i64]] [now Int]]
+  (l/forall [i :i32]
+    (and (<= (last i) now)
+         (a-whole-wait? (last i) (:election-timeout (nodes i)) (:election-deadline (nodes i))))))
+
+(l/defprop orderly?
+  "What holds of the cluster at any time: its questions, promises and requests are in order."
+  [[r Run]]
+  (and (l/forall [i :i32] (and (= (:id (:state ((:nodes r) i))) i) (sane? ((:nodes r) i) (:now r))))
+       (l/forall [d :in (:past r)] (<= (:at d) (:now r)))
+       (waits-for-leaders? (:nodes r) (:last r) (:now r))
+       (known-questions? (:past r) (:nodes r))
+       (honest-promises? (:past r))
+       (counted-promises? (:past r) (:nodes r) (:now r))
+       (leaves-leaders-alone? (:past r))))
+
+(l/deflemma a-start-is-sane
+  [[n Timed] [i :i32] [now :nat]]
+  (l/given [starts (just-started? n i now)]
+    (and (= (:id (:state n)) i) (sane? n now)
+         (= (:votes (:pre-vote n)) []) (= (:round (:pre-vote n)) (+ now 1))))
+  {:proof
+   [(l/obtain [id waits pv since] := starts)
+    (l/refine [id ?_ (by (l/simp [pv protocol/first-pre-vote protocol/no-pre-vote])) (by (l/simp [pv protocol/first-pre-vote protocol/no-pre-vote]))])
+    (l/unfold sane?)
+    (l/simp [pv protocol/first-pre-vote protocol/no-pre-vote since waits])
+    l/omega]})
+
+(l/deflemma a-new-cluster-is-orderly
+  [[r Run]]
+  (l/given [new (new-cluster? r)]
+    (orderly? r)
+    {:proof
+     [(l/obtain [nothing starts] := new)
+      (l/refine [(fn [i] ?_) ?_ (fn [i] ?_) ?_ ?_ ?_ ?_])
+      [(l/obtain [id sane _ _] := (a-start-is-sane _ i _ (And/left (starts i))))
+       (l/exact [id sane])]
+      [(l/rw [nothing]) (l/intro d d-in) (l/simp :at d-in)]
+      [(l/obtain [[_ _ _ since] before] := (starts i))
+       (l/refine [before ?_])
+       (l/unfold a-whole-wait?)
+       l/omega]
+      [(l/rw [nothing]) (l/intro d d-in) (l/simp :at d-in)]
+      [(l/rw [nothing]) (l/intro d d-in) (l/simp :at d-in)]
+      [(l/intro i v v-in)
+       (l/obtain [_ _ none _] := (a-start-is-sane _ i _ (And/left (starts i))))
+       (l/rw [none] :at v-in)
+       (l/simp :at v-in)]
+      [(l/rw [nothing]) (l/intro d d-in) (l/simp :at d-in)]]}))
+
+(l/deflemma sane-later
+  [[n Timed] [now Int] [later Int]]
+  (l/given [sane (sane? n now)
+            on [(<= now later) "time goes on"]]
+    (sane? n later)
+    {:proof
+     [(l/obtain [waits past asking idle members] := sane)
+      (l/refine [waits (by l/omega) ?_ idle members])
+      (l/intro asks)
+      (l/obtain [due begun before follows member] := (asking asks))
+      (l/exact [(by l/omega) (by l/omega) before follows member])]}))
+
+(l/deflemma waiting-is-orderly
+  "Time goes on, and no node does anything."
+  [[r Run] [now :nat]]
+  (l/given [so-far (orderly? r)
+            on [(<= (:now r) now) "time goes on"]]
+    (orderly? {:now now :nodes (:nodes r) :last (:last r) :past (:past r)})
+    {:proof
+     [(l/obtain [nodes times waits questions promises votes alone] := so-far)
+      (l/refine [(fn [i] ?_) ?_ (fn [i] [(by (l/have before := (And/left (waits i))) (l/simp) l/omega) (And/right (waits i))]) questions promises ?_ alone])
+      [(l/obtain [id sane] := (nodes i))
+       (l/exact [id (sane-later _ _ _ sane (by l/omega))])]
+      [(l/intro d d-in) (l/have before := (times d d-in)) (l/simp) l/omega]
+      [(l/intro i v v-in)
+       (l/obtain (or own [d d-in is none since until]) := (votes i v v-in))
+       [(l/exact (Or/left own))]
+       [(l/exact (Or/right [d d-in is none since (by (l/simp) l/omega)]))]]]}))
+
+(l/deflemma a-restart-is-a-start
+  [[i :i32] [a Act] [now :nat]]
+  (just-started? (starts-again i a now) i now)
+  {:proof
+   [(l/unfold just-started? starts-again)
+    (l/simp)
+    l/omega]})
+
+(l/deflemma restarting-is-orderly
+  "A node starts again. No question that it asked before has the number of its next one."
+  [[r Run] [i :i32] [n Timed] [now :nat]]
+  (l/given [so-far (orderly? r)
+            on [(<= (:now r) now) "time goes on"]
+            starts (just-started? n i now)]
+    (orderly? {:now now :nodes (with-node (:nodes r) i n) :last (:last r) :past (:past r)})
+    {:proof
+     [(l/obtain [nodes times waits questions promises votes alone] := so-far)
+      (l/obtain [id sane none first] := (a-start-is-sane n i now starts))
+      (l/refine [(fn [j] ?_) ?_ (fn [j] ?_) ?_ promises ?_ alone])
+      [(l/simp [with-node])
+       (l/if [is (= j i)]
+         [(l/simp [is id]) (l/exact sane)]
+         [(l/obtain [id2 sane2] := (nodes j))
+          (l/simp [is])
+          (l/exact [id2 (sane-later _ _ _ sane2 (by l/omega))])])]
+      [(l/intro d d-in) (l/have before := (times d d-in)) (l/simp) l/omega]
+      [(l/obtain [before wait] := (waits j))
+       (l/obtain [_ _ _ since] := starts)
+       (l/refine [(by (l/simp) l/omega) ?_])
+       (l/simp [with-node])
+       (l/if [is (= j i)]
+         [(l/simp [is a-whole-wait? since]) (l/rw [is] :at before) l/omega]
+         [(l/simp [is]) (l/exact wait)])]
+      [(l/intro d d-in m m-in asks)
+       (l/obtain [began known same] := (questions d d-in m m-in asks))
+       (l/have before := (times d d-in))
+       (l/simp [with-node])
+       (l/if [is (= (:from m) i)]
+         [(l/simp [is first])
+          (l/refine [began (by l/omega) (fn [no] ?_)])
+          l/omega]
+         [(l/simp [is]) (l/exact [began known same])])]
+      [(l/intro j v v-in)
+       (l/simp [with-node] :at v-in)
+       (l/simp [with-node])
+       (l/if [is (= j i)]
+         [(l/simp [is none] :at v-in)]
+         [(l/simp [is] :at v-in)
+          (l/simp [is])
+          (l/obtain (or own [d d-in who hears since until]) := (votes j v v-in))
+          [(l/exact (Or/left own))]
+          [(l/exact (Or/right [d d-in who hears since (by l/omega)]))]])]]}))
+
+(l/defprop comes-to?
+  "If the act takes a message, somebody sent it to the node `i` before."
+  [[r Run] [i :i32] [a Act] [msg Message]]
+  (l/implies (= (:what a) :message)
+    (and (= (:to msg) i)
+         (l/exists [d :in (:past r)] (l/in? msg (:said d))))))
+
+(l/defprop an-act-of?
+  "The node `i` did `done` at the time `now`, and it is fair."
+  [[r Run] [i :i32] [a Act] [msg Message] [now :nat] [done Done]]
+  (and (orderly? r)
+       (<= (:now r) now)
+       (runs? now)
+       (comes-to? r i a msg)
+       (fair? ((:nodes r) i) a msg now done)))
+
+(l/deflemma what-was-said
+  "The messages of an act that are about votes are fair words."
+  [[n Timed] [a Act] [msg Message] [now Int] [done Done]]
+  (l/given [fair (fair? n a msg now done)]
+    (l/forall [m :in (mapcat :msgs (:events done))]
+      (l/implies (= (about-votes? m) true) (fair-word? n a msg now done m)))
+    {:proof
+     [(l/obtain [_ _ _ _ _ _ words] := fair)
+      (l/intro m m-in about)
+      (l/apply (words m))
+      (l/unfold talk)
+      (l/exact (Iff/backward List/mem-filter [m-in about]))]}))
+
+(l/deflemma its-questions-are-known
+  [[r Run] [i :i32] [a Act] [msg Message] [now :nat] [done Done]]
+  (l/given [does (an-act-of? r i a msg now done)]
+    (known-questions? (:past (after-act r i a msg now done)) (:nodes (after-act r i a msg now done)))
+    {:proof
+     [(l/obtain [[nodes times _ questions _ _ _] on clock comes fair] := does)
+      (l/have words := (what-was-said _ _ _ _ _ fair))
+      (l/obtain [_ _ sane _ goes-on _ _] := fair)
+      (l/obtain [_ _ asking _ _] := sane)
+      (l/obtain [id _] := (nodes i))
+      (l/unfold after-act known-questions?)
+      (l/simp :only [])
+      (l/intro d d-in m m-in asks)
+      (l/simp :only [List/mem-append List/mem-singleton] :at d-in)
+      (l/obtain (or before is) := d-in)
+      [(l/obtain [began known same] := (questions d before m m-in asks))
+       (l/refine [began ?_ ?_])
+       [(l/simp [with-node])
+        (l/if [own (= (:from m) i)]
+          [(l/simp [own])
+           (l/rw [own] :at [known same])
+           (l/unfold goes-on-asking? :at goes-on)
+           l/grind]
+          [(l/simp [own]) (l/exact known)])]
+       [(l/simp [with-node])
+        (l/if [own (= (:from m) i)]
+          [(l/simp [own])
+           (l/rw [own] :at [known same])
+           (l/unfold goes-on-asking? :at goes-on)
+           (l/intro number)
+           l/grind]
+          [(l/simp [own]) (l/exact same)])]]
+      [(l/subst is)
+       (l/obtain [said _ _] := (words m m-in (by (l/unfold question? :at asks) (l/simp [about-votes? asks]))))
+       (l/obtain [from number active] := (said asks))
+       (l/obtain [due begun _ _ _] := (asking active))
+       (l/have own (= (:from m) i) :by [(l/rw [from]) (l/exact id)])
+       (l/simp [with-node own number])
+       (l/exact [(by l/omega) active due])]]}))
+
+(l/deflemma who-waited-heard-none
+  "A node that waited for as long as raft.server lets it led nobody, and no leader was heard
+  within its timeout."
+  [[r Run] [i :i32] [now :nat]]
+  (l/given [waits (waits-for-leaders? (:nodes r) (:last r) (:now r))
+            clock (runs? now)
+            nobody (hears-nobody? ((:nodes r) i) now)]
+    (= (hears-its-leader? ((:nodes r) i) ((:last r) i) now) false)
+    {:proof
+     [(l/obtain [follows due] := nobody)
+      (l/obtain [_ wait] := (waits i))
+      (l/unfold a-whole-wait? :at wait)
+      (l/unfold runs? :at clock)
+      (l/simp [hears-its-leader? follows])
+      l/omega]}))
+
+(l/deflemma its-promises-are-honest
+  [[r Run] [i :i32] [a Act] [msg Message] [now :nat] [done Done]]
+  (l/given [does (an-act-of? r i a msg now done)]
+    (honest-promises? (:past (after-act r i a msg now done)))
+    {:proof
+     [(l/obtain [[nodes times waits _ promises _ _] on clock comes fair] := does)
+      (l/have words := (what-was-said _ _ _ _ _ fair))
+      (l/obtain [id _] := (nodes i))
+      (l/unfold after-act honest-promises?)
+      (l/intro d d-in m m-in yes)
+      (l/simp :only [List/mem-append List/mem-singleton] :at d-in)
+      (l/obtain (or before is) := d-in)
+      [(l/obtain [none from [d2 d2-in q q-in asks to number earlier]] := (promises d before m m-in yes))
+       (l/refine [none from [d2 ?_ q q-in asks to number earlier]])
+       (l/exact (Iff/backward List/mem-append (Or/left d2-in)))]
+      [(l/subst is)
+       (l/obtain [kind granted] := yes)
+       (l/obtain [_ said _] := (words m m-in (by (l/simp [about-votes? kind]))))
+       (l/obtain [none message asked from to number] := (said kind granted))
+       (l/obtain [mine [d2 d2-in there]] := (comes message))
+       (l/refine [(who-waited-heard-none r i now waits clock none) (by (l/simp) (l/rw [from]) (l/exact id)) [d2 ?_ msg there asked (Eq/symm to) (Eq/symm number) ?_]])
+       [(l/exact (Iff/backward List/mem-append (Or/left d2-in)))]
+       [(l/have before := (times d2 d2-in)) (l/simp) l/omega]]]}))
+
+(l/deflemma more-was-heard
+  "What a node didn't hear stays so when others do more."
+  [[past [:vec Did]] [d Did] [v :i32] [since Int] [until Int] [later Int]]
+  (l/given [none (heard-no-leader-since? past v since until)
+            on [(<= until later) "time goes on"]]
+    (heard-no-leader-since? (conj past d) v since later)
+    {:proof
+     [(l/obtain [d2 d2-in is none since until] := none)
+      (l/exact [d2 (Iff/backward List/mem-append (Or/left d2-in)) is none since (by l/omega)])]}))
+
+(l/deflemma a-promise-is-from-its-time
+  "Who promised the node its vote heard no leader at some moment since the node asks."
+  [[r Run] [i :i32] [a Act] [msg Message] [now :nat] [done Done]]
+  (l/given [does (an-act-of? r i a msg now done)]
+    (l/forall [v :i32]
+      (l/implies (promised? ((:nodes r) i) a msg v)
+        (or (= v i) (heard-no-leader-since? (:past r) v (:election-deadline ((:nodes r) i)) (:now r)))))
+    {:proof
+     [(l/obtain [[nodes times _ questions promises votes _] on clock comes _] := does)
+      (l/obtain [id _] := (nodes i))
+      (l/intro v is)
+      (l/obtain (or own counted [from [message kind granted active number]]) := is)
+      [(l/exact (Or/left (Eq/trans own id)))]
+      [(l/exact (votes i v counted))]
+      [(l/obtain [mine [d d-in there]] := (comes message))
+       (l/obtain [none sender [d2 d2-in q q-in asks to number2 earlier]] := (promises d d-in msg there [kind granted]))
+       (l/obtain [_ _ since] := (questions d2 d2-in q q-in asks))
+       (l/have own (= (:from q) i) :by [(l/rw [to]) (l/exact mine)])
+       (l/rw [own] :at since)
+       (l/obtain [_ begun] := (since (Eq/trans number2 number)))
+       (l/have before := (times d d-in))
+       (l/exact (Or/right [d d-in (Eq/symm (Eq/trans from sender)) none (by l/omega) before]))]]}))
+
+(l/deflemma its-votes-are-promised
+  [[r Run] [i :i32] [a Act] [msg Message] [now :nat] [done Done]]
+  (l/given [does (an-act-of? r i a msg now done)]
+    (counted-promises? (:past (after-act r i a msg now done)) (:nodes (after-act r i a msg now done)) now)
+    {:proof
+     [(l/have promised := (a-promise-is-from-its-time r i a msg now done does))
+      (l/obtain [[nodes _ _ _ _ votes _] on clock _ fair] := does)
+      (l/obtain [_ _ _ _ _ counts _] := fair)
+      (l/obtain [id _] := (nodes i))
+      (l/unfold after-act)
+      (l/intro j v v-in)
+      (l/simp [with-node] :at v-in)
+      (l/simp [with-node])
+      (l/if [is (= j i)]
+        [(l/simp [is] :at v-in)
+         (l/simp [is])
+         (l/obtain (or own [_ since is-promised]) := (counts v v-in))
+         [(l/exact (Or/left (Eq/trans own id)))]
+         [(l/rw [since])
+          (l/obtain (or own none) := (promised v is-promised))
+          [(l/exact (Or/left own))]
+          [(l/exact (Or/right (more-was-heard _ _ _ _ _ _ none (by l/omega))))]]]
+        [(l/simp [is] :at v-in)
+         (l/simp [is])
+         (l/obtain (or own none) := (votes j v v-in))
+         [(l/exact (Or/left own))]
+         [(l/exact (Or/right (more-was-heard _ _ _ _ _ _ none (by l/omega))))]])]}))
+
+(l/deflemma the-last-one-heard-none
+  [[past [:vec Did]] [d Did] [v :i32] [since Int] [until Int]]
+  (l/given [who [(= (:node d) v) "the node did it"]
+            none [(= (:heard-leader? d) false) "it heard no leader"]
+            after [(<= since (:at d)) "it was after `since`"]
+            before [(<= (:at d) until) "it was before `until`"]]
+    (heard-no-leader-since? (conj past d) v since until)
+    {:proof [(l/exact [d (Iff/backward List/mem-append (Or/right (Iff/backward List/mem-singleton rfl))) who none after before])]}))
+
+(l/deflemma its-requests-leave-leaders-alone
+  [[r Run] [i :i32] [a Act] [msg Message] [now :nat] [done Done]]
+  (l/given [does (an-act-of? r i a msg now done)]
+    (leaves-leaders-alone? (:past (after-act r i a msg now done)))
+    {:proof
+     [(l/have promised := (a-promise-is-from-its-time r i a msg now done does))
+      (l/obtain [[nodes _ waits _ _ _ alone] on clock _ fair] := does)
+      (l/have words := (what-was-said _ _ _ _ _ fair))
+      (l/obtain [_ same _ _ _ _ _] := fair)
+      (l/obtain [id [long _ _ _ _]] := (nodes i))
+      (l/unfold after-act)
+      (l/intro d d-in m m-in asks others inside many)
+      (l/simp :only [List/mem-append List/mem-singleton] :at d-in)
+      (l/obtain (or before is) := d-in)
+      [(l/obtain [v v-in none] := (alone d before m m-in asks others inside many))
+       (l/exact [v v-in (more-was-heard _ _ _ _ _ _ none (by l/omega))])]
+      [(l/subst is)
+       (l/obtain [kind number] := asks)
+       (l/obtain [_ _ said] := (words m m-in (by (l/simp [about-votes? kind number]))))
+       (l/obtain [none members [voters enough each]] := (said kind))
+       (l/simp :at inside)
+       (l/simp :at many)
+       (l/rw [members] :at [inside many])
+       (l/obtain [v v-in there] := (qs/majority-quorums-intersect (:peers (:state ((:nodes r) i))) others voters
+                                     inside (fn [x x-in] (And/left (each x x-in))) many enough))
+       (l/refine [v v-in ?_])
+       (l/obtain [_ (or own [lately is-promised])] := (each v there))
+       [(l/rw [own id])
+        (l/exact (the-last-one-heard-none _ _ _ _ _ rfl (who-waited-heard-none r i now waits clock none) (by (l/simp) l/omega) (by (l/simp))))]
+       [(l/obtain (or own since) := (promised v is-promised))
+        [(l/rw [own])
+         (l/exact (the-last-one-heard-none _ _ _ _ _ rfl (who-waited-heard-none r i now waits clock none) (by (l/simp) l/omega) (by (l/simp))))]
+        [(l/obtain [d2 d2-in who hears after until] := since)
+         (l/exact [d2 (Iff/backward List/mem-append (Or/left d2-in)) who hears (by (l/simp) l/omega) (by (l/simp) l/omega)])]]]]}))
+
+(l/deflemma acting-is-orderly
+  [[r Run] [i :i32] [a Act] [msg Message] [now :nat] [done Done]]
+  (l/given [does (an-act-of? r i a msg now done)]
+    (orderly? (after-act r i a msg now done))
+    {:proof
+     [(l/have questions := (its-questions-are-known r i a msg now done does))
+      (l/have promises := (its-promises-are-honest r i a msg now done does))
+      (l/have votes := (its-votes-are-promised r i a msg now done does))
+      (l/have alone := (its-requests-leave-leaders-alone r i a msg now done does))
+      (l/obtain [[nodes times waits _ _ _ _] on clock _ [same-id same sane wait _ _ _]] := does)
+      (l/refine [(fn [j] ?_) ?_ (fn [j] ?_) questions promises votes alone])
+      [(l/simp [after-act with-node])
+       (l/obtain [id2 sane2] := (nodes j))
+       (l/if [is (= j i)]
+         [(l/rw [is] :at id2)
+          (l/simp [is])
+          (l/exact [(Eq/trans same-id id2) sane])]
+         [(l/simp [is])
+          (l/exact [id2 (sane-later _ _ _ sane2 (by l/omega))])])]
+      [(l/unfold after-act)
+       (l/intro d d-in)
+       (l/simp :only [List/mem-append List/mem-singleton] :at d-in)
+       (l/obtain (or before is) := d-in)
+       [(l/have earlier := (times d before)) (l/simp) l/omega]
+       [(l/subst is) (l/simp)]]
+      [(l/obtain [before long] := (waits j))
+       (l/obtain [heard not-less] := wait)
+       (l/simp [after-act with-node a-whole-wait?])
+       (l/unfold a-whole-wait? :at long)
+       (l/if [is (= j i)]
+         [(l/rw [is] :at [before long])
+          (l/if [from (= (from-leader? (:state ((:nodes r) i)) a msg) true)]
+            [(l/have whole := (heard from))
+             (l/simp [is from same])
+             l/omega]
+            [(l/simp [is from same])
+             l/omega])]
+         [(l/simp [is])
+          l/omega])]]}))
+
+;; ---------------------------------------------------------------------------
+;; A leader that is heard is left alone
+;; ---------------------------------------------------------------------------
+
+(l/deflemma the-next-is-orderly
+  [[w :world] [r Run] [a Act]]
+  (l/given [so-far (orderly? r)
+            clock (runs? (+ (:now r) (:wait a)))]
+    (orderly? (next-run w r a))
+    {:proof
+     [(l/have known := so-far)
+      (l/obtain [nodes _ _ _ _ _ _] := known)
+      (l/obtain [_ sane] := (nodes (:node a)))
+      (l/unfold next-run)
+      l/dsimp
+      (l/if [again (= (:what a) :restart)]
+        [(l/simp :only [again ite-true])
+         (l/exact (restarting-is-orderly r (:node a) _ _ so-far (by l/omega) (a-restart-is-a-start (:node a) a _)))]
+        [(l/simp :only [again ite-false])
+         (l/if [nothing (and (= (:what a) :message) (<= (count (mail (:past r) (:node a))) (:pick a)))]
+           [(l/simp :only [nothing ite-true])
+            (l/exact (waiting-is-orderly r _ so-far (by l/omega)))]
+           [(l/simp :only [nothing ite-false])
+            (l/apply (acting-is-orderly r (:node a) a _ _ _))
+            (l/refine [so-far (by l/omega) clock ?_
+                       (every-act-is-fair w _ a _ _ (sane-later _ _ _ sane (by l/omega)) clock)])
+            (l/intro comes)
+            (l/have there (< (:pick a) (count (mail (:past r) (:node a))))
+              :by [(l/simp [comes] :at nothing) l/omega])
+            (l/have it (l/in? (nth (mail (:past r) (:node a)) (:pick a)) (mail (:past r) (:node a)))
+              :by [(l/simp [List/nth-by-lookup (List/lookup-inside there) (List/nth-is-in there)])])
+            (l/unfold mail :at it)
+            (l/obtain [said to] := (Iff/forward List/mem-filter it))
+            (l/simp :at to)
+            (l/refine [to ?_])
+            (l/exact (Iff/forward List/mem-flatMap said))])])]}))
+
+(l/deflemma time-goes-on
+  [[w :world] [acts [:vec Act]] [r Run]]
+  (<= (:now r) (:now (run w r acts)))
+  {:proof
+   [(l/unfold run)
+    (l/induction acts :generalizing [r] :ih ih
+      [] (l/simp)
+      [a & more]
+      [(l/simp :only [List/foldl])
+       (l/have next (<= (:now r) (:now (next-run w r a)))
+         :by [(l/unfold next-run after-act) l/dsimp l/split [(l/simp)] [l/split [(l/simp)] [(l/simp)]]])
+       (l/have rest := (ih (next-run w r a)))
+       l/omega])]})
+
+(l/deflemma a-run-is-orderly
+  [[w :world] [acts [:vec Act]] [r Run]]
+  (l/given [so-far (orderly? r)
+            clock (runs? (:now (run w r acts)))]
+    (orderly? (run w r acts))
+    {:proof
+     [(l/induction acts :generalizing [r] :ih ih
+        [] (l/exact so-far)
+        [a & more]
+        [(l/have rest := (time-goes-on w more (next-run w r a)))
+         (l/have step (= (run w r (cons a more)) (run w (next-run w r a) more)) :by [l/rfl])
+         (l/rw [step] :at clock)
+         (l/rw [step])
+         (l/have now (= (:now (next-run w r a)) (+ (:now r) (:wait a)))
+           :by [(l/unfold next-run after-act) l/dsimp l/split [l/rfl] [l/split [l/rfl] [l/rfl]]])
+         (l/apply (ih _))
+         [(l/apply (the-next-is-orderly w r a so-far))
+          (l/unfold runs? :at clock)
+          (l/unfold runs?)
+          l/omega]
+         [(l/exact clock)]])]}))
+
+(l/defthm a-leader-that-is-heard-is-left-alone
+  "However late, however often and in whatever order messages come, and however often nodes
+  stop and start again: when a node asks for votes, and no leader told it to, each majority of
+  its members has one that heard no leader at some moment less than an election timeout before.
+  So while a majority hears a leader, no node takes the others to a new term. A node hears a
+  leader when it leads itself, or when it got something from a leader of its term, or of a
+  later one, less than its own timeout ago.
+
+  The run is of raft.server's own code: any number of acts of any nodes, with any time in
+  between. A node takes any message that was ever sent to it, its timer fires, somebody asks it
+  for something, or it starts again with whatever is on its disk, and with any timeout."
+  [[w :world] [r Run] [acts [:vec Act]]]
+  (l/given [new (new-cluster? r)
+            clock (runs? (:now (run w r acts)))]
+    (l/forall [d :in (:past (run w r acts)), m :in (:said d)]
+      (l/implies (own-request? m)
+        (l/forall [others [:vec :i32]]
+          (l/implies (l/forall [v :in others] (l/in? v (:members d)))
+                     (= (core/majority? (:members d) others) true)
+            (l/exists [v :in others, d2 :in (:past (run w r acts))]
+              (and (= (:node d2) v)
+                   (= (:heard-leader? d2) false)
+                   (<= (:at d2) (:at d))
+                   (< (:at d) (+' (:at d2) (:timeout d)))))))))
+    {:proof
+     [(l/obtain [_ _ _ _ _ _ alone] := (a-run-is-orderly w acts r (a-new-cluster-is-orderly r new) clock))
+      (l/intro d d-in m m-in asks others inside many)
+      (l/obtain [v v-in [d2 d2-in who none since until]] := (alone d d-in m m-in asks others inside many))
+      (l/exact [v v-in d2 d2-in who none until (by l/omega)])]}))
+
+
+(l/defmutant old-promises-count
+  "A node counts a promise however long it asks already."
+  server/promises-old?
+  {(>= ((:clock server)) (+' (deref (:election-deadline server)) (:election-timeout server))) false}
+  {:noticed-by [a-leader-that-is-heard-is-left-alone]})
+
+(l/defmutant a-leader-hears-no-leader
+  "A leader says that it would vote for another, as nobody sends it entries."
+  server/hears-leader?
+  {(= (:role (deref (:state server))) :leader) false}
+  {:noticed-by [a-leader-that-is-heard-is-left-alone]})
+
+(l/defmutant questions-keep-their-number
+  "A node that heard a leader asks the next time with the same number as before."
+  protocol/clear-pre-vote
+  {(inc (:round pv)) (:round pv)}
+  {:noticed-by [a-leader-that-is-heard-is-left-alone]})
+
+(l/defmutant numbers-begin-anew
+  "A node that starts again numbers its questions from 0."
+  protocol/first-pre-vote
+  {(inc now) 0}
+  {:noticed-by [a-leader-that-is-heard-is-left-alone]})
+
+(l/defmutant any-promise-counts
+  "A node counts a promise for a question that it asked before."
+  protocol/record-pre-vote
+  {(= (get msg :round 0) (:round pv)) true}
+  {:noticed-by [a-leader-that-is-heard-is-left-alone]})
+
+(l/defmutant entries-are-no-sign-of-life
+  "What the leader of its own term sends makes a node wait no longer."
+  server/should-reset-deadline?
+  {(>= msg-term old-term) (> msg-term old-term)}
+  {:noticed-by [a-leader-that-is-heard-is-left-alone]})

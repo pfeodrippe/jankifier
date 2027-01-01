@@ -1,0 +1,1043 @@
+(ns db.proof.json
+  "What a client of the HTTP door (db.http-kv) hears is what the database has. A key or a value
+  whose bytes are UTF-8 is a JSON string that says the same text, and any other says each byte in
+  hex. And what the client writes into a query is what the database is asked for."
+  (:require [clojure.string :as str]
+            [db.http-kv :as http-kv]
+            [db.proof.ergonomics]
+            [jank2lean :as l :refer [<- by ?_]]
+            [lean.and :as And]
+            [lean.char :as Char]
+            [lean.core :as lean :refer [Int]]
+            [lean.eq :as Eq]
+            [lean.false :as False]
+            [lean.iff :as Iff]
+            [lean.int :as Int]
+            [lean.list :as List]
+            [lean.nat :as Nat]
+            [lean.option :as Option]
+            [lean.or :as Or]
+            [lean.string :as String]
+            [raft.bin :as bin]
+            [raft.proof.bytes :as bytes]))
+
+;; ---------------------------------------------------------------------------
+;; UTF-8 (RFC 3629, section 3)
+;; ---------------------------------------------------------------------------
+
+(l/defprop a-point?
+  "Whether `p` is a code point that text can have: any but the surrogates."
+  [[p :nat]]
+  (or (< p 55296) (and (< 57343 p) (< p 1114112))))
+
+(l/defspec point-bytes
+  "The bytes of the code point `p`."
+  [[p :nat]] :string
+  (cond
+    (< p 128)   (bin/byte-str p)
+    (< p 2048)  (str (bin/byte-str (+ 192 (quot p 64))) (bin/byte-str (+ 128 (mod p 64))))
+    (< p 65536) (str (bin/byte-str (+ 224 (quot p 4096))) (bin/byte-str (+ 128 (mod (quot p 64) 64)))
+                     (bin/byte-str (+ 128 (mod p 64))))
+    :else       (str (bin/byte-str (+ 240 (quot p 262144))) (bin/byte-str (+ 128 (mod (quot p 4096) 64)))
+                     (bin/byte-str (+ 128 (mod (quot p 64) 64))) (bin/byte-str (+ 128 (mod p 64))))))
+
+(l/defspec utf8
+  "The bytes of the text with the code points `points`."
+  [[points [:vec :nat]]] :string
+  (str/join (mapv (fn [p] (point-bytes p)) points)))
+
+(l/defprop text?
+  "Whether text can have all of `points`."
+  [[points [:vec :nat]]]
+  (l/forall [p :in points] (a-point? p)))
+
+;; ---------------------------------------------------------------------------
+;; JSON strings (RFC 8259, section 7)
+;; ---------------------------------------------------------------------------
+
+(defn digit-value
+  "The value of the hex digit with the code point `p`, or 16 when it is none."
+  [p]
+  (cond
+    (and (<= 48 p) (<= p 57))  (- p 48)
+    (and (<= 65 p) (<= p 70))  (- p 55)
+    (and (<= 97 p) (<= p 102)) (- p 87)
+    :else 16))
+(l/defschema digit-value [[p :i64]] :i64)
+
+(defn behind-a-backslash
+  "The code point that a backslash and `p` stand for, or -1."
+  [p]
+  (cond
+    (= p 34) 34
+    (= p 92) 92
+    (= p 47) 47
+    (= p 98) 8
+    (= p 102) 12
+    (= p 110) 10
+    (= p 114) 13
+    (= p 116) 9
+    :else -1))
+(l/defschema behind-a-backslash [[p :i64]] :i64)
+
+(defn four-digits
+  "The code point that the four hex digits at the start of `text` say, or -1. (Surrogates are
+  half a code point, and said to be none: who writes them may not be read.)"
+  [text]
+  (let [a (digit-value (nth text 0 0))
+        b (digit-value (nth text 1 0))
+        c (digit-value (nth text 2 0))
+        d (digit-value (nth text 3 0))
+        p (+ (* 4096 a) (* 256 b) (* 16 c) d)]
+    (if (and (< a 16) (< b 16) (< c 16) (< d 16) (or (< p 55296) (< 57343 p)))
+      p
+      -1)))
+(l/defschema four-digits [[text [:vec :i64]]] :i64)
+
+(defn json-says
+  "The code points that a JSON string says. `text` has the ones it is written with, from behind
+  its first quote on, and `said` is what was read before. nil when it isn't one."
+  [text said]
+  (let [p (nth text 0 0)
+        q (nth text 1 0)]
+    (cond
+      (empty? text) nil
+      (= p 34) (if (= (count text) 1) said nil)
+      (< p 32) nil
+      (not= p 92) (recur (vec (drop 1 text)) (conj said p))
+      (and (= q 117) (>= (four-digits (vec (drop 2 text))) 0))
+      (recur (vec (drop 6 text)) (conj said (four-digits (vec (drop 2 text)))))
+      (>= (behind-a-backslash q) 0) (recur (vec (drop 2 text)) (conj said (behind-a-backslash q)))
+      :else nil)))
+(l/defschema json-says [[text [:vec :i64]] [said [:vec :i64]]] [:maybe [:vec :i64]])
+(l/defrecursion-fuel json-says (inc (count text)))
+
+(l/defthm it-reads-json-as-the-rfc-says
+  "Some strings, and some that are none."
+  []
+  (and (= (json-says [97 34] []) (l/some-val [97]))
+       (= (json-says [92 110 92 92 92 34 34] []) (l/some-val [10 92 34]))
+       (= (json-says [92 117 48 48 101 57 233 34] []) (l/some-val [233 233]))
+       (= (json-says [97] []) nil)
+       (= (json-says [97 34 97] []) nil)
+       (= (json-says [10 34] []) nil)
+       (= (json-says [92 120 34] []) nil)
+       (= (json-says [92 117 100 56 48 48 34] []) nil))
+  {:proof [l/decide-kernel]})
+
+;; ---------------------------------------------------------------------------
+;; Text is found to be text
+;; ---------------------------------------------------------------------------
+
+(l/deflemma two-bytes-in-turn
+  [[raw :string] [i :nat] [a :nat] [b :nat] [more :string]]
+  (l/given [a-byte [(< a 256) "a is a byte"]
+            b-byte [(< b 256) "b is a byte"]
+            here (bytes/at? raw i (str (bin/byte-str a) (bin/byte-str b) more))]
+    (and (= (bin/byte-at raw i) a) (= (bin/byte-at raw (+ i 1)) b) (bytes/at? raw (+ i 2) more)))
+  {:proof [(l/rw [String/append-assoc] :at here)
+           (l/obtain [is-a then] := (bytes/the-kind-and-the-rest raw i a _ a-byte here))
+           (l/obtain [is-b others] := (bytes/the-kind-and-the-rest raw (+ i 1) b _ b-byte then))
+           (l/exact [is-a is-b others])]})
+
+(l/deflemma ascii-is-one-byte
+  [[raw :string] [i :nat] [p :nat] [more :string]]
+  (l/given [ascii [(< p 128) "p is an ASCII character"]
+            here (bytes/at? raw i (str (point-bytes p) more))]
+    (and (= (bin/byte-at raw i) p) (bytes/at? raw (+ i 1) more)))
+  {:proof [(l/simp [point-bytes ascii] :at here)
+           (l/exact (bytes/the-kind-and-the-rest raw i p _ (by l/omega) here))]})
+
+(l/deflemma it-takes-one
+  [[b Int]]
+  (= (count (bin/byte-str b)) 1)
+  {:proof [(l/simp [bin/byte-str bytes/byte-str])]})
+
+(l/deflemma other-text-is-found
+  "A code point beyond ASCII is taken for as many bytes as it has."
+  [[raw :string] [i :nat] [p :nat] [more :string]]
+  (l/given [fine (a-point? p)
+            beyond [(<= 128 p) "p is no ASCII character"]
+            here (bytes/at? raw i (str (point-bytes p) more))]
+    (and (<= 128 (bin/byte-at raw i))
+         (= (http-kv/utf8-seq-len-at raw i (count raw)) (count (point-bytes p)))
+         (<= 2 (count (point-bytes p)))
+         (= (subs raw i (+ i (count (point-bytes p)))) (point-bytes p))
+         (bytes/at? raw (+ i (count (point-bytes p))) more)))
+  {:proof [(l/obtain [itself others] := (bytes/at-one-after-the-other raw i _ _ here))
+           (l/have fits := (And/left itself))
+           (l/have is := (And/right itself))
+           (l/have no-ascii (not (< p 128)) :by [l/omega])
+           (l/unfold a-point? :at fine)
+           (l/if [two (< p 2048)]
+             [(l/have made (= (point-bytes p) (str (bin/byte-str (+ 192 (quot p 64))) (bin/byte-str (+ 128 (mod p 64)))))
+                :by [(l/simp [point-bytes no-ascii two])])
+              (l/have long (= (count (point-bytes p)) 2) :by [(l/simp [made it-takes-one])])
+              (l/rw [made] :at here)
+              (l/obtain [b0 b1 _] := (two-bytes-in-turn raw i (+ 192 (quot p 64)) (+ 128 (mod p 64)) more (by l/omega) (by l/omega) here))
+              (l/refine [(by (l/rw [b0]) l/omega) ?_ (by l/omega) is others])
+              (l/rw [long] :at fits)
+              (l/simp :only [http-kv/utf8-seq-len-at http-kv/utf8-cont-byte? b0 b1 long])
+              (l/rw [(lean/if-holds (by (l/simp) l/omega))])
+              l/rfl]
+             [(l/if [three (< p 65536)]
+                [(l/have made (= (point-bytes p) (str (str (bin/byte-str (+ 224 (quot p 4096))) (bin/byte-str (+ 128 (mod (quot p 64) 64))))
+                                                      (bin/byte-str (+ 128 (mod p 64)))))
+                   :by [(l/simp [point-bytes no-ascii two three])])
+                 (l/have long (= (count (point-bytes p)) 3) :by [(l/simp [made it-takes-one])])
+                 (l/rw [made String/append-assoc] :at here)
+                 (l/obtain [b0 b1 then] := (two-bytes-in-turn raw i (+ 224 (quot p 4096)) (+ 128 (mod (quot p 64) 64)) _ (by l/omega) (by l/omega) here))
+                 (l/obtain [b2 _] := (bytes/the-kind-and-the-rest raw (+ i 2) (+ 128 (mod p 64)) _ (by l/omega) then))
+                 (l/refine [(by (l/rw [b0]) l/omega) ?_ (by l/omega) is others])
+                 (l/rw [long] :at fits)
+                 (l/have at-2 (= (bin/byte-at raw (+ (l/int i) 2)) (l/int (+ 128 (mod p 64)))) := b2)
+                 (l/simp [http-kv/utf8-seq-len-at http-kv/utf8-cont-byte? b0 b1 at-2 long])
+                 (l/rw [(lean/if-fails (by l/omega)) (lean/if-holds (by l/omega)) (lean/if-holds (by l/omega))])
+                 l/rfl]
+                [(l/have made (= (point-bytes p) (str (str (bin/byte-str (+ 240 (quot p 262144))) (bin/byte-str (+ 128 (mod (quot p 4096) 64))))
+                                                      (str (bin/byte-str (+ 128 (mod (quot p 64) 64))) (bin/byte-str (+ 128 (mod p 64))))))
+                   :by [(l/simp [point-bytes no-ascii two three String/append-assoc])])
+                 (l/have long (= (count (point-bytes p)) 4) :by [(l/simp [made it-takes-one])])
+                 (l/rw [made String/append-assoc] :at here)
+                 (l/obtain [b0 b1 then] := (two-bytes-in-turn raw i (+ 240 (quot p 262144)) (+ 128 (mod (quot p 4096) 64)) _ (by l/omega) (by l/omega) here))
+                 (l/obtain [b2 b3 _] := (two-bytes-in-turn raw (+ i 2) (+ 128 (mod (quot p 64) 64)) (+ 128 (mod p 64)) _ (by l/omega) (by l/omega) then))
+                 (l/refine [(by (l/rw [b0]) l/omega) ?_ (by l/omega) is others])
+                 (l/rw [long] :at fits)
+                 (l/have at-2 (= (bin/byte-at raw (+ (l/int i) 2)) (l/int (+ 128 (mod (quot p 64) 64)))) := b2)
+                 (l/have at-3 (= (bin/byte-at raw (+ (l/int i) 3)) (l/int (+ 128 (mod p 64)))) := b3)
+                 (l/simp [http-kv/utf8-seq-len-at http-kv/utf8-cont-byte? b0 b1 at-2 at-3 long])
+                 (l/rw [(lean/if-fails (by l/omega)) (lean/if-fails (by l/omega)) (lean/if-holds (by l/omega))
+                        (lean/if-holds (by l/omega))])
+                 l/rfl])])]})
+
+(l/defspec said-in-json
+  "How the door writes the code point `p` in a JSON string."
+  [[p :nat]] :string
+  (if (< p 128) (http-kv/json-escape-byte p) (point-bytes p)))
+
+(l/deflemma text-is-written-in-turn
+  "From where the rest of a text starts, each of its code points is written."
+  [[points [:vec :nat]] [depth :nat] [raw :string] [i :nat] [parts [:vec :string]]]
+  (l/given [fine (text? points)
+            here (bytes/at? raw i (utf8 points))
+            to-the-end [(= (+ i (count (utf8 points))) (count raw)) "the rest of the text is all that is left"]
+            enough [(< (count points) depth) "there are more rounds than code points"]]
+    (l/exists [more [:vec :string]]
+      (and (= (l/to-depth depth (http-kv/text-parts raw i parts)) (l/some-val (into parts more)))
+           (= (str/join more) (str/join (mapv (fn [p] (said-in-json p)) points))))))
+  {:proof [(l/induction points :generalizing [depth i parts] :ih ih
+             []         [(l/cases depth)
+                         [(l/simp :at enough)]
+                         [(l/simp [utf8] :at to-the-end)
+                          (l/exact [[] (by (l/simp [http-kv/text-parts to-the-end])) l/rfl])]]
+             [p & more] [(l/cases depth)
+                         [(l/simp :at enough)]
+                         [(l/simp :at enough)
+                          (l/have p-fine := (fine p List/first-is-in))
+                          (l/have are-fine (text? more) :by [(l/intro x x-in) (l/exact (fine x (List/in-rest p x-in)))])
+                          (l/have split (= (utf8 (cons p more)) (str (point-bytes p) (utf8 more))) :by [(l/simp [utf8])])
+                          (l/rw [split] :at [here to-the-end])
+                          (l/simp :only [String/length-append] :at to-the-end)
+                          (l/if [ascii (< p 128)]
+                            [(l/obtain [is-p then] := (ascii-is-one-byte raw i p _ ascii here))
+                             (l/have long (= (count (point-bytes p)) 1) :by [(l/simp [point-bytes ascii it-takes-one])])
+                             (l/obtain [rest gives says] := (ih _ (+ i 1) (conj parts (http-kv/json-escape-byte p)) are-fine then (by l/omega) (by l/omega)))
+                             (l/refine [(cons (http-kv/json-escape-byte p) rest) ?_ ?_])
+                             [(l/have not-the-end (not (<= (l/int (count raw)) (l/int i))) :by [l/omega])
+                              (l/have ascii-too (< (l/int p) 128) :by [l/omega])
+                              (l/simp :at gives)
+                              (l/simp [http-kv/text-parts is-p ascii-too not-the-end gives])]
+                             [(l/simp [says said-in-json ascii])]]
+                            [(l/obtain [b0 long two itself then] := (other-text-is-found raw i p _ p-fine (by l/omega) here))
+                             (l/obtain [rest gives says] := (ih _ (+ i (count (point-bytes p))) (conj parts (point-bytes p)) are-fine then (by l/omega) (by l/omega)))
+                             (l/refine [(cons (point-bytes p) rest) ?_ ?_])
+                             [(l/have not-the-end (not (<= (l/int (count raw)) (l/int i))) :by [l/omega])
+                              (l/have no-ascii (not (< (bin/byte-at raw i) 128)) :by [l/omega])
+                              (l/simp :at gives)
+                              (l/have end (= (l/nat (+ (l/int i) (l/int (count (point-bytes p))))) (+ i (count (point-bytes p)))) :by [l/omega])
+                              (l/simp [http-kv/text-parts long no-ascii not-the-end])
+                              (l/rw [end itself])
+                              (l/exact [(by l/omega) gives])]
+                             [(l/simp [says said-in-json ascii])]])]])]})
+
+(l/deflemma each-takes-a-byte
+  [[points [:vec :nat]]]
+  (<= (count points) (count (utf8 points)))
+  {:proof [(l/induction points :ih ih
+             []         (l/simp)
+             [p & more] [(l/have split (= (utf8 (cons p more)) (str (point-bytes p) (utf8 more))) :by [(l/simp [utf8])])
+                         (l/have one (<= 1 (count (point-bytes p))) :by
+                           [(l/if [ascii (< p 128)]
+                              [(l/simp [point-bytes ascii it-takes-one])]
+                              [(l/if [two (< p 2048)]
+                                 [(l/simp [point-bytes ascii two it-takes-one])]
+                                 [(l/if [three (< p 65536)]
+                                    [(l/simp [point-bytes ascii two three it-takes-one])]
+                                    [(l/simp [point-bytes ascii two three it-takes-one])])])])])
+                         (l/simp :only [split String/length-append List/length-cons])
+                         l/omega])]})
+
+(l/deflemma it-is-at-its-start
+  [[s :string]]
+  (bytes/at? s 0 s)
+  {:proof [(l/simp [bytes/at? subs])
+           (l/apply (Iff/forward String/same-chars-same-string))
+           (l/simp)
+           (l/simp :only [(<- String/length-toList)])
+           (l/exact List/take-length)]})
+
+(l/deflemma text-is-a-json-string
+  [[points [:vec :nat]]]
+  (l/given [fine (text? points)]
+    (= (http-kv/json-str (utf8 points))
+       (str "\"" (str/join (mapv (fn [p] (said-in-json p)) points)) "\"")))
+  {:proof [(l/have no-fewer := (each-takes-a-byte points))
+           (l/have here := (it-is-at-its-start (utf8 points)))
+           (l/obtain [parts gives says] := (text-is-written-in-turn points (+ (count (utf8 points)) 1) (utf8 points) 0 [] fine here (by l/omega) (by l/omega)))
+           (l/have whole (= (http-kv/text-parts (utf8 points) 0 []) (l/some-val parts)) := gives)
+           (l/simp [http-kv/json-str whole says])]})
+
+;; ---------------------------------------------------------------------------
+;; What it says is read back
+;; ---------------------------------------------------------------------------
+
+(l/defspec spelled
+  "The code points that the door writes `p` with."
+  [[p :nat]] [:vec :nat]
+  (if (< p 128) (mapv (fn [c] (Char/toNat c)) (vec (http-kv/json-escape-byte p))) [p]))
+
+(defn read-in-one-step?
+  "Whether the reader takes `text`, the start of a longer one, for `p` and goes on behind it."
+  [text p]
+  (let [q (nth text 1 0)]
+    (cond
+      (= (count text) 1) (and (= text [p]) (<= 32 p) (not= p 34) (not= p 92))
+      (= (count text) 2) (and (= (first text) 92) (not= q 117) (= (behind-a-backslash q) p) (<= 0 p))
+      :else (and (= (count text) 6) (= (first text) 92) (= q 117) (= (four-digits (vec (drop 2 text))) p) (<= 0 p)))))
+(l/defschema read-in-one-step? [[text [:vec :i64]] [p :i64]] :bool)
+
+(l/deflemma ascii-is-spelled-right []
+  (l/forall [p :nat]
+    (l/=> (< p 128)
+          (and (= (read-in-one-step? (mapv (fn [q] (l/int q)) (spelled p)) p) true)
+               (<= 1 (count (spelled p)))
+               (= (utf8 (spelled p)) (http-kv/json-escape-byte p))
+               (l/forall [q :in (spelled p)] (< q 128)))))
+  {:proof [l/decide-kernel]})
+
+(l/deflemma what-it-is-spelled-with-is-text
+  [[points [:vec :nat]]]
+  (l/given [fine (text? points)]
+    (and (= (utf8 (mapcat (fn [p] (spelled p)) points)) (str/join (mapv (fn [p] (said-in-json p)) points)))
+         (text? (mapcat (fn [p] (spelled p)) points))))
+  {:proof [(l/induction points :ih ih
+             []         [(l/exact [l/rfl (fn [q q-in] (by (l/simp :at q-in)))])]
+             [p & more] [(l/have are-fine (text? more) :by [(l/intro x x-in) (l/exact (fine x (List/in-rest p x-in)))])
+                         (l/obtain [says is-text] := (ih are-fine))
+                         (l/have joined (l/forall [a [:vec :nat] b [:vec :nat]] (= (utf8 (into a b)) (str (utf8 a) (utf8 b))))
+                           :by [(l/intro a b) (l/simp [utf8])])
+                         (l/if [ascii (< p 128)]
+                           [(l/obtain [_ _ written small] := (ascii-is-spelled-right p ascii))
+                            (l/refine [?_ ?_])
+                            [(l/simp [joined written says said-in-json ascii])]
+                            [(l/intro q q-in)
+                             (l/simp :at q-in)
+                             (l/rcases q-in [here there])
+                             [(l/have q-small := (small q here)) (l/exact (Or/inl (by l/omega)))]
+                             [(l/exact (is-text q (by (l/simp) (l/exact there))))]]]
+                           [(l/refine [?_ ?_])
+                            [(l/simp [joined says said-in-json spelled ascii])
+                             (l/simp [utf8])
+                             (l/exact says)]
+                            [(l/intro q q-in)
+                             (l/simp [spelled ascii] :at q-in)
+                             (l/rcases q-in [here there])
+                             [(l/rw [here]) (l/exact (fine p List/first-is-in))]
+                             [(l/exact (is-text q (by (l/simp) (l/exact there))))]]])])]})
+
+(l/deflemma one-step-is-enough
+  [[text [:vec :i64]] [p Int] [more [:vec :i64]] [said [:vec :i64]] [depth :nat]]
+  (l/given [right [(= (read-in-one-step? text p) true) "the start of the text says p"]]
+    (= (l/to-depth (inc depth) (json-says (into text more) said))
+       (l/to-depth depth (json-says more (conj said p)))))
+  {:proof [(l/cases text
+             [] [(l/simp [read-in-one-step?] :at right)]
+             [a & text]
+             [(l/cases text
+                [] [(l/simp [read-in-one-step?] :at right)
+                    (l/obtain [is low quote slash] := right)
+                    (l/subst is)
+                    (l/simp [json-says quote slash])
+                    l/omega]
+                [b & text]
+                [(l/cases text
+                   [] [(l/simp [read-in-one-step?] :at right)
+                       (l/obtain [is no-u says there] := right)
+                       (l/simp [json-says is no-u says there])]
+                   [c & text]
+                   [(l/simp [read-in-one-step?] :at right)
+                    (l/obtain [long is u says there] := right)
+                    (l/obtain [d e f only] (l/exists [d Int e Int f Int] (= text [d e f]))
+                      :by [(l/cases text
+                             [] [(l/simp :at long)]
+                             [d & text] [(l/cases text
+                                           [] [(l/simp :at long)]
+                                           [e & text] [(l/cases text
+                                                         [] [(l/simp :at long)]
+                                                         [f & text] [(l/simp :at long)
+                                                                     (l/exact [d e f (by (l/simp [long]))])])])])])
+                    (l/subst only)
+                    (l/have same (= (four-digits (into [c d e f] more)) (four-digits [c d e f])) :by [(l/simp [four-digits])])
+                    (l/simp :at same)
+                    (l/simp [json-says is u same says there])])])])]})
+
+(l/deflemma one-more-is-read
+  [[p :nat] [more [:vec :i64]] [said [:vec :i64]] [depth :nat]]
+  (= (l/to-depth (inc depth) (json-says (into (mapv (fn [q] (l/int q)) (spelled p)) more) said))
+     (l/to-depth depth (json-says more (conj said (l/int p)))))
+  {:proof [(l/if [ascii (< p 128)]
+             [(l/obtain [right _ _ _] := (ascii-is-spelled-right p ascii))
+              (l/exact (one-step-is-enough _ p more said depth right))]
+             [(l/refine (one-step-is-enough _ p more said depth ?_))
+              (l/simp [spelled ascii read-in-one-step?])
+              l/omega])]})
+
+(l/defspec with-a-quote
+  "`points`, and the quote that ends a string."
+  [[points [:vec :nat]]] [:vec :nat]
+  (conj points 34))
+
+(l/deflemma it-is-read-to-its-end
+  [[points [:vec :nat]] [depth :nat] [said [:vec :i64]]]
+  (l/given [enough [(< (count points) depth) "there are more rounds than code points"]]
+    (= (l/to-depth depth (json-says (mapv (fn [q] (l/int q)) (with-a-quote (mapcat (fn [p] (spelled p)) points))) said))
+       (l/some-val (into said (mapv (fn [p] (l/int p)) points)))))
+  {:proof [(l/induction points :generalizing [depth said] :ih ih
+             []         [(l/cases depth)
+                         [(l/simp :at enough)]
+                         [(l/simp [json-says with-a-quote])]]
+             [p & more] [(l/cases depth)
+                         [(l/simp :at enough)]
+                         [(l/simp :at enough)
+                          (l/have then := (ih _ (conj said (l/int p)) enough))
+                          (l/simp :only [with-a-quote List/map-append] :at then)
+                          (l/simp :only [with-a-quote List/flatMap-cons List/map-append List/append-assoc])
+                          (l/rw [one-more-is-read then])
+                          (l/simp)]])]})
+
+(l/deflemma each-is-spelled
+  [[points [:vec :nat]]]
+  (<= (count points) (count (mapcat (fn [p] (spelled p)) points)))
+  {:proof [(l/induction points :ih ih
+             []         (l/simp)
+             [p & more] [(l/have one (<= 1 (count (spelled p))) :by
+                           [(l/if [ascii (< p 128)]
+                              [(l/obtain [_ long _ _] := (ascii-is-spelled-right p ascii)) (l/exact long)]
+                              [(l/simp [spelled ascii])])])
+                         (l/simp :only [List/flatMap-cons List/length-append List/length-cons])
+                         l/omega])]})
+
+(l/defthm text-comes-out-as-text
+  "A key or a value that is UTF-8 is a JSON string, itself of UTF-8, which says the same text."
+  [[points [:vec :nat]]]
+  (l/given [fine (text? points)]
+    (l/exists [written [:vec :nat]]
+      (and (text? written)
+           (= (http-kv/json-str (utf8 points)) (str "\"" (utf8 written)))
+           (= (json-says (mapv (fn [q] (l/int q)) written) []) (l/some-val (mapv (fn [p] (l/int p)) points))))))
+  {:proof [(l/obtain [says is-text] := (what-it-is-spelled-with-is-text points fine))
+           (l/have as-many := (each-is-spelled points))
+           (l/refine [(with-a-quote (mapcat (fn [p] (spelled p)) points)) ?_ ?_ ?_])
+           [(l/intro q q-in)
+            (l/rcases (Iff/forward List/mem-append q-in) [there last])
+            [(l/exact (is-text q there))]
+            [(l/simp :at last) (l/exact (Or/inl (by l/omega)))]]
+           [(l/have quote (= (utf8 [34]) "\"") :by [l/decide-kernel])
+            (l/have joined (= (utf8 (with-a-quote (mapcat (fn [p] (spelled p)) points))) (str (utf8 (mapcat (fn [p] (spelled p)) points)) (utf8 [34])))
+              :by [(l/simp [utf8 with-a-quote])])
+            (l/rw [(text-is-a-json-string points fine) joined says quote])
+            (l/simp [String/append-assoc])]
+           [(l/have read := (it-is-read-to-its-end points (+ (count (mapv (fn [q] (l/int q)) (with-a-quote (mapcat (fn [p] (spelled p)) points)))) 1) []
+                              (by (l/simp :only [with-a-quote List/length-map List/length-append]) l/omega)))
+            (l/exact read)]]})
+
+;; ---------------------------------------------------------------------------
+;; What isn't text
+;; ---------------------------------------------------------------------------
+
+(l/deflemma both-in-turn
+  "Where `a` is, and `b` right after it, `a` followed by `b` is."
+  [[raw :string] [i :nat] [a :string] [b :string]]
+  (l/given [first-a (bytes/at? raw i a)
+            then-b (bytes/at? raw (+ i (count a)) b)]
+    (bytes/at? raw i (str a b)))
+  {:proof [(l/have la := (bytes/at-as-lists raw i a first-a))
+           (l/have lb := (bytes/at-as-lists raw _ b then-b))
+           (l/have fits := (And/left then-b))
+           (l/refine [(by (l/simp) l/omega) ?_])
+           (l/apply (Iff/forward String/same-chars-same-string))
+           (l/simp [subs])
+           (l/rw [(<- la) (<- lb)])
+           (l/simp [List/take-add])]})
+
+(l/deflemma the-byte-is-there
+  [[raw :string] [i :nat]]
+  (l/given [bytes [(l/forall [c :in (vec raw)] (< (int c) 256)) "jank's strings have bytes"]
+            inside [(< i (count raw)) "i is before the end"]]
+    (l/exists [b :nat]
+      (and (< b 256) (= (bin/byte-at raw i) b) (bytes/at? raw i (bin/byte-str b)))))
+  {:proof [(l/have inside-too (< i (count (vec raw))) :by [(l/rw [String/length-toList]) (l/exact inside)])
+           (l/have before-the-end (not (<= (count raw) i)) :by [l/omega])
+           (l/refine [(Char/toNat (nth (vec raw) i)) ?_ ?_ ?_])
+           [(l/have small := (bytes (nth (vec raw) i) (by (l/simp [(List/lookup-inside inside-too)]))))
+            l/omega]
+           [(l/simp [bin/byte-at bytes/byte-at before-the-end])]
+           [(l/refine [(by (l/simp [it-takes-one]) l/omega) ?_])
+            (l/apply (Iff/forward String/same-chars-same-string))
+            (l/have small := (bytes (nth (vec raw) i) (by (l/simp [(List/lookup-inside inside-too)]))))
+            (l/have one := (bytes/a-byte-is-one-char (Char/toNat (nth (vec raw) i)) (by l/omega)))
+            (l/simp :only [Int/nat-as-int-and-back Char/of-its-number] :at one)
+            (l/rw [it-takes-one one])
+            (l/simp [subs (List/lookup-inside inside-too)])
+            (l/rw [(List/drop-is-nth-and-rest inside-too)])
+            l/rfl]]})
+
+(l/deflemma two-bytes-of-a-point
+  [[p :nat] [b0 :nat] [b1 :nat]]
+  (l/given [is [(= p (+ (* 64 (- b0 192)) (- b1 128))) "the bits of the bytes in turn"]
+            first-one [(and (<= 194 b0) (<= b0 223)) "as RFC 3629 has it"]
+            second-one [(and (<= 128 b1) (<= b1 191)) "as RFC 3629 has it"]]
+    (and (a-point? p) (= (point-bytes p) (str (bin/byte-str b0) (bin/byte-str b1)))))
+  {:proof [(l/have no-ascii (not (< p 128)) :by [l/omega])
+           (l/have two (< p 2048) :by [l/omega])
+           (l/have made (= (point-bytes p) (str (bin/byte-str (l/int (+ 192 (quot p 64)))) (bin/byte-str (l/int (+ 128 (mod p 64))))))
+             :by [(l/simp [point-bytes no-ascii two])])
+           (l/have h0 (= (l/int (+ 192 (quot p 64))) (l/int b0)) :by [l/omega])
+           (l/have h1 (= (l/int (+ 128 (mod p 64))) (l/int b1)) :by [l/omega])
+           (l/rw [h0 h1] :at made)
+           (l/exact [(by (l/unfold a-point?) l/omega) made])]})
+
+(l/deflemma three-bytes-of-a-point
+  [[p :nat] [b0 :nat] [b1 :nat] [b2 :nat]]
+  (l/given [is [(= p (+ (* 4096 (- b0 224)) (* 64 (- b1 128)) (- b2 128))) "the bits of the bytes in turn"]
+            first-one [(and (<= 224 b0) (<= b0 239)) "as RFC 3629 has it"]
+            second-one [(and (<= 128 b1) (<= b1 191)) "as RFC 3629 has it"]
+            third-one [(and (<= 128 b2) (<= b2 191)) "as RFC 3629 has it"]
+            no-shorter [(or (not= b0 224) (<= 160 b1)) "two bytes would do otherwise"]
+            no-surrogate [(or (not= b0 237) (<= b1 159)) "surrogates are none"]]
+    (and (a-point? p) (= (point-bytes p) (str (str (bin/byte-str b0) (bin/byte-str b1)) (bin/byte-str b2)))))
+  {:proof [(l/have no-ascii (not (< p 128)) :by [l/omega])
+           (l/have two (not (< p 2048)) :by [l/omega])
+           (l/have three (< p 65536) :by [l/omega])
+           (l/have made (= (point-bytes p) (str (str (bin/byte-str (l/int (+ 224 (quot p 4096)))) (bin/byte-str (l/int (+ 128 (mod (quot p 64) 64)))))
+                                                (bin/byte-str (l/int (+ 128 (mod p 64))))))
+             :by [(l/simp [point-bytes no-ascii two three])])
+           (l/have h0 (= (l/int (+ 224 (quot p 4096))) (l/int b0)) :by [l/omega])
+           (l/have h1 (= (l/int (+ 128 (mod (quot p 64) 64))) (l/int b1)) :by [l/omega])
+           (l/have h2 (= (l/int (+ 128 (mod p 64))) (l/int b2)) :by [l/omega])
+           (l/rw [h0 h1 h2] :at made)
+           (l/exact [(by (l/unfold a-point?) l/omega) made])]})
+
+(l/deflemma four-bytes-of-a-point
+  [[p :nat] [b0 :nat] [b1 :nat] [b2 :nat] [b3 :nat]]
+  (l/given [is [(= p (+ (* 262144 (- b0 240)) (* 4096 (- b1 128)) (* 64 (- b2 128)) (- b3 128))) "the bits of the bytes in turn"]
+            first-one [(and (<= 240 b0) (<= b0 244)) "as RFC 3629 has it"]
+            second-one [(and (<= 128 b1) (<= b1 191)) "as RFC 3629 has it"]
+            third-one [(and (<= 128 b2) (<= b2 191)) "as RFC 3629 has it"]
+            fourth-one [(and (<= 128 b3) (<= b3 191)) "as RFC 3629 has it"]
+            no-shorter [(or (not= b0 240) (<= 144 b1)) "three bytes would do otherwise"]
+            no-more [(or (not= b0 244) (<= b1 143)) "there are no more code points"]]
+    (and (a-point? p) (= (point-bytes p) (str (str (bin/byte-str b0) (bin/byte-str b1)) (str (bin/byte-str b2) (bin/byte-str b3))))))
+  {:proof [(l/have no-ascii (not (< p 128)) :by [l/omega])
+           (l/have two (not (< p 2048)) :by [l/omega])
+           (l/have three (not (< p 65536)) :by [l/omega])
+           (l/have made (= (point-bytes p) (str (str (bin/byte-str (l/int (+ 240 (quot p 262144)))) (bin/byte-str (l/int (+ 128 (mod (quot p 4096) 64)))))
+                                                (str (bin/byte-str (l/int (+ 128 (mod (quot p 64) 64)))) (bin/byte-str (l/int (+ 128 (mod p 64)))))))
+             :by [(l/simp [point-bytes no-ascii two three String/append-assoc])])
+           (l/have h0 (= (l/int (+ 240 (quot p 262144))) (l/int b0)) :by [l/omega])
+           (l/have h1 (= (l/int (+ 128 (mod (quot p 4096) 64))) (l/int b1)) :by [l/omega])
+           (l/have h2 (= (l/int (+ 128 (mod (quot p 64) 64))) (l/int b2)) :by [l/omega])
+           (l/have h3 (= (l/int (+ 128 (mod p 64))) (l/int b3)) :by [l/omega])
+           (l/rw [h0 h1 h2 h3] :at made)
+           (l/exact [(by (l/unfold a-point?) l/omega) made])]})
+
+(l/deflemma how-many-are-taken
+  [[raw :string] [i :nat] [long Int]]
+  (l/given [is [(= (http-kv/utf8-seq-len-at raw i (count raw)) long) "as many bytes are taken"]
+            taken [(< 0 long) "some are"]]
+    (let [n (count raw)
+          b0 (bin/byte-at raw i)
+          b1 (bin/byte-at raw (+ (l/int i) 1))
+          b2 (bin/byte-at raw (+ (l/int i) 2))
+          b3 (bin/byte-at raw (+ (l/int i) 3))]
+      (or (and (= long 2) (< (+ i 1) n) (<= 194 b0) (<= b0 223) (<= 128 b1) (<= b1 191))
+          (and (= long 3) (< (+ i 2) n) (<= 224 b0) (<= b0 239) (<= 128 b1) (<= b1 191) (<= 128 b2) (<= b2 191)
+               (or (not= b0 224) (<= 160 b1)) (or (not= b0 237) (<= b1 159)))
+          (and (= long 4) (< (+ i 3) n) (<= 240 b0) (<= b0 244) (<= 128 b1) (<= b1 191) (<= 128 b2) (<= b2 191)
+               (<= 128 b3) (<= b3 191) (or (not= b0 240) (<= 144 b1)) (or (not= b0 244) (<= b1 143))))))
+  {:proof [(l/simp [http-kv/utf8-seq-len-at http-kv/utf8-cont-byte?] :at is)
+           (l/simp)
+           (l/split :at is)
+           [(l/exact (Or/inl (by l/omega)))]
+           [(l/split :at is)
+            [(l/split :at is)
+             [(l/exact (Or/inr (Or/inl (by l/omega))))]
+             [l/omega]]
+            [(l/split :at is)
+             [(l/split :at is)
+              [(l/exact (Or/inr (Or/inr (by l/omega))))]
+              [l/omega]]
+             [l/omega]]]]})
+
+(l/deflemma what-is-taken-for-text-is
+  "Bytes that are taken for a code point beyond ASCII are those of one."
+  [[raw :string] [i :nat]]
+  (l/given [bytes [(l/forall [c :in (vec raw)] (< (int c) 256)) "jank's strings have bytes"]
+            inside [(< i (count raw)) "i is before the end"]
+            taken [(< 0 (http-kv/utf8-seq-len-at raw i (count raw))) "it is taken for text"]]
+    (l/exists [p :nat]
+      (and (a-point? p)
+           (<= 128 p)
+           (= (http-kv/utf8-seq-len-at raw i (count raw)) (count (point-bytes p)))
+           (bytes/at? raw i (point-bytes p)))))
+  {:proof [(l/obtain [b0 _ is-0 at-0] := (the-byte-is-there raw i bytes inside))
+           (l/rcases (how-many-are-taken raw i _ l/rfl taken)
+             [[long room l0 h0 l1 h1]
+              [long room l0 h0 l1 h1 l2 h2 no-shorter no-surrogate]
+              [long room l0 h0 l1 h1 l2 h2 l3 h3 no-shorter no-more]])
+           [(l/obtain [b1 _ is-1 at-1] := (the-byte-is-there raw (+ i 1) bytes room))
+            (l/have is-1-too (= (bin/byte-at raw (+ (l/int i) 1)) b1) := is-1)
+            (l/rw [is-0] :at [l0 h0])
+            (l/rw [is-1-too] :at [l1 h1])
+            (l/obtain [fine made] := (two-bytes-of-a-point _ b0 b1 l/rfl (by l/omega) (by l/omega)))
+            (l/refine [_ fine (by l/omega) (by (l/rw [long made]) (l/simp [it-takes-one])) ?_])
+            (l/rw [made])
+            (l/exact (both-in-turn raw i _ _ at-0 (by (l/rw [it-takes-one]) (l/exact at-1))))]
+           [(l/obtain [b1 _ is-1 at-1] := (the-byte-is-there raw (+ i 1) bytes (by l/omega)))
+            (l/obtain [b2 _ is-2 at-2] := (the-byte-is-there raw (+ i 2) bytes room))
+            (l/have is-1-too (= (bin/byte-at raw (+ (l/int i) 1)) b1) := is-1)
+            (l/have is-2-too (= (bin/byte-at raw (+ (l/int i) 2)) b2) := is-2)
+            (l/rw [is-0] :at [l0 h0 no-shorter no-surrogate])
+            (l/rw [is-1-too] :at [l1 h1 no-shorter no-surrogate])
+            (l/rw [is-2-too] :at [l2 h2])
+            (l/obtain [fine made] := (three-bytes-of-a-point _ b0 b1 b2 l/rfl (by l/omega) (by l/omega) (by l/omega) (by l/omega) (by l/omega)))
+            (l/refine [_ fine (by l/omega) (by (l/rw [long made]) (l/simp [it-takes-one])) ?_])
+            (l/rw [made])
+            (l/refine (both-in-turn raw i _ _ (both-in-turn raw i _ _ at-0 (by (l/rw [it-takes-one]) (l/exact at-1))) ?_))
+            (l/simp [it-takes-one])
+            (l/exact at-2)]
+           [(l/obtain [b1 _ is-1 at-1] := (the-byte-is-there raw (+ i 1) bytes (by l/omega)))
+            (l/obtain [b2 _ is-2 at-2] := (the-byte-is-there raw (+ i 2) bytes (by l/omega)))
+            (l/obtain [b3 _ is-3 at-3] := (the-byte-is-there raw (+ i 3) bytes room))
+            (l/have is-1-too (= (bin/byte-at raw (+ (l/int i) 1)) b1) := is-1)
+            (l/have is-2-too (= (bin/byte-at raw (+ (l/int i) 2)) b2) := is-2)
+            (l/have is-3-too (= (bin/byte-at raw (+ (l/int i) 3)) b3) := is-3)
+            (l/rw [is-0] :at [l0 h0 no-shorter no-more])
+            (l/rw [is-1-too] :at [l1 h1 no-shorter no-more])
+            (l/rw [is-2-too] :at [l2 h2])
+            (l/rw [is-3-too] :at [l3 h3])
+            (l/obtain [fine made] := (four-bytes-of-a-point _ b0 b1 b2 b3 l/rfl (by l/omega) (by l/omega) (by l/omega) (by l/omega) (by l/omega) (by l/omega)))
+            (l/refine [_ fine (by l/omega) (by (l/rw [long made]) (l/simp [it-takes-one])) ?_])
+            (l/rw [made])
+            (l/refine (both-in-turn raw i _ _ (both-in-turn raw i _ _ at-0 (by (l/rw [it-takes-one]) (l/exact at-1))) ?_))
+            (l/refine (both-in-turn raw _ _ _ (by (l/simp [it-takes-one]) (l/exact at-2)) (by (l/simp [it-takes-one]) (l/exact at-3))))]]})
+
+(l/deflemma what-is-written-as-text-is-text
+  "When the rest of `raw` is written as text, it is the UTF-8 of some."
+  [[depth :nat] [raw :string] [i :nat] [parts [:vec :string]] [out [:vec :string]]]
+  (l/given [bytes [(l/forall [c :in (vec raw)] (< (int c) 256)) "jank's strings have bytes"]
+            inside [(<= i (count raw)) "i is in raw"]
+            enough [(< (count raw) (+ i depth)) "there are more rounds than bytes left"]
+            gives [(= (l/to-depth depth (http-kv/text-parts raw i parts)) (l/some-val out)) "it comes out as text"]]
+    (l/exists [points [:vec :nat]]
+      (and (text? points)
+           (bytes/at? raw i (utf8 points))
+           (= (+ i (count (utf8 points))) (count raw)))))
+  {:proof [(l/induction depth :generalizing [i parts] :ih ih
+             0        [l/omega]
+             (inc d)  [(l/if [end (= i (count raw))]
+                         [(l/refine [[] ?_ ?_ ?_])
+                          [(l/intro p p-in) (l/simp :at p-in)]
+                          [(l/refine [(by (l/simp [utf8]) l/omega) ?_]) (l/simp [utf8 subs])]
+                          [(l/simp [utf8]) (l/exact end)]]
+                         [(l/have not-the-end (not (<= (l/int (count raw)) (l/int i))) :by [l/omega])
+                          (l/if [ascii (< (bin/byte-at raw i) 128)]
+                            [(l/simp [http-kv/text-parts not-the-end ascii] :at gives)
+                             (l/obtain [b _ is-b at-b] := (the-byte-is-there raw i bytes (by l/omega)))
+                             (l/obtain [points fine here to-the-end] := (ih (+ i 1) _ (by l/omega) (by l/omega) gives))
+                             (l/have small (< b 128) :by [l/omega])
+                             (l/have made (= (point-bytes b) (bin/byte-str b)) :by [(l/simp [point-bytes small])])
+                             (l/have split (= (utf8 (cons b points)) (str (bin/byte-str b) (utf8 points))) :by [(l/simp [utf8 made])])
+                             (l/refine [(cons b points) ?_ ?_ ?_])
+                             [(l/intro p p-in)
+                              (l/rcases (Iff/forward List/mem-cons p-in) [is there])
+                              [(l/rw [is]) (l/exact (Or/inl (by l/omega)))]
+                              [(l/exact (fine p there))]]
+                             [(l/rw [split]) (l/exact (both-in-turn raw i _ _ at-b (by (l/rw [it-takes-one]) (l/exact here))))]
+                             [(l/simp :only [split String/length-append it-takes-one]) l/omega]]
+                            [(l/if [taken (< 0 (http-kv/utf8-seq-len-at raw i (count raw)))]
+                               [(l/simp [http-kv/text-parts not-the-end ascii taken] :at gives)
+                                (l/obtain [p p-fine _ long at-p] := (what-is-taken-for-text-is raw i bytes (by l/omega) taken))
+                                (l/have fits := (And/left at-p))
+                                (l/rw [long] :at gives)
+                                (l/obtain [points fine here to-the-end] := (ih (+ i (count (point-bytes p))) _ (by l/omega) (by (l/have some := (each-takes-a-byte [p])) (l/simp [utf8] :at some) l/omega) gives))
+                                (l/have split (= (utf8 (cons p points)) (str (point-bytes p) (utf8 points))) :by [(l/simp [utf8])])
+                                (l/refine [(cons p points) ?_ ?_ ?_])
+                                [(l/intro q q-in)
+                                 (l/rcases (Iff/forward List/mem-cons q-in) [is there])
+                                 [(l/rw [is]) (l/exact p-fine)]
+                                 [(l/exact (fine q there))]]
+                                [(l/rw [split]) (l/exact (both-in-turn raw i _ _ at-p here))]
+                                [(l/simp :only [split String/length-append]) l/omega]]
+                               [(l/simp [http-kv/text-parts not-the-end ascii taken] :at gives)])])])])]})
+
+;; ---------------------------------------------------------------------------
+;; Bytes in hex
+;; ---------------------------------------------------------------------------
+
+(defn from-hex
+  "The bytes that `digits` say, two each, behind those of `said`. nil when it isn't hex."
+  [digits said]
+  (let [hi (digit-value (int (nth digits 0 \?)))
+        lo (digit-value (int (nth digits 1 \?)))]
+    (cond
+      (empty? digits) said
+      (and (< hi 16) (< lo 16)) (recur (vec (drop 2 digits)) (conj said (char (+' (*' 16 hi) lo))))
+      :else nil)))
+(l/defschema from-hex [[digits [:vec :char]] [said [:vec :char]]] [:maybe [:vec :char]])
+(l/defrecursion-fuel from-hex (inc (count digits)))
+
+(l/defspec in-hex
+  "The two digits of the byte `b`."
+  [[b :i64]] :string
+  (str (http-kv/hex-digit-str (quot b 16)) (http-kv/hex-digit-str (mod b 16))))
+
+(l/deflemma two-digits-say-a-byte []
+  (l/forall [b :nat]
+    (l/=> (< b 256)
+          (l/exists [hi :char lo :char]
+            (and (= (vec (in-hex b)) [hi lo])
+                 (= (digit-value (int hi)) (quot b 16))
+                 (= (digit-value (int lo)) (mod b 16))))))
+  {:proof [(l/intro b b-byte)
+           (l/have all (l/forall [b :nat] (l/=> (< b 256)
+                         (and (= (vec (in-hex b)) [(nth (vec (in-hex b)) 0 \?) (nth (vec (in-hex b)) 1 \?)])
+                              (= (digit-value (int (nth (vec (in-hex b)) 0 \?))) (quot b 16))
+                              (= (digit-value (int (nth (vec (in-hex b)) 1 \?))) (mod b 16)))))
+             :by [l/decide-kernel])
+           (l/exact [_ _ (all b b-byte)])]})
+
+(l/deflemma the-next-byte
+  [[raw :string] [i :nat] [c :char] [more [:vec :char]]]
+  (l/given [here [(= (drop i (vec raw)) (cons c more)) "what is left of raw"]]
+    (and (< i (count raw)) (= (bin/byte-at raw i) (int c)) (= (drop (+ i 1) (vec raw)) more)))
+  {:proof [(l/if [inside (< i (count (vec raw)))]
+             [(l/rw [(List/drop-is-nth-and-rest inside)] :at here)
+              (l/rw [List/cons-inj-eq] :at here)
+              (l/obtain [is-c is-more] := here)
+              (l/have inside-too := inside)
+              (l/rw [String/length-toList] :at inside-too)
+              (l/have before-the-end (not (<= (count raw) i)) :by [l/omega])
+              (l/refine [inside-too ?_ is-more])
+              (l/simp [bin/byte-at bytes/byte-at before-the-end (List/lookup-inside inside) is-c])]
+             [(l/rw [(List/drop-all-is-empty (by l/omega))] :at here)
+              (l/simp :at here)])]})
+
+(l/deflemma bytes-are-written-in-turn
+  [[chars [:vec :char]] [depth :nat] [raw :string] [i :nat] [parts [:vec :string]]]
+  (l/given [here [(= (drop i (vec raw)) chars) "what is left of raw"]
+            enough [(< (count chars) depth) "there are more rounds than bytes"]]
+    (= (l/to-depth depth (http-kv/hex-parts raw i parts))
+       (into parts (mapv (fn [c] (in-hex (int c))) chars))))
+  {:proof [(l/induction chars :generalizing [depth i parts] :ih ih
+             []         [(l/cases depth)
+                         [(l/simp :at enough)]
+                         [(l/simp :at here)
+                          (l/have long (= (count (vec raw)) (count raw)) :by [(l/exact String/length-toList)])
+                          (l/have end (<= (l/int (count raw)) (l/int i)) :by [l/omega])
+                          (l/simp [http-kv/hex-parts end])]]
+             [c & more] [(l/cases depth)
+                         [(l/simp :at enough)]
+                         [(l/simp :at enough)
+                          (l/obtain [inside is-c then] := (the-next-byte raw i c more here))
+                          (l/have not-the-end (not (<= (l/int (count raw)) (l/int i))) :by [l/omega])
+                          (l/have rest := (ih _ (+ i 1) (conj parts (in-hex (int c))) then enough))
+                          (l/simp [in-hex] :at [rest is-c])
+                          (l/simp [http-kv/hex-parts not-the-end is-c rest in-hex])]])]})
+
+(l/deflemma two-digits-are-read
+  [[c :char] [n :nat] [hi :char] [lo :char]]
+  (l/given [is [(= (Char/toNat c) n) "n is the byte"]
+            c-byte [(< (int c) 256) "it is one"]
+            is-hi [(= (digit-value (int hi)) (quot n 16)) "its first digit"]
+            is-lo [(= (digit-value (int lo)) (mod n 16)) "its second"]]
+    (l/forall [more [:vec :char] said [:vec :char] depth :nat]
+      (= (l/to-depth (inc depth) (from-hex (cons hi (cons lo more)) said))
+         (l/to-depth depth (from-hex more (conj said c))))))
+  {:proof [(l/intro more said depth)
+           (l/have whole (= (+ (* 16 (l/int (quot n 16))) (l/int (mod n 16))) (l/int n)) :by [l/omega])
+           (l/have again (= (char (l/int n)) c) :by [(l/rw [(<- is)]) (l/simp :only [Int/nat-as-int-and-back Char/of-its-number])])
+           (l/have small (< n 256) :by [l/omega])
+           (l/have hi-small (< (l/int (quot n 16)) 16) :by [l/omega])
+           (l/have lo-small (< (l/int (mod n 16)) 16) :by [l/omega])
+           (l/simp :at [is-hi is-lo whole again hi-small lo-small])
+           (l/simp [from-hex is-hi is-lo whole again hi-small lo-small])]})
+
+(l/deflemma hex-is-read-back
+  [[chars [:vec :char]] [depth :nat] [said [:vec :char]]]
+  (l/given [bytes [(l/forall [c :in chars] (< (int c) 256)) "jank's strings have bytes"]
+            enough [(< (count chars) depth) "there are more rounds than bytes"]]
+    (= (l/to-depth depth (from-hex (vec (str/join (mapv (fn [c] (in-hex (int c))) chars))) said))
+       (l/some-val (into said chars))))
+  {:proof [(l/induction chars :generalizing [depth said] :ih ih
+             []         [(l/cases depth)
+                         [(l/simp :at enough)]
+                         [(l/simp [from-hex])]]
+             [c & more] [(l/cases depth)
+                         [(l/simp :at enough)]
+                         [(l/simp :at enough)
+                          (l/have c-byte := (bytes c List/first-is-in))
+                          (l/have small (< (Char/toNat c) 256) :by [l/omega])
+                          (l/obtain [hi lo digits is-hi is-lo] := (two-digits-say-a-byte (Char/toNat c) small))
+                          (l/have rest := (ih _ (conj said c) (fn [x x-in] (bytes x (List/in-rest c x-in))) enough))
+                          (l/have step := (two-digits-are-read c (Char/toNat c) hi lo l/rfl c-byte is-hi is-lo))
+                          (l/have split (= (vec (str/join (mapv (fn [c] (in-hex (int c))) (cons c more))))
+                                           (into (vec (in-hex (int c))) (vec (str/join (mapv (fn [c] (in-hex (int c))) more)))))
+                            :by [(l/simp)])
+                          (l/have digits-too (= (vec (in-hex (int c))) [hi lo]) := digits)
+                          (l/rw [split digits-too List/cons-append List/cons-append List/nil-append step])
+                          (l/simp :at rest)
+                          (l/simp [rest])]])]})
+
+(l/deflemma no-fewer-digits
+  [[chars [:vec :char]]]
+  (l/given [bytes [(l/forall [c :in chars] (< (int c) 256)) "jank's strings have bytes"]]
+    (<= (count chars) (count (vec (str/join (mapv (fn [c] (in-hex (int c))) chars))))))
+  {:proof [(l/induction chars :ih ih
+             []         (l/simp)
+             [c & more] [(l/have split (= (vec (str/join (mapv (fn [c] (in-hex (int c))) (cons c more))))
+                                          (into (vec (in-hex (int c))) (vec (str/join (mapv (fn [c] (in-hex (int c))) more)))))
+                           :by [(l/simp)])
+                         (l/have c-byte := (bytes c List/first-is-in))
+                         (l/obtain [hi lo digits _ _] := (two-digits-say-a-byte (Char/toNat c) (by l/omega)))
+                         (l/have digits-too (= (vec (in-hex (int c))) [hi lo]) := digits)
+                         (l/have rest := (ih (fn [x x-in] (bytes x (List/in-rest c x-in)))))
+                         (l/rw [split digits-too])
+                         (l/simp :only [List/length-append List/length-cons])
+                         l/omega])]})
+
+(l/deflemma it-is-all-there
+  [[raw :string] [s :string]]
+  (l/given [here (bytes/at? raw 0 s)
+            to-the-end [(= (+ 0 (count s)) (count raw)) "and nothing behind it"]]
+    (= raw s))
+  {:proof [(l/have is := (bytes/at-as-lists raw 0 s here))
+           (l/apply (Iff/forward String/same-chars-same-string))
+           (l/simp :at is)
+           (l/have long (= (count s) (count (vec raw))) :by [(l/rw [String/length-toList]) l/omega])
+           (l/rw [long List/take-length] :at is)
+           (l/exact is)]})
+
+(l/defthm a-client-hears-what-the-database-has
+  "Whatever bytes a key or a value has, a client that reads JSON gets back those: when they are
+  UTF-8 as a string of the same text, in an answer that is UTF-8 too, and otherwise as an object
+  with each byte in hex. No bytes that aren't UTF-8 ever pass for text."
+  [[s :string]]
+  (l/given [bytes [(l/forall [c :in (vec s)] (< (int c) 256)) "jank's strings have bytes"]]
+    (or (l/exists [points [:vec :nat] written [:vec :nat]]
+          (and (text? points)
+               (= s (utf8 points))
+               (text? written)
+               (= (http-kv/json-str s) (str "\"" (utf8 written)))
+               (= (json-says (mapv (fn [q] (l/int q)) written) []) (l/some-val (mapv (fn [p] (l/int p)) points)))))
+        (and (l/forall [points [:vec :nat]] (l/=> (text? points) (not= s (utf8 points))))
+             (l/exists [digits :string]
+               (and (= (http-kv/json-str s) (str "{\"hex\":\"" digits "\"}"))
+                    (= (from-hex (vec digits) []) (l/some-val (vec s))))))))
+  {:proof [(l/if [is-text (l/exists [points [:vec :nat]] (and (text? points) (= s (utf8 points))))]
+             [(l/obtain [points fine is] := is-text)
+              (l/obtain [written written-fine says read] := (text-comes-out-as-text points fine))
+              (l/exact (Or/inl [points written fine is written-fine (by (l/rw [is]) (l/exact says)) read]))]
+             [(l/refine (Or/inr [(fn [points fine is] (is-text [points fine is])) ?_]))
+              (l/have none (= (http-kv/text-parts s 0 []) nil) :by
+                [(l/rcases (Option/nothing-or-something (http-kv/text-parts s 0 [])) [none [parts gives]])
+                 [(l/exact none)]
+                 [(l/obtain [points fine here to-the-end] := (what-is-written-as-text-is-text (+ (count s) 1) s 0 [] parts bytes (by l/omega) (by l/omega) gives))
+                  (l/exact (False/elim (is-text [points fine (it-is-all-there s _ here to-the-end)])))]])
+              (l/have written (= (http-kv/hex-parts s 0 []) (mapv (fn [c] (in-hex (int c))) (vec s)))
+                := (bytes-are-written-in-turn (vec s) (+ (count s) 1) s 0 [] l/rfl (by (l/rw [String/length-toList]) l/omega)))
+              (l/refine [(str/join (mapv (fn [c] (in-hex (int c))) (vec s))) ?_ ?_])
+              [(l/simp [http-kv/json-str none written])]
+              [(l/have fewer := (no-fewer-digits (vec s) bytes))
+               (l/exact (hex-is-read-back (vec s) (+ (count (vec (str/join (mapv (fn [c] (in-hex (int c))) (vec s))))) 1) [] bytes (by l/omega)))]])]})
+
+;; ---------------------------------------------------------------------------
+;; What a client writes in a query (RFC 3986, section 2.1, and a space as HTML forms have it)
+;; ---------------------------------------------------------------------------
+
+(l/defprop stands-for?
+  "Whether a client may write `piece` for the byte `b`: `%XX` with its two digits, large or
+  small; a plus for a space; or the byte itself, if it is neither a percent sign nor a plus."
+  [[piece :string] [b :nat]]
+  (or (l/exists [hi :char lo :char]
+        (and (= (vec piece) [\% hi lo])
+             (< (digit-value (int hi)) 16)
+             (< (digit-value (int lo)) 16)
+             (= (l/int b) (+' (*' 16 (digit-value (int hi))) (digit-value (int lo))))))
+      (and (= piece "+") (= b 32))
+      (and (= piece (bin/byte-str b)) (< b 256) (not= b 37) (not= b 43))))
+
+(l/defprop stand-for?
+  "Whether each of `pieces` stands for the byte of `bytes` in its place."
+  [[pieces [:vec [:pair :string :nat]]]]
+  (l/forall [piece :in pieces] (stands-for? (first piece) (second piece))))
+
+(l/deflemma digits-are-digits
+  [[c :char]]
+  (l/given [digit [(< (digit-value (int c)) 16) "c is a hex digit"]]
+    (and (= (http-kv/hex-byte-digit (int c)) (digit-value (int c)))
+         (<= 0 (digit-value (int c)))
+         (< (Char/toNat c) 128)))
+  {:proof [(l/have ascii (< (Char/toNat c) 128) :by [(l/simp [digit-value] :at digit) l/omega])
+           (l/have all (l/forall [n :nat]
+                         (l/=> (< n 128)
+                               (l/=> (< (digit-value n) 16)
+                                     (and (= (http-kv/hex-byte-digit n) (digit-value n)) (<= 0 (digit-value n))))))
+             :by [l/decide-kernel])
+           (l/obtain [same positive] := (all _ ascii digit))
+           (l/exact [same positive ascii])]})
+
+(l/deflemma a-piece-is-read
+  [[raw :string] [i :nat] [piece :string] [b :nat] [more :string]]
+  (l/given [fine (stands-for? piece b)
+            here (bytes/at? raw i (str piece more))]
+    (l/forall [depth :nat parts [:vec :string]]
+      (= (l/to-depth (inc depth) (http-kv/percent-parts raw i parts))
+         (l/to-depth depth (http-kv/percent-parts raw (+ i (count piece)) (conj parts (bin/byte-str b)))))))
+  {:proof [(l/intro depth parts)
+           (l/obtain [itself then] := (bytes/at-one-after-the-other raw i _ _ here))
+           (l/have fits := (And/left itself))
+           (l/unfold stands-for? :at fine)
+           (l/rcases fine [[hi lo chars hi-digit lo-digit is] [plus space] [plain byte no-percent no-plus]])
+           [(l/have long (= (count piece) 3) :by [(l/rw [(<- String/length-toList) chars]) l/rfl])
+            (l/have b0 := (bytes/the-byte-at raw i piece 0 itself (by l/omega)))
+            (l/have b1 := (bytes/the-byte-at raw i piece 1 itself (by l/omega)))
+            (l/have b2 := (bytes/the-byte-at raw i piece 2 itself (by l/omega)))
+            (l/rw [chars] :at [b0 b1 b2])
+            (l/simp :at [b0 b1 b2])
+            (l/rw [long] :at fits)
+            (l/obtain [is-hi hi-0 _] := (digits-are-digits hi hi-digit))
+            (l/obtain [is-lo lo-0 _] := (digits-are-digits lo lo-digit))
+            (l/simp :at [is-hi is-lo hi-0 lo-0 hi-digit lo-digit is])
+            (l/have not-the-end (not (<= (l/int (count raw)) (l/int i))) :by [l/omega])
+            (l/have two-more (< (+ (l/int i) 2) (l/int (count raw))) :by [l/omega])
+            (l/simp [http-kv/percent-parts http-kv/percent-byte b0 b1 b2 not-the-end two-more is-hi is-lo hi-0 lo-0 is long])
+            l/omega]
+           [(l/subst plus)
+            (l/subst space)
+            (l/have b0 := (bytes/the-byte-at raw i "+" 0 itself (by (l/simp))))
+            (l/simp :at [b0 fits])
+            (l/have not-the-end (not (<= (l/int (count raw)) (l/int i))) :by [l/omega])
+            (l/have space-is (= " " (bin/byte-str 32)) :by [l/decide-kernel])
+            (l/simp [http-kv/percent-parts b0 not-the-end space-is])]
+           [(l/obtain [is-b _] := (bytes/the-kind-and-the-rest raw i b more byte (by (l/rw [(<- plain)]) (l/exact here))))
+            (l/simp [plain it-takes-one] :at fits)
+            (l/have not-the-end (not (<= (l/int (count raw)) (l/int i))) :by [l/omega])
+            (l/have no-percent-too (not= (l/int b) 37) :by [l/omega])
+            (l/have no-plus-too (not= (l/int b) 43) :by [l/omega])
+            (l/simp [http-kv/percent-parts http-kv/percent-byte is-b not-the-end no-percent-too no-plus-too plain it-takes-one])]]})
+
+(l/deflemma each-piece-is-read
+  [[pieces [:vec [:pair :string :nat]]] [depth :nat] [raw :string] [i :nat] [parts [:vec :string]]]
+  (l/given [fine (stand-for? pieces)
+            here (bytes/at? raw i (str/join (mapv (fn [piece] (first piece)) pieces)))
+            to-the-end [(= (+ i (count (str/join (mapv (fn [piece] (first piece)) pieces)))) (count raw)) "nothing is behind them"]
+            enough [(< (count pieces) depth) "there are more rounds than pieces"]]
+    (= (l/to-depth depth (http-kv/percent-parts raw i parts))
+       (into parts (mapv (fn [piece] (bin/byte-str (second piece))) pieces))))
+  {:proof [(l/induction pieces :generalizing [depth i parts] :ih ih
+             []         [(l/cases depth)
+                         [(l/simp :at enough)]
+                         [(l/simp :at to-the-end)
+                          (l/simp [http-kv/percent-parts to-the-end])]]
+             [piece & more] [(l/cases depth)
+                             [(l/simp :at enough)]
+                             [(l/simp :at enough)
+                              (l/have split (= (str/join (mapv (fn [piece] (first piece)) (cons piece more)))
+                                               (str (first piece) (str/join (mapv (fn [piece] (first piece)) more))))
+                                :by [(l/simp)])
+                              (l/rw [split] :at [here to-the-end])
+                              (l/rw [String/length-append] :at to-the-end)
+                              (l/have then := (And/right (bytes/at-one-after-the-other raw i _ _ here)))
+                              (l/rw [(a-piece-is-read raw i (first piece) (second piece) _ (fine piece List/first-is-in) here)])
+                              (l/have rest := (ih _ (+ i (count (first piece))) (conj parts (bin/byte-str (second piece)))
+                                                (fn [x x-in] (fine x (List/in-rest piece x-in))) then (by l/omega) enough))
+                              (l/simp :at rest)
+                              (l/simp [rest])]])]})
+
+(l/deflemma no-piece-is-empty
+  [[pieces [:vec [:pair :string :nat]]]]
+  (l/given [fine (stand-for? pieces)]
+    (<= (count pieces) (count (str/join (mapv (fn [piece] (first piece)) pieces)))))
+  {:proof [(l/induction pieces :ih ih
+             []             (l/simp)
+             [piece & more] [(l/have rest := (ih (fn [x x-in] (fine x (List/in-rest piece x-in)))))
+                             (l/have split (= (str/join (mapv (fn [piece] (first piece)) (cons piece more)))
+                                              (str (first piece) (str/join (mapv (fn [piece] (first piece)) more))))
+                               :by [(l/simp)])
+                             (l/have one (<= 1 (count (first piece))) :by
+                               [(l/rcases (fine piece List/first-is-in) [[hi lo chars _ _ _] [plus _] [plain _ _ _]])
+                                [(l/rw [(<- String/length-toList) chars]) (l/simp)]
+                                [(l/rw [plus]) (l/simp)]
+                                [(l/rw [plain it-takes-one]) l/omega]])
+                             (l/rw [split String/length-append List/length-cons])
+                             l/omega])]})
+
+(l/defthm the-database-is-asked-for-what-the-client-wrote
+  "However a client writes the bytes of a key in a query, each one as it is or as `%XX`, with
+  large or small digits, the key that is looked up has those bytes and no others."
+  [[pieces [:vec [:pair :string :nat]]]]
+  (l/given [fine (stand-for? pieces)]
+    (= (http-kv/percent-decode (str/join (mapv (fn [piece] (first piece)) pieces)))
+       (str/join (mapv (fn [piece] (bin/byte-str (second piece))) pieces))))
+  {:proof [(l/have as-many := (no-piece-is-empty pieces fine))
+           (l/have read (= (http-kv/percent-parts (str/join (mapv (fn [piece] (first piece)) pieces)) 0 [])
+                           (mapv (fn [piece] (bin/byte-str (second piece))) pieces))
+             := (each-piece-is-read pieces (+ (count (str/join (mapv (fn [piece] (first piece)) pieces))) 1) _ 0 []
+                  fine (it-is-at-its-start _) (by l/omega) (by l/omega)))
+           (l/simp :only [http-kv/percent-decode read])]})
+
+;; ---------------------------------------------------------------------------
+;; What these theorems notice
+;; ---------------------------------------------------------------------------
+
+(l/defmutant a-line-break-is-left-as-it-is
+  "A JSON string may not have it, so no reader takes the answer."
+  http-kv/json-escape-byte
+  {(or (< b 32) (>= b 127)) (>= b 127)
+   (= b 10) false}
+  {:noticed-by [text-comes-out-as-text a-client-hears-what-the-database-has]})
+
+(l/defmutant a-quote-ends-the-string
+  "The value `\"` ends the string, and what follows is read as more of the answer."
+  http-kv/json-escape-byte
+  {"\\\"" "\""}
+  {:noticed-by [text-comes-out-as-text a-client-hears-what-the-database-has]})
+
+(l/defmutant a-longer-form-passes-for-text
+  "Three bytes for what two can say: no reader of UTF-8 takes the answer."
+  http-kv/utf8-seq-len-at
+  {(or (not= b0 224) (>= b1 160)) true}
+  {:noticed-by [a-client-hears-what-the-database-has]})
+
+(l/defmutant digits-pass-for-text
+  "The answer for the byte 255 is then the one for the text `ff`."
+  http-kv/json-str
+  {(str "{\"hex\":\"" (str/join (hex-parts s 0 [])) "\"}") (str "\"" (str/join (hex-parts s 0 [])) "\"")}
+  {:noticed-by [a-client-hears-what-the-database-has]})
+
+(l/defmutant digits-change-places
+  "`%2F` is read as the byte F2."
+  http-kv/percent-byte
+  {(+' (*' 16 hi) lo) (+' (*' 16 lo) hi)}
+  {:noticed-by [the-database-is-asked-for-what-the-client-wrote]})

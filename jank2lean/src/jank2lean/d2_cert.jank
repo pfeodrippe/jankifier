@@ -1663,23 +1663,26 @@
 (declare lower-ir-node)
 
 (defn- lower-cmp-chain
-  "Lower 2-arg or variadic (`<`, `<=`, `>`, `>=`) comparisons, evaluating each
-  argument once and conjoining adjacent pairs with `:and-val`."
+  "Lower 1-arg, 2-arg, or variadic comparisons, evaluating each argument once
+  and conjoining adjacent pairs with `:and-val`."
   [args env-map mode tier st bin-op swap-operands?]
-  (let [[regs st1] (reduce (fn [[rs s] a]
-                             (let [[r s'] (lower-ir-node a env-map mode tier s)]
-                               [(conj rs r) s']))
-                           [[] st]
-                           args)
-        pair-op (fn [s ra rb]
-                  (let [[x y] (if swap-operands? [rb ra] [ra rb])]
-                    (emit-leaf s tier `(jank2lean.d2-cert/dl-bin ~bin-op ~x ~y))))
-        [r0 s0] (pair-op st1 (nth regs 0) (nth regs 1))]
-    (reduce (fn [[acc-r s] i]
-              (let [[cmp-r s'] (pair-op s (nth regs i) (nth regs (inc i)))]
-                (emit-leaf s' tier `(jank2lean.d2-cert/dl-bin :and-val ~acc-r ~cmp-r))))
-            [r0 s0]
-            (range 1 (dec (count regs))))))
+  (if (< (count args) 2)
+    (let [[_ st1] (reduce (fn [[_ s] a] (lower-ir-node a env-map mode tier s)) [nil st] args)]
+      (emit-leaf st1 tier '(jank2lean.d2-cert/dl-bool true)))
+    (let [[regs st1] (reduce (fn [[rs s] a]
+                               (let [[r s'] (lower-ir-node a env-map mode tier s)]
+                                 [(conj rs r) s']))
+                             [[] st]
+                             args)
+          pair-op (fn [s ra rb]
+                    (let [[x y] (if swap-operands? [rb ra] [ra rb])]
+                      (emit-leaf s tier `(jank2lean.d2-cert/dl-bin ~bin-op ~x ~y))))
+          [r0 s0] (pair-op st1 (nth regs 0) (nth regs 1))]
+      (reduce (fn [[acc-r s] i]
+                (let [[cmp-r s'] (pair-op s (nth regs i) (nth regs (inc i)))]
+                  (emit-leaf s' tier `(jank2lean.d2-cert/dl-bin :and-val ~acc-r ~cmp-r))))
+              [r0 s0]
+              (range 1 (dec (count regs)))))))
 
 (defn- finalize-subprog [res-r sub-st sub-t]
   (if (= res-r (- (:next sub-st) 1))
@@ -2525,15 +2528,20 @@
           (lower-cmp-chain args env-map mode tier st (if (= mode :i32) :gt-i32 :gt) false)
 
           (or (= op "eq") (= op "equal") (= op "="))
-          (let [[r0 s1] (lower-ir-node (nth args 0) env-map mode tier st)
-                [r1 s2] (lower-ir-node (nth args 1) env-map mode tier s1)]
-            (emit-leaf s2 tier `(jank2lean.d2-cert/dl-bin
-                                  ~(if (= mode :i32) :eq-i32 :eq) ~r0 ~r1)))
+          (lower-cmp-chain args env-map mode tier st (if (= mode :i32) :eq-i32 :eq) false)
 
           (or (= op "not_equal") (= op "not="))
-          (let [[r0 s1] (lower-ir-node (nth args 0) env-map mode tier st)
-                [r1 s2] (lower-ir-node (nth args 1) env-map mode tier s1)]
-            (emit-leaf s2 tier `(jank2lean.d2-cert/dl-bin :neq ~r0 ~r1)))
+          (cond
+            (< (count args) 2)
+              (let [[_ st1] (reduce (fn [[_ s] a] (lower-ir-node a env-map mode tier s)) [nil st] args)]
+                (emit-leaf st1 tier '(jank2lean.d2-cert/dl-bool false)))
+            (= (count args) 2)
+              (let [[r0 s1] (lower-ir-node (nth args 0) env-map mode tier st)
+                    [r1 s2] (lower-ir-node (nth args 1) env-map mode tier s1)]
+                (emit-leaf s2 tier `(jank2lean.d2-cert/dl-bin :neq ~r0 ~r1)))
+            :else
+              (let [[eq-r s1] (lower-cmp-chain args env-map mode tier st (if (= mode :i32) :eq-i32 :eq) false)]
+                (emit-leaf s1 tier `(jank2lean.d2-cert/dl-un :not ~eq-r))))
 
           (or (= op "bit_and") (= op "bit-and"))
           (let [[r0 s1] (lower-ir-node (nth args 0) env-map mode tier st)

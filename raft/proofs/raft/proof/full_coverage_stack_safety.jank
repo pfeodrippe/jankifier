@@ -14,6 +14,7 @@
             [raft.proof.bytes]
             [raft.proof.ffi-models :as ffi]
             [raft.proof.common-schema :refer [Backoff NetOpts PeerWireHandle Received]]
+            [raft.proof.runtime-learners]
             [raft.proof.runtime-schema :refer [NodeMsg NodeNet]]
             [raft.proof.link-schemas :as links :refer [TlsCtxPair]]
             [raft.tcp :as tcp]
@@ -87,6 +88,7 @@
 (l/defschema raft.transport/peer-address-with [[net NodeNet] [dm [:map :i32 [:pair :string :i32]]] [to :i32]] [:maybe [:pair :string :i32]])
 (l/defschema raft.transport/peer-address [[net NodeNet] [to :i32]] [:maybe [:pair :string :i32]])
 (l/defschema raft.transport/set-peer-address! [[net NodeNet] [id :i32] [addr [:pair :string :i32]]] :nil)
+(l/defschema raft.transport/forget-peer-addresses! [[net NodeNet]] :nil)
 (l/defschema raft.transport/wire-network [[wire PeerWireHandle] [opts NetOpts]] NodeNet)
 (l/defschema raft.transport/memory-network [[opts NetOpts]] NodeNet)
 (l/defschema raft.transport/tcp-network [[addresses [:map :i32 [:pair :string :i32]]] [opts NetOpts]] NodeNet)
@@ -125,7 +127,7 @@
    :entries [] :leader-commit 0 :granted false :success false
    :match-index 0 :last-included-index 0 :last-included-term 0
    :snapshot-entry {:term 0 :index 0 :command nil :client-id 0 :request-id 0 :config []}
-   :snapshot-store {:contents nil :done {}}
+   :snapshot-store {:contents nil :done {} :learners []}
    :snapshot-config [] :seq 0 :round 0})
 (l/defschema fcs-test-msg [] NodeMsg)
 
@@ -251,3 +253,37 @@
   transport/peer-address-with
   {(contains? dm to) false}
   {:noticed-by [fcs-dynamic-peer-address-override-safety]})
+
+(l/defthm a-peer-is-where-it-was-last-said-to-be
+  "After `set-peer-address!` a node looks for that peer at the new address, and for every other
+  one where it did before. After `forget-peer-addresses!` it looks for each where it was told at
+  its start."
+  [[w :world] [net NodeNet] [said [:atom [:map :i32 [:pair :string :i32]]]]
+   [id :i32] [addr [:pair :string :i32]] [to :i32]]
+  (l/given [can-change [(= (:dyn-addrs net) (l/some-val said))
+                        "a network in memory has no addresses that change"]
+            there [(l/in-world? w said) "the network was made in this world"]]
+    (and (= (l/result (l/after w (transport/set-peer-address! net id addr)) (transport/peer-address net to))
+            (if (= to id)
+              (l/some-val addr)
+              (l/result w (transport/peer-address net to))))
+         (= (l/result (l/after w (transport/forget-peer-addresses! net)) (transport/peer-address net to))
+            (get (:addresses net) to))))
+  {:proof [(l/cases net)
+           (l/simp [] :at can-change)
+           (l/subst can-change)
+           (l/simp [transport/set-peer-address! transport/forget-peer-addresses!
+                    transport/peer-address transport/peer-address-with l/get-after-assoc there])
+           l/grind]})
+
+(l/defmutant still-goes-by-what-was-forgotten
+  "A node that the log no longer has is still looked for where it was."
+  transport/forget-peer-addresses!
+  {(reset! dyn {}) nil}
+  {:noticed-by [a-peer-is-where-it-was-last-said-to-be]})
+
+(l/defmutant takes-all-for-the-one-that-moved
+  "The address of one peer replaces those of all."
+  transport/set-peer-address!
+  {(swap! dyn assoc id addr) (reset! dyn {id addr})}
+  {:noticed-by [a-peer-is-where-it-was-last-said-to-be]})

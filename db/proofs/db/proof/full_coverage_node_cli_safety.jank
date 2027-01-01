@@ -53,13 +53,19 @@
 ;; 1. Schemas for the 30 Remaining `db.node` + `db.cli` Functions
 ;; ---------------------------------------------------------------------------
 
+;; Milliseconds since the machine started: never less than 0.
+(l/defschema raft.proof.peer-links/clock [] :nat)
+(l/defschema raft.proof.peer-links/clock-model [] :nat)
+(l/defschema raft.tcp/now-ms [] :nat)
+(l/defschema raft.server/default-clock [] :nat)
+
 (l/defstruct-model FullNodeOpts
   [[:token [:maybe :string]]
    [:tls [:maybe NodeTlsFiles]]
    [:net [:maybe DbNet]]
    [:http-port [:maybe :i32]]
    [:election-timeout [:maybe :i64]]
-   [:clock [:maybe [:fn :nil :i64]]]
+   [:clock [:maybe [:fn :nil :nat]]]
    [:disk-free-fn [:maybe [:fn :nil :i64]]]
    [:db.io/disk [:maybe DbDiskHandle]]
    [:raft.io/disk [:maybe DbDiskHandle]]
@@ -80,12 +86,11 @@
 ;; Support schemas for raft.* boundary functions used by db.node
 (l/defstruct-model RpcOpts [[:wait-ms [:maybe :i64]] [:max-pending [:maybe :i64]]])
 (l/defstruct-model ServerOpts
-  [[:clock [:maybe [:fn :nil :i64]]]
+  [[:clock [:maybe [:fn :nil :nat]]]
    [:election-timeout [:maybe :i64]]
    [:apply [:maybe [:fn :any :any :any]]]
    [:store [:maybe DbStore]]
    [:state [:maybe RaftState]]
-   [:learners [:maybe [:vec :i32]]]
    [:raft.limits/max-room [:maybe :i64]]
    [:raft.io/observer [:maybe ObserverHandle]]])
 (l/defschema raft.transport/valid-listener-fd? [[fd :i32]] :bool)
@@ -140,14 +145,12 @@
 (l/defschema raft.rpc/new-rpc-state [[opts RpcOpts]] ReqRpc)
 (l/defschema raft.rpc/leader-hint-for-msg [[cur-hint :i32] [cur-term :i32] [msg :any]] :i32)
 (l/defschema raft.rpc/add-read-ack [[w ReqReadWait] [msg :any]] ReqReadWait)
-(l/defschema raft.rpc/add-learner-ack [[w ReqReadWait] [msg :any]] ReqReadWait)
 (l/defschema raft.rpc/read-check-answer? [[state RaftState] [msg :any]] :bool)
 (l/defschema raft.rpc/wait-done? [[state RaftState] [w ReqReadWait]] :bool)
 (l/defschema raft.rpc/send-read-check! [[srv DbServer] [seq :i64]] :nil)
 (l/defschema raft.rpc/wait-outcome [[state RaftState] [w ReqReadWait] [now-ms :i64]] :keyword)
 (l/defschema raft.rpc/record-leader-hint! [[rpc-state ReqRpc] [cur-term :i32] [msg :any]] :i32)
 (l/defschema raft.rpc/handle-read-msg! [[srv DbServer] [rpc-state ReqRpc] [msg :any]] :nil)
-(l/defschema raft.rpc/flush-pending-learner-waits! [[srv DbServer] [rpc-state ReqRpc]] :nil)
 (l/defschema raft.sm/apply-kv-cmd [[store :any] [cmd :any]] :any)
 (l/defschema raft.server/live-server-io [] DbIO)
 (l/defschema raft.server/first-state [[id :i32] [peers [:vec :i32]] [opts ServerOpts]] RaftState)
@@ -237,6 +240,141 @@
        (= (node/client-files (assoc files :client-ca nil))
           (l/some-val (assoc files :client-ca nil :ca (:ca files)))))
   {:proof [(l/simp [node/client-files])]})
+
+;; Where a node looks for the others, after `sync-committed-node-addrs!`.
+
+(defn can-be-reached?
+  "Whether `id` can be a node's and `addr` its address."
+  [id addr]
+  (and (rpc/node-id? id) (requests/valid-node-addr? addr)))
+(l/defschema can-be-reached? [[id :any] [addr :any]] :bool)
+
+(defn with-address
+  "The table `m` of addresses with that of one more node, if it can be one."
+  [m [id addr]]
+  (if (can-be-reached? id addr) (assoc m id addr) m))
+(l/defschema with-address [[m [:map :i32 [:vec :any]]] [it [:pair :any :any]]] [:map :i32 [:vec :any]])
+
+(defn with-link-address
+  "The same for the links between the nodes, which need the host and the first port."
+  [m [id addr]]
+  (if (can-be-reached? id addr) (assoc m id [(nth addr 0) (nth addr 1)]) m))
+(l/defschema with-link-address [[m [:map :i32 [:vec :any]]] [it [:pair :any :any]]] [:map :i32 [:vec :any]])
+
+(l/defprop has-both-tables?
+  "The node has its own table of addresses and that of its links, each an atom that is there."
+  [[w :world] [node LiveNode] [net DbNet]
+   [here [:atom [:map :i32 [:vec :any]]]] [for-links [:atom [:map :i32 [:vec :any]]]]]
+  (and (= (:net node) (l/some-val net))
+       (= (:live-nodes node) (l/some-val here))
+       (= (:dyn-addrs net) (l/some-val for-links))
+       (not= here for-links)
+       (l/in-world? w here)
+       (l/in-world? w for-links)))
+
+(l/deflemma what-one-address-changes
+  [[w :world] [node LiveNode] [net DbNet]
+   [here [:atom [:map :i32 [:vec :any]]]] [for-links [:atom [:map :i32 [:vec :any]]]]
+   [id :any] [addr :any]]
+  (l/given [both (has-both-tables? w node net here for-links)]
+    (and (has-both-tables? (l/after w (requests/register-node-addr! node id addr)) node net here for-links)
+         (= (l/deref-in (l/after w (requests/register-node-addr! node id addr)) here)
+            (with-address (l/deref-in w here) [id addr]))
+         (= (l/deref-in (l/after w (requests/register-node-addr! node id addr)) for-links)
+            (with-link-address (l/deref-in w for-links) [id addr]))))
+  {:proof [(l/unfold has-both-tables? :at [both :goal])
+           (l/cases here)
+           (l/cases for-links)
+           (l/obtain [has-net has-here has-links two here-in links-in] := both)
+           (l/simp :at [two here-in links-in])
+           (l/simp [requests/register-node-addr! transport/set-peer-address! with-address with-link-address
+                    can-be-reached? has-net has-here has-links])
+           (l/if [good (and (= (rpc/node-id? id) true) (= (requests/valid-node-addr? addr) true))]
+             [(l/simp [good two here-in links-in]) l/grind]
+             [(l/simp [good two here-in links-in])])]})
+
+(defn register-each!
+  "What `sync-committed-node-addrs!` does at its end."
+  [node says]
+  (doseq [[id addr] says]
+    (requests/register-node-addr! node id addr))
+  nil)
+(l/defschema register-each! [[node LiveNode] [says [:map :any :any]]] :nil)
+
+(l/deflemma what-all-addresses-change
+  [[w :world] [node LiveNode] [net DbNet]
+   [here [:atom [:map :i32 [:vec :any]]]] [for-links [:atom [:map :i32 [:vec :any]]]]
+   [says [:map :any :any]]]
+  (l/given [both (has-both-tables? w node net here for-links)]
+    (and (= (l/deref-in (l/after w (register-each! node says)) here)
+            (reduce with-address (l/deref-in w here) says))
+         (= (l/deref-in (l/after w (register-each! node says)) for-links)
+            (reduce with-link-address (l/deref-in w for-links) says))))
+  {:proof [(l/induction says :generalizing [w] :ih ih
+             [] [(l/simp [register-each!])]
+             [p & more] [(l/obtain [still its links] := (what-one-address-changes w node net here for-links (first p) (second p) both))
+                         (l/have rest := (ih (l/after w (requests/register-node-addr! node (first p) (second p))) still))
+                         (l/rw [its links] :at rest)
+                         (l/exact rest)])]})
+
+(defn forget-each!
+  "What `sync-committed-node-addrs!` does at its beginning."
+  [node]
+  (when-let [live (:live-nodes node)]
+    (reset! live {}))
+  (when-let [net (:net node)]
+    (transport/forget-peer-addresses! net))
+  nil)
+(l/defschema forget-each! [[node LiveNode]] :nil)
+
+(l/deflemma what-is-forgotten
+  [[w :world] [node LiveNode] [net DbNet]
+   [here [:atom [:map :i32 [:vec :any]]]] [for-links [:atom [:map :i32 [:vec :any]]]]]
+  (l/given [both (has-both-tables? w node net here for-links)]
+    (and (has-both-tables? (l/after w (forget-each! node)) node net here for-links)
+         (= (l/deref-in (l/after w (forget-each! node)) here) {})
+         (= (l/deref-in (l/after w (forget-each! node)) for-links) {})))
+  {:proof [(l/unfold has-both-tables? :at [both :goal])
+           (l/cases here)
+           (l/cases for-links)
+           (l/obtain [has-net has-here has-links two here-in links-in] := both)
+           (l/simp :at [two here-in links-in])
+           (l/simp [forget-each! transport/forget-peer-addresses! has-net has-here has-links two here-in links-in])
+           l/grind]})
+
+(l/defthm a-node-knows-the-addresses-that-its-log-says
+  "Whatever addresses a node had for the others, after `sync-committed-node-addrs!` it has those
+  that its log says and no more: here, and for the links between the nodes."
+  [[w :world] [node LiveNode] [net DbNet]
+   [here [:atom [:map :i32 [:vec :any]]]] [for-links [:atom [:map :i32 [:vec :any]]]]]
+  (l/given [both (has-both-tables? w node net here for-links)]
+    (and (= (l/deref-in (l/after w (node/sync-committed-node-addrs! node)) here)
+            (reduce with-address {} (node/persisted-node-addrs (l/deref-in w (:state (:server node))))))
+         (= (l/deref-in (l/after w (node/sync-committed-node-addrs! node)) for-links)
+            (reduce with-link-address {} (node/persisted-node-addrs (l/deref-in w (:state (:server node))))))))
+  {:proof [(l/have in-two-steps
+             (= (l/after w (node/sync-committed-node-addrs! node))
+                (l/after (l/after w (forget-each! node))
+                         (register-each! node (node/persisted-node-addrs (l/deref-in w (:state (:server node)))))))
+             :by [(l/simp [node/sync-committed-node-addrs! forget-each! register-each!])])
+           (l/obtain [still none-here none-for-links] := (what-is-forgotten w node net here for-links both))
+           (l/have then := (what-all-addresses-change _ node net here for-links
+                             (node/persisted-node-addrs (l/deref-in w (:state (:server node)))) still))
+           (l/rw [none-here none-for-links] :at then)
+           (l/rw [in-two-steps])
+           (l/exact then)]})
+
+(l/defmutant still-has-what-the-log-lost
+  "An address that a change of leader took out of the log stays: clients are sent to it."
+  node/sync-committed-node-addrs!
+  {(reset! live {}) nil}
+  {:noticed-by [a-node-knows-the-addresses-that-its-log-says]})
+
+(l/defmutant the-links-still-have-what-the-log-lost
+  "The same for the links between the nodes: messages go to a node that isn't one of them."
+  node/sync-committed-node-addrs!
+  {(transport/forget-peer-addresses! net) nil}
+  {:noticed-by [a-node-knows-the-addresses-that-its-log-says]})
 
 (l/defthm node-render-db-metrics-includes-all-gauges
   "`render-db-metrics` formats Prometheus lines containing ALL DB gauges (`db_applied_version`,

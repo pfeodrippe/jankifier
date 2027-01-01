@@ -55,14 +55,11 @@ namespace raft_cpp {
   };
 }
 
+// How many bytes it took. An interrupted write took none, and is asked for again: 0.
 extern \"C\" long raft_write_once(long fd, const char* data, long off, long len) {
   ssize_t n = write((int)fd, data + off, (size_t)len);
   int err = errno;
-  if(raft_cpp::PosixWriteClassifier{0}.should_retry_intr((int64_t)n, err, EINTR)) {
-    ssize_t n2 = write((int)fd, data + off, (size_t)len);
-    int err2 = errno;
-    return (long)raft_cpp::PosixWriteClassifier{0}.classify_write_done((int64_t)n2, err2, EIO);
-  }
+  if(raft_cpp::PosixWriteClassifier{0}.should_retry_intr((int64_t)n, err, EINTR)) return 0;
   return (long)raft_cpp::PosixWriteClassifier{0}.classify_write_done((int64_t)n, err, EIO);
 }
 
@@ -95,10 +92,12 @@ extern \"C\" int raft_sync_dir(const char* path) {
   return e;
 }
 
-// Makes one directory, and writes down in the one it is in that it is there.
+// Makes one directory, and writes down in the one it is in that it is there, also when
+// another process was first: that one may not have written it down yet.
 extern \"C\" long raft_make_dir(const char* path, const char* parent) {
   if(mkdir(path, 0755) != 0) {
-    return (long)raft_cpp::PosixWriteClassifier{0}.classify_mkdir_err(errno, EEXIST);
+    long e = (long)raft_cpp::PosixWriteClassifier{0}.classify_mkdir_err(errno, EEXIST);
+    if(e != 0) return e;
   }
   return raft_sync_dir(parent);
 }
@@ -149,7 +148,8 @@ extern \"C\" long raft_free_disk_bytes(const char* path) {
       :else (subs path 0 idx))))
 
 (defn write-from!
-  "Write `data` from its byte `from` on. A write can take less than it is given."
+  "Write `data` from its byte `from` on. A write can take less than it is given,
+  or nothing at all when it is interrupted: then it goes on from where it is."
   [fd data from path]
   (when (< from (count data))
     (let [n (done! (cpp/raft_write_once fd data from (- (count data) from)) "write" path)]
@@ -164,14 +164,33 @@ extern \"C\" long raft_free_disk_bytes(const char* path) {
   [path]
   (= 1 (done! (cpp/raft_file_exists path) "look for" path)))
 
+(defn not-allowed?
+  "Whether `rc` says that this process may not do it (EPERM, EACCES), or nobody, as the disk is
+  read-only (EROFS)."
+  [rc]
+  (or (= rc -1) (= rc -13) (= rc -30)))
+
+(defn sync-made!
+  "Return when it is durable that the directory `path`, which is there, is in `parent`. A
+  process that died can have made it and not have synced its name, and with it goes all that is
+  in it. Where this process may not sync `parent`, it was somebody else who made it."
+  [path parent]
+  (let [rc (cpp/raft_sync_dir parent)]
+    (when-not (not-allowed? rc)
+      (done! rc "sync the directory that has" path))
+    nil))
+
 (defn make-os-dir!
-  "Create the directory `path` and any missing parent directories on the POSIX filesystem."
+  "Create the directory `path` and any missing parent directories on the POSIX filesystem.
+  Once this returns, a power cut doesn't take it away."
   [path]
-  (when-not (os-file-exists? path)
-    (let [parent (parent-dir path)]
-      (make-os-dir! parent)
-      (done! (cpp/raft_make_dir path parent) "make the directory" path)))
-  path)
+  (let [parent (parent-dir path)]
+    (if (os-file-exists? path)
+      (sync-made! path parent)
+      (do
+        (make-os-dir! parent)
+        (done! (cpp/raft_make_dir path parent) "make the directory" path)))
+    path))
 
 (defn os-sync-dir!
   "Return when the names of the files in `path` are durable on the POSIX filesystem."

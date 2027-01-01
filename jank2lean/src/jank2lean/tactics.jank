@@ -7,7 +7,7 @@
             [jank2lean.lean-core :refer [contains-sym? current-step indent-block join-str lean-ident lookup-def named-fuels spec-registry unresolved! unsupported!]]
             [jank2lean.slicing :refer [binder-triples ensure-posix-loaded! jank-var? kw-field-name lean-fact-of lemma-of-sym rebuilt resolved-key spec-lean-name spec-of-sym symbol->lean var-in]]
             [jank2lean.expr :refer [arg->lean auto-fail-msg binder-type expr->lean known-prop-struct-field? known-struct-field? known-type letrec-locals list-element-type literal? lookup->lean matching-prop-specs option-inner option-type? strip-outer-parens]]
-            [jank2lean.posix-auto :refer [lemma-lean-name pa-add-bound pa-bullet pa-derive-append-prefixes pa-desugar-cond pa-eval-cond pa-eval-pure pa-expr-str pa-fresh pa-int-expr-str pa-key-ns pa-lemma pa-neq-proof pa-parse-defn pa-parse-theorem pa-resolve-callee pa-transfer-same-all pa-transfer-same-except]]))
+            [jank2lean.posix-auto :refer [lemma-lean-name pa-add-bound pa-bullet pa-derive-append-prefixes pa-desugar-cond pa-eval-cond pa-eval-pure pa-expr-str pa-fresh pa-int-expr-str pa-key-ns pa-lemma pa-neq-proof pa-parse-defn pa-parse-theorem pa-resolve-callee pa-str-parts pa-transfer-same-all pa-transfer-same-except]]))
 
 (declare generated? pa-step-expr proof-body tactic->lean tactics->lean term->lean)
 
@@ -19,7 +19,7 @@
    "clojure.core/dissoc" "jank_dissoc" "clojure.core/update" "jank_update"
    "clojure.core/into" "jank_map_into"
    "clojure.core/reduce" "jank_reduce" "clojure.core/rem" "jank_rem"
-   "clojure.core/subs" "jank_subs"
+   "clojure.core/subs" "jank_subs" "clojure.string/last-index-of" "jank_last_index_of"
    "clojure.core/mod" "jank_mod" "clojure.core/quot" "jank_quot"
    "clojure.core/bit-and" "jank_band" "clojure.core/bit-or" "jank_bor"
    "clojure.core/bit-xor" "jank_bxor" "clojure.core/bit-not" "jank_bnot"
@@ -81,6 +81,7 @@
   (cond
     (= rule "jank_get") "jank_get, jank_lookup_first, List.lookup_nil"
     (= rule "jank_lookup_assoc") "jank_lookup_assoc, jank_get_assoc"
+    (= rule "jank_lookup_dissoc") "jank_lookup_dissoc, jank_get_dissoc"
     :else rule))
 
 (defn simp-arg [a env]
@@ -448,6 +449,20 @@
 
 (defonce traced-steps (atom #{}))
 
+(defonce spent-steps-pass?
+  ;; Whether a step that finds no goal left does nothing, where Lean would stop with an error.
+  (atom false))
+
+(defn call-where-spent-steps-pass
+  "Call `f` while a step of a proof that finds no goal left does nothing. A mistake in the code
+  can end one case of a proof sooner, which says nothing about the others: they are all to be
+  tried."
+  [f]
+  (try
+    (reset! spent-steps-pass? true)
+    (f)
+    (finally (reset! spent-steps-pass? false))))
+
 (defn step-id [loc]
   [(:line loc) (:col loc) (:step loc)])
 
@@ -576,6 +591,70 @@
           [[] env]
           steps))
 
+(def machine-number-rules
+  "What operations on machine numbers are as arithmetic on whole numbers, for an i32 by the
+  number it holds. Those with a condition need it to follow from what is known."
+  (str "Int32.toInt_mul, Int32.toInt_add, Int32.toInt_sub, Int32.toInt_neg, Int32.toInt_mod, "
+       "jank_i32_div_toInt, jank_fmod_i32_toInt, apply_ite Int32.toInt, Int32.lt_iff_toInt_lt, "
+       "Int32.le_iff_toInt_le, ← Int32.toInt_inj, Int32.reduceToInt, Int32.toInt_ofNat, "
+       "jank_bmod32_fits, jank_tmod_of_pos, jank_rem_eq_mod_sub, jank_quot_eq_tdiv, "
+       "jank_mod_eq_emod_of_pos, jank_kept_in_8, jank_kept_in_16, jank_kept_in_32, jank_bxor_i64_max, jank_band_63_eq_mod, jank_ite_cast, "
+       "jank_big_lit_int, jank_big_lit_nat, Int.cast_ofNat_Int, Int.ofNat_eq_natCast, "
+       "Nat.reducePow, decide_eq_true_eq, Bool.and_eq_true, Bool.or_eq_true"))
+
+(def big-numbers
+  "What the written numbers past 32 bits are."
+  (str "jank_big_lit_int, jank_big_neg_lit_int, " "Int.cast_ofNat_Int"))
+
+(defn value-by-value->lean
+  "The proof that two programs give the same number, a value of theirs at a time
+  (`jank2lean.llvm-verify/value-by-value`): the functions `:machine` and `:source`, whose `let`s
+  have the `:names`. Each of the `:goals` says which of them it must `:know`, and of the others
+  it knows nothing. All but the last claim that a `:pair` of them is the same."
+  [{:keys [machine source params names i32s goals rules general]} env]
+  (let [id (fn [n] (lean-ident (name n)))
+        these (fn [rs] (join-str ", " (map (fn [r] (with-lookups (rule->lean r env))) rs)))
+        bounds (fn [x] (str "have := Int32.toInt_lt " x "; have := Int32.le_toInt " x))
+        ;; `sames` are the pairs known to be the same.
+        plain (fn [at sames]
+                (str "(try simp (disch := first | ((try simp only [" big-numbers "]); omega) | decide) only ["
+                     machine-number-rules ", " (join-str ", " (concat sames [(these rules)])) "]" at "); "
+                     "(try simp only [jank_bmod32_eq, decide_eq_true_eq, jank_mod_eq_emod_of_pos, " big-numbers ", "
+                     (these general) "]" at ")"))
+        ;; A test has no number to know: it is put where it is used.
+        in-place (fn [x]
+                   (str "first | (have t : " x " → True := fun _ => trivial; clear t; subst " x ")"
+                        " | (have t : Bool := " x "; clear t; subst " x ")"))
+        known (fn [x sames]
+                (let [simpler (plain " at h" sames)]
+                  (str (in-place x)
+                       " | (clear_value (h : " x " = _); replace h := congrArg Int32.toInt h; "
+                       (bounds x) "; " simpler ")"
+                       " | (have t : " x " = Nat.succ " x " → False := fun e => Nat.succ_ne_self _ e.symm; clear t; "
+                       "clear_value (h : " x " = _); replace h := congrArg (Nat.cast (R := Int)) h; " simpler ")"
+                       " | (clear_value (h : " x " = _); " simpler ") | skip")))
+        unknown (fn [x] (str (in-place x) " | clear_value " x " | skip"))
+        same (fn [n] (str "same" n))
+        proof (fn [n {:keys [know]}]
+                (let [sames (map same (range n))]
+                  (join-str "\n"
+                            (concat (map (fn [x] (if (contains? know x) (known (id x) sames) (unknown (id x))))
+                                         names)
+                                    ["try refine Int32.toInt_inj.mp ?_"
+                                     (plain "" sames)
+                                     "all_goals (first | omega | grind)"]))))]
+    (join-str "\n"
+              (concat [(str "change (" (proof-name machine env) " " (join-str " " (map id params)) ") = _")
+                       (str "unfold " (proof-name machine env) " " (proof-name source env))]
+                      (map (fn [x] (bounds (id x))) i32s)
+                      ["try (lift_lets; unhygienic intros)"]
+                      (map-indexed (fn [n {:keys [pair] :as goal}]
+                                     (str "have " (same n) " : (jank_int% " (id (first pair)) ") = (jank_int% "
+                                          (id (second pair)) ") := by\n"
+                                          (indent-block (proof n goal) 2)))
+                                   (butlast goals))
+                      [(proof (dec (count goals)) (last goals))]))))
+
 (defn proof-step->lean
   "The structured steps of the proof language; nil for any other step."
   [t env]
@@ -644,7 +723,7 @@
                             (map (fn [r] (with-lookups (rule->lean r env))) ls))]
           [(str (if (:using o) "simpa" (if (:all o) "simp_all" "simp"))
                 (if (:discharger-omega o)
-                  " +contextual (discharger := try ((try simp only [jank_bmod32_eq, Int.sign]) <;> jank_omega))"
+                  " +contextual (discharger := try ((try simp only [jank_bmod32_eq, Int.sign]) <;> jank_fits))"
                   "")
                 (if (:only o) " only" "")
                 (if (seq items) (str " [" (join-str ", " items) "]") "")
@@ -661,6 +740,7 @@
         [(str "rename_i " (join-str " " (map (fn [x] (lean-ident (name x))) args)))
          (assoc env :bound (into (:bound env) args))]
       (= opn "trivial") ["trivial" env]
+      (= opn "value-by-value") [(value-by-value->lean (first args) env) env]
       (= opn "symm") ["symm" env]
       (= opn "congr") [(str "congr" (if (seq args) (str " " (first args)) "")) env]
       (= opn "funext")
@@ -677,6 +757,13 @@
           [(str "try (" body ")") (assoc env :bound (:bound env2))])
       :else nil)))
 
+(defn unless-spent
+  "The step `text`, or nothing when no goal is left (call-where-spent-steps-pass)."
+  [text]
+  (if (deref spent-steps-pass?)
+    (str "first | done | " (as-one-step text))
+    text))
+
 (defn tactics->lean [forms env]
   (loop [fs forms
          e env
@@ -687,7 +774,7 @@
         (cond
           (nil? f) (recur (rest fs) e acc)
           ;; A nested vector is one goal's branch: a Lean bullet.
-          (vector? f) (recur (rest fs) e (conj acc (goal->lean f e)))
+          (vector? f) (recur (rest fs) e (conj acc (unless-spent (goal->lean f e))))
           (not (seq? f))
             (do (unsupported! (str "a step of a proof is a tactic, (l/simp) or (l/exact term), not "
                                    (if (fn? f) "a function: (l/exact (fn [x] …))" (pr-str f))))
@@ -698,7 +785,7 @@
                 (reset! current-step loc))
               (let [[text e2] (tactic->lean f e)
                     traced? (contains? (deref traced-steps) (step-id (:jank2lean/loc (meta f))))]
-                (recur (rest fs) e2 (conj acc (if traced? (str "trace_state; " text) text))))))))))
+                (recur (rest fs) e2 (conj acc (unless-spent (if traced? (str "trace_state; " text) text)))))))))))
 
 (defn all-goals->lean
   "all_goals: the names its steps introduce are names in every goal after."
@@ -787,6 +874,25 @@
     (pa-step-expr (first args) st
                   (fn [st1 v1]
                     (pa-step-args (rest args) st1 (conj acc v1) k)))))
+
+(defn pa-in-dir-proof
+  "A Lean term that proves that the file `path` is in the directory `dir`, or nil when that is
+  neither given nor plain from how it is written. `hdir` says that `dir` is a directory of `w`."
+  [path dir w hdir st]
+  (let [parts (pa-str-parts path)
+        entry (last parts)
+        dir-s (str "(" (pa-expr-str dir st) ")")]
+    (cond
+      (get (:in-dir-hyps st) [path dir]) (get (:in-dir-hyps st) [path dir])
+      (and (string? path) (string? dir))
+        (let [slash (str/last-index-of path "/")]
+          (when (and slash (pos? slash) (= (subs path 0 slash) dir))
+            (str "(by simp [" (simp-arg 'jank2lean.posix/dir-of (:lean-env st)) ", jank_last_index_of, jank_last_index_of_go, jank_subs])")))
+      (and hdir (= (count parts) 2) (= (first parts) dir)
+           (string? entry) (= (str/last-index-of entry "/") 0))
+        (str "(" (pa-lemma "dir-of-an-entry") " " dir-s " " (pr-str entry)
+             " (" (pa-lemma "a-directory-has-a-name") " " w " " dir-s " " hdir ") (by decide))")
+      :else nil)))
 
 (defn pa-step-posix-call [ckey arg-vals st k]
   (let [w (:w st)]
@@ -1185,7 +1291,10 @@
 
             ;; Directory fsync
             (and fd-info (= :dir (:mode fd-info)))
-              (let [gen-lines [(str "generalize " w1-eq " : " (pa-expr-str (list 'jank2lean/after (symbol w) call-form) st) " = " w1)
+              (let [dir (:path fd-info)
+                    dir-s (str "(" (pa-expr-str dir st) ")")
+                    in-dir (fn [p] (pa-in-dir-proof p dir w (get (:dirs st) dir) st))
+                    gen-lines [(str "generalize " w1-eq " : " (pa-expr-str (list 'jank2lean/after (symbol w) call-form) st) " = " w1)
                                (str "generalize " rc-eq " : " (pa-expr-str (list 'jank2lean/result (symbol w) call-form) st) " = " rc)]
                     st-gen (-> st
                                (update :lean-env (fn [le] (-> le (pa-add-bound w1 "JankState") (pa-add-bound rc "Int"))))
@@ -1196,7 +1305,7 @@
                     ho-eq (pa-fresh st "hrc")
                     ho-sync (pa-fresh st "hds")
                     elim-lines (concat gen-lines
-                                       [(str "have " h " := " (pa-lemma "posix-fsync-dir-elim") " " w " " fd-sym " " (:hyp fd-info))
+                                       [(str "have " h " := " (pa-lemma "posix-fsync-dir-elim") " " w " " fd-sym " " dir-s " " (:hyp fd-info))
                                         (str "rw [" w1-eq ", " rc-eq "] at " h)
                                         (str "obtain (⟨" hf-eq ", " hf-same ", " hf-err "⟩ | ⟨" ho-eq ", " ho-sync "⟩) := " h)])
                     ;; Fail
@@ -1204,7 +1313,7 @@
                     hdfd1 (pa-fresh st "hdfd")
                     flines (concat flines
                                    [(str "have " hdfd1 " := " (pa-lemma "posix-fsync-preserves-open-dir-fd")
-                                         " " w " " fd-sym " " (:hyp fd-info))
+                                         " " w " " fd-sym " " dir-s " " (:hyp fd-info))
                                     (str "rw [" w1-eq "] at " hdfd1)])
                     fst (-> fst
                             (update :eqs conj hf-eq)
@@ -1218,19 +1327,21 @@
                         (let [hl (pa-fresh st-gen "hl")
                               hd (pa-fresh st-gen "hd")]
                           (swap! olines conj (str "obtain ⟨" hl ", " hd ", _⟩ := " ho-sync " (" (pa-expr-str p st-gen) ")"))
+                          (when-let [here (in-dir p)]
+                            (swap! olines conj (str "rw [ite_eq_left " here "] at " hd)))
                           (swap! oeqs into [hl hd])))
                     new-dirs (into {}
                                    (map (fn [[d hdir]]
                                           (let [h2 (pa-fresh st-gen "hdir")]
                                             (swap! olines conj (str "have " h2 " := " (pa-lemma "fsync-dir-preserves-dir")
-                                                                    " " w1 " " w " (" (pa-expr-str d st-gen) ") " ho-sync " " hdir))
+                                                                    " " w1 " " w " " dir-s " (" (pa-expr-str d st-gen) ") " ho-sync " " hdir))
                                             [d h2]))
                                         (:dirs st-gen)))
                     new-files (into {}
                                     (map (fn [[p info]]
                                            (let [h2 (pa-fresh st-gen "hfs")]
                                              (swap! olines conj (str "have " h2 " := " (pa-lemma "fsync-dir-preserves-file-state")
-                                                                     " " w1 " " w " (" (pa-expr-str p st-gen) ") (" (pa-expr-str (:bytes info) st-gen) ") ("
+                                                                     " " w1 " " w " " dir-s " (" (pa-expr-str p st-gen) ") (" (pa-expr-str (:bytes info) st-gen) ") ("
                                                                      (pa-int-expr-str (:kept info) st-gen) ") " ho-sync " " (:hyp info)))
                                              [p (assoc info :hyp h2)]))
                                          (:files st-gen)))
@@ -1238,16 +1349,16 @@
                                     (map (fn [[[p old new] hc]]
                                            (let [h2 (pa-fresh st-gen "hcand")]
                                              (swap! olines conj (str "have " h2 " := " (pa-lemma "fsync-dir-preserves-candidate")
-                                                                     " " w1 " " w " (" (pa-expr-str p st-gen) ") (" (pa-expr-str old st-gen) ") ("
+                                                                     " " w1 " " w " " dir-s " (" (pa-expr-str p st-gen) ") (" (pa-expr-str old st-gen) ") ("
                                                                      (pa-expr-str new st-gen) ") " ho-sync " " hc))
                                              [[p old new] h2]))
                                          (:candidates st-gen)))
                     new-durs (reduce (fn [m [p info]]
-                                       (if (:synced? info)
+                                       (if-let [here (when (:synced? info) (in-dir p))]
                                          (let [h2 (pa-fresh st-gen "hdur")]
                                            (swap! olines conj (str "have " h2 " := " (pa-lemma "fsync-dir-makes-durable")
-                                                                   " " w1 " " w " (" (pa-expr-str p st-gen) ") (" (pa-expr-str (:bytes info) st-gen) ") "
-                                                                   ho-sync " " (:hyp info)))
+                                                                   " " w1 " " w " " dir-s " (" (pa-expr-str p st-gen) ") (" (pa-expr-str (:bytes info) st-gen) ") "
+                                                                   ho-sync " " here " " (:hyp info)))
                                            (assoc m p {:data (:bytes info) :hyp h2}))
                                          m))
                                      {}
@@ -1620,6 +1731,7 @@
                      :open-fds {}
                      :errno-nz nil
                      :neq-hyps (:neq-hyps info)
+                     :in-dir-hyps (:in-dir-hyps info)
                      :tracked-paths (:tracked-paths info)
                      :concl-specs (:concl-specs info)}
                 call-expr (apply list (symbol (:fn-key c0)) (:args c0))

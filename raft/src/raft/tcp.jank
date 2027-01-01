@@ -405,9 +405,10 @@ extern \"C\" long raft_tcp_sleep(long ms) {
   (> (- now since) (send-timeout-ms)))
 
 (defn room-in-queue?
-  "Whether a link that already has `out-len` unsent bytes takes a frame more."
+  "Whether a link that already has `out-len` unsent bytes takes a frame more. (Taken from the
+  limit, as the sum of two lengths may be more than a number can hold.)"
   [out-len frame-len]
-  (<= (+ out-len frame-len 4) (* 2 (max-frame-bytes))))
+  (<= frame-len (- (* 2 (max-frame-bytes)) 4 out-len)))
 
 (defn should-close-now? [is-open failed]
   (and is-open failed))
@@ -528,20 +529,30 @@ extern \"C\" long raft_tcp_sleep(long ms) {
   (swap! tcp-dead assoc fd true)
   nil)
 
+(defn- send-some!
+  "Send what the connection takes now of `out`, from its byte `sent` on: how many bytes of it
+  are sent then, or an error (< 0)."
+  [fd out sent]
+  (let [len (count out)]
+    (if (>= sent len)
+      sent
+      (let [n (cpp/raft_tcp_raw_send fd out sent (- len sent))]
+        (cond
+          (pos? n) (recur fd out (next-send-total sent len n))
+          (neg? n) n
+          :else sent)))))
+
 (defn- flush-link!
   "Send what the connection takes now of `out`, which waits since `since`."
   [fd out since now]
-  (let [len (count out)]
-    (loop [sent 0]
-      (if (>= sent len)
-        (keep-link! fd "" now)
-        (let [n (cpp/raft_tcp_raw_send fd out sent (- len sent))]
-          (cond
-            (> n 0) (recur (next-send-total sent len n))
-            (< n 0) (drop-link! fd)
-            (> sent 0) (keep-link! fd (cpp/raft_bin_slice out len sent (- len sent)) now)
-            (link-stalled? since now) (drop-link! fd)
-            :else (keep-link! fd out since)))))))
+  (let [len (count out)
+        sent (send-some! fd out 0)]
+    (cond
+      (neg? sent) (drop-link! fd)
+      (= sent len) (keep-link! fd "" now)
+      (pos? sent) (keep-link! fd (cpp/raft_bin_slice out len sent (- len sent)) now)
+      (link-stalled? since now) (drop-link! fd)
+      :else (keep-link! fd out since))))
 
 (defn flush!
   "Go on with a link, without waiting: is it up, and does it take what is unsent?
@@ -679,12 +690,24 @@ extern \"C\" long raft_tcp_sleep(long ms) {
             hlen (peek-header-len buf)]
         (poll-ready? (max-frame-bytes) blen hlen kready)))))
 
-(defn close! [fd]
-  (guests/known! fd)
+(defn close!
+  "Hang up on `fd`, and forget its number: the system gives it to the next connection."
+  [fd]
+  (guests/left! fd)
   (swap! tcp-buffers dissoc fd)
   (swap! tcp-dead dissoc fd)
   (swap! tcp-links dissoc fd)
+  (swap! tcp-leaving (fn [fds] (filterv (fn [x] (not= x fd)) fds)))
   (cpp/raft_tcp_raw_close fd))
+
+(defn close-door!
+  "Hang up on everybody who came through `listener`, also on those who wait for their answer or
+  have only a part of it, and listen no more."
+  [listener]
+  (doseq [fd (guests/who-came-through listener)]
+    (close! fd))
+  (close! listener)
+  nil)
 
 (defn now-ms
   "A clock that only goes forward."
@@ -718,9 +741,9 @@ extern \"C\" long raft_tcp_sleep(long ms) {
         new))))
 
 (defn gone?
-  "Whether to hang up on `fd`: its link broke, or it says nothing."
+  "Whether to hang up on `fd`: its link broke, or it says nothing (valid)."
   [fd]
-  (or (failed? fd) (guests/silent-too-long? fd (now-ms))))
+  (or (failed? fd) (guests/overstays? fd (now-ms))))
 
 (defn- done-with?
   "Whether `fd` has all that was posted, or can't have it."

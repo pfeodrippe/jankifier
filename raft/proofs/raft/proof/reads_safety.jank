@@ -242,14 +242,10 @@
     (l/rw [(if-fails transfer) (if-fails transfer)])
     (l/when [promote (= (:kind step) :promote)]
       [(l/rw [(if-holds promote) (if-holds promote)])
-       (l/if [can (= (ops/can-promote-learner? st (:learners step) (:peer step)) true)]
+       (l/if [can (= (ops/can-promote-learner? st (:peer step)) true)]
          [(l/rw [(if-holds can) (if-holds can)])
           (l/obtain [w-base g-base] := (step-goes-on st (ns/promotion step)))
-          (l/refine [(fn [e e-in persist] ?_) g-base])
-          (l/obtain (or in-b in-sl) := (Iff/forward List/mem-append e-in))
-          [(l/exact (w-base e in-b persist))]
-          [(l/have sd := (And/left (ns/sync-learners-events-side-sends _ _ _ 0 (by l/omega) e in-sl)))
-           (l/rw [persist] :at sd) (l/simp :at sd)]]
+          (l/exact [w-base g-base])]
          [(l/rw [(if-fails can) (if-fails can)]) (l/exact nothing)])])
     (l/rw [(if-fails promote) (if-fails promote)])
     (l/when [batch (= (:kind step) :submit-batch)]
@@ -286,7 +282,7 @@
             [(l/have hnot (not (= (:role st) :leader))
                :by [(l/simp [ns/starts-election? tk] :at starts) (l/exact (And/left starts))])
              (l/have hmem (= (core/member? (:peers st) (:id st)) true)
-               :by [(l/simp [ns/starts-election? tk hnot protocol/pre-vote-won? protocol/start-pre-vote protocol/start-pre-vote-round] :at starts)
+               :by [(l/simp [ns/starts-election? tk hnot protocol/pre-vote-won? protocol/start-pre-vote protocol/start-pre-vote-round protocol/no-pre-vote] :at starts)
                     (l/if [hm (= (core/member? (:peers st) (:id st)) true)]
                       [(l/exact hm)]
                       [(l/simp :at hm) (l/simp [hm] :at starts)])])
@@ -330,7 +326,7 @@
        (l/if [rem (= (protocol/should-step-down-removed? st) true)]
          [(l/rw [(if-holds rem)] :at e-in)
           (l/obtain (or in-s in-p) := (Iff/forward List/mem-append e-in))
-          [(l/have sd := (ns/append-sends-r-only-send (w/model-server st) st (:asked step) (:round (:heard (:waits step))) e in-s))
+          [(l/have sd := (ns/append-sends-r-only-send (w/model-server st) st _ (:asked step) (:round (:heard (:waits step))) e in-s))
            (l/rw [persist] :at sd) (l/simp :at sd)]
           [(l/rw [(Iff/forward List/mem-singleton in-p)]) (l/exact goes)]]
          [(l/rw [(if-fails rem)] :at e-in)
@@ -339,11 +335,8 @@
     (l/when [tk (= (:kind step) :tick)]
       [(l/rw [(if-holds tk)])
        (l/refine [(fn [e e-in persist] ?_) (handled-goes-on st step)])
-       (l/obtain (or in-a in-sl) := (Iff/forward List/mem-append e-in))
-       [(l/have sd := (leaders-only-send-r _ _ _ _ _ e in-a))
-        (l/rw [persist] :at sd) (l/simp :at sd)]
-       [(l/have sd := (And/left (ns/sync-learners-events-side-sends _ _ _ 0 (by l/omega) e in-sl)))
-        (l/rw [persist] :at sd) (l/simp :at sd)]])
+       (l/have sd := (leaders-only-send-r _ _ _ _ _ e e-in))
+       (l/rw [persist] :at sd) (l/simp :at sd)])
     (l/rw [(if-fails tk)])
     (l/exact (step-goes-on st step))]})
 
@@ -1046,6 +1039,15 @@
       (l/obtain [v0 v0-in [v0-id v0-term]] := (came-so-far v v-in))
       (l/exact [v0 v0-in (Eq/trans (Eq/symm v0-id) v-id) (by l/omega)])]}))
 
+(l/defmutant a-new-leader-reads-too-early
+  "A new leader answers before it has committed something itself. What its log has may be
+  committed already, and it doesn't know that yet."
+  protocol/read-index-ready?
+  {(= (:term (core/entry-at (:log state) (:commit-index state)))
+      (:current-term state))
+   true}
+  {:noticed-by [a-confirmed-read-misses-nothing]})
+
 (l/defthm a-clients-read-misses-nothing
   "The same for the wait that raft.rpc keeps for a client's read, which is answered only in the term in
   which it was asked. raft.proof.consensus-safety/raft-read-ack-vouches-for-its-term says that the
@@ -1153,11 +1155,12 @@
   {:noticed-by [search-reads-the-newest read-check-answer-requires-matching-term]})
 
 ;; ---------------------------------------------------------------------------
-;; Phase P.6 C-2: End-to-end ReadIndex ack-provenance closure
-;;   Proves that when a fresh ReadWait (`:acks []`) accumulates acks strictly
-;;   through production `rpc/add-read-ack` from real `rpc/read-check-answer?`
-;;   replies produced by cluster nodes during `later`, EVERY ack in `(:acks w)`
-;;   automatically satisfies `was-in-term?` — eliminating any unproved premise!
+;; From the answers to the members that count (Phase P.6 C-2)
+;;
+;; `a-clients-read-misses-nothing` assumes of each member that a read counts that it was in the
+;; read's term since the read was asked (`was-in-term?`). Here this follows from the code that
+;; counts them, `rpc/add-read-ack`. What is left to assume is less: that each answer is one that
+;; a real node gave after the read was asked (`valid-read-check-reply?`).
 ;; ---------------------------------------------------------------------------
 
 (l/defstruct-model ReadCheckReply
@@ -1219,10 +1222,9 @@
        (l/exact hprev)])]})
 
 (l/defthm rpc-read-acks-satisfy-was-in-term
-  "End-to-end ack provenance (Phase P.6 C-2): starting from a fresh ReadWait
-  (`:acks []`) and folding ANY sequence of real `rpc/read-check-answer?` replies
-  via production `rpc/add-read-ack`, EVERY ack in the resulting wait is guaranteed
-  to satisfy `was-in-term?` (zero unproved provenance premise)."
+  "Each member that a read counts was in the read's term after it was asked: a fresh read
+  (`:acks []`) takes only what `rpc/add-read-ack` puts in it, from answers that real nodes gave
+  (`valid-read-check-reply?`, which is assumed of each one)."
   [[w :world] [token [:maybe :string]] [universe [:vec :i32]] [init [:vec :i32]]
    [before [:vec SysAction]] [later [:vec SysAction]] [wait ReadWait] [replies [:vec ReadCheckReply]]]
   (l/given [hempty [(= (:acks wait) []) "ensures no unverified pre-existing acks can slip into the fold before real replies arrive"]
@@ -1263,12 +1265,14 @@
     (l/exact (hgen wait (fn [id hid] (by (l/rw [hempty] :at hid) (l/simp :at hid)))))]})
 
 (l/defthm a-clients-rpc-read-misses-nothing
-  "End-to-end linearizable ReadIndex safety with ZERO unproved ack-provenance premise
-  (Phase P.6 C-2): when a fresh client ReadWait (`:op :read-index`, `:acks []`)
-  accumulates acks exclusively via production `rpc/add-read-ack` from real
-  `rpc/read-check-answer?` replies during `later` and `rpc/wait-outcome` returns
-  `:ok`, the leader's `:commit-index` is at least every node's `:commit-index`
-  before the read was asked."
+  "A read that is asked as a client asks it, with no answer in it yet, misses nothing: the
+  answers that `rpc/add-read-ack` puts in it are all that `rpc/wait-outcome` goes by, and once
+  this one says `:ok`, the leader has committed at least what any node had committed when the
+  read was asked.
+
+  Assumed is that each answer is one that a real node gave, by `rpc/read-check-answer?`, after
+  the read was asked (`valid-read-check-reply?`). Made up answers aren't covered: who can send
+  one at all is up to the cluster's secret and to TLS."
   [[w :world] [token [:maybe :string]] [universe [:vec :i32]] [init [:vec :i32]]
    [before [:vec SysAction]] [since [:vec SysAction]] [later [:vec SysAction]]
    [wait ReadWait] [replies [:vec ReadCheckReply]] [now :i64]]

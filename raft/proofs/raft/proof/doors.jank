@@ -1,0 +1,1337 @@
+(ns raft.proof.doors
+  "A node's servers hang up on those who came to them, and on nobody else (raft.tcp). The system
+  gives the number of a closed connection to whatever the process opens next: a file of the log,
+  or another server's client. Whoever still has the old number in a list and closes it takes that
+  one away. So nothing here may remember the number of what is closed, whatever happens and in
+  whichever order."
+  (:require [jank2lean :as l :refer [by ?_]]
+            [lean.and :as And]
+            [lean.core :refer [Int absurd]]
+            [lean.eq :as Eq]
+            [lean.iff :as Iff]
+            [lean.list :as List]
+            [lean.int :as Int]
+            [lean.int32 :as Int32]
+            [lean.nat :as Nat]
+            [lean.option :as Option]
+            [lean.or :as Or]
+            [lean.string :as String]
+            [raft.guests :as guests]
+            [raft.proof.bytes :as bytes]
+            [raft.proof.link-schemas :refer [Guest Link]]
+            [raft.tcp :as tcp]))
+
+;; ---------------------------------------------------------------------------
+;; The system, and what the process has open
+;; ---------------------------------------------------------------------------
+
+(def open
+  "The numbers of all that the process has open."
+  (atom []))
+(l/defschema open [] [:vec :i32])
+
+(def coming
+  "The numbers that the system wants to give next. It gives none that is open."
+  (atom []))
+(l/defschema coming [] [:vec :i32])
+
+(def others
+  "The numbers of what others than raft.tcp opened: files, for one."
+  (atom []))
+(l/defschema others [] [:vec :i32])
+
+(def doors
+  "The listeners of the servers that aren't closed."
+  (atom []))
+(l/defschema doors [] [:vec :i32])
+
+(def takes
+  "How much the system takes of what is sent, one time after the other."
+  (atom []))
+(l/defschema takes [] [:vec :i32])
+
+(def clock (atom 0))
+(l/defschema clock [] :i64)
+
+(defn without [xs x]
+  (filterv (fn [y] (not= y x)) xs))
+(l/defschema without [[xs [:vec :i32]] [x :i32]] [:vec :i32])
+
+(defn new-number!
+  "The number of something just opened, or 0 when it didn't open."
+  []
+  (let [n (or (first (deref coming)) 0)]
+    (swap! coming rest)
+    (if (and (pos? n) (= (without (deref open) n) (deref open)))
+      (do (swap! open conj n) n)
+      0)))
+(l/defschema new-number! [] :i32)
+
+(defn accept-model [door] (new-number!))
+(l/defschema accept-model [[door :i32]] :i32)
+
+(defn listen-model [port] (new-number!))
+(l/defschema listen-model [[port :i32]] :i32)
+
+(defn close-model [fd]
+  (swap! open without fd)
+  0)
+(l/defschema close-model [[fd :i32]] :i32)
+
+(defn send-model [fd data off len]
+  (let [n (or (first (deref takes)) 0)]
+    (swap! takes rest)
+    n))
+(l/defschema send-model [[fd :i32] [data :string] [off :i32] [len :i32]] :i32)
+
+(defn clock-model [] (deref clock))
+(l/defschema clock-model [] :i64)
+
+(defn dial-state-model [fd] 1)
+(l/defschema dial-state-model [[fd :i32]] :i32)
+
+(defn set-timeout-model [fd ms] 0)
+(l/defschema set-timeout-model [[fd :i32] [ms :i64]] :i32)
+
+(l/defcpp-model "raft_tcp_accept" accept-model)
+(l/defcpp-model "raft_tcp_listen" listen-model)
+(l/defcpp-model "raft_tcp_raw_close" close-model)
+(l/defcpp-model "raft_tcp_raw_send" send-model)
+(l/defcpp-model "raft_tcp_now_ms" clock-model)
+(l/defcpp-model "raft_tcp_dial_state" dial-state-model)
+(l/defcpp-model "raft_tcp_set_user_timeout" set-timeout-model)
+
+;; ---------------------------------------------------------------------------
+;; Who is remembered
+;; ---------------------------------------------------------------------------
+
+(l/defprop remembered?
+  "raft.tcp or raft.guests has the connection `x` in one of its lists."
+  [[w :world] [x :i32]]
+  (or (= (contains? (l/deref-in w guests/inside) x) true)
+      (l/in? x (l/deref-in w tcp/tcp-leaving))
+      (= (contains? (l/deref-in w tcp/tcp-links) x) true)))
+
+(l/defprop in-order?
+  "What others opened is open, and neither a door nor a connection of ours. Doors and
+  connections are open, and no number is both."
+  [[w :world]]
+  (and (l/forall [x :i32] (l/implies (l/in? x (l/deref-in w others))
+                            (and (l/in? x (l/deref-in w open))
+                                 (not (l/in? x (l/deref-in w doors)))
+                                 (not (remembered? w x)))))
+       (l/forall [x :i32] (l/implies (l/in? x (l/deref-in w doors))
+                            (and (l/in? x (l/deref-in w open))
+                                 (not (remembered? w x)))))
+       (l/forall [x :i32] (l/implies (remembered? w x) (l/in? x (l/deref-in w open))))))
+
+(l/defprop same-lists?
+  "Between the worlds `a` and `b` nothing was opened, closed, or put on a list."
+  [[a :world] [b :world]]
+  (and (= (l/deref-in b open) (l/deref-in a open))
+       (= (l/deref-in b others) (l/deref-in a others))
+       (= (l/deref-in b doors) (l/deref-in a doors))
+       (= (l/deref-in b guests/inside) (l/deref-in a guests/inside))
+       (l/forall [x :i32] (l/iff (remembered? b x) (remembered? a x)))))
+
+(l/deflemma nothing-happened-to-the-lists [[w :world]]
+  (same-lists? w w)
+  {:proof [(l/simp [same-lists?])]})
+
+(l/deflemma closing-forgets
+  "Whoever is closed is on no list."
+  [[w :world] [fd :i32]]
+  (let [v (l/after w (tcp/close! fd))]
+    (and (= (l/deref-in v open) (without (l/deref-in w open) fd))
+         (= (l/deref-in v others) (l/deref-in w others))
+         (= (l/deref-in v doors) (l/deref-in w doors))
+         (l/forall [x :i32] (l/iff (remembered? v x) (and (not= x fd) (remembered? w x))))))
+  {:proof [(l/simp [tcp/close! guests/left! close-model remembered? l/get-after-dissoc])
+           (l/intro x)
+           (l/if [same (= x fd)]
+             (l/simp [same])
+             (l/simp [same]))]})
+
+(l/deflemma lists-stay-the-same
+  [[a :world] [b :world] [c :world]]
+  (l/given [one (same-lists? a b) two (same-lists? b c)]
+    (same-lists? a c))
+  {:proof [(l/obtain [o1 t1 d1 i1 r1] := one)
+           (l/obtain [o2 t2 d2 i2 r2] := two)
+           (l/refine [(Eq/trans o2 o1) (Eq/trans t2 t1) (Eq/trans d2 d1) (Eq/trans i2 i1) (fn [x] (Iff/trans (r2 x) (r1 x)))])]})
+
+(l/deflemma a-send-goes-on
+  "By a byte or more, and not further than to the end."
+  [[sent :i32] [len :i32] [n :i32]]
+  (l/given [begun [(and (<= 0 (l/int sent)) (< (l/int sent) (l/int len))) "something is still to send"]
+            some [(< 0 (l/int n)) "the system took some of it"]]
+    (and (< (l/int sent) (l/int (tcp/next-send-total sent len n)))
+         (<= (l/int (tcp/next-send-total sent len n)) (l/int len))))
+  {:proof [(l/simp [tcp/next-send-total])
+           l/grind]})
+
+(l/defprop untouched?
+  "Between the worlds `a` and `b` nothing was opened or closed, and nobody's state changed."
+  [[a :world] [b :world]]
+  (and (= (l/deref-in b open) (l/deref-in a open))
+       (= (l/deref-in b others) (l/deref-in a others))
+       (= (l/deref-in b doors) (l/deref-in a doors))
+       (= (l/deref-in b guests/inside) (l/deref-in a guests/inside))
+       (= (l/deref-in b tcp/tcp-leaving) (l/deref-in a tcp/tcp-leaving))
+       (= (l/deref-in b tcp/tcp-links) (l/deref-in a tcp/tcp-links))))
+
+(l/deflemma still-untouched
+  [[a :world] [b :world] [c :world]]
+  (l/given [one (untouched? a b) two (untouched? b c)]
+    (untouched? a c))
+  {:proof [(l/obtain [o1 t1 d1 i1 v1 l1] := one)
+           (l/obtain [o2 t2 d2 i2 v2 l2] := two)
+           (l/exact [(Eq/trans o2 o1) (Eq/trans t2 t1) (Eq/trans d2 d1)
+                     (Eq/trans i2 i1) (Eq/trans v2 v1) (Eq/trans l2 l1)])]})
+
+(l/deflemma untouched-lists
+  [[a :world] [b :world]]
+  (l/given [is (untouched? a b)]
+    (same-lists? a b))
+  {:proof [(l/obtain [o t d i v links] := is)
+           (l/simp [same-lists? remembered? o t d i v links])]})
+
+(l/deflemma one-send-touches-nothing
+  [[w :world] [fd :i32] [out :string] [off :i32] [len :i32]]
+  (untouched? w (l/after w (send-model fd out off len)))
+  {:proof [(l/simp [send-model untouched?])]})
+
+(l/deflemma sending-touches-nothing
+  "However much the system takes at a time."
+  [[depth :nat] [w :world] [fd :i32] [out :string] [sent :i32]]
+  (l/given [small [(< (count out) 2147483647) "a link never has more than four megabytes to send"]
+            begun [(and (<= 0 (l/int sent)) (<= (l/int sent) (l/int (count out)))) "so many bytes are sent already"]
+            enough [(< (- (l/int (count out)) (l/int sent)) (l/int depth)) "each send but the last takes a byte or more"]]
+    (untouched? w (l/after w (l/to-depth depth (tcp/send-some! fd out sent)))))
+  {:proof
+   [(l/induction depth :generalizing [w sent] :ih ih
+      0       [l/omega]
+      (inc n) [(l/have whole (= (l/int (Int32/of-count (count out))) (count out))
+                 :by [(l/exact (Int32/value-of-count (by l/omega)))])
+               (l/simp [tcp/send-some!])
+               (l/then l/split (l/rename at-the-end))
+               [(l/simp [untouched?])]
+               [(l/simp [Int32/<=-by-value whole] :at at-the-end)
+                (l/then l/split (l/rename some))
+                [(l/simp [Int32/less-by-value] :at some)
+                 (l/have on := (a-send-goes-on sent (Int32/of-count (count out)) _ [(by l/omega) (by l/omega)] some))
+                 (l/exact (still-untouched _ _ _ (one-send-touches-nothing w fd out sent _)
+                            (ih _ _ [(by l/omega) (by l/omega)] (by l/omega))))]
+                [(l/exact (one-send-touches-nothing w fd out sent _))]]])]})
+
+(l/defprop small-links?
+  "No link has more to send than jank can count."
+  [[w :world]]
+  (l/forall [fd :i32 link Link]
+    (l/implies (= (get (l/deref-in w tcp/tcp-links) fd) (l/some-val link))
+      (< (count (:out link)) 2147483647))))
+
+(l/deflemma a-piece-is-not-longer
+  [[raw :string] [total Int] [off Int] [n Int]]
+  (<= (count (bytes/slice raw total off n)) (count raw))
+  {:proof [(l/simp [bytes/slice])
+           (l/then l/split (l/simp [subs]))
+           (l/rw [String/length-toList])
+           l/omega]})
+
+(l/deflemma keeping-a-link-changes-no-list
+  "One that is there already."
+  [[w :world] [fd :i32] [out :string] [since Int]]
+  (l/given [there [(= (contains? (l/deref-in w tcp/tcp-links) fd) true) "a link that isn't there would be remembered from now on"]
+            small [(< (count out) 2147483647) "a link never has more than four megabytes to send"]
+            before (small-links? w)]
+    (and (same-lists? w (l/after w (tcp/keep-link! fd out since)))
+         (small-links? (l/after w (tcp/keep-link! fd out since)))))
+  {:proof [(l/simp :at [there])
+           (l/refine [?_ ?_])
+           [(l/simp [same-lists? tcp/keep-link! remembered? l/get-after-assoc])
+            (l/intro x)
+            (l/if [same (= x fd)]
+              (l/simp [same there])
+              (l/simp [same]))]
+           [(l/simp [small-links? tcp/keep-link! l/get-after-assoc])
+            (l/intro x link)
+            (l/if [same (= x fd)]
+              [(l/simp [same]) (l/intro is) (l/subst is) (l/exact small)]
+              [(l/simp [same]) (l/exact (before x link))])]]})
+
+(l/deflemma flushing-a-link-changes-no-list
+  [[w :world] [fd :i32] [out :string] [since Int] [now Int]]
+  (l/given [small [(< (count out) 2147483647) "a link never has more than four megabytes to send"]
+            there [(= (contains? (l/deref-in w tcp/tcp-links) fd) true) "a link that isn't there would be remembered from now on"]
+            before (small-links? w)]
+    (and (same-lists? w (l/after w (tcp/flush-link! fd out since now)))
+         (small-links? (l/after w (tcp/flush-link! fd out since now)))))
+  {:proof
+   [(l/have sent (untouched? w (l/after w (tcp/send-some! fd out 0)))
+      :by [(l/exact (sending-touches-nothing (inc (count out)) w fd out 0 small
+                      (by (l/simp))
+                      (by (l/simp) l/omega)))])
+    (l/have lists := (untouched-lists _ _ sent))
+    (l/obtain [_ _ _ _ _ links] := sent)
+    (l/have still-there (= (contains? (l/deref-in (l/after w (tcp/send-some! fd out 0)) tcp/tcp-links) fd) true)
+      :by [(l/rw [links]) (l/exact there)])
+    (l/have still-small (small-links? (l/after w (tcp/send-some! fd out 0)))
+      :by [(l/simp [small-links? links]) (l/exact before)])
+    (l/have dropped (and (same-lists? w (l/after (l/after w (tcp/send-some! fd out 0)) (tcp/drop-link! fd)))
+                         (small-links? (l/after (l/after w (tcp/send-some! fd out 0)) (tcp/drop-link! fd))))
+      :by [(l/simp [tcp/drop-link!]) (l/exact [lists still-small])])
+    (l/have kept (l/forall [some :string at Int]
+                   (l/implies (< (count some) 2147483647)
+                     (and (same-lists? w (l/after (l/after w (tcp/send-some! fd out 0)) (tcp/keep-link! fd some at)))
+                          (small-links? (l/after (l/after w (tcp/send-some! fd out 0)) (tcp/keep-link! fd some at))))))
+      :by [(l/intro some at fits)
+           (l/obtain [l s] := (keeping-a-link-changes-no-list _ fd some at still-there fits still-small))
+           (l/exact [(lists-stay-the-same _ _ _ lists l) s])])
+    (l/simp [tcp/flush-link!])
+    l/split
+    [(l/exact dropped)]
+    [l/split
+     [(l/exact (kept "" now (by l/decide)))]
+     [l/split
+      [(l/exact (kept _ now (Nat/lt-of-le-of-lt (a-piece-is-not-longer _ _ _ _) small)))]
+      [l/split
+       [(l/exact dropped)]
+       [(l/exact (kept out since small))]]]]]})
+
+(l/defprop the-door-of?
+  "`x` came through `door`, and is still here."
+  [[w :world] [x :i32] [door :i32]]
+  (= (List/lookup x (l/deref-in w guests/inside)) (l/some-val door)))
+
+(l/defprop same-guests?
+  "Whoever is remembered in the world `v` was so in the world `w` and came through the same door,
+  or has come through one that is open since."
+  [[w :world] [v :world]]
+  (l/forall [x :i32]
+    (l/implies (remembered? v x)
+      (or (and (remembered? w x)
+               (= (List/lookup x (l/deref-in v guests/inside)) (List/lookup x (l/deref-in w guests/inside))))
+          (l/exists [door :i32]
+            (and (the-door-of? v x door)
+                 (l/in? door (l/deref-in w doors))))))))
+
+(l/defprop still-in-order?
+  "What a step leaves: everybody in order, the doors and what others opened as they were, and
+  nobody who didn't come through a door."
+  [[w :world] [v :world]]
+  (and (in-order? v)
+       (small-links? v)
+       (= (l/deref-in v others) (l/deref-in w others))
+       (= (l/deref-in v doors) (l/deref-in w doors))
+       (same-guests? w v)))
+
+(l/defprop nobody-elses?
+  "`fd` is neither a door nor what others opened."
+  [[w :world] [fd :i32]]
+  (and (not (l/in? fd (l/deref-in w others)))
+       (not (l/in? fd (l/deref-in w doors)))))
+
+(l/deflemma the-same-lists-are-in-order
+  [[w :world] [v :world]]
+  (l/given [before (in-order? w) same (same-lists? w v) small (small-links? v)]
+    (still-in-order? w v))
+  {:proof [(l/obtain [o t d i r] := same)
+           (l/simp [in-order?] :at before)
+           (l/simp [still-in-order? same-guests? in-order? o t d i r small])
+           (l/refine [before ?_])
+           (l/intro x is)
+           (l/exact (Or/inl is))]})
+
+(l/deflemma a-link-that-is-found-is-there
+  [[w :world] [fd :i32] [link Link]]
+  (l/given [found [(= (get (l/deref-in w tcp/tcp-links) fd) (l/some-val link)) "one without a link isn't found"]]
+    (= (contains? (l/deref-in w tcp/tcp-links) fd) true))
+  {:proof [(l/rw [l/get-by-lookup] :at found)
+           (l/rcases (Option/nothing-or-something (List/lookup fd (l/deref-in w tcp/tcp-links))) [is [it is]])
+           [(l/simp [is] :at found)]
+           [(l/simp :only [is Option/something?])]]})
+
+(l/deflemma flushing-keeps-order
+  [[w :world] [fd :i32]]
+  (l/given [before (in-order? w) small (small-links? w)]
+    (still-in-order? w (l/after w (tcp/flush! fd))))
+  {:proof [(l/have stays (still-in-order? w w)
+             :by [(l/exact (the-same-lists-are-in-order w w before (nothing-happened-to-the-lists w) small))])
+           (l/rcases (Option/nothing-or-something (get (l/deref-in w tcp/tcp-links) fd)) [found [link found]])
+           [(l/simp [tcp/flush! found])
+            (l/exact stays)]
+           [(l/simp [tcp/flush! found clock-model dial-state-model tcp/drop-link!])
+            (l/obtain [lists still-small]
+              := (flushing-a-link-changes-no-list w fd (:out link) (if (:up? link) (:since link) (l/deref-in w clock))
+                   (l/deref-in w clock) (small fd link found) (a-link-that-is-found-is-there w fd link found) small))
+            (l/exact (the-same-lists-are-in-order _ _ before lists still-small))]]})
+
+(l/deflemma closing-keeps-order
+  "Of a connection of ours."
+  [[w :world] [fd :i32]]
+  (l/given [before (in-order? w) small (small-links? w) ours (nobody-elses? w fd)]
+    (still-in-order? w (l/after w (tcp/close! fd))))
+  {:proof [(l/obtain [o t d r] := (closing-forgets w fd))
+           (l/obtain [not-others not-door] := ours)
+           (l/obtain [of-others of-doors of-ours] := before)
+           (l/have fewer (small-links? (l/after w (tcp/close! fd)))
+             :by [(l/simp [small-links? tcp/close! guests/left! close-model l/get-after-dissoc])
+                  (l/intro x link)
+                  (l/if [same (= x fd)]
+                    (l/simp [same])
+                    [(l/simp [same]) (l/exact (small x link))])])
+           (l/refine [[?_ ?_ ?_] fewer t d ?_])
+           [(l/intro x is)
+            (l/rw [t] :at is)
+            (l/have other (not= x fd) :by [(l/intro same) (l/subst same) (l/exact (not-others is))])
+            (l/obtain [is-open is-no-door is-not-ours] := (of-others x is))
+            (l/rw [o d r])
+            (l/simp [without is-open is-no-door is-not-ours other])]
+           [(l/intro x is)
+            (l/rw [d] :at is)
+            (l/have other (not= x fd) :by [(l/intro same) (l/subst same) (l/exact (not-door is))])
+            (l/obtain [is-open is-not-ours] := (of-doors x is))
+            (l/rw [o r])
+            (l/simp [without is-open is-not-ours other])]
+           [(l/intro x is)
+            (l/rw [r] :at is)
+            (l/obtain [other is-ours] := is)
+            (l/rw [o])
+            (l/simp [without other (of-ours x is-ours)])]
+           [(l/intro x is)
+            (l/rw [r] :at is)
+            (l/obtain [other is-ours] := is)
+            (l/exact (Or/inl [is-ours (by (l/simp [tcp/close! guests/left! close-model l/get-after-dissoc other]))]))]]})
+
+(l/deflemma still-nobody-elses
+  [[w :world] [v :world] [fd :i32]]
+  (l/given [ours (nobody-elses? w fd) after (still-in-order? w v)]
+    (nobody-elses? v fd))
+  {:proof [(l/obtain [_ _ t d _] := after)
+           (l/simp [nobody-elses? t d])
+           (l/exact ours)]})
+
+(l/deflemma still-in-order-later
+  [[a :world] [b :world] [c :world]]
+  (l/given [one (still-in-order? a b) two (still-in-order? b c)]
+    (still-in-order? a c))
+  {:proof [(l/obtain [_ _ t1 d1 g1] := one)
+           (l/obtain [ordered small t2 d2 g2] := two)
+           (l/refine [ordered small (Eq/trans t2 t1) (Eq/trans d2 d1) ?_])
+           (l/intro x is)
+           (l/rcases (g2 x is) [[was same] [door [came is-open]]])
+           [(l/rcases (g1 x was) [[was-before as-before] [door [came is-open]]])
+            [(l/exact (Or/inl [was-before (Eq/trans same as-before)]))]
+            [(l/exact (Or/inr [door (Eq/trans same came) is-open]))]]
+           [(l/rw [d1] :at is-open)
+            (l/exact (Or/inr [door came is-open]))]]})
+
+(l/deflemma ours-is-nobody-elses
+  [[w :world] [fd :i32]]
+  (l/given [before (in-order? w) ours (remembered? w fd)]
+    (nobody-elses? w fd))
+  {:proof [(l/obtain [of-others of-doors _] := before)
+           (l/refine [?_ ?_])
+           [(l/intro is)
+            (l/obtain [_ _ not-ours] := (of-others fd is))
+            (l/exact (not-ours ours))]
+           [(l/intro is)
+            (l/obtain [_ not-ours] := (of-doors fd is))
+            (l/exact (not-ours ours))]]})
+
+(l/deflemma whoever-still-waits-has-a-link
+  [[w :world] [fd :i32]]
+  (and (= (l/after w (tcp/done-with? fd)) w)
+       (or (= (l/result w (tcp/done-with? fd)) true)
+           (and (= (l/result w (tcp/done-with? fd)) false)
+                (remembered? w fd))))
+  {:proof [(l/rcases (Option/nothing-or-something (get (l/deref-in w tcp/tcp-links) fd)) [found [link found]])
+           [(l/simp [tcp/done-with? found])]
+           [(l/have there := (a-link-that-is-found-is-there w fd link found))
+            (l/have ours (remembered? w fd) :by [(l/unfold remembered?) l/or-right l/or-right (l/exact there)])
+            (l/simp [tcp/done-with? tcp/failed? found ours])
+            l/grind]]})
+
+(l/deflemma leaving-keeps-order
+  "Whether one that hangs up later is closed now or put on the list of those who leave."
+  [[w :world] [fd :i32]]
+  (l/given [before (in-order? w) small (small-links? w) ours (nobody-elses? w fd)]
+    (still-in-order? w (l/after w (tcp/close-when-sent! fd))))
+  {:proof [(l/obtain [same done] := (whoever-still-waits-has-a-link w fd))
+           (l/rcases done [done [waits here]])
+           [(l/simp [tcp/close-when-sent! same done])
+            (l/exact (closing-keeps-order w fd before small ours))]
+           [(l/refine (the-same-lists-are-in-order w _ before ?_ ?_))
+            [(l/simp [tcp/close-when-sent! same waits same-lists? remembered?])
+             (l/unfold remembered? :at here)
+             (l/intro x)
+             (l/if [same (= x fd)]
+               [(l/simp [same]) (l/simp :at [here]) (l/exact here)]
+               (l/simp [same]))]
+            [(l/simp [tcp/close-when-sent! same waits small-links?])
+             (l/exact small)]]]})
+
+(l/deflemma queueing-changes-no-list
+  [[w :world] [fd :i32] [link Link] [data :string]]
+  (l/given [small (small-links? w)
+            there [(= (contains? (l/deref-in w tcp/tcp-links) fd) true) "a link that isn't there would be remembered from now on"]
+            unsent [(< (count (:out link)) 2147483647) "a link never has more than four megabytes to send"]
+            room [(= (tcp/room-in-queue? (count (:out link)) (count data)) true) "nothing is queued on a full link"]]
+    (and (same-lists? w (l/after w (tcp/queue-bytes! fd link data)))
+         (small-links? (l/after w (tcp/queue-bytes! fd link data)))))
+  {:proof [(l/have counted (<= (l/int (count (:out link))) 2147483647) :by [l/omega])
+           (l/simp [tcp/room-in-queue? tcp/max-frame-bytes l/jank-sub l/jank-wrap32 l/jank-wrap64 counted] :at room)
+           (l/simp :at [there])
+           (l/refine [?_ ?_])
+           [(l/simp [tcp/queue-bytes! clock-model same-lists? remembered? l/get-after-assoc])
+            (l/intro x)
+            (l/if [same (= x fd)]
+              (l/simp [same there])
+              (l/simp [same]))]
+           [(l/simp [tcp/queue-bytes! clock-model small-links? l/get-after-assoc])
+            (l/intro x one)
+            (l/if [same (= x fd)]
+              [(l/simp [same]) (l/intro is) (l/subst is) (l/simp) l/omega]
+              [(l/simp [same]) (l/exact (small x one))])]]})
+
+(l/deflemma posting-keeps-order
+  "Whatever is posted, to whomever, and however much of it the system takes at once."
+  [[w :world] [fd :i32] [data :string]]
+  (l/given [before (in-order? w) small (small-links? w)]
+    (still-in-order? w (l/after w (tcp/post-bytes! fd data))))
+  {:proof [(l/have stays (still-in-order? w w)
+             :by [(l/exact (the-same-lists-are-in-order w w before (nothing-happened-to-the-lists w) small))])
+           (l/rcases (Option/nothing-or-something (get (l/deref-in w tcp/tcp-links) fd)) [found [link found]])
+           [(l/simp [tcp/post-bytes! found])
+            (l/exact stays)]
+           [(l/have there := (a-link-that-is-found-is-there w fd link found))
+            (l/simp [tcp/post-bytes! found tcp/failed?])
+            l/split
+            [(l/exact stays)]
+            [(l/then l/split (l/rename full))
+             [(l/exact stays)]
+             [(l/simp :at [full])
+              (l/obtain [lists still-small] := (queueing-changes-no-list w fd link data small there (small fd link found) full))
+              (l/have queued := (the-same-lists-are-in-order _ _ before lists still-small))
+              (l/obtain [ordered _ _ _] := queued)
+              (l/exact (still-in-order-later _ _ _ (the-same-lists-are-in-order _ _ before lists still-small)
+                         (flushing-keeps-order _ fd ordered still-small)))]]]]})
+
+(l/deflemma a-new-number-is-new
+  "Nobody has it yet, and from now on it is open."
+  [[w :world]]
+  (let [v (l/after w (new-number!))
+        n (l/result w (new-number!))]
+    (and (= (l/deref-in v others) (l/deref-in w others))
+         (= (l/deref-in v doors) (l/deref-in w doors))
+         (l/forall [x :i32] (l/iff (remembered? v x) (remembered? w x)))
+         (l/forall [x :i32] (l/implies (l/in? x (l/deref-in w open)) (l/in? x (l/deref-in v open))))
+         (l/implies (< 0 (l/int n))
+           (and (l/in? n (l/deref-in v open))
+                (not (l/in? n (l/deref-in w open)))))))
+  {:proof [(l/simp [new-number! remembered? without])
+           l/grind]})
+
+(l/deflemma a-new-number-keeps-order
+  [[w :world]]
+  (l/given [before (in-order? w) small (small-links? w)]
+    (still-in-order? w (l/after w (new-number!))))
+  {:proof [(l/obtain [t d r more new] := (a-new-number-is-new w))
+           (l/obtain [of-others of-doors of-ours] := before)
+           (l/refine [[?_ ?_ ?_] ?_ t d ?_])
+           [(l/intro x is)
+            (l/rw [t] :at is)
+            (l/obtain [is-open is-no-door is-not-ours] := (of-others x is))
+            (l/rw [d r])
+            (l/exact [(more x is-open) is-no-door is-not-ours])]
+           [(l/intro x is)
+            (l/rw [d] :at is)
+            (l/obtain [is-open is-not-ours] := (of-doors x is))
+            (l/rw [r])
+            (l/exact [(more x is-open) is-not-ours])]
+           [(l/intro x is)
+            (l/rw [r] :at is)
+            (l/exact (more x (of-ours x is)))]
+           [(l/simp [new-number! small-links?])
+            (l/exact small)]
+           [(l/intro x is)
+            (l/rw [r] :at is)
+            (l/exact (Or/inl [is (by (l/simp [new-number!]))]))]]})
+
+(l/deflemma somebody-new-is-in-order
+  "Whoever has a number that is open and nobody's may be remembered."
+  [[w :world] [n :i32] [listener :i32] [now Int]]
+  (l/given [before (in-order? w) small (small-links? w) free (nobody-elses? w n)
+            here [(l/in? n (l/deref-in w open)) "who isn't there can't be let in"]
+            door [(l/in? listener (l/deref-in w doors)) "nobody comes in where no door is"]]
+    (still-in-order? w (l/after (l/after w (tcp/keep-accepted! n)) (guests/came! listener n now))))
+  {:proof [(l/have r (l/forall [x :i32]
+                       (l/iff (remembered? (l/after (l/after w (tcp/keep-accepted! n)) (guests/came! listener n now)) x)
+                              (or (= x n) (remembered? w x))))
+             :by [(l/simp [tcp/keep-accepted! guests/came! clock-model remembered? l/get-after-assoc])
+                  (l/intro x)
+                  (l/if [same (= x n)]
+                    (l/simp [same])
+                    (l/simp [same]))])
+           (l/obtain [of-others of-doors of-ours] := before)
+           (l/obtain [not-others not-door] := free)
+           (l/refine [[?_ ?_ ?_] ?_ (by (l/simp [tcp/keep-accepted! guests/came! clock-model])) (by (l/simp [tcp/keep-accepted! guests/came! clock-model])) ?_])
+           [(l/intro x is)
+            (l/simp [tcp/keep-accepted! guests/came! clock-model] :at is)
+            (l/have other (not= x n) :by [(l/intro same) (l/subst same) (l/exact (not-others is))])
+            (l/rw [r])
+            (l/simp [tcp/keep-accepted! guests/came! clock-model other (of-others x is)])]
+           [(l/intro x is)
+            (l/simp [tcp/keep-accepted! guests/came! clock-model] :at is)
+            (l/have other (not= x n) :by [(l/intro same) (l/subst same) (l/exact (not-door is))])
+            (l/rw [r])
+            (l/simp [tcp/keep-accepted! guests/came! clock-model other (of-doors x is)])]
+           [(l/intro x is)
+            (l/rw [r] :at is)
+            (l/simp [tcp/keep-accepted! guests/came! clock-model])
+            (l/rcases is [same is])
+            [(l/rw [same]) (l/exact here)]
+            [(l/exact (of-ours x is))]]
+           [(l/simp [tcp/keep-accepted! guests/came! clock-model small-links? l/get-after-assoc])
+            (l/intro x link)
+            (l/if [same (= x n)]
+              [(l/simp [same]) (l/intro is) (l/subst is) (l/simp)]
+              [(l/simp [same]) (l/exact (small x link))])]
+           [(l/intro x is)
+            (l/rw [r] :at is)
+            (l/if [same (= x n)]
+              [(l/exact (Or/inr [listener (by (l/simp [the-door-of? tcp/keep-accepted! guests/came! clock-model l/get-after-assoc same])) door]))]
+              [(l/rcases is [is is])
+               [(l/exact (absurd is same))]
+               [(l/exact (Or/inl [is (by (l/simp [tcp/keep-accepted! guests/came! clock-model l/get-after-assoc same]))]))]])]]})
+
+;; ---------------------------------------------------------------------------
+;; Everybody who comes in, and everybody who leaves
+;; ---------------------------------------------------------------------------
+
+(l/deflemma an-accept-keeps-order
+  "And whoever comes in has a number that nobody else has."
+  [[w :world] [listener :i32]]
+  (l/given [before (in-order? w) small (small-links? w)]
+    (let [v (l/after w (tcp/accept! listener))
+          n (l/result w (tcp/accept! listener))]
+      (and (still-in-order? w v)
+           (l/implies (< 0 (l/int n))
+             (and (nobody-elses? v n)
+                  (l/in? n (l/deref-in v open)))))))
+  {:proof [(l/obtain [t d _ _ new] := (a-new-number-is-new w))
+           (l/have ordered := (a-new-number-keeps-order w before small))
+           (l/obtain [of-others of-doors _] := before)
+           (l/simp [tcp/accept! accept-model tcp/bound-tx-timeout! set-timeout-model])
+           (l/refine [ordered ?_])
+           (l/intro some)
+           (l/obtain [here not-before] := (new some))
+           (l/refine [[?_ ?_] here])
+           [(l/rw [t])
+            (l/intro is)
+            (l/exact (not-before (And/left (of-others _ is))))]
+           [(l/rw [d])
+            (l/intro is)
+            (l/exact (not-before (And/left (of-doors _ is))))]]})
+
+(l/deflemma one-more-closed-in-order
+  [[w :world] [v :world] [fd :i32]]
+  (l/given [so-far (still-in-order? w v) ours (nobody-elses? w fd)]
+    (still-in-order? w (l/after v (tcp/close! fd))))
+  {:proof [(l/have mine := (still-nobody-elses w v fd ours so-far))
+           (l/exact (still-in-order-later _ _ _ so-far
+                      (closing-keeps-order v fd (And/left so-far) (And/left (And/right so-far)) mine)))]})
+
+(l/deflemma one-more-left-in-order
+  [[w :world] [v :world] [fd :i32]]
+  (l/given [so-far (still-in-order? w v) ours (nobody-elses? w fd)]
+    (still-in-order? w (l/after (l/after v (tcp/flush! fd)) (tcp/close-when-sent! fd))))
+  {:proof [(l/have sent := (still-in-order-later _ _ _ so-far
+                             (flushing-keeps-order v fd (And/left so-far) (And/left (And/right so-far)))))
+           (l/have mine := (still-nobody-elses w _ fd ours sent))
+           (l/exact (still-in-order-later _ _ _ sent
+                      (leaving-keeps-order _ fd (And/left sent) (And/left (And/right sent)) mine)))]})
+
+(l/deflemma one-more-let-in-in-order
+  [[w :world] [v :world] [listener :i32] [now Int]]
+  (l/given [so-far (still-in-order? w v)
+            came [(< 0 (l/int (l/result v (tcp/accept! listener)))) "somebody knocked"]
+            door [(l/in? listener (l/deref-in w doors)) "nobody comes in where no door is"]]
+    (let [in (l/after v (tcp/accept! listener))
+          n (l/result v (tcp/accept! listener))]
+      (still-in-order? w (l/after (l/after in (tcp/keep-accepted! n)) (guests/came! listener n now)))))
+  {:proof [(l/obtain [accepted new] := (an-accept-keeps-order v listener (And/left so-far) (And/left (And/right so-far))))
+           (l/obtain [free here] := (new came))
+           (l/have there := (still-in-order-later _ _ _ so-far accepted))
+           (l/have door-there (l/in? listener (l/deref-in (l/after v (tcp/accept! listener)) doors))
+             :by [(l/rw [(And/left (And/right (And/right (And/right there))))]) (l/exact door)])
+           (l/exact (still-in-order-later _ _ _ there
+                      (somebody-new-is-in-order _ _ listener now (And/left there) (And/left (And/right there)) free here door-there)))]})
+
+(l/deflemma nothing-happened
+  [[w :world]]
+  (l/given [before (in-order? w) small (small-links? w)]
+    (still-in-order? w w))
+  {:proof [(l/exact (the-same-lists-are-in-order w w before (nothing-happened-to-the-lists w) small))]})
+
+(l/deflemma asking-for-room-changes-nothing [[w :world] [listener :i32]]
+  (= (l/after w (guests/room? listener)) w)
+  {:proof [(l/simp [guests/room?])]})
+
+(l/deflemma letting-in-keeps-order
+  "However many come at once."
+  [[w :world] [listener :i32]]
+  (l/given [before (in-order? w) small (small-links? w)
+            door [(l/in? listener (l/deref-in w doors)) "nobody comes in where no door is"]]
+    (still-in-order? w (l/after w (tcp/let-in! listener))))
+  {:proof [(l/have start := (nothing-happened w before small))
+           (l/unfold tcp/let-in!)
+           (l/then l/split (l/rename is))
+           (l/all-goals
+             (l/have kept := (l/loop-keeps
+                               (fn [v [left new]] (still-in-order? w v))
+                               (fn [v got] (still-in-order? w v))
+                               (fn [v] false)
+                               (fn [[left new]] (Int/toNat (l/int left)))
+                               is start (by (l/simp))
+                               (fn [v [left new] now]
+                                 (by (l/simp :at [now])
+                                     (l/if [more (< 0 left)]
+                                       (l/if [room (= (l/result v (guests/room? listener)) true)]
+                                         [(l/if [came (< 0 (l/result v (tcp/accept! listener)))]
+                                            [(l/simp [more room came asking-for-room-changes-nothing tcp/now-ms clock-model])
+                                             (l/simp [Int32/less-by-value] :at came)
+                                             (l/exact (one-more-let-in-in-order w v listener _ now came door))]
+                                            [(l/simp [more room came asking-for-room-changes-nothing])
+                                             (l/exact (still-in-order-later _ _ _ now
+                                                        (And/left (an-accept-keeps-order v listener (And/left now) (And/left (And/right now))))))])]
+                                         [(l/simp [more room now asking-for-room-changes-nothing])])
+                                       [(l/simp [more now])])))))
+             (l/simp :at [kept]) (l/try-step (l/exact kept)))]})
+
+(l/deflemma nobody-leaving-is-in-order
+  [[w :world]]
+  (l/given [before (in-order? w) small (small-links? w)]
+    (still-in-order? w (l/reset-in w tcp/tcp-leaving [])))
+  {:proof [(l/obtain [of-others of-doors of-ours] := before)
+           (l/have fewer (l/forall [x :i32]
+                           (l/implies (remembered? (l/reset-in w tcp/tcp-leaving []) x) (remembered? w x)))
+             :by [(l/intro x is)
+                  (l/simp [remembered?] :at is)
+                  (l/simp [remembered?])
+                  l/grind])
+           (l/refine [[?_ ?_ ?_] small (by l/rfl) (by l/rfl) (fn [x r] (Or/inl [(fewer x r) (by l/rfl)]))])
+           [(l/intro x is)
+            (l/obtain [a b c] := (of-others x is))
+            (l/exact [a b (fn [r] (c (fewer x r)))])]
+           [(l/intro x is)
+            (l/obtain [a c] := (of-doors x is))
+            (l/exact [a (fn [r] (c (fewer x r)))])]
+           [(l/intro x is)
+            (l/exact (of-ours x (fewer x is)))]]})
+
+(l/deflemma the-last-answers-keep-order
+  "However many are leaving."
+  [[w :world]]
+  (l/given [before (in-order? w) small (small-links? w)]
+    (still-in-order? w (l/after w (tcp/close-sent!))))
+  {:proof [(l/have ours (l/forall [fd :i32] (l/implies (l/in? fd (l/deref-in w tcp/tcp-leaving)) (nobody-elses? w fd)))
+             :by [(l/intro fd is)
+                  (l/refine (ours-is-nobody-elses w fd before ?_))
+                  (l/unfold remembered?)
+                  l/or-right
+                  l/or-left
+                  (l/exact is)])
+           (l/have empty := (nobody-leaving-is-in-order w before small))
+           (l/simp [tcp/close-sent!])
+           (l/exact (l/doseq-keeps
+                      (fn [v] (still-in-order? w v))
+                      _ (l/deref-in w tcp/tcp-leaving)
+                      (fn [acc fd there so-far] (one-more-left-in-order w _ fd so-far (ours fd there)))
+                      _ empty))]})
+
+(l/deflemma closing-a-door-keeps-order
+  "Of a server that nobody asks any more."
+  [[w :world] [listener :i32]]
+  (l/given [before (in-order? w) small (small-links? w) ours (nobody-elses? w listener)]
+    (still-in-order? w (l/after w (tcp/close-door! listener))))
+  {:proof [(l/have start := (nothing-happened w before small))
+           (l/have theirs (l/forall [fd :i32]
+                            (l/implies (l/in? fd (l/result w (guests/who-came-through listener))) (nobody-elses? w fd)))
+             :by [(l/intro fd is)
+                  (l/refine (ours-is-nobody-elses w fd before ?_))
+                  (l/unfold remembered?)
+                  l/or-left
+                  (l/simp [guests/who-came-through] :at is)
+                  (l/simp)
+                  (l/exact (And/left is))])
+           (l/have asked (= (l/after w (guests/who-came-through listener)) w) :by [(l/simp [guests/who-came-through])])
+           (l/simp [tcp/close-door! asked])
+           (l/refine (one-more-closed-in-order w _ listener ?_ ours))
+           (l/refine (l/doseq-keeps
+                       (fn [v] (still-in-order? w v))
+                       _ (l/result w (guests/who-came-through listener))
+                       (fn [acc fd there so-far] ?_)
+                       _ ?_))
+           [(l/exact (one-more-closed-in-order w _ fd so-far (theirs fd there)))]
+           [(l/exact start)]]})
+
+;; ---------------------------------------------------------------------------
+;; Whatever happens, in whichever order
+;; ---------------------------------------------------------------------------
+
+(l/defstruct-model DoorEvent [[:what :keyword] [:who :i32] [:data :string]])
+
+(defn others-open!
+  "Something else of the process opens a file, or a connection to another node."
+  []
+  (let [n (new-number!)]
+    (when (pos? n)
+      (swap! others conj n))
+    nil))
+(l/defschema others-open! [] :nil)
+
+(defn others-close! [n]
+  (when (some (fn [x] (= x n)) (deref others))
+    (swap! others without n)
+    (close-model n))
+  nil)
+(l/defschema others-close! [[n :i32]] :nil)
+
+(defn a-server-starts! []
+  (let [door (tcp/listen! 80)]
+    (when (pos? door)
+      (swap! doors conj door))
+    nil))
+(l/defschema a-server-starts! [] :nil)
+
+(defn a-server-stops! [door]
+  (when (some (fn [x] (= x door)) (deref doors))
+    (swap! doors without door)
+    (tcp/close-door! door))
+  nil)
+(l/defschema a-server-stops! [[door :i32]] :nil)
+
+(defn a-guest?
+  "Whether the server still has `fd`: one that it hung up on, or that is leaving, it knows no more."
+  [fd]
+  (contains? (deref guests/inside) fd))
+(l/defschema a-guest? [[fd :i32]] :bool)
+
+(defn happens!
+  "What can happen while a node runs: others open and close files and connections, servers start
+  and stop, somebody comes through a door, gets a part of an answer, all of it, or is gone, and
+  a server goes on with those who are leaving."
+  [event]
+  (let [who (:who event)]
+    (cond
+      (= (:what event) :others-open) (others-open!)
+      (= (:what event) :others-close) (others-close! who)
+      (= (:what event) :start) (a-server-starts!)
+      (= (:what event) :stop) (a-server-stops! who)
+      (= (:what event) :knock) (when (some (fn [x] (= x who)) (deref doors)) (tcp/let-in! who) nil)
+      (= (:what event) :look) (tcp/close-sent!)
+      (not (a-guest? who)) nil
+      (= (:what event) :answer) (do (tcp/post-bytes! who (:data event)) nil)
+      (= (:what event) :last-answer) (do (tcp/post-bytes! who (:data event)) (tcp/close-when-sent! who))
+      (= (:what event) :gone) (do (tcp/close! who) nil)
+      :else nil)))
+(l/defschema happens! [[event DoorEvent]] :nil)
+
+(defn all-happens! [events]
+  (doseq [event events]
+    (happens! event))
+  nil)
+(l/defschema all-happens! [[events [:vec DoorEvent]]] :nil)
+
+(l/defprop all-well?
+  "Everybody is in order, and no link has more to send than jank can count."
+  [[w :world]]
+  (and (in-order? w) (small-links? w)))
+
+(l/deflemma still-well
+  [[w :world] [v :world]]
+  (l/given [after (still-in-order? w v)]
+    (all-well? v))
+  {:proof [(l/exact [(And/left after) (And/left (And/right after))])]})
+
+(l/deflemma others-opening-keeps-order
+  [[w :world]]
+  (l/given [before (all-well? w)]
+    (all-well? (l/after w (others-open!))))
+  {:proof [(l/obtain [ordered small] := before)
+           (l/obtain [t d r _ new] := (a-new-number-is-new w))
+           (l/obtain [[of-others of-doors of-ours] still-small _ _ _] := (a-new-number-keeps-order w ordered small))
+           (l/obtain [_ old-doors old-ours] := ordered)
+           (l/simp [others-open!])
+           (l/then l/split (l/rename some))
+           [(l/simp [Int32/less-by-value] :at some)
+            (l/obtain [here not-before] := (new some))
+            (l/refine [[?_ ?_ ?_] still-small])
+            [(l/intro x is)
+             (l/simp :at [is])
+             (l/rcases is [is is])
+             [(l/exact (of-others x is))]
+             [(l/subst is)
+              (l/refine [here (fn [door] (not-before ?_)) (fn [ours] (not-before ?_))])
+              [(l/simp :at [door]) (l/rw [d] :at door) (l/exact (And/left (old-doors _ door)))]
+              [(l/exact (old-ours _ (Iff/mp (r _) ours)))]]]
+            [(l/exact of-doors)]
+            [(l/exact of-ours)]]
+           [(l/exact [[of-others of-doors of-ours] still-small])]]})
+
+(l/deflemma a-server-starting-keeps-order
+  [[w :world]]
+  (l/given [before (all-well? w)]
+    (all-well? (l/after w (a-server-starts!))))
+  {:proof [(l/obtain [ordered small] := before)
+           (l/obtain [t d r _ new] := (a-new-number-is-new w))
+           (l/obtain [[of-others of-doors of-ours] still-small _ _ _] := (a-new-number-keeps-order w ordered small))
+           (l/obtain [old-others _ old-ours] := ordered)
+           (l/simp [a-server-starts! tcp/listen! listen-model])
+           (l/then l/split (l/rename some))
+           [(l/simp [Int32/less-by-value] :at some)
+            (l/obtain [here not-before] := (new some))
+            (l/refine [[?_ ?_ ?_] still-small])
+            [(l/intro x is)
+             (l/obtain [is-open is-no-door is-not-ours] := (of-others x is))
+             (l/refine [is-open ?_ is-not-ours])
+             (l/simp)
+             (l/refine [is-no-door ?_])
+             (l/intro same)
+             (l/subst same)
+             (l/simp :at [is])
+             (l/rw [t] :at is)
+             (l/exact (not-before (And/left (old-others _ is))))]
+            [(l/intro x is)
+             (l/simp :at [is])
+             (l/rcases is [is is])
+             [(l/exact (of-doors x is))]
+             [(l/subst is)
+              (l/exact [here (fn [ours] (not-before (old-ours _ (Iff/mp (r _) ours))))])]]
+            [(l/exact of-ours)]]
+           [(l/exact [[of-others of-doors of-ours] still-small])]]})
+
+(l/deflemma others-closing-keeps-order
+  [[w :world] [n :i32]]
+  (l/given [before (all-well? w)]
+    (all-well? (l/after w (others-close! n))))
+  {:proof [(l/obtain [ordered small] := before)
+           (l/obtain [of-others of-doors of-ours] := ordered)
+           (l/simp [others-close! close-model])
+           (l/then l/split (l/rename theirs))
+           [(l/have one (l/in? n (l/deref-in w others)) :by [(l/exact theirs)])
+            (l/obtain [_ no-door not-ours] := (of-others n one))
+            (l/refine [[?_ ?_ ?_] small])
+            [(l/intro x is)
+             (l/simp [without] :at is)
+             (l/obtain [is other] := is)
+             (l/obtain [a b c] := (of-others x is))
+             (l/refine [?_ b c])
+             (l/simp [without])
+             (l/exact [a other])]
+            [(l/intro x is)
+             (l/obtain [a c] := (of-doors x is))
+             (l/refine [?_ c])
+             (l/simp [without])
+             (l/exact [a (fn [same] (no-door (by (l/rw [(Eq/symm same)]) (l/exact is))))])]
+            [(l/intro x is)
+             (l/simp [without])
+             (l/exact [(of-ours x is) (fn [same] (not-ours (by (l/rw [(Eq/symm same)]) (l/exact is))))])]]
+           [(l/exact [[of-others of-doors of-ours] small])]]})
+
+(l/deflemma a-door-taken-off
+  "A server that stops isn't one of the servers any more, and nobody else has its number."
+  [[w :world] [door :i32]]
+  (l/given [before (all-well? w)
+            here [(l/in? door (l/deref-in w doors)) "a server stops once"]]
+    (let [v (l/reset-in w doors (without (l/deref-in w doors) door))]
+      (and (in-order? v) (small-links? v) (nobody-elses? v door))))
+  {:proof [(l/obtain [ordered small] := before)
+           (l/obtain [of-others of-doors of-ours] := ordered)
+           (l/refine [[?_ ?_ of-ours] small [?_ ?_]])
+           [(l/intro x is)
+            (l/obtain [a b c] := (of-others x is))
+            (l/refine [a ?_ c])
+            (l/simp [without])
+            (l/intro d)
+            (l/exact (absurd d b))]
+           [(l/intro x is)
+            (l/simp [without] :at is)
+            (l/exact (of-doors x (And/left is)))]
+           [(l/intro is)
+            (l/exact ((And/left (And/right (of-others door is))) here))]
+           [(l/simp [without])]]})
+
+(l/deflemma a-server-stopping-keeps-order
+  [[w :world] [door :i32]]
+  (l/given [before (all-well? w)]
+    (all-well? (l/after w (a-server-stops! door))))
+  {:proof [(l/if [here (l/in? door (l/deref-in w doors))]
+             [(l/obtain [ordered small free] := (a-door-taken-off w door before here))
+              (l/simp [a-server-stops! here])
+              (l/exact (still-well _ _ (closing-a-door-keeps-order _ door ordered small free)))]
+             [(l/simp [a-server-stops! here])
+              (l/exact before)])]})
+
+(l/deflemma a-guest-is-ours
+  [[w :world] [fd :i32]]
+  (l/given [before (all-well? w)
+            here [(= (l/result w (a-guest? fd)) true) "a server hangs up on its own guests"]]
+    (nobody-elses? w fd))
+  {:proof [(l/refine (ours-is-nobody-elses w fd (And/left before) ?_))
+           (l/unfold remembered?)
+           l/or-left
+           (l/simp [a-guest?] :at here)
+           (l/simp)
+           (l/exact here)]})
+
+(l/deflemma whether-a-guest [[w :world] [fd :i32]]
+  (or (= (l/result w (a-guest? fd)) true) (= (l/result w (a-guest? fd)) false))
+  {:proof [l/grind]})
+
+(l/deflemma whatever-happens-keeps-order
+  [[w :world] [event DoorEvent]]
+  (l/given [before (all-well? w)]
+    (all-well? (l/after w (happens! event))))
+  {:proof [(l/have asked (= (l/after w (a-guest? (:who event))) w) :by [(l/simp [a-guest?])])
+           (l/have posted := (posting-keeps-order w (:who event) (:data event) (And/left before) (And/right before)))
+           (l/unfold happens!)
+           l/split
+           [(l/exact (others-opening-keeps-order w before))]
+           [l/split
+            [(l/exact (others-closing-keeps-order w _ before))]
+            [l/split
+             [(l/exact (a-server-starting-keeps-order w before))]
+             [l/split
+              [(l/exact (a-server-stopping-keeps-order w _ before))]
+              [l/split
+               [(l/if [door (l/in? (:who event) (l/deref-in w doors))]
+                  [(l/simp [door])
+                   (l/exact (still-well _ _ (letting-in-keeps-order w _ (And/left before) (And/right before) door)))]
+                  [(l/simp [door])
+                   (l/exact before)])]
+               [l/split
+                [(l/exact (still-well _ _ (the-last-answers-keep-order w (And/left before) (And/right before))))]
+                [(l/rcases (whether-a-guest w (:who event)) [here gone])
+                 [(l/have ours := (a-guest-is-ours w (:who event) before here))
+                  (l/simp [asked here])
+                  l/split
+                  [(l/exact (still-well _ _ posted))]
+                  [l/split
+                   [(l/have mine := (still-nobody-elses w _ (:who event) ours posted))
+                    (l/exact (still-well _ _ (leaving-keeps-order _ (:who event) (And/left posted) (And/left (And/right posted)) mine)))]
+                   [l/split
+                    [(l/exact (still-well _ _ (closing-keeps-order w (:who event) (And/left before) (And/right before) ours)))]
+                    [(l/exact before)]]]]
+                 [(l/simp [asked gone])
+                  (l/exact before)]]]]]]]]})
+
+;; ---------------------------------------------------------------------------
+;; Nobody is left behind a door that is closed
+;; ---------------------------------------------------------------------------
+
+(l/defprop behind-open-doors?
+  "Whoever is remembered came through a door that is open."
+  [[w :world]]
+  (l/forall [x :i32]
+    (l/implies (remembered? w x)
+      (l/exists [door :i32]
+        (and (the-door-of? w x door)
+             (l/in? door (l/deref-in w doors)))))))
+
+(l/deflemma still-behind-open-doors
+  [[w :world] [v :world]]
+  (l/given [before (behind-open-doors? w) after (still-in-order? w v)]
+    (behind-open-doors? v))
+  {:proof [(l/obtain [_ _ _ d same] := after)
+           (l/intro x is)
+           (l/rcases (same x is) [[was same-door] now])
+           [(l/obtain [door came is-open] := (before x was))
+            (l/exact [door (Eq/trans same-door came) (by (l/rw [d]) (l/exact is-open))])]
+           [(l/obtain [door came is-open] := now)
+            (l/exact [door came (by (l/rw [d]) (l/exact is-open))])]]})
+
+(defn hang-up-on! [fds]
+  (doseq [fd fds]
+    (tcp/close! fd))
+  nil)
+(l/defschema hang-up-on! [[fds [:vec :i32]]] :nil)
+
+(l/defprop gone?
+  "`x` is closed, and on no list."
+  [[w :world] [x :i32]]
+  (and (not (remembered? w x))
+       (not (l/in? x (l/deref-in w open)))))
+
+(l/deflemma whoever-is-closed-is-gone
+  [[w :world] [fd :i32]]
+  (gone? (l/after w (tcp/close! fd)) fd)
+  {:proof [(l/obtain [o _ _ r] := (closing-forgets w fd))
+           (l/simp [gone? o r without])]})
+
+(l/deflemma whoever-is-gone-stays-gone
+  [[w :world] [fd :i32] [x :i32]]
+  (l/given [gone (gone? w x)]
+    (gone? (l/after w (tcp/close! fd)) x))
+  {:proof [(l/obtain [o _ _ r] := (closing-forgets w fd))
+           (l/obtain [not-ours not-open] := gone)
+           (l/simp [gone? o r without not-ours not-open])]})
+
+(l/deflemma whoever-is-gone-stays-so
+  "However many are hung up on."
+  [[fds [:vec :i32]] [w :world] [x :i32]]
+  (l/given [gone (gone? w x)]
+    (gone? (l/after w (hang-up-on! fds)) x))
+  {:proof [(l/simp [hang-up-on!])
+           (l/refine (l/doseq-keeps
+                       (fn [v] (gone? v x))
+                       _ fds
+                       (fn [acc fd there so-far] ?_)
+                       _ ?_))
+           [(l/exact (whoever-is-gone-stays-gone _ fd x so-far))]
+           [(l/exact gone)]]})
+
+(l/deflemma everybody-hung-up-on-is-gone
+  [[fds [:vec :i32]] [w :world] [x :i32]]
+  (l/given [one [(l/in? x fds) "the others may stay"]]
+    (gone? (l/after w (hang-up-on! fds)) x))
+  {:proof [(l/induction fds :generalizing [w] :ih ih
+             []         [(l/simp :at [one])]
+             [fd & more] [(l/have now := (whoever-is-gone-stays-so more (l/after w (tcp/close! fd)) x))
+                          (l/have later := (ih (l/after w (tcp/close! fd))))
+                          (l/simp :only [hang-up-on!] :at now)
+                          (l/simp :only [hang-up-on!] :at later)
+                          (l/simp :at [one])
+                          (l/simp :only [hang-up-on! List/foldl-cons])
+                          (l/rcases one [one one])
+                          [(l/subst one)
+                           (l/exact (now (whoever-is-closed-is-gone w x)))]
+                          [(l/exact (later one))]])]})
+
+(l/defthm a-closed-door-leaves-nobody-behind
+  "Everybody who came through it is hung up on, also those who wait for their answer or have only
+  a part of it, and it is closed itself."
+  [[w :world] [door :i32]]
+  (and (gone? (l/after w (tcp/close-door! door)) door)
+       (l/forall [x :i32]
+         (l/implies (the-door-of? w x door)
+           (gone? (l/after w (tcp/close-door! door)) x))))
+  {:proof [(l/simp [tcp/close-door!])
+           (l/refine [(whoever-is-closed-is-gone _ door) ?_])
+           (l/intro x came)
+           (l/refine (whoever-is-gone-stays-gone _ door x ?_))
+           (l/have one (l/in? x (l/result w (guests/who-came-through door)))
+             :by [(l/unfold the-door-of? :at came)
+                  (l/have there (= (contains? (l/deref-in w guests/inside) x) true)
+                    :by [(l/simp :only [came Option/something?])])
+                  (l/simp :at [there])
+                  (l/simp [guests/who-came-through l/get-by-lookup came there])])
+           (l/have all := (everybody-hung-up-on-is-gone _ w x one))
+           (l/simp [hang-up-on!] :at all)
+           (l/exact all)]})
+
+(l/deflemma a-server-stopping-leaves-nobody-behind
+  [[w :world] [door :i32]]
+  (l/given [well (all-well? w) before (behind-open-doors? w)]
+    (behind-open-doors? (l/after w (a-server-stops! door))))
+  {:proof [(l/if [here (l/in? door (l/deref-in w doors))]
+             [(l/obtain [ordered small free] := (a-door-taken-off w door well here))
+              (l/have closed := (closing-a-door-keeps-order _ door ordered small free))
+              (l/have nobody := (And/right (a-closed-door-leaves-nobody-behind (l/reset-in w doors (without (l/deref-in w doors) door)) door)))
+              (l/simp [a-server-stops! here])
+              (l/obtain [_ _ _ d same] := closed)
+              (l/intro x is)
+              (l/rcases (same x is) [[was same-door] now])
+              [(l/obtain [through came is-open] := (before x was))
+               (l/have other (not= through door)
+                 :by [(l/intro is-it)
+                      (l/subst is-it)
+                      (l/exact ((And/left (nobody x came)) is))])
+               (l/refine [through (Eq/trans same-door came) ?_])
+               (l/rw [d])
+               (l/simp [without])
+               (l/exact [is-open other])]
+              [(l/obtain [through came is-open] := now)
+               (l/exact [through came (by (l/rw [d]) (l/exact is-open))])]]
+             [(l/simp [a-server-stops! here])
+              (l/exact before)])]})
+
+(l/deflemma nobody-came-or-went
+  [[w :world] [v :world]]
+  (l/given [before (behind-open-doors? w)
+            same [(and (l/forall [x :i32] (= (List/lookup x (l/deref-in v guests/inside)) (List/lookup x (l/deref-in w guests/inside))))
+                       (l/forall [x :i32] (l/implies (remembered? v x) (remembered? w x)))
+                       (l/forall [x :i32] (l/implies (l/in? x (l/deref-in w doors)) (l/in? x (l/deref-in v doors)))))
+                  "whoever came or went is another matter"]]
+    (behind-open-doors? v))
+  {:proof [(l/obtain [inside ours doors-stay] := same)
+           (l/intro x is)
+           (l/obtain [door came is-open] := (before x (ours x is)))
+           (l/exact [door (Eq/trans (inside x) came) (doors-stay door is-open)])]})
+
+(l/deflemma others-opening-changes-no-guest
+  [[w :world]]
+  (l/given [before (behind-open-doors? w)]
+    (behind-open-doors? (l/after w (others-open!))))
+  {:proof [(l/obtain [_ d r _ _] := (a-new-number-is-new w))
+           (l/refine (nobody-came-or-went w _ before ?_))
+           (l/simp [others-open!])
+           (l/then l/split (l/refine [(fn [x] (by (l/simp [new-number!]))) (fn [x is] (Iff/mp (r x) is)) (fn [x is] (by (l/simp [d]) (l/exact is)))]))]})
+
+(l/deflemma others-closing-changes-no-guest
+  [[w :world] [n :i32]]
+  (l/given [before (behind-open-doors? w)]
+    (behind-open-doors? (l/after w (others-close! n))))
+  {:proof [(l/refine (nobody-came-or-went w _ before ?_))
+           (l/simp [others-close! close-model])
+           (l/then l/split (l/exact (fn [x is] is)))]})
+
+(l/deflemma a-server-starting-changes-no-guest
+  [[w :world]]
+  (l/given [before (behind-open-doors? w)]
+    (behind-open-doors? (l/after w (a-server-starts!))))
+  {:proof [(l/obtain [_ d r _ _] := (a-new-number-is-new w))
+           (l/refine (nobody-came-or-went w _ before ?_))
+           (l/simp [a-server-starts! tcp/listen! listen-model])
+           (l/then l/split (l/refine [(fn [x] (by (l/simp [new-number!]))) (fn [x is] (Iff/mp (r x) is)) (fn [x is] (by (l/simp [d]) (l/simp [is])))]))]})
+
+(l/deflemma whatever-happens-changes-no-guest
+  [[w :world] [event DoorEvent]]
+  (l/given [well (all-well? w) before (behind-open-doors? w)]
+    (behind-open-doors? (l/after w (happens! event))))
+  {:proof [(l/have asked (= (l/after w (a-guest? (:who event))) w) :by [(l/simp [a-guest?])])
+           (l/obtain [ordered small] := well)
+           (l/have posted := (posting-keeps-order w (:who event) (:data event) ordered small))
+           (l/unfold happens!)
+           l/split
+           [(l/exact (others-opening-changes-no-guest w before))]
+           [l/split
+            [(l/exact (others-closing-changes-no-guest w _ before))]
+            [l/split
+             [(l/exact (a-server-starting-changes-no-guest w before))]
+             [l/split
+              [(l/exact (a-server-stopping-leaves-nobody-behind w _ [ordered small] before))]
+              [l/split
+               [(l/if [door (l/in? (:who event) (l/deref-in w doors))]
+                  [(l/simp [door])
+                   (l/exact (still-behind-open-doors _ _ before (letting-in-keeps-order w _ ordered small door)))]
+                  [(l/simp [door])
+                   (l/exact before)])]
+               [l/split
+                [(l/exact (still-behind-open-doors _ _ before (the-last-answers-keep-order w ordered small)))]
+                [(l/rcases (whether-a-guest w (:who event)) [here gone])
+                 [(l/have ours := (a-guest-is-ours w (:who event) [ordered small] here))
+                  (l/simp [asked here])
+                  l/split
+                  [(l/exact (still-behind-open-doors _ _ before posted))]
+                  [l/split
+                   [(l/have mine := (still-nobody-elses w _ (:who event) ours posted))
+                    (l/exact (still-behind-open-doors _ _ (still-behind-open-doors _ _ before posted)
+                               (leaving-keeps-order _ (:who event) (And/left posted) (And/left (And/right posted)) mine)))]
+                   [l/split
+                    [(l/exact (still-behind-open-doors _ _ before (closing-keeps-order w (:who event) ordered small ours)))]
+                    [(l/exact before)]]]]
+                 [(l/simp [asked gone])
+                  (l/exact before)]]]]]]]]})
+
+(l/defprop just-started?
+  "No server runs yet and nobody is connected. What others opened is open."
+  [[w :world]]
+  (and (empty? (l/deref-in w doors))
+       (empty? (l/deref-in w guests/inside))
+       (empty? (l/deref-in w tcp/tcp-leaving))
+       (empty? (l/deref-in w tcp/tcp-links))
+       (l/forall [x :i32] (l/implies (l/in? x (l/deref-in w others)) (l/in? x (l/deref-in w open))))))
+
+(l/deflemma after-all-that-happens
+  [[w :world] [events [:vec DoorEvent]]]
+  (l/given [start (just-started? w)]
+    (let [v (l/after w (all-happens! events))]
+      (and (all-well? v) (behind-open-doors? v))))
+  {:proof [(l/obtain [no-doors nobody nobody-leaving no-links files] := start)
+           (l/simp :at [no-doors nobody nobody-leaving no-links])
+           (l/simp [all-happens!])
+           (l/refine (l/doseq-keeps
+                       (fn [v] (and (all-well? v) (behind-open-doors? v)))
+                       _ events
+                       (fn [acc event there so-far] ?_)
+                       _ ?_))
+           [(l/exact [(whatever-happens-keeps-order _ event (And/left so-far))
+                      (whatever-happens-changes-no-guest _ event (And/left so-far) (And/right so-far))])]
+           [(l/simp [all-well? in-order? small-links? behind-open-doors? remembered? no-doors nobody nobody-leaving no-links])
+            (l/exact files)]]})
+
+(l/defprop somebody-elses?
+  "Something else of the process opened `x` and didn't close it, or a server that nobody stopped
+  listens there."
+  [[w :world] [x :i32]]
+  (or (l/in? x (l/deref-in w others))
+      (l/in? x (l/deref-in w doors))))
+
+(l/defthm nobody-else-is-hung-up-on
+  "Whatever a node opens and closes, whoever comes and goes, and in whichever order."
+  [[w :world] [events [:vec DoorEvent]] [x :i32]]
+  (l/given [start (just-started? w)
+            theirs (somebody-elses? (l/after w (all-happens! events)) x)]
+    (l/in? x (l/deref-in (l/after w (all-happens! events)) open)))
+  {:proof [(l/obtain [[[of-others of-doors _] _] _] := (after-all-that-happens w events start))
+           (l/rcases theirs [is is])
+           [(l/exact (And/left (of-others x is)))]
+           [(l/exact (And/left (of-doors x is)))]]})
+
+(l/defthm whoever-is-connected-came-through-an-open-door
+  "Whatever happens, and in whichever order: a server that is stopped leaves nobody connected,
+  and no list has somebody who isn't there."
+  [[w :world] [events [:vec DoorEvent]] [x :i32]]
+  (l/given [start (just-started? w)
+            here (remembered? (l/after w (all-happens! events)) x)]
+    (let [v (l/after w (all-happens! events))]
+      (and (l/in? x (l/deref-in v open))
+           (l/exists [door :i32] (and (the-door-of? v x door) (l/in? door (l/deref-in v doors)))))))
+  {:proof [(l/obtain [[[_ _ of-ours] _] behind] := (after-all-that-happens w events start))
+           (l/exact [(of-ours x here) (behind x here)])]})
+
+(defn a-file-gets-a-used-number
+  "Somebody (4) comes through door 3, gets one byte of an answer and is leaving when the server
+  stops. A file is opened and gets the number 4, before the node looks after those who leave."
+  []
+  (reset! coming [3 4 0 4])
+  (reset! takes [1])
+  (all-happens! [{:what :start :who 0 :data ""}
+                 {:what :knock :who 3 :data ""}
+                 {:what :last-answer :who 4 :data "an answer"}
+                 {:what :stop :who 3 :data ""}
+                 {:what :others-open :who 0 :data ""}
+                 {:what :look :who 0 :data ""}])
+  (deref open))
+(l/defschema a-file-gets-a-used-number [] [:vec :i32])
+
+(l/defthm that-file-is-still-open
+  []
+  (= (a-file-gets-a-used-number) [4])
+  {:proof [l/decide-kernel]})
+
+;; ---------------------------------------------------------------------------
+;; The old ways
+;; ---------------------------------------------------------------------------
+
+(l/defmutant a-closed-one-that-is-still-leaving
+  "Whoever was closed while it was leaving stayed on that list, and was closed once more when its
+  number was somebody else's."
+  tcp/close!
+  {(filterv (fn [x] (not= x fd)) fds) fds}
+  {:noticed-by [nobody-else-is-hung-up-on that-file-is-still-open]})
+
+(l/defmutant a-guest-who-left-and-is-still-inside
+  "Whoever has the number by the time that the door is closed would be hung up on."
+  guests/left!
+  {(swap! inside dissoc conn) nil}
+  {:noticed-by [nobody-else-is-hung-up-on]})
+
+(l/defmutant a-closed-door-with-people-inside
+  "Those who waited for an answer stayed connected to a server that was gone."
+  tcp/close-door!
+  {(guests/who-came-through listener) []}
+  {:noticed-by [a-closed-door-leaves-nobody-behind whoever-is-connected-came-through-an-open-door]})

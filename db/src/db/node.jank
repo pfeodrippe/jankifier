@@ -58,15 +58,16 @@
             post)))
 
 (defn sync-committed-node-addrs!
-  "Sync all durably persisted dynamic peer addresses from Raft's `:snapshot-store` plus
-  persisted log (`persisted-node-addrs`) into `live-nodes` and `transport`, pruning any
-  stale uncommitted/truncated entries from `live-nodes` so they never persist after
-  leader truncation."
+  "Have the addresses of the nodes that were added be those that the log says
+  (`persisted-node-addrs`), here and for the links between nodes. One that the log lost with a
+  change of leader is forgotten."
   [node]
   (let [addrs (persisted-node-addrs (deref (:state (:server node))))
         live (:live-nodes node)]
     (when (some? live)
       (reset! live {}))
+    (when-let [net (:net node)]
+      (transport/forget-peer-addresses! net))
     (doseq [[nid addr] addrs]
       (requests/register-node-addr! node nid addr)))
   nil)
@@ -145,7 +146,7 @@
   (let [state (deref (:state server))
         long? (long-log? node)
         far (if long? (cluster/end-of-the-rest (:log state) max-log-bytes) 0)
-        end (log-end state (deref (:learners server)) (engine/applied (deref engine)) far kept-entries most-kept)]
+        end (log-end state (core/learners state) (engine/applied (deref engine)) far kept-entries most-kept)]
     (when (worth-it? (:snapshot-index state) end long? kept-entries)
       (forget! node end))
     nil))
@@ -210,10 +211,6 @@
     (rpc/record-leader-hint! (:rpc node) (:current-term (deref (:state server))) msg)
     (rpc/handle-read-msg! server (:rpc node) msg)
     (record-applied! (:peer-applied node) msg)
-    (when (and (= (:type msg) :app)
-               (= (:say msg) :node-addr)
-               (>= (get msg :term 0) (:current-term (deref (:state server)))))
-      (requests/register-node-addr! node (:id msg) (:addr msg)))
     (copy/handle! node msg)
     (server/handle-ext! server msg)
     (when (or (= (:type msg) :append-entries) (= (:type msg) :install-snapshot))
@@ -341,6 +338,8 @@
   "The node `id` with its data in `dir` (make!), which goes on where it stopped. `nodes` has
   for each node its host, the port for other nodes and the port for clients:
     {1 [\"10.0.0.1\" 9601 9701] ...}
+  A node that joins has to be told of all the others: it doesn't listen to one that it doesn't
+  know, and any of them may lead.
   `opts` has the :token that all have to know, if any, and Raft's :election-timeout in ms.
   With :tls all links are encrypted, and everybody has to show a certificate:
     {:cert \"node.crt\" :key \"node.key\" :ca \"nodes-ca.crt\" :client-ca \"clients-ca.crt\"}
@@ -432,20 +431,21 @@
   nil)
 
 (defn hand-off-before-stop!
-  "When a leader stops gracefully (SIGTERM/SIGINT), hand leadership to a caught-up peer that
-  also holds all database rows and step for up to `max-grace-ms` for fast failover."
+  "When a leader stops gracefully (SIGTERM/SIGINT), have a peer lead that has the whole log and
+  all database rows, as soon as there is one within `max-grace-ms`, and go on until it does."
   [{:keys [server peer-applied] :raft.io/keys [observer] :as node} max-grace-ms]
   (when (requests/leader? node)
-    (requests/hand-over! server peer-applied)
-    (metrics/emit-event! observer :info (:id server) :graceful-handoff {})
     (let [start-ms ((:clock server))]
-      (loop []
+      (loop [asked? false]
         (when (ops/graceful-handoff-step? (:role (deref (:state server)))
                                           (-' ((:clock server)) start-ms)
                                           max-grace-ms)
-          (step! node)
-          (wait! node 5)
-          (recur)))))
+          (let [asks? (and (not asked?) (requests/hand-over! server peer-applied))]
+            (when asks?
+              (metrics/emit-event! observer :info (:id server) :graceful-handoff {}))
+            (step! node)
+            (wait! node 5)
+            (recur (or asked? asks?)))))))
   nil)
 
 (defn run!

@@ -38,6 +38,7 @@
             [jank2lean :as l :refer [by ?_]]
             [lean.and :as And]
             [lean.core :as lean]
+            [lean.int :as Int]
             [lean.list :as List]
             [lean.option :as Option]
             [lean.or :as Or]
@@ -74,6 +75,7 @@
 (l/defschema raft.transport/peer-address-with [[net DbNet] [dm [:map :i32 [:vec :any]]] [to :i32]] [:maybe [:vec :any]])
 (l/defschema raft.transport/peer-address [[net DbNet] [to :i32]] [:maybe [:vec :any]])
 (l/defschema raft.transport/set-peer-address! [[net DbNet] [id :i32] [addr [:vec :any]]] :nil)
+(l/defschema raft.transport/forget-peer-addresses! [[net DbNet]] :nil)
 (l/defschema raft.http-obs/format-http-response [[st :i32] [reason :string] [ct :string] [body :string]] :string)
 (l/defschema raft.server/leader? [[srv DbServer]] :bool)
 (l/defschema raft.server/alive? [[srv DbServer]] :bool)
@@ -89,8 +91,8 @@
 (l/defschema raft.server/handle! [[srv DbServer] [msg Message]] :nil)
 (l/defschema raft.server/broadcast-vote! [[srv DbServer]] :nil)
 (l/defschema raft.server/broadcast-transfer-vote! [[srv DbServer]] :nil)
-(l/defschema raft.server/clean-learners [[state RaftState] [learners [:vec :i32]]] [:vec :i32])
 (l/defschema raft.server/hears-leader? [[srv DbServer]] :bool)
+(l/defschema raft.server/promises-old? [[srv DbServer]] :bool)
 (l/defschema raft.server/start-election! [[srv DbServer] [now :i64]] :nil)
 (l/defschema raft.server/answer-pre-vote! [[srv DbServer] [msg Message]] :nil)
 (l/defschema raft.server/handle-ext! [[srv DbServer] [msg Message]] :nil)
@@ -103,17 +105,8 @@
 (l/defschema raft.server/tick! [[srv DbServer]] :nil)
 (l/defschema raft.server/submit-batch! [[srv DbServer] [commands [:vec :any]]] :bool)
 (l/defschema raft.server/submit! [[srv DbServer] [command :any]] :bool)
-(l/defschema raft.server/persist-learners! [[srv DbServer]] :nil)
-(l/defschema raft.server/apply-learner-sync! [[srv DbServer] [msg Message]] :nil)
-(l/defschema raft.server/apply-learner-ack! [[srv DbServer] [msg Message]] :nil)
-(l/defschema raft.server/sync-learners-to-peers!
-  ([[srv DbServer]] :nil)
-  ([[srv DbServer] [seq :i64]] :nil))
-(l/defschema raft.server/sync-learners-to-peer! [[srv DbServer] [peer :i32]] :nil)
-(l/defschema raft.server/learners-reconfig-safe? [[srv DbServer] [new-peers [:vec :i32]]] :bool)
-(l/defschema raft.server/add-learner!
-  ([[srv DbServer] [peer :i32]] [:vec :i32])
-  ([[srv DbServer] [peer :i32] [seq :i64]] [:vec :i32]))
+(l/defschema raft.server/change-learner! [[srv DbServer] [id :i32] [learner? :bool]] :bool)
+(l/defschema raft.server/remove-node! [[srv DbServer] [id :i32]] :bool)
 (l/defschema raft.server/promote-learner! [[srv DbServer] [peer :i32]] :bool)
 (l/defschema raft.server/transfer-leadership! [[srv DbServer] [target :i32]] :bool)
 (l/defschema raft.server/add-peer! [[srv DbServer] [peer :i32]] :bool)
@@ -147,7 +140,7 @@
 (l/defschema db.requests/max-waiting [] :i64)
 (l/defschema db.requests/max-files [] :i64)
 (l/defschema db.requests/lookup-node [[node LiveNode] [id :i32]] [:maybe [:vec :any]])
-(l/defschema db.requests/register-node-addr! [[node LiveNode] [id :i32] [addr :any]] :nil)
+(l/defschema db.requests/register-node-addr! [[node LiveNode] [id :any] [addr :any]] :nil)
 (l/defschema db.requests/read-with [[node LiveNode] [version :any] [f [:sefn Engine :any]]] :any)
 (l/defschema db.requests/read! [[node LiveNode] [req :any]] :any)
 (l/defschema db.requests/scan! [[node LiveNode] [req :any]] :any)
@@ -158,14 +151,17 @@
 (l/defschema db.requests/commit! [[node LiveNode] [fd :i32] [txn :any]] :any)
 (l/defschema db.requests/log-new! [[node LiveNode]] :nil)
 (l/defschema db.requests/commit-reply [[engine Engine] [now :i64] [w ReqCommitWait]] :any)
+(l/defschema db.requests/settled? [[state RaftState]] :bool)
 (l/defschema db.requests/nodes-reply [[state RaftState]] :any)
 (l/defschema db.requests/add-node!
   ([[node LiveNode] [id :i32]] :any)
   ([[node LiveNode] [id :i32] [addr :any]] :any))
-(l/defschema db.requests/hand-over! [[srv DbServer] [peer-applied [:atom [:map :i32 :i64]]]] :nil)
+(l/defschema db.requests/hand-over! [[srv DbServer] [peer-applied [:atom [:map :i32 :i64]]]] :bool)
 (l/defschema db.requests/remove-node! [[node LiveNode] [id :i32]] :any)
 (l/defschema db.requests/reply! [[node LiveNode] [fd :i32] [reply :any]] :nil)
 (l/defschema db.requests/token-ok? [[node LiveNode] [req :any]] :bool)
+(l/defschema raft.rpc/node-id? [[x :any]] :bool)
+(l/defschema db.requests/about-a-node? [[request :any]] :bool)
 (l/defschema db.requests/handle! [[node LiveNode] [fd :i32] [req :any]] :any)
 (l/defschema db.requests/accept! [[reqs ReqState]] :nil)
 (l/defschema db.requests/hang-up! [[node LiveNode] [fd :i32]] :nil)
@@ -231,6 +227,27 @@
   {:effects #{:throw :uncaught :try :random-uuid :current_time :println}
    :proof [(l/simp [requests/handle! requests/token-ok? requests/failed l/get-def hset hdiff])]})
 
+(l/defthm a-request-names-a-node-that-can-be
+  "Who asks to add or to remove a node with an id that no node can have gets :bad-request, and
+  nothing changes."
+  [[w :world] [node LiveNode] [fd :i32] [request :any]]
+  (l/given [asks [(or (= (:ask request) :add-node) (= (:ask request) :remove-node)) "the other requests name no node"]
+            no-node [(= (rpc/node-id? (:id request)) false) "one that can be a node's goes on to add-node! or remove-node!"]]
+    (and (= (:error (l/result w (requests/handle! node fd request))) :bad-request)
+         (= (l/after w (requests/handle! node fd request)) w)))
+  {:effects #{:throw :uncaught :try :random-uuid :current_time :println}
+   :proof [(l/have refused (= (requests/about-a-node? request) false)
+             :by [(l/rcases asks [adds removes])
+                  (l/simp :only [requests/about-a-node? adds no-node]) (l/simp)
+                  (l/simp :only [requests/about-a-node? removes no-node]) (l/simp)])
+           (l/simp [requests/handle! refused requests/failed l/get-def])]})
+
+(l/defmutant takes-any-id-for-a-node
+  "A node 0, or one whose id 32 bits don't hold, is added, or the one that is left of it is removed."
+  requests/about-a-node?
+  {(rpc/node-id? (:id request)) true}
+  {:noticed-by [a-request-names-a-node-that-can-be]})
+
 (l/defthm requests-lookup-node-prefers-live-nodes
   "`lookup-node` prefers dynamic `:live-nodes` over static `:nodes` when `id` is registered live."
   [[w :world] [node LiveNode] [live [:atom [:map :i32 [:vec :any]]]] [id :i32] [addr [:vec :any]]]
@@ -248,8 +265,8 @@
             hpos [(> good-id 0) "ensures rejection of nil addr happens because of address validation, not ID rejection"]]
     (and (= (l/after w (requests/register-node-addr! node bad-id addr)) w)
          (= (l/after w (requests/register-node-addr! node good-id nil)) w)))
-  {:proof [(l/have hnotpos (not (< 0 bad-id)) :by [l/grind])
-           (l/simp [requests/register-node-addr! requests/valid-node-addr? hnotpos])]})
+  {:proof [(l/have no-node (= (rpc/node-id? bad-id) false) :by [(l/simp [rpc/node-id?]) l/grind])
+           (l/simp [requests/register-node-addr! requests/valid-node-addr? no-node])]})
 
 (l/defthm requests-read-with-rejects-out-of-window-versions
   "`read-with` rejects non-integer versions with `:bad-request`, versions `< oldest` with `:too-old`,
@@ -341,22 +358,35 @@
 
 (l/deflean list-eq-nil-of-length "List.eq_nil_of_length_eq_zero")
 
-(l/defthm requests-nodes-reply-waits-until-config-committed
-  "`nodes-reply` returns `{:ok true :nodes peers}` iff `latest-config-index <= commit-index`,
-  and `{:ok false :error :not-yet}` whenever `latest-config-index > commit-index` (BOTH branches,
-  Phase P.6 H-5)."
+(l/defthm the-nodes-are-told-once-a-majority-knows-them
+  "The answer to `:nodes` is the members, and it is given when no change of who belongs to the
+  database is waiting in the log: neither one of who votes, nor one of who only learns."
   [[s RaftState]]
-  (and (l/=> (<= (core/latest-config-index s) (:commit-index s))
-             (and (= (:ok (requests/nodes-reply s)) true)
-                  (= (:nodes (requests/nodes-reply s)) (:peers s))))
-       (l/=> (> (core/latest-config-index s) (:commit-index s))
-             (and (= (:ok (requests/nodes-reply s)) false)
-                  (= (:error (requests/nodes-reply s)) :not-yet))))
-  {:proof [(l/refine
-             [(by (l/intro hle) (l/simp [requests/nodes-reply l/get-def hle]))
-              (by (l/intro hgt)
-                  (l/have hnot (not (<= (core/latest-config-index s) (:commit-index s))) :by [l/omega])
-                  (l/simp [requests/nodes-reply requests/failed l/get-def hnot]))])]})
+  (and (l/iff (= (:ok (requests/nodes-reply s)) true)
+              (l/forall [e :in (:log s)]
+                (l/=> (or (= (core/config-entry? e) true) (= (core/learner-entry? e) true))
+                      (<= (:index e) (:commit-index s)))))
+       (l/=> (= (:ok (requests/nodes-reply s)) true)
+             (= (:nodes (requests/nodes-reply s)) (:peers s)))
+       (l/=> (= (:ok (requests/nodes-reply s)) false)
+             (= (:error (requests/nodes-reply s)) :not-yet)))
+  {:proof [(l/have is-settled
+             (l/iff (= (requests/settled? s) true)
+                    (l/forall [e :in (:log s)]
+                      (l/=> (or (= (core/config-entry? e) true) (= (core/learner-entry? e) true))
+                            (<= (:index e) (:commit-index s)))))
+             :by [(l/simp [requests/settled?]) l/grind])
+           (l/rw [(l/<- is-settled)])
+           (l/if [settled (= (requests/settled? s) true)]
+             [(l/simp [requests/nodes-reply l/get-def settled])]
+             [(l/simp [requests/nodes-reply requests/failed l/get-def settled])])]})
+
+(l/defmutant the-nodes-are-told-without-those-who-learn
+  "Looking only at the changes of who votes: a node that was just added as a learner is told as
+  if it belonged to the database, and is forgotten when the leader changes."
+  requests/settled?
+  {(or (core/config-entry? e) (core/learner-entry? e)) (core/config-entry? e)}
+  {:noticed-by [the-nodes-are-told-once-a-majority-knows-them]})
 
 (l/defthm requests-remove-node-refuses-last-node
   "A leader strictly refuses to remove the sole remaining member of the cluster (`:last-node`)."
@@ -370,6 +400,65 @@
    :proof [(l/simp [List/getD-eq-getElem?-getD] :at [hldr hsole])
            (l/simp [requests/remove-node! requests/leader? server/leader?
                     core/member? requests/failed l/get-def hldr hsole])]})
+
+(l/deflemma looking-up-changes-nothing
+  [[w :world] [node LiveNode] [id :i32]]
+  (= (l/after w (requests/lookup-node node id)) w)
+  {:proof [(l/simp [requests/lookup-node])
+           l/grind]})
+
+(l/defthm no-vote-before-all-rows
+  "A node that is to belong to the database and hasn't got all rows yet gets no vote, however
+  often one asks: the leader does nothing at all but say that it is `:not-yet` done."
+  [[w :world] [node LiveNode] [id :i32]]
+  (l/given [learns [(= (core/member? (core/learners (l/deref-in w (:state (:server node)))) id) true) "the node learns already"]
+            no-vote [(= (core/member? (:peers (l/deref-in w (:state (:server node)))) id) false) "it has no vote"]
+            behind [(< (get (l/deref-in w (:peer-applied node)) id 0) (:snapshot-index (l/deref-in w (:state (:server node)))))
+                    "it lacks rows that the leader's log no longer has"]]
+    (and (= (l/after w (requests/add-node! node id nil)) w)
+         (= (:ok (l/result w (requests/add-node! node id nil))) false)))
+  {:effects #{:throw :uncaught :try :println :current_time}
+   :proof [(l/simp [List/getD-eq-getElem?-getD] :at [learns no-vote behind])
+           (l/have looked := (looking-up-changes-nothing w node id))
+           (l/if [leads (= (:role (l/deref-in w (:state (:server node)))) :leader)]
+             [(l/simp [List/getD-eq-getElem?-getD] :at leads)
+              (l/simp [requests/add-node! requests/leader? server/leader? requests/peer-has-rows? requests/failed
+                       l/get-def leads learns no-vote looked (Int/not-le-of-gt behind)])
+              (l/if [unknown (= (l/result w (requests/lookup-node node id)) nil)]
+                [(l/simp [unknown]) l/rfl]
+                [(l/simp [unknown]) l/rfl])]
+             [(l/simp [List/getD-eq-getElem?-getD] :at leads)
+              (l/simp [requests/add-node! requests/leader? server/leader? requests/failed
+                       requests/not-leader l/get-def leads])
+              l/grind])]})
+
+(l/defthm only-a-leader-with-all-rows-removes-a-node
+  "A node that doesn't lead, or that hasn't got all rows itself, removes nobody, and nobody
+  removes the last one: nothing changes at all."
+  [[w :world] [node LiveNode] [id :i32]]
+  (l/given [may-not [(or (not= (:role (l/deref-in w (:state (:server node)))) :leader)
+                         (< (:flushed (l/deref-in w (:state (l/deref-in w (:engine node))))) (:snapshot-index (l/deref-in w (:state (:server node)))))
+                         (= (:peers (l/deref-in w (:state (:server node)))) [id]))
+                     "one of the three reasons not to"]]
+    (= (l/after w (requests/remove-node! node id)) w))
+  {:effects #{:throw :uncaught :try :println :current_time}
+   :proof [(l/simp [List/getD-eq-getElem?-getD] :at may-not)
+           (l/simp [requests/remove-node! requests/leader? server/leader? requests/has-all-rows? engine/flushed
+                    requests/failed requests/not-leader l/get-def])
+           l/grind]})
+
+(l/defmutant a-vote-before-all-rows
+  "Whoever has the log gets a vote, also without the rows that the log no longer has: a new
+  leader could lack what was committed."
+  requests/add-node!
+  {(peer-has-rows? state (deref peer-applied) id) true}
+  {:noticed-by [no-vote-before-all-rows]})
+
+(l/defmutant a-leader-without-all-rows-removes-a-node
+  "The node that it removes may be the only one with some of the rows."
+  requests/remove-node!
+  {(not (has-all-rows? state (deref engine))) false}
+  {:noticed-by [only-a-leader-with-all-rows-removes-a-node]})
 
 (l/defthm requests-hang-up-clears-fd-from-all-queues
   "`hang-up!` removes `fd` from `:clients`, `:new`, `:commits`, and `:rpc/:waits` and closes the link."
@@ -386,7 +475,7 @@
   {:effects #{:throw :uncaught :try}
    :proof [(l/simp [requests/hang-up! links/close! links/PlainLinks-Links-close!
                     links/TlsLinks-Links-close! tcp/close! tcp/drop-link!
-                    tls/close! tls/should-free-ssl? guests/known!
+                    tls/close! tls/should-free-ssl? guests/left!
                     plain/close-model encrypted/close-model
                     List/mem-filter List/getD-eq-getElem?-getD hcl hnew hcom hw])
            (l/split)
@@ -525,10 +614,10 @@
   {:noticed-by [requests-crowded-triggers-on-wait-or-file-cap]})
 
 (l/defmutant requests-nodes-reply-mutant-skips-commit-wait
-  "Always returning `{:ok true :nodes (:peers state)}` in `nodes-reply` MUST be caught (Phase P.6 H-5)."
+  "The members are told at once, though a leader that is replaced takes the change back."
   requests/nodes-reply
-  {(<= (core/latest-config-index state) (:commit-index state)) true}
-  {:noticed-by [requests-nodes-reply-waits-until-config-committed]})
+  {(settled? state) true}
+  {:noticed-by [the-nodes-are-told-once-a-majority-knows-them]})
 
 (l/defmutant http-kv-header-cap-mutant
   "Allowing oversized headers without CRLFCRLF to remain `:incomplete` must be caught."

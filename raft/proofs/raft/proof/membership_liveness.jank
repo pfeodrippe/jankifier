@@ -75,9 +75,9 @@
   {:transparent true})
 
 (l/defprop no-snapshot?
-  "Node state has not compacted its log (`:snapshot-index = 0`)."
+  "The node has never shortened its log: its snapshot is the first one, which names no learner."
   [[st RaftState]]
-  (= (:snapshot-index st) 0)
+  (and (= (:snapshot-index st) 0) (= (:learners (:snapshot-store st)) []))
   {:transparent true})
 
 (l/defprop has-id?
@@ -111,7 +111,7 @@
 (defn lift-dyn [a]
   {:kind (:kind a) :pick (:pick a) :node (:node a) :crash (:crash a) :cut (:cut a)
    :asked (:asked a) :command (:command a) :client-id (:client-id a) :request-id (:request-id a)
-   :compact-index (:compact-index a) :peer 0 :learners [] :commands [] :waits (w/idle)})
+   :compact-index (:compact-index a) :peer 0 :commands [] :waits (w/idle)})
 
 (defn dyn-deliver-step-vec [start step n]
   (loop [i 0 acc []]
@@ -192,25 +192,25 @@
   "Crash-free dynamic tick action."
   [[id :i32]] DynAction
   {:kind :tick :pick 0 :node id :crash false :cut 0 :asked {} :command 0
-   :client-id 0 :request-id 0 :compact-index 0 :peer 0 :learners [] :commands [] :waits (w/idle)})
+   :client-id 0 :request-id 0 :compact-index 0 :peer 0 :commands [] :waits (w/idle)})
 
 (l/defspec dyn-deliver-act
   "Crash-free dynamic deliver action."
   [[pick :nat]] DynAction
   {:kind :deliver :pick pick :node 0 :crash false :cut 0 :asked {} :command 0
-   :client-id 0 :request-id 0 :compact-index 0 :peer 0 :learners [] :commands [] :waits (w/idle)})
+   :client-id 0 :request-id 0 :compact-index 0 :peer 0 :commands [] :waits (w/idle)})
 
 (l/defspec dyn-add-act
   "Crash-free dynamic add-peer action."
   [[id :i32] [peer :i32]] DynAction
   {:kind :add-peer :pick 0 :node id :crash false :cut 0 :asked {} :command 0
-   :client-id 0 :request-id 0 :compact-index 0 :peer peer :learners [] :commands [] :waits (w/idle)})
+   :client-id 0 :request-id 0 :compact-index 0 :peer peer :commands [] :waits (w/idle)})
 
 (l/defspec dyn-rem-act
   "Crash-free dynamic remove-peer action."
   [[id :i32] [peer :i32]] DynAction
   {:kind :remove-peer :pick 0 :node id :crash false :cut 0 :asked {} :command 0
-   :client-id 0 :request-id 0 :compact-index 0 :peer peer :learners [] :commands [] :waits (w/idle)})
+   :client-id 0 :request-id 0 :compact-index 0 :peer peer :commands [] :waits (w/idle)})
 
 (l/defspec empty-dyn
   "Empty list of DynAction."
@@ -227,7 +227,7 @@
   [[a Action]] DynAction
   {:kind (:kind a) :pick (:pick a) :node (:node a) :crash (:crash a) :cut (:cut a)
    :asked (:asked a) :command (:command a) :client-id (:client-id a) :request-id (:request-id a)
-   :compact-index (:compact-index a) :peer 0 :learners [] :commands [] :waits (w/idle)})
+   :compact-index (:compact-index a) :peer 0 :commands [] :waits (w/idle)})
 
 (l/defspec standby-node
   "A freshly booted standby server with empty :peers and empty :sent."
@@ -245,7 +245,7 @@
    :msg (core/vote-request 0 0 0 0 0 0)
    :crash false :cut (:cut a) :asked (:asked a) :command (:command a)
    :client-id (:client-id a) :request-id (:request-id a)
-   :compact-index (:compact-index a) :peer (:peer a) :learners (:learners a)
+   :compact-index (:compact-index a) :peer (:peer a)
    :commands (:commands a) :waits (:waits a)})
 
 (l/defspec pure-dyn-step
@@ -409,22 +409,50 @@
 ;; sid evolves identically when a standby node for sid is appended at the end.
 ;; ---------------------------------------------------------------------------
 
+(l/defprop plain-entry?
+  "The entry is a command of the user's: it changes neither the members nor the learners."
+  [[e Entry]]
+  (and (= (core/config-entry? e) false) (= (core/learner-entry? e) false)))
+
+(l/deflemma no-learners-here
+  "A node has no learners when neither its snapshot nor its log names one."
+  [[s RaftState]]
+  (l/given [snap [(= (:learners (:snapshot-store s)) []) "s.snapshot-store.learners is empty"]
+            plain [(l/forall [e :in (:log s)] (= (core/learner-entry? e) false)) "no e in s.log changes who is a learner"]]
+    (= (core/learners s) []))
+  {:proof
+   [(l/have none (l/forall [es [:vec Entry]]
+                   (l/implies (l/forall [e :in es] (= (core/learner-entry? e) false))
+                     (= (reduce (fn [ids e] (if (core/learner-entry? e) (core/change-learners ids (:command e)) ids)) [] es) [])))
+      :by [(l/intro es)
+           (l/induction es :ih ih
+             [] [(l/simp)]
+             [x & more]
+             [(l/intro all)
+              (l/have is-plain := (all x List/first-is-in))
+              (l/simp [is-plain])
+              (l/exact (ih (fn [e e-in] (all e (List/in-rest _ e-in)))))])])
+    (l/unfold core/learners core/marked-learners)
+    (l/rw [snap (none _ plain)])
+    (l/simp)]})
+
 (l/defprop closed-for?
-  "No node in nodes has id sid, sid in peers, snapshot-index != 0, a config
-  entry in its log, or a sent message from/to sid or carrying a config entry
-  or InstallSnapshot."
+  "No node in nodes has id sid, sid in peers, snapshot-index != 0, a learner, an entry that
+  changes the members or the learners, or a sent message from/to sid or carrying such an
+  entry or InstallSnapshot."
   [[sid :i32] [nodes [:vec Node]]]
   (l/forall [n :in nodes]
     (and (not= (:id (:mem n)) sid)
          (not (l/in? sid (:peers (:mem n))))
          (not (l/in? sid (:snapshot-config (:mem n))))
          (= (:snapshot-index (:mem n)) 0)
-         (l/forall [e :in (:log (:mem n))] (= (core/config-entry? e) false))
+         (= (:learners (:snapshot-store (:mem n))) [])
+         (l/forall [e :in (:log (:mem n))] (plain-entry? e))
          (l/forall [m :in (:sent n)]
            (and (not= (:from m) sid)
                 (not= (:to m) sid)
                 (not= (:type m) :install-snapshot)
-                (l/forall [e :in (c/appended-entries m)] (= (core/config-entry? e) false)))))))
+                (l/forall [e :in (c/appended-entries m)] (plain-entry? e)))))))
 
 (l/deflemma active-config-no-cfg
   "If no entry in xs is a config entry, active-config base xs = base."
@@ -441,10 +469,10 @@
        (l/exact (ih base (fn [x hx] (nocfg x (List/in-rest _ hx)))))])]}))
 
 (l/deflemma out-to-ok
-  "Every message sent by a step of a node without learners goes either to a peer in (:peers (handled-state st step))
+  "Every message sent by a step that leaves a node without learners goes either to a peer in (:peers (handled-state st step))
   or (for a delivered message reply or fast-backoff retry) back to (:from (:msg step))."
   [[st RaftState] [step Step] [m Message]]
-  (l/given [out (cm/out? st step m) none [(= (:learners step) []) "step.learners is empty"]]
+  (l/given [out (cm/out? st step m) none [(= (core/learners (es/handled-state st step)) []) "nobody is a learner after the step"]]
     (or (l/in? (:to m) (:peers (es/handled-state st step)))
       (and (cs/delivered? step) (= (:to m) (:from (:msg step)))))
     {:proof
@@ -454,7 +482,7 @@
         (l/implies (l/in? e (cs/append-sends-r (w/model-server st) (es/handled-state st step) [] (:asked step) r))
           (l/in? (:to m) (:peers (es/handled-state st step)))))
       := (fn [r ea]
-           (by (l/simp [cs/append-sends-r cs/not-members] :at ea)
+           (by (l/simp [cs/append-sends-r] :at ea)
                (l/obtain [p room p-in _ sent] := (cs/sends-to-r-from-in _ _ _ r _ e ea))
                (l/rw [sent] :at m-in)
                (l/simp [cs/send-event] :at m-in)
@@ -589,12 +617,13 @@
       (l/simp [rv vr ae ar is] :at e-in))]}))
 
 (l/deflemma advance-commit-keeps-meta
-  "advance-commit preserves :id, :peers, :snapshot-config, :snapshot-index, and :log."
+  "advance-commit preserves :id, :peers, :snapshot-config, :snapshot-index, :snapshot-store, and :log."
   [[s RaftState]]
   (and (= (:id (core/advance-commit s)) (:id s))
        (= (:peers (core/advance-commit s)) (:peers s))
        (= (:snapshot-config (core/advance-commit s)) (:snapshot-config s))
        (= (:snapshot-index (core/advance-commit s)) (:snapshot-index s))
+       (= (:snapshot-store (core/advance-commit s)) (:snapshot-store s))
        (= (:log (core/advance-commit s)) (:log s)))
   {:proof
    [(l/simp [core/advance-commit core/advance-commit-to])]})
@@ -607,28 +636,29 @@
     nid [(not= (:id (:mem n)) sid) "n.mem.id is distinct from sid"]
     np [(not (l/in? sid (:peers (:mem n)))) "sid is not in n.mem.peers"]
     nsc [(not (l/in? sid (:snapshot-config (:mem n)))) "sid is not in n.mem.snapshot-config"]
-    ns0 (no-snapshot? (:mem n))
-    nlog [(l/forall [e :in (:log (:mem n))] (= (core/config-entry? e) false)) "every e in n.mem.log satisfies (= (core/config-entry? e) false)"]
-    none [(= (:learners step) []) "step.learners is empty"]
+    ns0 [(= (:snapshot-index (:mem n)) 0) "n.mem.snapshot-index equals 0"]
+    nlog [(l/forall [e :in (:log (:mem n))] (plain-entry? e)) "every e in n.mem.log is a command of the user's"]
+    unmarked [(= (:learners (:snapshot-store (:mem n))) []) "n.mem.snapshot-store.learners is empty"]
     nsent [(l/forall [m :in (:sent n)]
             (and (not= (:from m) sid) (not= (:to m) sid) (not= (:type m) :install-snapshot)
-                 (l/forall [e :in (c/appended-entries m)] (= (core/config-entry? e) false)))) "every m in n.sent satisfies (and (not= (:from m) sid) (not= (:to m) sid) (not= (:type..."]
+                 (l/forall [e :in (c/appended-entries m)] (plain-entry? e)))) "every m in n.sent satisfies (and (not= (:from m) sid) (not= (:to m) sid) (not= (:type..."]
     kind-ok [(or (= (:kind step) :tick)
-                (= (:kind step) :submit)
+                (and (= (:kind step) :submit) (= (core/learner-change? (:command step)) false))
                 (and (= (:kind step) :deliver)
                      (not= (:from (:msg step)) sid)
                      (not= (:to (:msg step)) sid)
                      (not= (:type (:msg step)) :install-snapshot)
-                     (l/forall [e :in (c/appended-entries (:msg step))] (= (core/config-entry? e) false)))) "at least one case holds: (= (:kind step) :tick) or (= (:kind step) :submit)"]]
+                     (l/forall [e :in (c/appended-entries (:msg step))] (plain-entry? e)))) "at least one case holds: (= (:kind step) :tick) or (= (:kind step) :submit)"]]
     (let [n2 (lv/pure-node-step n step)]
     (and (not= (:id (:mem n2)) sid)
          (not (l/in? sid (:peers (:mem n2))))
          (not (l/in? sid (:snapshot-config (:mem n2))))
          (= (:snapshot-index (:mem n2)) 0)
-         (l/forall [e :in (:log (:mem n2))] (= (core/config-entry? e) false))
+         (= (:learners (:snapshot-store (:mem n2))) [])
+         (l/forall [e :in (:log (:mem n2))] (plain-entry? e))
          (l/forall [m :in (:sent n2)]
            (and (not= (:from m) sid) (not= (:to m) sid) (not= (:type m) :install-snapshot)
-                (l/forall [e :in (c/appended-entries m)] (= (core/config-entry? e) false))))))
+                (l/forall [e :in (c/appended-entries m)] (plain-entry? e))))))
     {:proof
    [l/dsimp
     (l/unfold lv/pure-node-step)
@@ -637,8 +667,9 @@
            (not (l/in? sid (:peers (es/handled-state (:mem n) step))))
            (= (:snapshot-config (es/handled-state (:mem n) step)) (:snapshot-config (:mem n)))
            (= (:snapshot-index (es/handled-state (:mem n) step)) 0)
-           (l/forall [e :in (:log (es/handled-state (:mem n) step))] (= (core/config-entry? e) false)))
-      :by [(l/obtain (or k-tk (or k-sub [k-del m-from m-to m-nis m-ent])) := kind-ok)
+           (= (:snapshot-store (es/handled-state (:mem n) step)) (:snapshot-store (:mem n)))
+           (l/forall [e :in (:log (es/handled-state (:mem n) step))] (plain-entry? e)))
+      :by [(l/obtain (or k-tk (or [k-sub k-user] [k-del m-from m-to m-nis m-ent])) := kind-ok)
            ;; :tick
            [(l/unfold es/handled-state)
             (l/simp [k-tk])
@@ -661,7 +692,7 @@
                (l/intro e he)
                (l/obtain (or h1 h2) := he)
                [(l/exact (nlog e h1))]
-               [(l/rw [h2]) (l/simp [core/config-entry? core/entry])]]
+               [(l/rw [h2]) (l/simp [plain-entry? core/config-entry? core/learner-entry? core/client-entry? core/entry k-user])]]
               [(l/simp [takes]) (l/exact [np ns0 nlog])])]
            ;; :deliver
            [(l/unfold es/handled-state)
@@ -681,12 +712,12 @@
                  [(l/obtain [f s] := ok)
                   (l/simp [old f s])
                   (l/have mlog (l/forall [e :in (core/merge-log (:log (:mem n)) (:entries (:msg step)))]
-                                 (= (core/config-entry? e) false))
+                                 (plain-entry? e))
                     := (fn [e he]
                          (by (l/obtain (or h1 h2) := (es/merge-log-sub (:entries (:msg step)) (:log (:mem n)) e he))
                              [(l/exact (nlog e h1))]
                              [(l/exact (m-ent e (by (l/rw [(cs/appended-by-append _ ae)]) (l/exact h2))))])))
-                  (l/rw [(active-config-no-cfg (:snapshot-config (:mem n)) _ mlog)])
+                  (l/rw [(active-config-no-cfg (:snapshot-config (:mem n)) _ (fn [e e-in] (And/left (mlog e e-in))))])
                   (l/exact [nsc ns0 mlog])]
                  [(l/simp [old])
                   (l/if [f (= (:index (core/entry-at (:log (:mem n)) (:prev-log-index (:msg step)))) -1)]
@@ -699,8 +730,10 @@
                         core/step-down advance-commit-keeps-meta])
                (l/exact [np ns0 nlog])]
               [(l/simp [rv vr ae ar m-nis]) (l/exact [np ns0 nlog])])]])
-    (l/obtain [id2 np2 nsc2 ns02 nlog2] := hs-props)
-    (l/refine [(by (l/rw [id2]) (l/exact nid)) np2 (by (l/rw [nsc2]) (l/exact nsc)) ns02 nlog2 ?_])
+    (l/obtain [id2 np2 nsc2 ns02 store2 nlog2] := hs-props)
+    (l/have unmarked2 (= (:learners (:snapshot-store (es/handled-state (:mem n) step))) []) :by [(l/rw [store2]) (l/exact unmarked)])
+    (l/have none := (no-learners-here _ unmarked2 (fn [e e-in] (And/right (nlog2 e e-in)))))
+    (l/refine [(by (l/rw [id2]) (l/exact nid)) np2 (by (l/rw [nsc2]) (l/exact nsc)) ns02 unmarked2 nlog2 ?_])
     (l/intro m hm)
     (l/obtain (or old new-m) := (cm/sent-from (cm/step-events (:mem n) step) (:sent n) m hm))
     [(l/exact (nsent m old))]
@@ -709,7 +742,7 @@
             [(l/intro h) (l/rw [h] :at to-p) (l/exact (np2 to-p))]
             [(l/obtain (or k1 (or k2 [_ m-from _ _ _])) := kind-ok)
              [l/exfalso (l/exact ((And/left del) k1))]
-             [l/exfalso (l/exact ((And/left (And/right del)) k2))]
+             [l/exfalso (l/exact ((And/left (And/right del)) (And/left k2)))]
              [(l/rw [to-f]) (l/exact m-from)]]])
      (l/obtain (or [_ [room eq]] [_ snap-pos eq] [_ _ eq] [del _ eq] [del _ eq] [del is-is eq])
        := (cm/out-cases (:mem n) step m new-m))
@@ -747,7 +780,7 @@
      ;; install-snapshot reply (impossible since m.type != :install-snapshot!)
      [(l/obtain (or k1 (or k2 [_ _ _ m-nis _])) := kind-ok)
       [l/exfalso (l/exact ((And/left del) k1))]
-      [l/exfalso (l/exact ((And/left (And/right del)) k2))]
+      [l/exfalso (l/exact ((And/left (And/right del)) (And/left k2)))]
       [(l/exact (absurd is-is m-nis))]]]]}))
 
 (l/deflemma pure-dyn-step-snoc-closed
@@ -756,7 +789,7 @@
   [[sid :i32] [nodes [:vec Node]] [a Action]]
   (l/given [cl (closed-for? sid nodes) ak [(or (= (:kind a) :deliver)
            (and (= (:kind a) :tick) (not= (:node a) sid))
-           (and (= (:kind a) :submit) (not= (:node a) sid))) "at least one case holds: (= (:kind a) :deliver) or (and (= (:kind a) :tick) (not= (:node a) sid))"]]
+           (and (= (:kind a) :submit) (not= (:node a) sid) (= (core/learner-change? (:command a)) false))) "at least one case holds: (= (:kind a) :deliver) or (and (= (:kind a) :tick) (not= (:node a) sid))"]]
     (and (= (pure-dyn-step (conj nodes (standby-node sid)) (lift-act a))
           (conj (lv/pure-cluster-step nodes a) (standby-node sid)))
        (closed-for? sid (lv/pure-cluster-step nodes a)))
@@ -767,18 +800,17 @@
     (l/have step-closed
       (l/forall [target :i32 step Step]
         (l/implies (not= target sid)
-                   (= (:learners step) [])
                    (or (= (:kind step) :tick)
-                       (= (:kind step) :submit)
+                       (and (= (:kind step) :submit) (= (core/learner-change? (:command step)) false))
                        (and (= (:kind step) :deliver)
                             (not= (:from (:msg step)) sid)
                             (not= (:to (:msg step)) sid)
                             (not= (:type (:msg step)) :install-snapshot)
-                            (l/forall [e :in (c/appended-entries (:msg step))] (= (core/config-entry? e) false))))
+                            (l/forall [e :in (c/appended-entries (:msg step))] (plain-entry? e))))
           (and (= (lv/pure-step-nodes (conj nodes (standby-node sid)) target step)
                   (conj (lv/pure-step-nodes nodes target step) (standby-node sid)))
                (closed-for? sid (lv/pure-step-nodes nodes target step)))))
-      := (fn [target step t-ne none s-ok]
+      := (fn [target step t-ne s-ok]
            (by (l/refine [?_ ?_])
                [(l/rw [lv/pure-step-nodes-append lv/pure-step-nodes-cons])
                 (l/unfold lv/pure-step-nodes lv/pure-step-node standby-node lv/mk-node)
@@ -791,10 +823,10 @@
                 (l/unfold lv/pure-step-node)
                 (l/if [hit (= (:id (:mem y)) target)]
                   [(l/rw [(if-holds hit)])
-                   (l/obtain [a1 a2 a3 a4 a5 a6] := (cl y hy))
-                   (l/exact (pure-node-step-closed sid y step a1 a2 a3 a4 a5 none a6 s-ok))]
+                   (l/obtain [a1 a2 a3 a4 a5 a6 a7] := (cl y hy))
+                   (l/exact (pure-node-step-closed sid y step a1 a2 a3 a4 a6 a5 a7 s-ok))]
                   [(l/rw [(if-fails hit)]) (l/exact (cl y hy))])])))
-    (l/obtain (or k-del (or [k-tk n-ne] [k-sub n-ne])) := ak)
+    (l/obtain (or k-del (or [k-tk n-ne] [k-sub n-ne is-user])) := ak)
     ;; :deliver
     [(l/unfold pure-dyn-step lv/pure-cluster-step lift-act)
      (l/simp :only [k-del ite-true net-eq])
@@ -803,17 +835,17 @@
         (l/have m-in (l/in? (nth (s/network nodes) (:pick a)) (s/network nodes))
           :by [(l/rw [List/nth-by-lookup (List/lookup-inside ok)]) (l/simp)])
         (l/obtain [y hy m-sent] := (Iff/forward (ss/mem-network _ _) m-in))
-        (l/obtain [mf mt mnis ment] := ((And/right (And/right (And/right (And/right (And/right (cl y hy)))))) _ m-sent))
-        (l/exact (step-closed _ _ mt rfl (Or/right (Or/right [rfl mf mt mnis ment]))))]
+        (l/obtain [mf mt mnis ment] := ((And/right (And/right (And/right (And/right (And/right (And/right (cl y hy))))))) _ m-sent))
+        (l/exact (step-closed _ _ mt (Or/right (Or/right [rfl mf mt mnis ment]))))]
        [(l/simp [ok]) (l/exact cl)])]
     ;; :tick
     [(l/unfold pure-dyn-step lv/pure-cluster-step lift-act dyn-action-step lv/action-step)
      (l/simp :only [k-tk ite-false])
-     (l/exact (step-closed _ _ n-ne rfl (Or/left rfl)))]
+     (l/exact (step-closed _ _ n-ne (Or/left rfl)))]
     ;; :submit
     [(l/unfold pure-dyn-step lv/pure-cluster-step lift-act dyn-action-step lv/action-step)
      (l/simp :only [k-sub ite-true ite-false])
-     (l/exact (step-closed _ _ n-ne rfl (Or/right (Or/left rfl))))]]}))
+     (l/exact (step-closed _ _ n-ne (Or/right (Or/left [rfl is-user]))))]]}))
 
 (l/deflemma pure-dyn-run-snoc-closed
   "Running lifted static actions on (conj nodes (standby-node sid)) preserves
@@ -822,7 +854,7 @@
   (l/given [cl (closed-for? sid nodes) ak [(l/forall [a :in as]
          (or (= (:kind a) :deliver)
              (and (= (:kind a) :tick) (not= (:node a) sid))
-             (and (= (:kind a) :submit) (not= (:node a) sid)))) "every a in as satisfies (or (= (:kind a) :deliver) (and (= (:kind a) :tick) (not=..."]]
+             (and (= (:kind a) :submit) (not= (:node a) sid) (= (core/learner-change? (:command a)) false)))) "every a in as satisfies (or (= (:kind a) :deliver) (and (= (:kind a) :tick) (not=..."]]
     (= (pure-dyn-run (conj nodes (standby-node sid)) (map lift-act as))
      (conj (lv/pure-run nodes as) (standby-node sid)))
     {:proof
@@ -849,18 +881,21 @@
                (by (l/simp [core/new-state]) (l/exact notin))
                (by (l/simp [core/new-state]) (l/exact notin))
                (by (l/simp [core/new-state]))
-               (fn [e he] (by (l/simp [c/appended-entries core/new-state core/initial-log] :at he) (l/rw [he]) (l/simp [core/config-entry? core/entry])))
+               (by (l/simp [core/new-state core/empty-store]))
+               (fn [e he] (by (l/simp [c/appended-entries core/new-state core/initial-log] :at he) (l/rw [he])
+                              (l/simp [plain-entry? core/config-entry? core/learner-entry? core/learner-change? core/entry])))
                (fn [m hm] (by (l/simp :at hm)))])]}))
 
 (l/deflemma commit-actions-kind-ok
   "Every action in lv/commit-actions id0 rest cmd is :deliver, :tick id0, or :submit id0."
   [[id0 :i32] [rest [:vec :i32]] [cmd :any] [sid :i32]]
-  (l/given [ne-id0 [(not= id0 sid) "id0 is distinct from sid"]]
+  (l/given [ne-id0 [(not= id0 sid) "id0 is distinct from sid"]
+            is-user [(= (core/learner-change? cmd) false) "cmd is a command of the user's"]]
     (l/forall [[a Action]]
     (l/given [ha [(l/in? a (lv/commit-actions id0 rest cmd)) "a is present in (lv/commit-actions id0 rest cmd)"]]
     (or (= (:kind a) :deliver)
       (and (= (:kind a) :tick) (not= (:node a) sid))
-      (and (= (:kind a) :submit) (not= (:node a) sid)))))
+      (and (= (:kind a) :submit) (not= (:node a) sid) (= (core/learner-change? (:command a)) false)))))
     {:proof
    [(l/unfold lv/commit-actions lv/election-actions :at ha)
     (l/obtain (or h1 h2) := (Iff/forward List/mem-append ha))
@@ -874,7 +909,7 @@
        (l/obtain [i _ eq] := (Iff/forward List/mem-map h122))
        (l/subst eq) (l/exact (Or/left (by (l/simp [lv/deliver-act]))))]]]
     [(l/obtain (or h21 h22) := (Iff/forward List/mem-append h2))
-     [(l/simp :at h21) (l/rw [h21]) (l/exact (Or/right (Or/right [(by (l/simp [lv/submit-act])) (by (l/simp [lv/submit-act]) (l/exact ne-id0))])))]
+     [(l/simp :at h21) (l/rw [h21]) (l/exact (Or/right (Or/right [(by (l/simp [lv/submit-act])) (by (l/simp [lv/submit-act]) (l/exact ne-id0)) (by (l/simp [lv/submit-act]) (l/exact is-user))])))]
      [(l/obtain (or h221 h222) := (Iff/forward List/mem-append h22))
       [(l/unfold lv/deliver-picks :at h221)
        (l/obtain [i _ eq] := (Iff/forward List/mem-map h221))
@@ -887,6 +922,14 @@
 ;; Index-2 config log & commit-candidate / advance-commit helpers.
 ;; ---------------------------------------------------------------------------
 
+(l/deflemma no-snapshot-after-ars
+  "The leader that counts the answers to its first entries has never shortened its log."
+  [[id0 :i32] [ids [:vec :i32]] [vs [:vec :i32]] [cmd :any] [ps [:vec :i32]]]
+  (no-snapshot? (lv/leader-after-ars id0 ids vs cmd ps))
+  {:proof [(l/refine [(lv/leader-after-ars-snap id0 ids vs cmd ps) ?_])
+           (l/rw [lv/leader-after-ars-store])
+           (l/simp [core/empty-store])]})
+
 (l/defspec e2-entry
   "The config entry at index 2, term 1, for configuration cfg."
   [[cfg [:vec :i32]]] Entry
@@ -896,6 +939,12 @@
   "The 3-entry term-1 log [e0, e1(cmd=0), config-entry(1, 2, cfg)]."
   [[cfg [:vec :i32]]] [:vec Entry]
   (conj (lv/log1 0) (e2-entry cfg)))
+
+(l/deflemma log2-names-no-learner
+  [[cfg [:vec :i32]]]
+  (l/forall [e :in (log2 cfg)] (= (core/learner-entry? e) false))
+  {:proof [(l/simp [log2 lv/log1 lv/e1-entry e2-entry core/initial-log core/entry core/config-entry
+                    core/learner-entry? core/learner-change?])]})
 
 (l/deflemma commit-candidate-012
   "If every value in match is in {0, 1, 2}, commit-candidate ids m is 0, 1, or 2."
@@ -1420,7 +1469,7 @@
          (= (:role s2) :leader)
          (= (:current-term s2) 1)
          (= (:log s2) (log2 cfg))
-         (= (:snapshot-index s2) 0)
+         (no-snapshot? s2)
          (or (= (:commit-index s2) 1) (= (:commit-index s2) 2))
          (l/nodup? (map (fn [q] (nth q 0)) (:match s2)))
          (l/forall [q :in (:match s2)] (or (= (nth q 1) 0) (= (nth q 1) 1) (= (nth q 1) 2)))
@@ -1451,8 +1500,10 @@
         (l/exact res)]
        [(l/rw [step-eq])
         (l/obtain [a-id a-peers a-role a-term a-log a-match _] := (lv/advance-commit-with-match-next st p 2 (max (core/next-index st p) 3)))
-        (l/have a-snap (= (:snapshot-index (core/advance-commit (lv/with-match-next st p 2 (max (core/next-index st p) 3)))) 0)
-          :by [(l/rw [(And/left (And/right (And/right (And/right (advance-commit-keeps-meta _)))))])
+        (l/have a-snap (no-snapshot? (core/advance-commit (lv/with-match-next st p 2 (max (core/next-index st p) 3))))
+          :by [(l/obtain [_ _ _ a-index a-store _] := (advance-commit-keeps-meta (lv/with-match-next st p 2 (max (core/next-index st p) 3))))
+               (l/unfold no-snapshot?)
+               (l/rw [a-index a-store])
                (l/simp [lv/with-match-next h-snap])])
         (l/have w-m012 (l/forall [q :in (:match (lv/with-match-next st p 2 (max (core/next-index st p) 3)))]
                          (or (= (nth q 1) 0) (= (nth q 1) 1) (= (nth q 1) 2)))
@@ -1987,7 +2038,7 @@
          (= (:role s2) :leader)
          (= (:current-term s2) 1)
          (= (:log s2) (log2 cfg))
-         (= (:snapshot-index s2) 0)
+         (no-snapshot? s2)
          (or (= (:commit-index s2) 1) (= (:commit-index s2) 2))
          (l/nodup? (map (fn [q] (nth q 0)) (:match s2)))
          (l/forall [q :in (:match s2)] (or (= (nth q 1) 0) (= (nth q 1) 1) (= (nth q 1) 2)))
@@ -1998,7 +2049,7 @@
    [l/dsimp
     (l/rw [(append-remove-peer-eq-adv st id0 mid rem-id nd h-id h-role h-term h-log h-ci h-peers h-pos)])
     (l/obtain [a-id a-peers a-role a-term a-log a-match a-next] := (lv/advance-commit-keeps-next (rem-pre-state st id0 mid rem-id)))
-    (l/obtain [_ _ _ a-snap _] := (advance-commit-keeps-meta (rem-pre-state st id0 mid rem-id)))
+    (l/obtain [_ _ _ a-snap a-store _] := (advance-commit-keeps-meta (rem-pre-state st id0 mid rem-id)))
     (l/obtain [rk-nd rk-sub] := (ms/remove-peer-key-spec (:match st) rem-id))
     (l/have m1-nd (l/nodup? (map (fn [q] (nth q 0)) (assoc (core/remove-peer-key (:match st) rem-id) id0 2)))
       := (cm/assoc-keys _ id0 2 rk-nd))
@@ -2020,7 +2071,7 @@
                (by (l/rw [a-role]) (l/simp [rem-pre-state h-role]))
                (by (l/rw [a-term]) (l/simp [rem-pre-state h-term]))
                (by (l/rw [a-log]) (l/simp [rem-pre-state h-log log2 e2-entry]))
-               (by (l/rw [a-snap]) (l/simp [rem-pre-state h-snap]))
+               (by (l/rw [a-snap a-store]) (l/simp [rem-pre-state h-snap]))
                a-ci
                (by (l/rw [a-match]) (l/unfold rem-pre-state) (l/exact m1-nd))
                (by (l/rw [a-match]) (l/unfold rem-pre-state) (l/exact m1-012))
@@ -2094,7 +2145,7 @@
                   (l/obtain [hnot hnd2] := nd)
                   (l/rw [List/nodup-append] :at hnd2)
                   (l/exact [id0-notin-mid (And/left hnd2)])])
-           (l/rw [(lv/sent-of-append-sends (w/model-server st) (core/append-remove-peer st rem-id) _ ms s2-snap (by (l/rw [s2-peers]) (l/exact nd-rem)))])
+           (l/rw [(lv/sent-of-append-sends (w/model-server st) (core/append-remove-peer st rem-id) _ ms (And/left s2-snap) (by (l/rw [s2-peers]) (l/exact nd-rem)))])
            (l/rw [s2-peers])
            (l/have srv-id (= (:id (w/model-server st)) id0) :by [(l/simp [w/model-server h-id])])
            (l/rw [srv-id (lv/filter-ne-cons-self id0 mid id0-notin-mid)])])
@@ -2318,7 +2369,7 @@
            (l/have lift-ok (l/forall [a :in (lv/commit-actions id0 [rem-id] 0)]
                              (and (not= (:kind a) :add-peer) (not= (:kind a) :remove-peer)))
              := (fn [a ha]
-                  (by (l/obtain (or h1 (or [h2 _] [h3 _])) := (commit-actions-kind-ok id0 (cons rem-id []) 0 0 ne0 a ha))
+                  (by (l/obtain (or h1 (or [h2 _] [h3 _])) := (commit-actions-kind-ok id0 (cons rem-id []) 0 0 ne0 (by (l/simp [core/learner-change?])) a ha))
                       [(l/simp [h1])] [(l/simp [h2])] [(l/simp [h3])])))
            (l/rw [(pure-dyn-run-lift _ _ lift-ok) (lv/commit-state-exact id0 (cons rem-id []) 0 nd-copy ne0 neneg1 lv/a-small-command-fits)])
            (l/unfold pure-dyn-run empty-dyn) (l/simp :only [List/foldl])
@@ -2332,7 +2383,7 @@
                              (cons id0 (List/take (- (core/quorum (cons id0 (cons rem-id []))) 1) (cons rem-id [])))
                              0 nd-copy pos))
            (l/dsimp :at h-ci)
-           (l/have h-snap := (lv/leader-after-ars-snap id0 (cons id0 (cons rem-id []))
+           (l/have h-snap := (no-snapshot-after-ars id0 (cons id0 (cons rem-id []))
                                (cons id0 (List/take (- (core/quorum (cons id0 (cons rem-id []))) 1) (cons rem-id [])))
                                0 (List/take (- (core/quorum (cons id0 (cons rem-id []))) 1) (cons rem-id []))))
            (l/have h-nnd := (leader-after-ars-next-nodup id0 (cons id0 (cons rem-id []))
@@ -2417,7 +2468,7 @@
            (l/have lift-ok (l/forall [a :in (lv/commit-actions id0 (concat (cons p0 ps) [rem-id]) 0)]
                              (and (not= (:kind a) :add-peer) (not= (:kind a) :remove-peer)))
              := (fn [a ha]
-                  (by (l/obtain (or h1 (or [h2 _] [h3 _])) := (commit-actions-kind-ok id0 (concat (cons p0 ps) [rem-id]) 0 0 ne0 a ha))
+                  (by (l/obtain (or h1 (or [h2 _] [h3 _])) := (commit-actions-kind-ok id0 (concat (cons p0 ps) [rem-id]) 0 0 ne0 (by (l/simp [core/learner-change?])) a ha))
                       [(l/simp [h1])] [(l/simp [h2])] [(l/simp [h3])])))
            (l/rw [(pure-dyn-run-lift _ _ lift-ok) (lv/commit-state-exact id0 (concat (cons p0 ps) [rem-id]) 0 nd-copy ne0 neneg1 lv/a-small-command-fits)])
            ;; Fold post-commit-leader and post-commit-sent!
@@ -2443,7 +2494,7 @@
                              (cons id0 (List/take (- (core/quorum (cons id0 (concat (cons p0 ps) [rem-id]))) 1) (concat (cons p0 ps) [rem-id])))
                              0 nd-copy pos))
            (l/dsimp :at h-ci)
-           (l/have h-snap := (lv/leader-after-ars-snap id0 (cons id0 (concat (cons p0 ps) [rem-id]))
+           (l/have h-snap := (no-snapshot-after-ars id0 (cons id0 (concat (cons p0 ps) [rem-id]))
                                (cons id0 (List/take (- (core/quorum (cons id0 (concat (cons p0 ps) [rem-id]))) 1) (concat (cons p0 ps) [rem-id])))
                                0 (List/take (- (core/quorum (cons id0 (concat (cons p0 ps) [rem-id]))) 1) (concat (cons p0 ps) [rem-id]))))
            (l/have h-nnd := (leader-after-ars-next-nodup id0 (cons id0 (concat (cons p0 ps) [rem-id]))
@@ -2756,7 +2807,7 @@
          (= (:role s2) :leader)
          (= (:current-term s2) 1)
          (= (:log s2) (log2 cfg))
-         (= (:snapshot-index s2) 0)
+         (no-snapshot? s2)
          (= (:commit-index s2) 1)
          (l/nodup? (map (fn [q] (nth q 0)) (:match s2)))
          (l/forall [q :in (:match s2)] (or (= (nth q 1) 0) (= (nth q 1) 1) (= (nth q 1) 2)))
@@ -2767,7 +2818,7 @@
    [l/dsimp
     (l/rw [(append-add-peer-eq-adv st id0 rest new-id h-id h-role h-term h-log h-ci h-peers ne-neg1 ne-0 h-pos notin)])
     (l/obtain [a-id a-peers a-role a-term a-log a-match a-next] := (lv/advance-commit-keeps-next (add-pre-state st id0 rest new-id)))
-    (l/obtain [_ _ _ a-snap _] := (advance-commit-keeps-meta (add-pre-state st id0 rest new-id)))
+    (l/obtain [_ _ _ a-snap a-store _] := (advance-commit-keeps-meta (add-pre-state st id0 rest new-id)))
     (l/have id0-ne-new (not= id0 new-id) := (fn [e] (notin (by (l/rw [(<- e)]) (l/exact List/first-is-in)))))
     (l/have m0-nd := (cm/assoc-keys (:match st) id0 2 h-mnd))
     (l/have m1-nd := (cm/assoc-keys _ new-id 0 m0-nd))
@@ -2815,7 +2866,7 @@
                (by (l/rw [a-role]) (l/simp [add-pre-state h-role]))
                (by (l/rw [a-term]) (l/simp [add-pre-state h-term]))
                (by (l/rw [a-log]) (l/simp [add-pre-state h-log log2 e2-entry]))
-               (by (l/rw [a-snap]) (l/simp [add-pre-state h-snap]))
+               (by (l/rw [a-snap a-store]) (l/simp [add-pre-state h-snap]))
                ci1
                (by (l/rw [a-match]) (l/unfold add-pre-state) (l/exact m1-nd))
                (by (l/rw [a-match]) (l/unfold add-pre-state) (l/exact m1-012))
@@ -2861,7 +2912,7 @@
             (l/exact ((And/right (And/right nd2)) new-id h2 new-id (by (l/simp)) rfl))]])
     (l/have ca := (can-add-peer-of st new-id h-role h-term h-log h-ci ne-neg1 ne-0 h-pos
                     (by (l/rw [h-peers]) (l/exact new-notin))))
-    (l/obtain [_ s2-peers _ _ _ s2-snap _]
+    (l/obtain [_ s2-peers _ _ s2-log s2-snap _]
       := (append-add-peer-props st id0 rest new-id nd h-id h-role h-term h-log h-ci h-snap h-peers h-mnd h-m01 ne-neg1 ne-0 h-pos new-notin))
     (l/unfold pure-dyn-step)
     (l/have ndel (not= (:kind (dyn-add-act id0 new-id)) :deliver) :by [(l/simp [dyn-add-act])])
@@ -2883,11 +2934,10 @@
            (l/rw [hs])
            (l/have hk (= (:kind (dyn-action-step (dyn-add-act id0 new-id))) :add-peer) :by [(l/simp [dyn-action-step dyn-add-act])])
            (l/have hp (= (:peer (dyn-action-step (dyn-add-act id0 new-id))) new-id) :by [(l/simp [dyn-action-step dyn-add-act])])
-           (l/have hl (= (:learners (dyn-action-step (dyn-add-act id0 new-id))) []) :by [(l/simp [dyn-action-step dyn-add-act])])
            (l/have hr (= (:asked (dyn-action-step (dyn-add-act id0 new-id))) {}) :by [(l/simp [dyn-action-step dyn-add-act])])
-           (l/simp [hk hp hl hr ca c/sent-step])
-           (l/rw [cs/append-sends-none])
-           (l/rw [(lv/sent-of-append-sends (w/model-server st) (core/append-add-peer st new-id) _ ms s2-snap (by (l/rw [s2-peers]) (l/exact nd)))])
+           (l/simp [hk hp hr ca c/sent-step])
+           (l/rw [(no-learners-here _ (And/right s2-snap) (by (l/rw [s2-log]) (l/exact (log2-names-no-learner _)))) cs/append-sends-none])
+           (l/rw [(lv/sent-of-append-sends (w/model-server st) (core/append-add-peer st new-id) _ ms (And/left s2-snap) (by (l/rw [s2-peers]) (l/exact nd)))])
            (l/rw [s2-peers])
            (l/have srv-id (= (:id (w/model-server st)) id0) :by [(l/simp [w/model-server h-id])])
            (l/rw [srv-id (lv/filter-ne-cons-self id0 (conj rest new-id) id0-notin-rn)])
@@ -2895,7 +2945,7 @@
     (l/rw [hs sent-eq])]}))
 
 (l/deflemma step-tick-leader-dyn
-  "Executing dyn-tick-act id0 on a leader with peers = cons id0 ps and snapshot-index = 0
+  "Executing dyn-tick-act id0 on a leader with peers = cons id0 ps and no learners
   keeps state and tail unchanged and appends (map (append-msg st) ps) to sent."
   [[id0 :i32] [ps [:vec :i32]] [st RaftState] [ms [:vec Message]] [tail [:vec Node]]]
   (l/given [
@@ -2905,6 +2955,7 @@
     h-peers (has-peers? st (cons id0 ps))
     h-role (cs/leader-role? st)
     h-snap (no-snapshot? st)
+    h-plain [(l/forall [e :in (:log st)] (= (core/learner-entry? e) false)) "no e in st.log changes who is a learner"]
     tail-ne [(l/forall [n :in tail] (not= (:id (:mem n)) id0)) "every n in tail satisfies (not= (:id (:mem n)) id0)"]]
     (= (pure-dyn-step (cons (lv/mk-node st ms) tail) (dyn-tick-act id0))
      (cons (lv/mk-node st (concat ms (map (fn [p] (cluster/append-msg st p (cluster/max-room))) ps))) tail))
@@ -2924,10 +2975,10 @@
       :by [(l/simp [es/handled-state dyn-action-step dyn-tick-act h-role])])
     (l/have ev-eq (= (cm/step-events st (dyn-action-step (dyn-tick-act id0)))
                      (cs/append-sends (w/model-server st) st [] {}))
-      :by [(l/unfold cm/step-events) (l/rw [hs]) (l/simp [dyn-action-step dyn-tick-act h-role])])
+      :by [(l/unfold cm/step-events) (l/rw [hs]) (l/simp [dyn-action-step dyn-tick-act h-role (no-learners-here st (And/right h-snap) h-plain)])])
     (l/rw [hs ev-eq])
     (l/rw [cs/append-sends-none])
-    (l/rw [(lv/sent-of-append-sends (w/model-server st) st _ ms h-snap (by (l/rw [h-peers]) (l/exact nd)))])
+    (l/rw [(lv/sent-of-append-sends (w/model-server st) st _ ms (And/left h-snap) (by (l/rw [h-peers]) (l/exact nd)))])
     (l/rw [h-peers])
     (l/have srv-id (= (:id (w/model-server st)) id0) :by [(l/simp [w/model-server h-id])])
     (l/rw [srv-id (lv/filter-ne-cons-self id0 ps id0-notin)])]}))
@@ -2944,7 +2995,7 @@
          (= (:current-term st) 1)
          (= (:log st) (lv/log1 0))
          (= (:commit-index st) 1)
-         (= (:snapshot-index st) 0)
+         (no-snapshot? st)
          (l/nodup? (map (fn [q] (nth q 0)) (:match st)))
          (l/forall [q :in (:match st)] (or (= (nth q 1) 0) (= (nth q 1) 1)))
          (l/forall [p :in (List/take r rest) d Int] (= (get (:next st) p d) 2))))
@@ -2963,7 +3014,7 @@
                                lv/cand-state core/become-candidate core/new-state]))
                   s-role s-term s-log s-ci
                   (by (l/unfold lv/leader-state1 core/append-command)
-                      (l/simp [core/advance-commit core/advance-commit-to
+                      (l/simp [core/advance-commit core/advance-commit-to core/empty-store
                                lv/leader-state0 core/become-leader lv/cand-state core/become-candidate core/new-state]))
                   (by (l/unfold lv/leader-state1 core/append-command)
                       (l/simp [lv/advance-commit-keeps-next lv/leader-state0 core/become-leader
@@ -2987,7 +3038,7 @@
                          (cons id0 (List/take (- (core/quorum (cons id0 (cons p0 ps))) 1) (cons p0 ps)))
                          0 nd pos))
        (l/dsimp :at h-ci)
-       (l/have h-snap := (lv/leader-after-ars-snap id0 (cons id0 (cons p0 ps))
+       (l/have h-snap := (no-snapshot-after-ars id0 (cons id0 (cons p0 ps))
                            (cons id0 (List/take (- (core/quorum (cons id0 (cons p0 ps))) 1) (cons p0 ps)))
                            0 (List/take (- (core/quorum (cons id0 (cons p0 ps))) 1) (cons p0 ps))))
        (l/unfold post-commit-leader)
@@ -3680,7 +3731,7 @@
               ;; Phase 0: commit-actions on initial members, standby untouched
               (l/rw [(pure-dyn-run-snoc-closed new-id (s/boot (cons id0 rest)) (lv/commit-actions id0 rest 0)
                        (boot-closed-for (cons id0 rest) new-id new-notin-init)
-                       (fn [a ha] (commit-actions-kind-ok id0 rest 0 new-id id0-ne-new a ha)))])
+                       (fn [a ha] (commit-actions-kind-ok id0 rest 0 new-id id0-ne-new (by (l/simp [core/learner-change?])) a ha)))])
               (l/rw [(lv/commit-state-exact id0 rest 0 nd-init ne0 neneg1 lv/a-small-command-fits)])
               (l/have pcl-eq (= (lv/leader-after-ars id0 (cons id0 rest)
                                   (cons id0 (List/take (- (core/quorum (cons id0 rest)) 1) rest))
@@ -4006,7 +4057,7 @@
                          [(l/simp [empty-nodes] :at h2) (l/rw [h2]) (l/simp [joined-node lv/mk-node j-id new-ne-id0])])))
               (l/unfold pure-dyn-run empty-dyn)
               (l/simp :only [List/foldl])
-              (l/rw [(step-tick-leader-dyn id0 (conj rest new-id) _ _ _ nd-all-ids id0-notin-rn ld2-id ld2-peers ld2-role ld2-snap tail6-ne)])
+              (l/rw [(step-tick-leader-dyn id0 (conj rest new-id) _ _ _ nd-all-ids id0-notin-rn ld2-id ld2-peers ld2-role ld2-snap (by (l/rw [ld2-log]) (l/exact (log2-names-no-learner _))) tail6-ne)])
               (l/have map-hb2
                 (= (map (fn [p] (cluster/append-msg (leader-after-ar2s (core/append-add-peer (post-commit-leader id0 rest) new-id) id0
                                                       (conj (List/take (- (core/quorum (cons id0 rest)) 1) rest) new-id)) p (cluster/max-room)))

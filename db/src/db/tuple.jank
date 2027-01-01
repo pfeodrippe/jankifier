@@ -1,8 +1,7 @@
 (ns db.tuple
   "FoundationDB-style ordered tuple & subspace encoding on top of ordered string KV.
 
-  Every encoded byte stays strictly in 7-bit ASCII (`0x00..0x7E`), avoiding UTF-8/signed-char
-  hazards while strictly preserving lexicographic order across:
+  Packed keys sort like the tuples that they say, also with any bytes in the strings:
   - `nil`    (tag `\\u0001`)
   - `false`  (tag `\\u0002`)
   - `true`   (tag `\\u0003`)
@@ -30,9 +29,6 @@
 ;; where `hi ∈ [0, 2^32 - 1]` and `lo ∈ [0, 2^32 - 1]` (both fit cleanly in signed i64!).
 ;; Each 32-bit half encodes in 5 base-125 digits (`125^5 = 30,517,578,125 > 2^32 = 4,294,967,296`).
 ;; Shifting by `2^63` flips the sign bit so negative i64s sort strictly before non-negative ones!
-
-(defn half-radix [] math/u32-mod)
-(defn sign-half [] math/u31-mod)
 
 (defn flip-sign-u32
   "Flip the sign bit of an unsigned 32-bit half `u ∈ [0, 2^32 - 1]`, mapping signed i64's
@@ -99,35 +95,37 @@
 ;; Order-preserving string codec (`\u0000` -> `\u0000\u0001`, end `\u0000\u0000`)
 ;; ---------------------------------------------------------------------------
 
-(defn escape-chars
-  "Escape `\\u0000` as `\\u0000\\u0001` in char sequence `cs`."
-  [cs]
-  (reduce (fn [acc c]
-            (if (= (int c) 0)
-              (str acc "\u0000\u0001")
-              (str acc c)))
-          ""
-          cs))
+;; A program that jank compiled ahead of time ends a string literal at a `\u0000`, so these bytes
+;; are made.
+(defn byte-0 [] (bin/byte-str 0))
+(defn end-of-string [] (str (byte-0) (byte-0)))
+
+(defn escape-byte
+  "How the byte `b` is in a packed string: `\\u0000` has a `\\u0001` behind it."
+  [b]
+  (if (= b 0) (str (byte-0) "\u0001") (bin/byte-str b)))
 
 (defn encode-string
-  "Encode string `s` preserving exact lexicographic order across concatenation."
+  "Encode the string `s`, which can have any bytes, preserving exact lexicographic order across
+  concatenation."
   [s]
-  (str (tag-str) (escape-chars (vec s)) "\u0000\u0000"))
+  (str (tag-str)
+       (str/join (mapv (fn [i] (escape-byte (bin/byte-at s i))) (range (count s))))
+       (end-of-string)))
+
+(defn decode-string-from
+  "The string whose first `parts` are read already, and whose rest is in `raw` from `i` on."
+  [raw i parts]
+  (cond
+    (>= i (count raw)) {:value (str/join parts) :next i}
+    (not= (bin/byte-at raw i) 0) (recur raw (+' i 1) (conj parts (bin/byte-str (bin/byte-at raw i))))
+    (= (bin/byte-at raw (+' i 1)) 1) (recur raw (+' i 2) (conj parts (byte-0)))
+    :else {:value (str/join parts) :next (+' i 2)}))
 
 (defn decode-string-at
   "Decode an `encode-string` starting at `off` (at `tag-str`), returning `{:value s :next pos}`."
   [raw off]
-  (let [n (count raw)]
-    (loop [i (+' off 1)
-           acc ""]
-      (cond
-        (>= i n) {:value acc :next i}
-        (= (int (nth raw i)) 0)
-        (if (and (< (+' i 1) n) (= (int (nth raw (+' i 1))) 1))
-          (recur (+' i 2) (str acc "\u0000"))
-          {:value acc :next (+' i 2)})
-        :else
-        (recur (+' i 1) (str acc (nth raw i)))))))
+  (decode-string-from raw (+' off 1) []))
 
 ;; ---------------------------------------------------------------------------
 ;; Tuple pack / unpack
@@ -149,26 +147,25 @@
   [elems]
   (reduce (fn [acc elem] (str acc (encode-elem elem))) "" elems))
 
+(defn unpack-from
+  "The elements `acc`, and behind them those that `raw` has from `i` on."
+  [raw i acc]
+  (if (>= i (count raw))
+    acc
+    (let [tag (subs raw i (+' i 1))]
+      (cond
+        (= tag (tag-nil)) (recur raw (+' i 1) (conj acc nil))
+        (= tag (tag-false)) (recur raw (+' i 1) (conj acc false))
+        (= tag (tag-true)) (recur raw (+' i 1) (conj acc true))
+        (= tag (tag-int)) (recur raw (+' i 11) (conj acc (decode-i64-at raw i)))
+        (= tag (tag-str)) (let [res (decode-string-at raw i)]
+                            (recur raw (:next res) (conj acc (:value res))))
+        :else (throw (ex-info "db.tuple: unknown tag byte" {:offset i}))))))
+
 (defn unpack
   "Decode a packed tuple key string back into a vector of elements."
   [raw]
-  (let [n (count raw)]
-    (loop [i 0
-           acc []]
-      (if (>= i n)
-        acc
-        (let [tag (subs raw i (+' i 1))]
-          (cond
-            (= tag (tag-nil)) (recur (+' i 1) (conj acc nil))
-            (= tag (tag-false)) (recur (+' i 1) (conj acc false))
-            (= tag (tag-true)) (recur (+' i 1) (conj acc true))
-            (= tag (tag-int))
-            (recur (+' i 11) (conj acc (decode-i64-at raw i)))
-            (= tag (tag-str))
-            (let [res (decode-string-at raw i)]
-              (recur (:next res) (conj acc (:value res))))
-            :else
-            (throw (ex-info "db.tuple: unknown tag byte" {:offset i}))))))))
+  (unpack-from raw 0 []))
 
 ;; ---------------------------------------------------------------------------
 ;; Subspaces & range bounds

@@ -47,7 +47,8 @@
     (:val found)))
 
 (defn open!
-  "The rows of the node in `dir`. What was copied in part is deleted."
+  "The rows of the node in `dir`. What was copied in part is deleted. The engine knows which
+  incarnation of its directory it has, for those who copy from it."
   ([dir] (open! dir {}))
   ([dir opts]
    (let [d (or (:db.io/disk opts) disk/os-disk)]
@@ -55,7 +56,8 @@
      (let [number (number! d dir)]
        (disk/delete-dir! d (rows-dir dir (inc number)))
        (disk/delete-dir! d (rows-dir dir (dec number)))
-       (engine/open! (rows-dir dir number) opts)))))
+       (let [engine (engine/open! (rows-dir dir number) opts)]
+         (assoc engine :engine/incarnation (engine/incarnation! engine)))))))
 
 (defn next-dir-number
   "The directory number for a fresh copy, strictly above the current directory number `n`."
@@ -82,15 +84,16 @@
 ;; ---------------------------------------------------------------------------
 ;; What a copy has, and what it lacks
 ;;
-;; `copy` is about the files of the directory `:of` of another node. `:told` is what that
-;; node said that its file `files` says, `:to` the directory here, and `:have` how many bytes
-;; of each file are here. It has to have all rows up to the version `:least`.
+;; `copy` is about the files of the directory `:of` of another node. That directory can be made
+;; again, with other files of the same numbers: each time it has another `:incarnation`. `:told`
+;; is what that node said that its file `files` says, `:to` the directory here, and `:have` how
+;; many bytes of each file are here. It has to have all rows up to the version `:least`.
 ;; ---------------------------------------------------------------------------
 
 (defn new-copy
   ([to least] (new-copy disk/os-disk to least))
   ([d to least]
-   {:copy/disk d :to to :least least :of "" :told nil :have {} :asked-at 0}))
+   {:copy/disk d :to to :least least :of "" :incarnation nil :told nil :have {} :asked-at 0}))
 
 (defn lacking
   "The next part of the file `id`, which has an index of `size` bytes from `at` on, as
@@ -121,14 +124,18 @@
 ;; ---------------------------------------------------------------------------
 
 (defn with-files
-  "`copy` when the other node says that it has the files that `told` tells, in its directory
-  `of`. The files that are here are only of use if they are from there."
-  [copy of told]
+  "`copy` when the other node says that it has the files that `told` tells, in this
+  `incarnation` of its directory `of`. The files that are here are only of use if they are from
+  there."
+  [copy of incarnation told]
   (when (>= (:flushed told) (:least copy))
     (assoc copy
            :told told
            :of of
-           :have (if (= of (:of copy)) (:have copy) {}))))
+           :incarnation incarnation
+           :have (if (and (= of (:of copy)) (= incarnation (:incarnation copy)))
+                   (:have copy)
+                   {}))))
 
 (defn write-part!
   "`copy` when `bytes` more of the file `id` are on the disk, behind those that are here."
@@ -138,22 +145,24 @@
     (assoc copy :have (assoc have id (+' n (count bytes))))))
 
 (defn with-part!
-  "`copy` after the other node sent `bytes` of the file `id` in its directory `of`, from `at`
-  on. Without any bytes, `copy` has to be told again which files there are."
-  [copy of id at bytes]
+  "`copy` after the other node sent `bytes` of the file `id` in this `incarnation` of its
+  directory `of`, from `at` on. Without any bytes, and when the directory was made again since,
+  `copy` has to be told again which files there are."
+  [copy of incarnation id at bytes]
   (cond
     (not= (:of copy) of) nil
     (not= (next-part copy) {:id id :at at}) nil
+    (not= (:incarnation copy) incarnation) (assoc copy :told nil)
     (empty? bytes) (assoc copy :told nil)
     :else (write-part! copy id bytes)))
 
 (defn with-reply!
   "`copy` after what the other node said, or nil when that is of no use: it can come late, or
   twice."
-  [copy {:keys [say of told id at bytes]}]
+  [copy {:keys [say of incarnation told id at bytes]}]
   (case say
-    :files (with-files copy of told)
-    :part (with-part! copy of id at bytes)
+    :files (with-files copy of incarnation told)
+    :part (with-part! copy of incarnation id at bytes)
     nil))
 
 (defn keep-files!
@@ -162,13 +171,16 @@
   (durable/replace! disk (engine/files-path to) (bin/encode-frame told)))
 
 (defn copy-all!
-  "Go on with `copy` until all is here. `(ask! question)` gives what the other node says."
+  "Go on with `copy` until all is here, and return it. `(ask! question)` gives what the other
+  node says."
   [copy ask!]
   (if-let [question (question copy)]
     (if-let [next-copy (with-reply! copy (ask! question))]
       (recur next-copy ask!)
       (recur copy ask!))
-    (keep-files! copy)))
+    (do
+      (keep-files! copy)
+      copy)))
 
 ;; ---------------------------------------------------------------------------
 ;; The node that has the files
@@ -199,11 +211,12 @@
 
 (defn answer!
   "The reply to a `question`, or nil when this node doesn't have the version yet."
-  [{:engine/keys [dir] :keys [state] :as engine} {:keys [say least of id at]}]
+  [{:engine/keys [dir incarnation] :keys [state] :as engine} {:keys [say least of id at]}]
   (case say
     :files? (when (>= (engine/flushed engine) least)
-              {:say :files :of dir :told (engine/told (deref state))})
-    :part? {:say :part :of of :id id :at at :bytes (part-of! engine of id at)}
+              {:say :files :of dir :incarnation incarnation :told (engine/told (deref state))})
+    :part? {:say :part :of of :incarnation incarnation :id id :at at
+            :bytes (part-of! engine of id at)}
     nil))
 
 (defn question?
