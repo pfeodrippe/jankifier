@@ -191,17 +191,17 @@ arrow keys, or a click on the code or on a mark of the bar, go to another step.
 
 `deflemma` and `defthm` take an optional docstring, a signature, the conclusion, and
 an options map. The signature is `defschema`'s, `[[name type] …]`. What must hold first goes in
-`l/given`, a name and a claim for each, as in `let`. All these names are in scope when the proof
-starts:
+`l/given`, a name and a claim for each, as in `let`, with the reason why the claim is needed: a text, or
+the docstring of a `defprop`. All these names are in scope when the proof starts:
 
 ```clojure
 (l/deflemma votes-in-ids
   "Each vote a candidate or leader of a cluster counts is one of the ids."
   [[ids [:vec :i32]] [nodes [:vec Node]] [x Node] [v :i32]]
   (l/given [inv (cluster-inv? ids nodes)
-            x-in (l/in? x nodes)
+            x-in [(l/in? x nodes) "a node from elsewhere can have any votes"]
             campaigning (cs/campaigning? (:disk x))
-            v-in (l/in? v (:votes (:disk x)))]
+            v-in [(l/in? v (:votes (:disk x))) "a vote that isn't counted can be from anywhere"]]
     (l/in? v ids))
   {:proof
    [(l/obtain [[mem-is-disk _ _ _] _ _ [_ _ counted]] := (And/right inv x x-in))
@@ -610,6 +610,8 @@ Every result includes an `:assumptions` vector, currently:
   detached `defschema` width annotations (`:u32`, `:i64`, ...) use jank's own
   integer rules with an input range, and `:nat` opts into the mathematical model
   for induction proofs;
+- a map gives its entries in the order they were added. jank does so up to 8 entries,
+  and goes by hash beyond, so what depends on that order is shown for small maps only;
 - uncaught exceptions are rejected unless `:uncaught` is allowed; with
   `:uncaught`, escaping exceptions remain `Except JankError` results, and
   stateful ones `Except (JankError × JankState)`. `prove-except!` makes this

@@ -1,0 +1,334 @@
+;; What one hears who watches a database (db.watch).
+(ns db.proof.following
+  "Who follows the changes of a database, page by page, knows at each version what its users see:
+  `db.proof.watching` says so of the rows that a watch looks at, and here these are the rows that
+  the engine has in memory and in its files, after the commands of a log."
+  (:require [db.engine :as engine]
+            [db.lease :as lease]
+            [db.proof.database :as database]
+            [db.proof.history :as history]
+            [db.proof.ergonomics :refer [WatchEvent WatchResult]]
+            [db.proof.ranges :as in-ranges]
+            [db.proof.reading :as pg :refer [Engine State]]
+            [db.proof.rows :as pr :refer [Row]]
+            [db.proof.serializable :as serial]
+            [db.proof.transactions :as txns :refer [Command Outcome]]
+            [db.proof.versions :as pv]
+            [db.proof.watching :as watching]
+            [db.ranges :as ranges]
+            [db.rows :as rows]
+            [db.txn :as txn]
+            [db.watch :as watch]
+            [jank2lean :as l :refer [<- by ?_]]
+            [lean.and :as And]
+            [lean.char :as Char]
+            [lean.core :as lean :refer [Int]]
+            [lean.false :as False]
+            [lean.eq :as Eq]
+            [lean.iff :as Iff]
+            [lean.list :as List]
+            [lean.option :as Option]
+            [lean.or :as Or]
+            [lean.order :as Order]
+            [lean.string :as String]
+            [lean.uint32 :as UInt32]
+            [raft.bin :as bin]
+            [raft.proof.bytes :as bytes]))
+
+;; ---------------------------------------------------------------------------
+;; The keys with a prefix
+;; ---------------------------------------------------------------------------
+
+(l/deflemma a-larger-letter-is-behind
+  [[before [:vec :char]] [c :char] [d :char] [more [:vec :char]]]
+  (l/given [larger [(< c d) "the first letter that differs decides which text comes first"]]
+    (< (concat before (cons c more)) (concat before [d])))
+  {:proof [(l/simp [List/cons-less-iff larger])]})
+
+(l/deflemma a-key-with-a-prefix
+  "has the prefix, and then something."
+  [[key :string] [prefix :string]]
+  (l/given [asked [(= (watch/starts-with-prefix? key prefix) true) "another key doesn't begin like this"]]
+    (l/exists [more [:vec :char]] (= (vec key) (concat (vec prefix) more))))
+  {:proof [(l/simp [watch/starts-with-prefix? subs] :at asked)
+           (l/obtain [_ begins] := asked)
+           (l/have same := (Iff/mpr String/same-chars-same-string begins))
+           (l/simp :at same)
+           (l/refine [(drop (count prefix) (vec key)) ?_])
+           (l/rw [(<- same)])
+           (l/simp)]})
+
+(l/deflemma what-is-behind-a-prefix
+  [[prefix :string] [end :string]]
+  (l/given [is [(= (watch/prefix-end-key prefix) (l/some-val end)) "a prefix whose last letter is the highest one has no such end"]]
+    (l/exists [before [:vec :char] c :char d :char]
+      (and (= (vec prefix) (concat before [c])) (= (vec end) (concat before [d])) (< c d))))
+  {:proof [(l/simp [watch/prefix-end-key] :at is)
+           (l/obtain [some small end-is] := is)
+           (l/rcases (List/empty-or-has-last (vec prefix)) [none [before [c chars]]])
+           [(l/simp :at none)
+            (l/exact (False/elim (some none)))]
+           [(l/have how-many (= (count prefix) (+ (count before) 1)) :by [(l/rw [(<- String/length-toList) chars]) (l/simp)])
+            (l/have at-the-end := (l/position-from-0 (- (l/int (count prefix)) 1) (by l/omega)))
+            (l/have where (= (l/nat (- (l/int (count prefix)) 1)) (count before)) :by [l/omega])
+            (l/simp :only [where] :at at-the-end)
+            (l/have code (= (bin/byte-at prefix (-' (l/int (count prefix)) 1)) (l/int (Char/toNat c)))
+              :by [(l/simp [bin/byte-at bytes/byte-at chars at-the-end how-many]) l/grind])
+            (l/simp :only [code] :at [small end-is])
+            (l/have its-letter := (bytes/a-byte-is-one-char (+ (Char/toNat c) 1) (by l/omega)))
+            (l/simp :at its-letter)
+            (l/refine [before c (Char/ofNat (+ (Char/toNat c) 1)) (by (l/rw [chars]) (l/simp)) ?_ ?_])
+            [(l/rw [(<- end-is) String/toList-append its-letter at-the-end])
+             (l/simp [subs chars])]
+            [(l/apply (Iff/mpr Char/less-by-number))
+             (l/apply (Iff/mpr UInt32/less-by-number))
+             (l/have number := (bytes/every-code-is-a-char (+ (Char/toNat c) 1) (by l/omega)))
+             (l/simp :only [Char/toNat] :at number)
+             (l/simp :only [Char/toNat])
+             l/omega]]]})
+
+(l/deflemma keys-with-a-prefix-are-in-its-range
+  [[key :string] [prefix :string]]
+  (l/given [asked [(= (watch/starts-with-prefix? key prefix) true) "another key doesn't begin like this, and can be anywhere"]]
+    (= (ranges/in-range? (txn/user-key key) (txn/user-key prefix) (l/some-val (txn/end-key (watch/prefix-end-key prefix)))) true))
+  {:proof [(l/obtain [more is] := (a-key-with-a-prefix key prefix asked))
+           (l/obtain [below _] := (txns/before-another-letter key key))
+           (l/simp :at below)
+           (l/simp [ranges/in-range? engine/before-key? txn/user-key])
+           (l/constructor)
+           [(l/have not-before (<= (vec prefix) (concat (vec prefix) more)) := (List/a-start-is-not-behind (List/append-starts-with-the-first _ _)))
+            (l/intro before)
+            (l/simp [(<- String/less-by-characters) String/toList-append is] :at before)
+            (l/exact (not-before before))]
+           [(l/rcases (Option/nothing-or-something (watch/prefix-end-key prefix)) [nothing [end something]])
+            [(l/simp [nothing txn/end-key])
+             (l/exact below)]
+            [(l/obtain [before c d prefix-is end-is larger] := (what-is-behind-a-prefix prefix end something))
+             (l/simp [something txn/end-key txn/user-key (<- String/less-by-characters) String/toList-append is prefix-is end-is])
+             (l/simp [List/cons-less-iff larger])]]]})
+
+;; ---------------------------------------------------------------------------
+;; What the rows say, and what users see
+;; ---------------------------------------------------------------------------
+
+(l/deflemma one-is-the-newest
+  [[rows [:vec Row]] [key :string] [version :i64]]
+  (or (l/exists [row Row] (and (pr/sees? rows row version) (= (:key row) key)))
+      (l/forall [row :in rows] (l/=> (= (:key row) key) (< version (:version row)))))
+  {:proof [(l/simp :only [pr/sees?])
+           (l/induction rows :ih ih
+             []         [(l/simp)]
+             [r & more] [(l/if [its (and (= (:key r) key) (<= (:version r) version))]
+                           [(l/left)
+                            (l/rcases ih [[row [[in seen newest] same]] none])
+                            [(l/if [newer (<= (:version row) (:version r))]
+                               [(l/refine [r [List/first-is-in (And/right its) ?_] (And/left its)]) l/grind]
+                               [(l/refine [row [(List/in-rest _ in) seen ?_] same]) l/grind])]
+                            [(l/refine [r [List/first-is-in (And/right its) ?_] (And/left its)]) l/grind]]
+                           [(l/rcases ih [[row [[in seen newest] same]] none])
+                            [(l/left) (l/refine [row [(List/in-rest _ in) seen ?_] same]) l/grind]
+                            [(l/right) l/grind]])])]})
+
+(l/deflemma two-newest-are-the-same
+  [[rows [:vec Row]] [a Row] [b Row] [version :i64]]
+  (l/given [ordered (pr/in-order? rows)
+            first (pr/sees? rows a version)
+            second (pr/sees? rows b version)
+            same-key [(= (:key a) (:key b)) "each key has a newest row of its own"]]
+    (= a b))
+  {:proof [(l/have found := (pr/the-newest-is-found rows (:key a) version (by l/omega) ordered))
+           (l/have a-is := (Iff/mpr (found a) [first l/rfl]))
+           (l/have b-is := (Iff/mpr (found b) [second (Eq/symm same-key)]))
+           (l/rw [a-is] :at b-is)
+           (l/simp :at b-is)
+           (l/exact b-is)]})
+
+(l/deflemma what-a-row-tells
+  [[row Row] [version :i64]]
+  (and (l/=> (= (:value row) "") (= (lease/visible-value (l/some-val (:value row)) version) nil))
+       (= (lease/visible-value nil version) nil))
+  {:proof [(l/simp [lease/visible-value])
+           (l/intro none)
+           (l/simp [none lease/value-at lease/leased-bytes? lease/pending-bytes? lease/unescape-plain lease/escaped-plain? lease/header-len lease/pending-header-len])]})
+
+(l/deflemma a-reader-of-the-rows-sees-the-database
+  "What the rows of a range say of a key in it is what users see: no matter how many rows of
+  older versions were dropped, as long as `version` can be read."
+  [[rows [:vec Row]] [all [:vec Row]] [stored [:maybe :string]] [from :string] [end [:maybe :string]] [row-key :string] [version :i64] [value [:maybe :string]]]
+  (l/given [has (in-ranges/has-the-range? rows all from end)
+            near [(= (ranges/in-range? row-key from end) true) "rows outside of the range weren't read"]
+            says [(l/forall [value :string] (l/iff (pv/has? all row-key version value) (= stored (l/some-val value)))) "users see the plain database, and the rows are only how it is stored"]]
+    (l/iff (watching/sees? rows row-key version value)
+           (= value (lease/visible-value stored version))))
+  {:proof [(l/obtain [ordered in-all all-near] := has)
+           (l/have same-newest (l/forall [row Row] (l/=> (= (:key row) row-key) (l/iff (pr/sees? rows row version) (pr/sees? all row version))))
+             :by [(l/intro row its)
+                  (l/simp :only [pr/sees?])
+                  (l/constructor)
+                  [(l/intro [in seen newest])
+                   (l/exact [(in-all row in) seen (fn [other other-in same before] (newest other (all-near other other-in (by (l/rw [same its]) (l/exact near))) same before))])]
+                  [(l/intro [in seen newest])
+                   (l/exact [(all-near row in (by (l/rw [its]) (l/exact near))) seen (fn [other other-in same before] (newest other (in-all other other-in) same before))])]])
+           (l/have told (l/forall [row Row] (l/=> (pr/sees? rows row version) (= (:key row) row-key)
+                                                  (= (lease/visible-value (l/some-val (:value row)) version) (lease/visible-value stored version))))
+             :by [(l/intro row newest its)
+                  (l/if [deleted (= (:value row) "")]
+                    [(l/rcases (Option/nothing-or-something stored) [nothing [x something]])
+                     [(l/rw [((And/left (what-a-row-tells row version (by l/omega))) deleted) nothing (And/right (what-a-row-tells row version (by l/omega)))])]
+                     [(l/obtain [other other-newest other-its other-has some] := (Iff/mpr (says x) something))
+                      (l/have same := (two-newest-are-the-same rows row other version (by l/omega) ordered newest
+                                                               (Iff/mpr (same-newest other other-its) other-newest) (by (l/rw [its other-its]))))
+                      (l/exact (False/elim (some (by (l/rw [(<- other-has) (<- same)]) (l/exact deleted)))))]]
+                    [(l/rw [(Iff/mp (says (:value row)) [row (Iff/mp (same-newest row its) newest) its l/rfl deleted])])])])
+           (l/have untold (l/=> (l/forall [row :in rows] (l/=> (= (:key row) row-key) (< version (:version row))))
+                                (= (lease/visible-value stored version) nil))
+             :by [(l/intro none)
+                  (l/rcases (Option/nothing-or-something stored) [nothing [x something]])
+                  [(l/rw [nothing])
+                   (l/exact (And/right (what-a-row-tells {:key "" :version 0 :value ""} version (by l/omega))))]
+                  [(l/obtain [other [other-in other-seen _] other-its _ _] := (Iff/mpr (says x) something))
+                   (l/have later := (none other (all-near other other-in (by (l/rw [other-its]) (l/exact near))) other-its))
+                   l/omega]])
+           (l/constructor)
+           [(l/intro seen)
+            (l/rcases seen [[row [its newest is]] [is none]])
+            [(l/exact (Eq/trans is (told row newest its)))]
+            [(l/exact (Eq/trans is (Eq/symm (untold none))))]]
+           [(l/intro is)
+            (l/rcases (one-is-the-newest rows row-key version (by l/omega)) [[row [newest its]] none])
+            [(l/exact (Or/inl [row its newest (Eq/trans is (Eq/symm (told row newest its)))]))]
+            [(l/exact (Or/inr [(Eq/trans is (untold none)) none]))]]]})
+
+;; ---------------------------------------------------------------------------
+;; What comes of a watch
+;; ---------------------------------------------------------------------------
+
+(l/deflemma the-rows-say-what-the-database-has
+  "The rows that an engine has of a user's key, in memory and files, say what the plain database
+  has, at each version that can still be read."
+  [[w :world] [engine Engine] [key :string] [version :i64]
+   [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [log [:vec Command]]]
+  (l/given [did (database/did-the-log? w engine written saved log)
+            late [(<= (:oldest (l/deref-in w (:state engine))) version) "rows that were needed only before `:oldest` may be gone"]]
+    (l/forall [value :string]
+      (l/iff (pv/has? (pg/rows-of-state (l/deref-in w (:state engine)) written) (txn/user-key key) version value)
+             (= (get (serial/database (txns/outcomes log) version) key) (l/some-val value)))))
+  {:proof [(l/obtain [right ok] := did)
+           (l/obtain [right-past _] := (serial/right-outcomes log right))
+           (l/obtain [_ _ _ ordered _ reads _] := ok)
+           (l/intro value)
+           (l/refine (Iff/trans ((And/left reads) (txn/user-key key) version (by l/omega) value late) ?_))
+           (l/rw [(<- (history/map-at-says _ (txn/user-key key) version (by l/omega) value ordered))])
+           (l/exact (database/has-the-same-value _ {} {} key version (by l/omega) right-past (by l/simp) value))]})
+
+(l/deflemma a-page-of-what-changed
+  "What `who-follows-a-database-knows-what-its-users-see` says, when the rows are there."
+  [[rows [:vec Row]] [all [:vec Row]] [past [:vec Outcome]] [key :string] [prefix :string]
+   [from :i64] [limit :i64] [up-to :i64] [version :i64] [value [:maybe :string]]]
+  (l/given [has (in-ranges/has-the-range? rows all (txn/user-key prefix) (l/some-val (txn/end-key (watch/prefix-end-key prefix))))
+            asked [(= (watch/starts-with-prefix? key prefix) true) "who follows a prefix hears nothing of other keys"]
+            from-there [(<= from version) "the changes begin at `from` and say nothing of what was before"]
+            until [(<= version up-to) "this node doesn't have later versions yet"]
+            says [(l/forall [at :i64] (l/=> (or (= at from) (= at version))
+                                            (l/forall [value :string] (l/iff (pv/has? all (txn/user-key key) at value) (= (get (serial/database past at) key) (l/some-val value))))))
+                  "users see the plain database, and the rows are only how it is stored"]
+            heard [(or (<= version (:next-version (watch/changes-since rows from prefix limit up-to)))
+                       (= (:has-more? (watch/changes-since rows from prefix limit up-to)) false))
+                   "what happened behind the end of this answer comes with the next one"]
+            knows (watching/knows? (:events (watch/changes-since rows from prefix limit up-to)) key version
+                                   (lease/visible-value (get (serial/database past from) key) from) value)]
+    (= value (lease/visible-value (get (serial/database past version) key) version)))
+  {:proof [(l/have near := (keys-with-a-prefix-are-in-its-range key prefix asked))
+           (l/have before := (Iff/mpr (a-reader-of-the-rows-sees-the-database rows all (get (serial/database past from) key) _ _ (txn/user-key key) from (by l/omega) _ has near (says from (by l/omega) (Or/inl l/rfl))) l/rfl))
+           (l/apply (Iff/mp (a-reader-of-the-rows-sees-the-database rows all (get (serial/database past version) key) _ _ (txn/user-key key) version (by l/omega) value has near (says version (by l/omega) (Or/inr l/rfl)))))
+           (l/exact (watching/who-follows-the-changes-knows-what-a-reader-sees rows from (by l/omega) prefix limit (by l/omega) up-to (by l/omega) version (by l/omega) key _ value
+                                                                               asked from-there until heard before knows))]})
+
+(l/defthm who-follows-a-database-knows-what-its-users-see
+  "Somebody knows what the key `key` has at the version `from`, and asks a node for what changed
+  since then. At each version up to where the answer ends, and up to all that the node did when
+  there is no more, the last event for the key says what its users see at that version: it was
+  written, it was deleted, or its lease ran out. And with no event it still has what it had. So
+  who goes on from one answer to the next is never wrong about any version, whether the rows are
+  in memory or in files, whoever merges them meanwhile. Or the watch throws: the version is too
+  old, or the disk fails. Whatever happens, the database is as it was."
+  [[w :world] [engine Engine] [from :i64] [prefix :string] [limit [:maybe :i64]] [key :string] [version :i64]
+   [value [:maybe :string]] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [log [:vec Command]]]
+  (l/given [did (database/did-the-log? w engine written saved log)
+            asked [(= (watch/starts-with-prefix? key prefix) true) "who follows a prefix hears nothing of other keys"]
+            limit-fits [(or (= limit nil) (l/exists [n :i64] (= limit (l/some-val n)))) "`requests/watch!` refuses a limit that is no 64-bit number"]
+            from-0 [(<= 0 from) "`requests/watch!` refuses a version below 0, which is no version"]
+            from-there [(<= from version) "the changes begin at `from` and say nothing of what was before"]
+            until [(<= version (:applied (l/deref-in w (:state engine)))) "this node doesn't have later versions yet"]]
+    (and (database/did-the-log? (l/after w (watch/watch! engine from prefix limit)) engine written saved log)
+         (l/=> (l/returns? w (watch/watch! engine from prefix limit))
+               (or (<= version (:next-version (l/result w (watch/watch! engine from prefix limit))))
+                   (= (:has-more? (l/result w (watch/watch! engine from prefix limit))) false))
+               (watching/knows? (:events (l/result w (watch/watch! engine from prefix limit))) key version
+                                (lease/visible-value (get (serial/database (txns/outcomes log) from) key) from) value)
+               (= value (lease/visible-value (get (serial/database (txns/outcomes log) version) key) version)))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/have near := (keys-with-a-prefix-are-in-its-range key prefix asked))
+           (l/obtain [read has] := (in-ranges/all-rows-has-the-range w engine (txn/user-key prefix) (l/some-val (txn/end-key (watch/prefix-end-key prefix))) written saved (And/left (And/right did))))
+           (l/have kept-it (l/forall [v :world] (l/=> (pg/only-read? w v engine written) (database/did-the-log? v engine written saved log)))
+             := (fn [v only] [(And/left did) (in-ranges/after-looking w v engine written saved _ (And/right did) only)]))
+           (l/obtain [_ [[_ _ _ _ _ _ _ [_ flushed-from-0 no-more applied-fits [oldest-from-0 _ _] _] _] _]] := (And/intro (And/left did) (And/right did)))
+           (l/have answers (l/forall [rows [:vec Row] lim :i64]
+                             (l/=> (in-ranges/has-the-range? rows (pg/rows-of-state (l/deref-in w (:state engine)) written) (txn/user-key prefix)
+                                                             (l/some-val (txn/end-key (watch/prefix-end-key prefix))))
+                                   (<= (:oldest (l/deref-in w (:state engine))) from)
+                                   (or (<= version (:next-version (watch/changes-since rows from prefix lim (:applied (l/deref-in w (:state engine))))))
+                                       (= (:has-more? (watch/changes-since rows from prefix lim (:applied (l/deref-in w (:state engine))))) false))
+                                   (watching/knows? (:events (watch/changes-since rows from prefix lim (:applied (l/deref-in w (:state engine))))) key version
+                                                    (lease/visible-value (get (serial/database (txns/outcomes log) from) key) from) value)
+                                   (= value (lease/visible-value (get (serial/database (txns/outcomes log) version) key) version))))
+             :by [(l/intro rows lim lim-fits has late heard knows)
+                  (l/refine (a-page-of-what-changed rows _ _ key prefix from (by l/omega) lim (by l/omega)
+                                                    _ (by l/omega) version (by l/omega) value has asked from-there until (fn [at fits which value] ?_) heard knows))
+                  (l/exact (the-rows-say-what-the-database-has w engine key at fits written saved log did (by l/omega) value))])
+           (l/if [old (= (watch/version-too-old? from (:oldest (l/deref-in w (:state engine)))) true)]
+             [(l/simp :only [List/getD-eq-getElem?-getD] :at old)
+              (l/simp [watch/watch! engine/oldest engine/applied old])
+              (l/exact did)]
+             [(l/have late (<= (:oldest (l/deref-in w (:state engine))) from)
+                :by [(l/simp [watch/version-too-old?] :at old)
+                     (l/simp :only [List/getD-eq-getElem?-getD] :at [oldest-from-0 ⊢])
+                     l/omega])
+              (l/simp :only [List/getD-eq-getElem?-getD] :at [old answers late])
+              (l/if [back (l/returns? w (ranges/all-rows! engine (txn/user-key prefix) (l/some-val (txn/end-key (watch/prefix-end-key prefix)))))]
+                [(l/have all := (has back))
+                 (l/obtain [rows v is _] := (l/returned back))
+                 (l/simp :only [is] :at [read all])
+                 (l/simp :at all)
+                 (l/have still := (kept-it _ read))
+                 (l/simp :at still)
+                 (l/rcases limit-fits [nothing [n n-fits something]])
+                 [(l/simp [watch/watch! engine/oldest engine/applied watch/rows-for-watch! old is nothing])
+                  (l/exact [still (answers rows _ (by (l/simp [watch/default-limit])) all late)])]
+                 [(l/if [positive (< 0 n)]
+                    [(l/simp [watch/watch! engine/oldest engine/applied watch/rows-for-watch! old is something positive])
+                     (l/exact [still (answers rows n n-fits all late)])]
+                    [(l/simp [watch/watch! engine/oldest engine/applied watch/rows-for-watch! old is something positive])
+                     (l/exact [still (answers rows _ (by (l/simp [watch/default-limit])) all late)])])]]
+                [(l/obtain [thrown v is] := (l/threw back))
+                 (l/simp :only [is] :at read)
+                 (l/have still := (kept-it _ read))
+                 (l/simp [watch/watch! engine/oldest engine/applied watch/rows-for-watch! old is])
+                 (l/exact still)])])]})
+
+;; ---------------------------------------------------------------------------
+;; Mistakes that these theorems notice
+;; ---------------------------------------------------------------------------
+
+(l/defmutant a-watch-from-a-version-that-is-gone
+  "Deletes of so long ago were dropped from the files, and who watches isn't told that it missed
+  them."
+  watch/watch!
+  {(version-too-old? from-version oldest) false}
+  {:noticed-by [who-follows-a-database-knows-what-its-users-see]})
+
+(l/defmutant a-watch-looks-at-a-part-of-the-prefix
+  "The rows are read from the wrong end: of the keys with the prefix, all are behind it."
+  watch/rows-for-watch!
+  {(txn/end-key (prefix-end-key prefix)) (txn/user-key prefix)}
+  {:noticed-by [who-follows-a-database-knows-what-its-users-see]})

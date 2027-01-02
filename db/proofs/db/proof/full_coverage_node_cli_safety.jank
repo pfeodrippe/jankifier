@@ -27,7 +27,7 @@
             [db.proof.opening :as popen :refer [EngineOpts]]
             [db.proof.reading :as pread :refer [Engine]]
             [db.proof.restoring :as prest]
-            [db.proof.node-schema :refer [DbIO DbNet DbNetOpts DbServer DbStore DbStoreOpts HttpKvSrv LiveNode NodeTlsFiles ReqReadWait ReqRpc ReqState]]
+            [db.proof.node-schema :refer [DbIO DbNet DbNetOpts DbServer DbStore DbStoreOpts HeardNodes HttpKvSrv LiveNode NodeTlsFiles ReqReadWait ReqRpc ReqState]]
             [db.proof.full-coverage-requests-http-safety :as prh]
             [db.proof.full-coverage-client-backup-safety :as pcb
              :refer [BackupIncRes FullClientConn]]
@@ -35,6 +35,7 @@
             [jank2lean :as l :refer [by ?_]]
             [lean.core :as lean]
             [lean.list :as List]
+            [lean.option :as Option]
             [raft.core :as core]
             [raft.durable :as durable]
             [raft.http-obs :as http-obs]
@@ -107,7 +108,7 @@
 (l/defschema raft.transport/enqueue! [[net DbNet] [to :i32] [msg :any]] [:map :i32 [:vec :any]])
 (l/defschema raft.transport/memory-send! [[net DbNet] [from :i32] [to :i32] [msg :any]] :bool)
 (l/defschema raft.transport/send! [[net DbNet] [from :i32] [to :i32] [msg :any]] :bool)
-(l/defschema raft.transport/safe-read-msg [[data :string]] [:maybe :any])
+(l/defschema raft.transport/safe-read-msg [[data :string] [token [:maybe :string]]] [:maybe :any])
 (l/defschema raft.transport/tcp-network
   ([[addrs [:map :i32 [:vec :any]]]] DbNet)
   ([[addrs [:map :i32 [:vec :any]]] [opts DbNetOpts]] DbNet))
@@ -189,7 +190,10 @@
 (l/defschema db.node/shorten-log! [[node LiveNode]] :nil)
 (l/defschema db.node/has-rows-up-to [[state RaftState] [engine Engine]] :i64)
 (l/defschema db.node/record-applied! [[peer-applied [:atom [:map :i32 :i64]]] [msg :any]] :nil)
+(l/defschema db.node/link-to-heard! [[net DbNet] [heard [:maybe HeardNodes]] [commit-index :i64]] :nil)
 (l/defschema db.node/sync-committed-node-addrs! [[node LiveNode]] :nil)
+(l/defschema db.node/tell-addresses! [[node LiveNode] [msg :any]] :nil)
+(l/defschema db.node/hear-addresses! [[heard [:atom [:maybe HeardNodes]]] [msg :any]] :nil)
 (l/defschema db.node/begin-term! [[node LiveNode]] :nil)
 (l/defschema db.node/report-applied! [[node LiveNode] [leader :i32] [term :i32]] :nil)
 (l/defschema db.node/handle! [[node LiveNode] [msg :any]] :nil)
@@ -214,6 +218,8 @@
 (l/defschema db.cli/env [[name :string]] [:maybe :string])
 (l/defschema db.cli/needed [[name :string]] :string)
 (l/defschema db.cli/certificates [] [:maybe NodeTlsFiles])
+(l/defschema db.cli/node-id [[text [:maybe :string]]] :i32)
+(l/defschema db.cli/election-timeout [] [:maybe :i64])
 (l/defschema db.cli/parse-nodes [[text :string]] [:map :i32 [:vec :any]])
 (l/defschema db.cli/nodes [] [:map :i32 [:vec :any]])
 (l/defschema db.cli/make-dir! [[members [:vec :i32]]] :nil)
@@ -317,6 +323,56 @@
                          (l/rw [its links] :at rest)
                          (l/exact rest)])]})
 
+(defn and-what-was-heard
+  "The table `m` of the links with the addresses that were heard, if the log is behind them."
+  [m heard commit-index]
+  (if (and (some? heard) (< commit-index (:index heard)))
+    (reduce with-link-address m (:addrs heard))
+    m))
+(l/defschema and-what-was-heard
+  [[m [:map :i32 [:vec :any]]] [heard [:maybe HeardNodes]] [commit-index :i64]] [:map :i32 [:vec :any]])
+
+(defn link-each!
+  "What `link-to-heard!` does for a node whose log is behind."
+  [net says]
+  (doseq [[id addr] says]
+    (when (and (rpc/node-id? id) (requests/valid-node-addr? addr))
+      (transport/set-peer-address! net id [(nth addr 0) (nth addr 1)])))
+  nil)
+(l/defschema link-each! [[net DbNet] [says [:map :any :any]]] :nil)
+
+(l/deflemma what-the-links-hear
+  [[w :world] [node LiveNode] [net DbNet]
+   [here [:atom [:map :i32 [:vec :any]]]] [for-links [:atom [:map :i32 [:vec :any]]]]
+   [says [:map :any :any]]]
+  (l/given [both (has-both-tables? w node net here for-links)]
+    (and (has-both-tables? (l/after w (link-each! net says)) node net here for-links)
+         (= (l/deref-in (l/after w (link-each! net says)) here) (l/deref-in w here))
+         (= (l/deref-in (l/after w (link-each! net says)) for-links)
+            (reduce with-link-address (l/deref-in w for-links) says))))
+  {:proof [(l/induction says :generalizing [w] :ih ih
+             [] [(l/simp [link-each! both])]
+             [p & more]
+             [(l/have one (and (has-both-tables? (l/after w (link-each! net [p])) node net here for-links)
+                               (= (l/deref-in (l/after w (link-each! net [p])) here) (l/deref-in w here))
+                               (= (l/deref-in (l/after w (link-each! net [p])) for-links)
+                                  (with-link-address (l/deref-in w for-links) p)))
+                :by [(l/unfold has-both-tables? :at [both :goal])
+                     (l/cases here)
+                     (l/cases for-links)
+                     (l/obtain [has-net has-here has-links two here-in links-in] := both)
+                     (l/simp :at [two here-in links-in])
+                     (l/simp [link-each! transport/set-peer-address! with-link-address can-be-reached?
+                              has-net has-here has-links])
+                     (l/if [good (and (= (rpc/node-id? (first p)) true)
+                                      (= (requests/valid-node-addr? (second p)) true))]
+                       [(l/simp [good two here-in links-in]) l/grind]
+                       [(l/simp [good two here-in links-in])])])
+              (l/obtain [still its links] := one)
+              (l/have rest := (ih _ still))
+              (l/rw [its links] :at rest)
+              (l/exact rest)])]})
+
 (defn forget-each!
   "What `sync-committed-node-addrs!` does at its beginning."
   [node]
@@ -342,26 +398,106 @@
            (l/simp [forget-each! transport/forget-peer-addresses! has-net has-here has-links two here-in links-in])
            l/grind]})
 
+(l/deflemma what-was-heard-changes
+  [[w :world] [node LiveNode] [net DbNet]
+   [here [:atom [:map :i32 [:vec :any]]]] [for-links [:atom [:map :i32 [:vec :any]]]]
+   [heard [:maybe HeardNodes]] [commit-index lean/Int]]
+  (l/given [both (has-both-tables? w node net here for-links)]
+    (and (has-both-tables? (l/after w (node/link-to-heard! net heard commit-index)) node net here for-links)
+         (= (l/deref-in (l/after w (node/link-to-heard! net heard commit-index)) here) (l/deref-in w here))
+         (= (l/deref-in (l/after w (node/link-to-heard! net heard commit-index)) for-links)
+            (and-what-was-heard (l/deref-in w for-links) heard commit-index))))
+  {:proof [(l/rcases (Option/nothing-or-something heard) [none [it some]])
+           [(l/simp [node/link-to-heard! and-what-was-heard none both])]
+           [(l/if [behind (< commit-index (:index it))]
+              [(l/have all := (what-the-links-hear w node net here for-links (:addrs it) both))
+               (l/have same (= (l/after w (node/link-to-heard! net heard commit-index))
+                               (l/after w (link-each! net (:addrs it))))
+                 :by [(l/simp [node/link-to-heard! link-each! some behind])])
+               (l/rw [same])
+               (l/simp [and-what-was-heard some behind])
+               (l/exact all)]
+              [(l/simp [node/link-to-heard! and-what-was-heard some behind both])])]]})
+
+(l/defthm a-restart-loses-no-address
+  "After a restart, a node gets from its snapshot and its log the addresses that it got from them
+  before, however much of the log it knew to be committed: it needs them to hear of that again."
+  [[s RaftState]]
+  (= (node/persisted-node-addrs (core/restarted s)) (node/persisted-node-addrs s))
+  {:proof [(l/unfold node/persisted-node-addrs core/restarted)
+           l/rfl]})
+
+(l/defthm the-last-address-in-the-log-counts
+  "When the log gets an address for a node, that is the one it has from then on, and those of the
+  others stay."
+  [[s RaftState] [term :nat] [index :i64] [id :any] [addr :any]]
+  (l/given [later [(< (:snapshot-index s) index) "entries that the snapshot has aren't read from the log again"]
+            can-be [(= (rpc/node-id? id) true) "an id that no node can have is refused before it gets in the log"]
+            good [(= (requests/valid-node-addr? addr) true) "an address that isn't one is refused before it gets in the log (`db.requests/add-node!`)"]]
+    (l/let [then (assoc s :log (conj (:log s) {:term term :index index :command {:sys :node-addr :id id :addr addr}
+                                               :client-id 0 :request-id 0 :config []}))]
+      (and (= (get (node/persisted-node-addrs then) id) addr)
+           (l/forall [other :any]
+             (l/=> (not= other id)
+                   (= (get (node/persisted-node-addrs then) other) (get (node/persisted-node-addrs s) other)))))))
+  {:proof [(l/intro then)
+           (l/have one-more (= (node/persisted-node-addrs then) (requests/apply-node-addr-cmd (node/persisted-node-addrs s) {:sys :node-addr :id id :addr addr}))
+             :by [(l/simp [then node/persisted-node-addrs core/config-entry? later])])
+           (l/rw [one-more])
+           (l/simp [requests/apply-node-addr-cmd l/get-def can-be good])
+           (l/refine [(by (l/simp [l/get-assoc])) (by (l/intro other another) (l/simp [l/get-assoc another]))])]})
+
+(l/defmutant an-address-in-the-log-is-not-read
+  "Only the snapshot says addresses: after a restart a node doesn't find one that was added since."
+  node/persisted-node-addrs
+  {(reduce (fn [acc e] (requests/apply-node-addr-cmd acc (:command e)))
+           (or base {})
+           post)
+   (or base {})}
+  {:noticed-by [the-last-address-in-the-log-counts]})
+
+(l/defmutant an-address-in-the-snapshot-is-not-read
+  "With the first new address in the log, those from before the snapshot are gone."
+  node/persisted-node-addrs
+  {(or base {}) (if (empty? post) (or base {}) {})}
+  {:noticed-by [the-last-address-in-the-log-counts]})
+
 (l/defthm a-node-knows-the-addresses-that-its-log-says
   "Whatever addresses a node had for the others, after `sync-committed-node-addrs!` it has those
-  that its log says and no more: here, and for the links between the nodes."
+  that its log says and no more. The links between the nodes also have those that another node
+  told of, as long as the log here isn't as far as the other's was. Where both say something, it
+  is the log that counts."
   [[w :world] [node LiveNode] [net DbNet]
    [here [:atom [:map :i32 [:vec :any]]]] [for-links [:atom [:map :i32 [:vec :any]]]]]
   (l/given [both (has-both-tables? w node net here for-links)]
-    (and (= (l/deref-in (l/after w (node/sync-committed-node-addrs! node)) here)
-            (reduce with-address {} (node/persisted-node-addrs (l/deref-in w (:state (:server node))))))
-         (= (l/deref-in (l/after w (node/sync-committed-node-addrs! node)) for-links)
-            (reduce with-link-address {} (node/persisted-node-addrs (l/deref-in w (:state (:server node))))))))
-  {:proof [(l/have in-two-steps
+    (l/let [state (l/deref-in w (:state (:server node)))
+            says (node/persisted-node-addrs state)]
+      (and (= (l/deref-in (l/after w (node/sync-committed-node-addrs! node)) here)
+              (reduce with-address {} says))
+           (= (l/deref-in (l/after w (node/sync-committed-node-addrs! node)) for-links)
+              (reduce with-link-address
+                      (and-what-was-heard {} (l/deref-in w (:heard node)) (:commit-index state))
+                      says)))))
+  {:proof [(l/have in-three-steps
              (= (l/after w (node/sync-committed-node-addrs! node))
-                (l/after (l/after w (forget-each! node))
+                (l/after (l/after (l/after w (forget-each! node))
+                                  (node/link-to-heard! net (l/deref-in (l/after w (forget-each! node)) (:heard node))
+                                                       (:commit-index (l/deref-in w (:state (:server node))))))
                          (register-each! node (node/persisted-node-addrs (l/deref-in w (:state (:server node)))))))
-             :by [(l/simp [node/sync-committed-node-addrs! forget-each! register-each!])])
+             :by [(l/unfold has-both-tables? :at both)
+                  (l/simp [node/sync-committed-node-addrs! forget-each! register-each! both])])
+           (l/have as-heard (= (l/deref-in (l/after w (forget-each! node)) (:heard node)) (l/deref-in w (:heard node)))
+             :by [(l/unfold has-both-tables? :at both)
+                  (l/simp [forget-each! transport/forget-peer-addresses! both])])
+           (l/rw [as-heard] :at in-three-steps)
            (l/obtain [still none-here none-for-links] := (what-is-forgotten w node net here for-links both))
+           (l/obtain [and-still as-here heard-links] :=
+                     (what-was-heard-changes _ node net here for-links (l/deref-in w (:heard node))
+                                             (:commit-index (l/deref-in w (:state (:server node)))) still))
            (l/have then := (what-all-addresses-change _ node net here for-links
-                             (node/persisted-node-addrs (l/deref-in w (:state (:server node)))) still))
-           (l/rw [none-here none-for-links] :at then)
-           (l/rw [in-two-steps])
+                             (node/persisted-node-addrs (l/deref-in w (:state (:server node)))) and-still))
+           (l/rw [as-here heard-links none-here none-for-links] :at then)
+           (l/rw [in-three-steps])
            (l/exact then)]})
 
 (l/defmutant still-has-what-the-log-lost
@@ -374,6 +510,18 @@
   "The same for the links between the nodes: messages go to a node that isn't one of them."
   node/sync-committed-node-addrs!
   {(transport/forget-peer-addresses! net) nil}
+  {:noticed-by [a-node-knows-the-addresses-that-its-log-says]})
+
+(l/defmutant hears-no-more-than-its-log
+  "What another node told of is never used: a node that was away stays deaf to a new leader."
+  node/sync-committed-node-addrs!
+  {(link-to-heard! net (deref (:heard node)) (:commit-index state)) nil}
+  {:noticed-by [a-node-knows-the-addresses-that-its-log-says]})
+
+(l/defmutant goes-on-with-what-it-heard
+  "What was heard once counts for ever, also when the log here has come further."
+  node/link-to-heard!
+  {(< commit-index (:index heard)) true}
   {:noticed-by [a-node-knows-the-addresses-that-its-log-says]})
 
 (l/defthm node-render-db-metrics-includes-all-gauges
@@ -400,10 +548,10 @@
   "`node/make!` throws immediately when `dir` already contains a Raft log, preventing
   a node from forgetting its previous votes or term."
   [[w :world] [id :i32] [members [:vec :i32]] [dir :string] [d DbDiskHandle] [opts FullNodeOpts]]
-  (l/given [hdisk [(= (:db.io/disk opts) d) "opts selects disk handle d"]
-            hok [(l/returns? w (node/made? d dir)) "checking existing Raft log succeeds"]
+  (l/given [hdisk [(= (:db.io/disk opts) d) "another disk could have other files"]
+            hok [(l/returns? w (node/made? d dir)) "when the disk fails, that is another error, and not this refusal"]
             hmade [(= (l/result w (node/made? d dir)) true)
-                   "node directory already contains a Raft log"]]
+                   "in a directory without a node, one is made"]]
     (not (l/returns? w (node/make! id members dir opts))))
   {:effects #{:throw :uncaught :try}
    :proof [(l/obtain [b w1 is1 _] := (l/returned hok))
@@ -414,13 +562,13 @@
 (l/defthm node-make-refuses-orphan-rows-without-log
   "`node/make!` throws when `dir` has row files without a Raft log (e.g. an aborted restore)."
   [[w :world] [id :i32] [members [:vec :i32]] [dir :string] [d DbDiskHandle] [opts FullNodeOpts]]
-  (l/given [hdisk [(= (:db.io/disk opts) d) "opts selects disk handle d"]
-            hok1 [(l/returns? w (node/made? d dir)) "checking Raft log existence succeeds"]
-            hnotmade [(= (l/result w (node/made? d dir)) false) "no Raft log exists yet"]
+  (l/given [hdisk [(= (:db.io/disk opts) d) "another disk could have other files"]
+            hok1 [(l/returns? w (node/made? d dir)) "when the disk fails, that is another error, and not this refusal"]
+            hnotmade [(= (l/result w (node/made? d dir)) false) "a directory with a node is refused already for that (node-make-refuses-already-made-dir)"]
             hok2 [(l/returns? (l/after w (node/made? d dir)) (copy/rows? d dir))
-                  "checking rows pointer existence succeeds"]
+                  "when the disk fails, that is another error, and not this refusal"]
             hrows [(= (l/result (l/after w (node/made? d dir)) (copy/rows? d dir)) true)
-                   "orphan rows directory exists without a Raft log"]]
+                   "in an empty directory, a node is made"]]
     (not (l/returns? w (node/make! id members dir opts))))
   {:effects #{:throw :uncaught :try}
    :proof [(l/obtain [b1 w1 is1 _] := (l/returned hok1))
@@ -434,7 +582,7 @@
 (l/defthm node-start-refuses-unknown-node-id
   "`node/start!` refuses to start when `id` is not present in `nodes`."
   [[w :world] [id :i32] [nodes [:map :i32 [:vec :any]]] [dir :string] [opts FullNodeOpts]]
-  (l/given [habs [(= (List/lookup id nodes) nil) "id is not listed in the cluster nodes map"]]
+  (l/given [habs [(= (List/lookup id nodes) nil) "a node that is in the list has an address, and starts"]]
     (not (l/returns? w (node/start! id nodes dir opts))))
   {:effects #{:throw :uncaught :try :random-uuid :ffi}
    :proof [(l/simp [node/start! habs])]})
@@ -442,10 +590,10 @@
 (l/defthm node-start-refuses-uninitialized-dir
   "`node/start!` refuses to start a node whose data directory has not been initialized with `make!`."
   [[w :world] [id :i32] [nodes [:map :i32 [:vec :any]]] [addr [:vec :any]] [dir :string] [d DbDiskHandle] [opts FullNodeOpts]]
-  (l/given [hdisk [(= (:db.io/disk opts) d) "opts selects disk handle d"]
-            hpresent [(= (List/lookup id nodes) (l/some-val addr)) "id is present in the cluster nodes map"]
-            hok [(l/returns? w (node/made? d dir)) "checking Raft log existence succeeds"]
-            hnotmade [(= (l/result w (node/made? d dir)) false) "node directory was never initialized"]]
+  (l/given [hdisk [(= (:db.io/disk opts) d) "another disk could have other files"]
+            hpresent [(= (List/lookup id nodes) (l/some-val addr)) "a node that isn't in the list is refused already for that (node-start-refuses-unknown-node-id)"]
+            hok [(l/returns? w (node/made? d dir)) "when the disk fails, that is another error, and not this refusal"]
+            hnotmade [(= (l/result w (node/made? d dir)) false) "a node that was made starts"]]
     (not (l/returns? w (node/start! id nodes dir opts))))
   {:effects #{:throw :uncaught :try :random-uuid :ffi}
    :proof [(l/obtain [b w1 is1 _] := (l/returned hok))
@@ -457,7 +605,7 @@
   "When a stopping node is not the leader, `hand-off-before-stop!` performs zero actions."
   [[w :world] [node LiveNode] [grace :i64]]
   (l/given [hnotldr [(not= (:role (l/deref-in w (:state (:server node)))) :leader)
-                     "stopping node is a follower or candidate, not the leader"]]
+                     "a leader gives its place to another node first"]]
     (= (l/after w (node/hand-off-before-stop! node grace)) w))
   {:effects #{:throw :uncaught :try :println :random-uuid :ffi}
    :proof [(l/simp [List/getD-eq-getElem?-getD] :at hnotldr)

@@ -253,7 +253,8 @@ initialize blockCounter : IO.Ref Nat ← IO.mkRef 0
 /-! On-disk content-addressed check cache.
 Each check is keyed by exact byte equality of:
   (cache version, Lean.versionString, imported .olean fingerprints,
-   shared prelude, all non-final blocks, canonicalized check block).
+   what of the shared prelude can matter to the check (`sharedForCheck`),
+   all non-final blocks, canonicalized check block).
 The session-specific namespace `JankCheck<N>` is normalized to `JankCheck` only
 on the outer `namespace`/`end` wrapper; if the check body itself mentions
 `JankCheck` (e.g. isolation tests), disk caching is skipped. Both `.key` and
@@ -261,8 +262,132 @@ on the outer `namespace`/`end` wrapper; if the check body itself mentions
 exact equality (`storedKey == canonicalKey`) so hash collisions are impossible.
 Set `JANK2LEAN_NO_DISK_CACHE=1` to bypass disk caching completely. -/
 
-def diskCacheVersion : String := "jankhost-disk-cache-v3"
+def diskCacheVersion : String := "jankhost-disk-cache-v4"
 def nsPlaceholder : String := "__JANK_CHECK_NS__"
+
+/-! What of the shared prelude can matter to a check.
+
+Most of the prelude is lemmas that a proof has only when it names them. A change of one, or a
+new one, says nothing about a check that doesn't. So the key of a check has of the prelude
+  * all that can matter unnamed: definitions, instances, notation, macros, and the lemmas with an
+    attribute, which `simp` or `grind` use by themselves, and
+  * of the plain lemmas those that are named, in the check, in the part above, or in one of them.
+A definition is always in the key, so a result that is kept is about the same functions. -/
+
+/-- The prelude in two parts. -/
+structure SharedParts where
+  /-- What matters to every check. -/
+  always : String
+  /-- The plain lemmas: the last part of the name, and the text. -/
+  plain : Array (String × String)
+  /-- Which of them a name stands for. -/
+  places : Std.HashMap String (Array Nat)
+  deriving Inhabited
+
+/-- The names in `text`, each part of one that has dots by itself. -/
+def namesIn (text : String) : Std.HashSet String := Id.run do
+  let mut names : Std.HashSet String := {}
+  let mut name := ""
+  for c in text.toList do
+    if Lean.isIdRest c then
+      name := name.push c
+    else if !name.isEmpty then
+      names := names.insert name
+      name := ""
+  return if name.isEmpty then names else names.insert name
+
+/-- A line that starts at the margin starts a part; what is indented belongs to it. -/
+def topLevelParts (text : String) : Array String := Id.run do
+  let mut parts : Array (List String) := #[]
+  for line in text.splitOn "\n" do
+    let inside := line.isEmpty || line.startsWith " "
+    if inside && !parts.isEmpty then
+      parts := parts.modify (parts.size - 1) (line :: ·)
+    else
+      parts := parts.push [line]
+  return parts.map fun lines => "\n".intercalate lines.reverse
+
+/-- Whether `part` is only attributes, for what comes next. -/
+def onlyAttributes (part : String) : Bool :=
+  part.startsWith "@[" &&
+    !["theorem", "def", "abbrev", "instance", "opaque", "inductive", "structure", "class"].any (namesIn part).contains
+
+def sharedParts (shared : String) : SharedParts := Id.run do
+  let mut always : List String := []
+  let mut plain : Array (String × String) := #[]
+  let mut places : Std.HashMap String (Array Nat) := {}
+  let mut attributeBefore := false
+  for part in topLevelParts shared do
+    let name := (((part.drop "theorem ".length).takeWhile Lean.isIdRest).toString)
+    if part.startsWith "theorem " && !attributeBefore && !name.isEmpty then
+      places := places.insert name ((places.getD name #[]).push plain.size)
+      plain := plain.push (name, part)
+    else
+      always := part :: always
+    attributeBefore := onlyAttributes part
+  return { always := "\n".intercalate always.reverse, plain, places }
+
+/-- These look at every lemma there is. -/
+def looksEverywhere (names : Std.HashSet String) : Bool :=
+  ["exact?", "apply?", "rw?", "try?", "suggestions"].any names.contains
+
+/-- Of the plain lemmas those that `names` have, and those that these name in turn. -/
+partial def plainNamed (parts : SharedParts) (names : Std.HashSet String)
+    (found : Std.HashSet Nat) : Std.HashSet Nat := Id.run do
+  let mut found := found
+  for name in names do
+    for place in parts.places.getD name #[] do
+      if !found.contains place then
+        found := plainNamed parts (namesIn parts.plain[place]!.2) (found.insert place)
+  return found
+
+/-- What of `parts` can matter to a check that consists of `texts`. -/
+def sharedForCheck (parts : SharedParts) (alwaysFound : Std.HashSet Nat) (texts : List String) :
+    List String :=
+  let named := texts.map namesIn
+  let all := named.any looksEverywhere
+  let found := named.foldl (fun found names => plainNamed parts names found) alwaysFound
+  [parts.always,
+   "\n".intercalate ((List.range parts.plain.size).filterMap fun place =>
+     if all || found.contains place then some parts.plain[place]!.2 else none)]
+
+section
+private def before := "def f := 1\n@[simp] theorem auto : f = 1 := rfl\ntheorem a : f = 1 :=\n  rfl\ntheorem b : f = 1 := a"
+private def keyOf (shared check : String) : List String :=
+  let parts := sharedParts shared
+  sharedForCheck parts (plainNamed parts (namesIn parts.always) {}) [check]
+
+-- A new plain lemma is nothing to a check that doesn't name it, wherever it is,
+#guard keyOf before "exact a" == keyOf (before ++ "\ntheorem c : 2 = 2 := rfl") "exact a"
+#guard keyOf before "exact a" == keyOf ("theorem c : 2 = 2 := rfl\n" ++ before) "exact a"
+#guard keyOf (before ++ "\n@[simp] theorem d : f = 1 := by\n  rw [f]") "exact a"
+    == keyOf (before ++ "\n@[simp] theorem d : f = 1 := by\n  rw [f]\ntheorem c : 2 = 2 := rfl") "exact a"
+-- and nor is a changed one.
+#guard keyOf before "exact a" == keyOf (before.replace "theorem b : f = 1" "theorem b : 1 = f") "exact a"
+-- To one that names it, it is, also through another lemma, a dot, or a search for any lemma.
+#guard keyOf before "exact c" != keyOf (before ++ "\ntheorem c : 2 = 2 := rfl") "exact c"
+#guard keyOf before "exact b" != keyOf (before.replace "theorem a : f = 1" "theorem a : 1 = f") "exact b"
+#guard keyOf before "exact X.a.symm" != keyOf (before.replace "  rfl" "  by rfl") "exact X.a.symm"
+#guard keyOf before "exact?" != keyOf (before ++ "\ntheorem c : 2 = 2 := rfl") "exact?"
+-- What matters unnamed is always there: definitions, and lemmas with an attribute, also later on.
+#guard keyOf before "simp" != keyOf (before.replace "f := 1" "f := 2") "simp"
+#guard keyOf before "simp" != keyOf (before.replace "auto : f = 1" "auto : 1 = f") "simp"
+#guard keyOf before "simp" != keyOf (before ++ "\n@[simp]\ntheorem c : 2 = 2 := rfl") "simp"
+#guard keyOf before "simp" != keyOf (before ++ "\nattribute [simp] a") "simp"
+#guard keyOf (before ++ "\nattribute [simp] a") "simp"
+    != keyOf (before.replace "theorem a : f = 1" "theorem a : 1 = f" ++ "\nattribute [simp] a") "simp"
+end
+
+/-- The parts of a prelude are found once. -/
+initialize sharedPartsCache : IO.Ref (Std.HashMap String (SharedParts × Std.HashSet Nat)) ← IO.mkRef {}
+
+def sharedPartsFor (shared : String) : IO (SharedParts × Std.HashSet Nat) := do
+  if let some known := (← sharedPartsCache.get).get? shared then
+    return known
+  let parts := sharedParts shared
+  let result := (parts, plainNamed parts (namesIn parts.always) {})
+  sharedPartsCache.modify (·.insert shared result)
+  return result
 
 def encodeCacheKey (parts : List String) : String :=
   s!"count={parts.length}\n" ++
@@ -561,9 +686,11 @@ unsafe def jankElabHost (request : String) : IO String := do
       if !collidingNs then
         if let some impFp ← importFingerprints imports then
           let preBlocks := blocks.pop.map (·.2)
+          let (sharedParts, alwaysFound) ← sharedPartsFor (sharedOpt.getD "")
+          let texts := preBlocks.toList ++ [canonCheck]
           let key := encodeCacheKey
-            ([diskCacheVersion, Lean.versionString, trustTag, impFp, sharedOpt.getD ""]
-              ++ preBlocks.toList ++ [canonCheck])
+            ([diskCacheVersion, Lean.versionString, trustTag, impFp]
+              ++ sharedForCheck sharedParts alwaysFound texts ++ texts)
           if let some hit ← diskCacheLookup key nsName then
             hostLock.atomically (diskCacheHits.modify (· + 1))
             return hit

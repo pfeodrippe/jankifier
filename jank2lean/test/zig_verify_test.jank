@@ -118,7 +118,7 @@
 (l/defthm zig-step-down-transported-always-follower
   "Transports `zc/z-step-down-always-follower` directly onto the parsed Zig function `zig-step-down`."
   [[st ZNode] [new-term :nat]]
-  (l/given [fits [(<= new-term math/i64-max) "a term that jank can hold"]]
+  (l/given [fits [(<= new-term math/i64-max) "a term is a number that jank can hold, and Zig would take a larger one"]]
     (let [st' (zig-step-down st new-term)]
       (and (= (:term st') new-term)
            (= (:role st') :follower)
@@ -370,7 +370,7 @@
 (l/defthm zig-bump-counter-transported-increments-by-delta-plus-one
   "Transports stateful behavior directly onto the parsed Zig function `zig-bump-counter!`."
   [[w :world] [box [:atom :i32]] [delta :i32]]
-  (l/given [hmem [(l/in-world? w box) "box is allocated in world w"]]
+  (l/given [hmem [(l/in-world? w box) "the function changes this box"]]
     (= (l/deref-in (l/after w (zig-bump-counter! box delta)) box)
        (+ (+ (l/deref-in w box) delta) 1)))
   {:uses [zig-bump-counter-equiv]
@@ -407,6 +407,37 @@
    :throws true
    :mutate (fn [src] (str/replace src "(v < @as(i64, 0))" "(v > @as(i64, 0))"))
    :expect :error})
+
+(defn z-sum-between [from to]
+  (reduce (fn [acc x] (+ acc x)) 5 (range from to)))
+(l/defschema z-sum-between [[from :i64] [to :i64]] :i64)
+
+(zv/defzig-equiv zig-sum-between-equiv
+  "Counting through a `range` is the `reduce` over it."
+  z-sum-between)
+
+(zv/defzig-equiv zig-mutant-counts-from-zero
+  "A loop that always starts at 0 is caught by Lean 4."
+  z-sum-between
+  {:mutate (fn [src] (str/replace src ": i64 = from;" ": i64 = 0;"))
+   :expect :error})
+
+(deftest what-the-checker-refuses-to-read
+  (let [refuses? (fn [f from to why]
+                   (let [right (:zig (zig/emit-zig [f]))
+                         wrong (str/replace right from to)]
+                     (and (not= right wrong)
+                          (try
+                            (zv/synthesize-zig-mirrors! f wrong "__zm_refused" "zig-verify-test")
+                            false
+                            (catch cpp/jank.runtime.object_ref e
+                              (str/includes? (ex-message e) why))))))]
+    (testing "a loop that isn't the one over a range"
+      (is (refuses? 'zig-verify-test/z-sum-between " < __end" " <= __end" "unexpected stmt"))
+      (is (refuses? 'zig-verify-test/z-sum-between " += 1) {" " += 2) {" "unexpected stmt")))
+    (testing "a text for C++ that has no zero at its end, with another length than its own"
+      (is (refuses? 'zig-codegen-test/z-sum-of-bytes "(text).ptr, @as(i64, @intCast((text).len))" "(text).ptr, @as(i64, 9)"
+                    "without its length")))))
 
 (defn z-maybe-bool-branch [b]
   (if b 1 0))
@@ -606,10 +637,29 @@
 (defn z-never-negative? [x] (< (mod x 65536) 0))
 (l/defschema z-never-negative? [[x :i64]] :bool)
 
+(defn z-all-bits? [x] (= x -1))
+(l/defschema z-all-bits? [[x :i64]] :bool)
+(defn z-never-all-bits? [x] (and (= x -1) (= x 0)))
+(l/defschema z-never-all-bits? [[x :i64]] :bool)
+(defn z-least? [x] (= x math/i64-min))
+(l/defschema z-least? [[x :i64]] :bool)
+(defn z-most? [x] (= x math/i64-max))
+(l/defschema z-most? [[x :i64]] :bool)
+(defn z-negated [x] (if (< x -9223372036854775807) x (-' 0 x)))
+(l/defschema z-negated [[x :i64]] :i64)
+
 (def signed-rem-16 "%2 = trunc i64 %0 to i16\n  %3 = srem i16 %2, 37\n  %4 = sext i16 %3 to i64\n  ret i64 %4")
 (def unsigned-rem-16 "%2 = trunc i64 %0 to i16\n  %3 = urem i16 %2, 37\n  %4 = zext i16 %3 to i64\n  ret i64 %4")
 (def sum-8 "%2 = trunc i64 %0 to i8\n  %3 = add i8 %2, 100\n  %4 = sext i8 %3 to i64\n  ret i64 %4")
 (def negative-16 "%2 = trunc i64 %0 to i16\n  %3 = icmp slt i16 %2, 0\n  ret i1 %3")
+(def least ["%2 = icmp eq i64 %0, 9223372036854775808\n  ret i1 %2"
+            "%2 = icmp eq i64 %0, -9223372036854775808\n  ret i1 %2"])
+(def most "%2 = icmp eq i64 %0, 9223372036854775807\n  ret i1 %2")
+;; The same constant, said both ways.
+(def all-bits ["%2 = icmp eq i64 %0, 18446744073709551615\n  ret i1 %2"
+               "%2 = icmp eq i64 %0, -1\n  ret i1 %2"])
+(def times-all-bits ["%2 = udiv i64 %0, 18446744073709551615\n  ret i64 %2"
+                     "%2 = udiv i64 %0, -1\n  ret i64 %2"])
 
 (defn proved-of?
   "Whether the LLVM code `body`, of the type `gives`, is proved to do what the function `f` does."
@@ -677,7 +727,61 @@
       (is (not (proved-of? "zig-verify-test/z-sum-8-that-never-wraps" "i64" sum-8))))
     (testing "a comparison with a sign"
       (is (proved-of? "zig-verify-test/z-negative-16?" "i1" negative-16))
-      (is (not (proved-of? "zig-verify-test/z-never-negative?" "i1" negative-16))))))
+      (is (not (proved-of? "zig-verify-test/z-never-negative?" "i1" negative-16))))
+    (testing "the least and the greatest number of 64 bits"
+      (doseq [code least]
+        (is (proved-of? "zig-verify-test/z-least?" "i1" code))
+        (is (not (proved-of? "zig-verify-test/z-most?" "i1" code))))
+      (is (proved-of? "zig-verify-test/z-most?" "i1" most))
+      (is (not (proved-of? "zig-verify-test/z-least?" "i1" most))))
+    (testing "a constant with all its bits set, with a sign or without"
+      (doseq [code all-bits]
+        (is (proved-of? "zig-verify-test/z-all-bits?" "i1" code))
+        (is (not (proved-of? "zig-verify-test/z-never-all-bits?" "i1" code))))
+      (doseq [code times-all-bits]
+        ;; (x divided by -1, with a sign, is another thing.)
+        (is (not (proved-of? "zig-verify-test/z-negated" "i64" code)))))))
+
+(defn z-hash-step
+  "One step of a hash: what remains of each number is small enough for the product."
+  [h b k]
+  (mod (+' (*' (mod h math/i32-max) (mod k math/i32-max)) (mod b math/i32-max)) math/i32-max))
+(l/defschema z-hash-step [[h :i64] [b :i64] [k :i64]] :i64)
+
+(deftest a-product-of-remainders-is-proved-of-the-machine-code
+  (when (zig/zig-available?)
+    (let [proved-when (fn [change]
+                        (:llvm-proved (lv/verify-llvm-program! ['zig-verify-test/z-hash-step]
+                                                               {:verify-ns "zig-verify-test" :mutate change})))]
+      (is (= ["zig-verify-test/z-hash-step"] (proved-when identity)))
+      (is (empty? (proved-when (fn [ll] (str/replace ll "srem i64 %0, 2147483647" "srem i64 %0, 2147483646"))))))))
+
+(deftest a-switch-may-end-with-a-hint
+  ;; LLVM writes how likely the branches are behind the table, where it knows it.
+  (let [read-with (fn [end]
+                    (:blocks (lv/resolve-ll-fn
+                              (lv/parse-ll-module
+                               (str "define i64 @f(i32 %0) {\n"
+                                    "  switch i32 %0, label %3 [\n"
+                                    "    i32 0, label %2\n"
+                                    "  " end "\n\n"
+                                    "2:\n  ret i64 1\n\n"
+                                    "3:\n  ret i64 2\n}\n"))
+                              "f")))
+        plain (read-with "]")]
+    (is (= ["1" "2" "3"] (mapv :label plain)))
+    (is (= [[0 "2"]] (:cases (:term (first plain)))))
+    (is (= plain (read-with "], !prof !7")))))
+
+(deftest what-cant-be-read-isnt-proved-and-says-so
+  (when (zig/zig-available?)
+    (let [r (lv/verify-llvm-program! ['zig-verify-test/z-signed-rem-16]
+                                     {:verify-ns "zig-verify-test"
+                                      :mutate (fn [ll] (str/replace ll "  ret i64" "  switch i64"))})]
+      (is (not (:ok? r)))
+      (is (= #{"zig-verify-test/z-signed-rem-16" "zig-verify-test/z-low-16"}
+             (set (map :fn (:llvm-failed r)))))
+      (is (empty? (:llvm-proved r))))))
 
 (deftest zig-automatic-llvm-ir-verification-and-mutants
   (when (zig/zig-available?)

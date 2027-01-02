@@ -58,11 +58,14 @@ extern \"C\" long db_nodes_random(long n) { return (long)(arc4random_uniform((ui
 (def quiet {:db.limits/kept-entries 2 :db.limits/most-kept 4 :election-timeout 150
             :raft.io/observer (Listener)})
 
-(defn start! [{:keys [dir] :as place} id known members]
-  (let [its-dir (str dir "/" id)]
-    (when-not (node/made? its-dir)
-      (node/make! id members its-dir))
-    (node/start! id (into {} (map (fn [k] [k (address place k)]) known)) its-dir quiet)))
+(defn start!
+  ([place id known members]
+   (start! place id known members {}))
+  ([{:keys [dir] :as place} id known members opts]
+   (let [its-dir (str dir "/" id)]
+     (when-not (node/made? its-dir)
+       (node/make! id members its-dir))
+     (node/start! id (into {} (map (fn [k] [k (address place k)]) known)) its-dir (merge quiet opts)))))
 
 (defn turns!
   "Let `nodes` run until `(done?)`, at most `n` turns. Whether it came to that."
@@ -78,7 +81,7 @@ extern \"C\" long db_nodes_random(long n) { return (long)(arc4random_uniform((ui
               (recur (dec left))))))
 
 (defn commit! [leader version key value]
-  (server/submit! (:server leader) {:client (str "c-" key "-" version) :request 1 :seen 0
+  (server/submit! (:server leader) {:client (str "c-" key "-" version) :request 1 :seen 0 :until 9223372036854775807
                                     :keys [] :ranges [] :writes {key value}}))
 
 (defn state-of [node]
@@ -91,11 +94,11 @@ extern \"C\" long db_nodes_random(long n) { return (long)(arc4random_uniform((ui
   (boolean (some (fn [node] (and (requests/leader? node) (:ok (ask node)))) nodes)))
 
 (defn leads-again?
-  "Whether `node` leads. Another one that does is asked to hand over."
+  "Whether `node` leads. Another one that does is asked to hand over to it."
   [node nodes]
   (doseq [other nodes]
     (when (and (not= (:id (:server other)) (:id (:server node))) (requests/leader? other))
-      (requests/hand-over! (:server other) (:peer-applied other))))
+      (server/transfer-leadership! (:server other) (:id (:server node)))))
   (requests/leader? node))
 
 (defn nodes-in
@@ -148,6 +151,56 @@ extern \"C\" long db_nodes_random(long n) { return (long)(arc4random_uniform((ui
       (is (turns! all 1000 (fn [] (= [[1 2 3] []] (nodes-in one)))))
       (doseq [n all] (node/stop! n)))))
 
+(deftest a-node-that-was-away-hears-of-a-new-leader
+  (let [place (new-place)
+        ;; Once 4 leads it has to go on: under one that it knows, 3 would hear of 4 anyway.
+        seldom {:election-timeout 2000}
+        one (start! place 1 [1] [1] seldom)]
+    (is (turns! [one] 9000 (fn [] (requests/leader? one))))
+    (let [two (start! place 2 [1 2 3] [] seldom)
+          three (start! place 3 [1 2 3] [] seldom)
+          all [one two three]
+          add (fn [id] (fn [node] (requests/add-node! node id (address place id))))]
+      (is (turns! all 9000 (fn [] (leader-says-ok? all (add 2)))))
+      (is (turns! all 9000 (fn [] (leader-says-ok? all (add 3)))))
+      (is (turns! all 9000 (fn [] (= [[1 2 3] []] (nodes-in three)))))
+      (node/stop! three)
+      (let [four (start! place 4 [1 2 3 4] [] seldom)
+            up [one two four]]
+        (is (turns! up 9000 (fn [] (leader-says-ok? up (add 4)))))
+        (is (turns! up 9000 (fn [] (leads-again? four up))))
+        (let [back (start! place 3 [1 2 3] [] seldom)
+              all [one two back four]]
+          (is (nil? (transport/peer-address (:net back) 4)))
+          (is (turns! all 9000 (fn [] (= [1 2 3 4] (first (nodes-in back))))))
+          (is (= (take 2 (address place 4)) (transport/peer-address (:net back) 4)))
+          (doseq [n all] (node/stop! n)))))))
+
+(deftest a-leader-leaves-though-another-node-is-dead
+  (let [place (new-place)
+        one (start! place 1 [1] [1])]
+    (is (turns! [one] 500 (fn [] (requests/leader? one))))
+    (let [known [1 2 3 4]
+          two (start! place 2 known [])
+          three (start! place 3 known [])
+          four (start! place 4 known [])
+          all [one two three four]]
+      (doseq [id [2 3 4]]
+        (is (turns! all 4000 (fn [] (leader-says-ok? all (fn [node] (requests/add-node! node id (address place id))))))))
+      ;; 2 has the whole log when it dies, and is the first that 1 could hand over to
+      (is (turns! all 4000 (fn [] (and (leads-again? one all)
+                                       (= (core/last-index (:log (state-of one)))
+                                          (core/last-index (:log (state-of two))))))))
+      (node/stop! two)
+      (let [up [one three four]]
+        (is (turns! up 4000 (fn [] (leads-again? one up))))
+        (is (turns! up 4000 (fn []
+                              (requests/remove-node! one 1)
+                              (not (requests/leader? one)))))
+        (is (turns! up 4000 (fn [] (leader-says-ok? up (fn [node] (requests/remove-node! node 1))))))
+        (is (turns! up 4000 (fn [] (= [[2 3 4] []] (nodes-in three) (nodes-in four)))))
+        (doseq [n up] (node/stop! n))))))
+
 (deftest a-node-that-never-came-can-be-taken-back
   (let [place (new-place)
         one (start! place 1 [1] [1])]
@@ -163,7 +216,7 @@ extern \"C\" long db_nodes_random(long n) { return (long)(arc4random_uniform((ui
       (is (= [] (vec (core/learners (state-of again)))))
       (node/stop! again))))
 
-(deftest an-address-that-the-log-lost-is-forgotten
+(deftest an-address-that-the-log-does-not-have-is-forgotten
   (let [place (new-place)
         one (start! place 1 [1] [1])]
     (is (turns! [one] 500 (fn [] (requests/leader? one))))
@@ -187,7 +240,7 @@ extern \"C\" long db_nodes_random(long n) { return (long)(arc4random_uniform((ui
 (defn rows-dir-with! [dir value]
   (let [engine (copy/open! dir {:db.limits/copy-part-size 100})]
     (doseq [i (range 10)]
-      (txn/apply! engine (inc i) {:client "c" :request (inc i) :seen i :keys [] :ranges []
+      (txn/apply! engine (inc i) {:client "c" :request (inc i) :seen i :until 9223372036854775807 :keys [] :ranges []
                                   :writes {(str "k" i) (str/join (repeat 30 value))}}))
     (engine/flush! engine)
     engine))

@@ -43,13 +43,23 @@ Follow these strictly on every change.
 
 - **NEVER narrow a theorem's hypothesis or weaken its postcondition to appease a buggy implementation.** If a proof will not close for arbitrary valid inputs (e.g., node IDs `> 70`, concurrent commit versions `> read-v + 1`, arbitrary plain strings including magic prefixes, same-path DB recreation), **fix the implementation** — never add artificial domain restrictions or drop conjuncts so Lean passes. Every clause promised in a theorem's docstring MUST appear in its conclusion, and validators/guards MUST be proved in both directions (accept AND reject).
 - **Zero-loophole precondition auditability (enforced at macro-expansion time across ALL forms):**
-  - Every `l/given` precondition in EVERY form (`defthm`, `deflemma`, `defsearch`, `defclaim`, nested `l/given`, `prove!`, `try-prove`, `defprop`) MUST explain why it is needed: either inline as `[h [pred "brief phrase why this precondition is needed"]]` (for 1–2 one-off uses) or by calling a documented `l/defprop` (`[h (my-documented-prop x)]`) whose docstring is automatically surfaced in `:givens` and audit output.
+  - Every `l/given` precondition in EVERY form (`defthm`, `deflemma`, `defsearch`, `defclaim`, nested `l/given`, `prove!`, `try-prove`, `defprop`) MUST explain why it is needed: either inline as `[h [pred "the reason"]]` (for 1–2 one-off uses) or by calling a documented `l/defprop` (`[h (my-documented-prop x)]`) whose docstring is automatically surfaced in `:givens` and audit output.
+  - **The text is the reason, never the condition again in words.** It states one plain fact about the system, from which a reader sees what goes wrong when the condition doesn't hold. No filler ("without it", "needed because", "otherwise", "ensures"). When no reason can be found, the precondition isn't needed: take it away and prove the theorem without it.
+
+    | condition | a repeat (wrong) | the reason (right) |
+    |---|---|---|
+    | `(<= 0 done)` | "done is non-negative" | "an application begins with 0 entries done" |
+    | `(l/in? m (s/network nodes))` | "m is present in the network" | "a message that no node sent can say anything" |
+    | `(not= other to)` | "other is a distinct peer" | "the peer that it is for gets the message" |
+    | `(= (:term m1) (:term m2))` | "m1.term equals m2.term" | "each term can have another leader" |
+    | `(l/nodup? peers)` | "peers has no duplicate elements" | "a node that is there twice would be counted twice" |
   - Every `l/defprop` MUST include a non-blank docstring at definition time.
   - Bare top-level `(l/=> P Q)` / `(l/implies P Q)` is **refused** on `defthm`/`deflemma`/`defsearch`/`defclaim`/`try-prove` (peeling outer `let`/`l/given`/`l/forall`); inner `(l/=> ...)` inside `(and ...)` for total case-split specifications remains allowed.
   - **When the same precondition (or bundle) recurs 3+ times, abstract it into a reusable, documented `l/defprop`** instead of duplicating inline strings. Add `{:transparent true}` on lightweight precondition `l/defprop`s (`distinct-ids?`, `fits-i32-len?`, `next-id-fits?`, etc.) so `l/omega`, `l/simp`, `l/rw`, and `l/grind` see through the abstraction automatically while `:givens` and `l/explain` preserve the readable predicate name and docstring.
 - **Standard Lean axioms only** (`[propext, Classical.choice, Quot.sound]`, zero `sorry`) by default.
   - `native_decide` / `bv_decide` are rejected by default (`:reason :axiom-violation`) and allowed only under explicit `{:trust #{:native}}`, which is recorded in `:assumptions`.
 - **Every major proof suite must include mutation / negative tests** (`:error` on buggy mutants or counterexample witnesses) to prove theorems are non-vacuous.
+- **A change of what the translator makes is checked by everyone who uses it:** the suites of `jank2lean/`, `raft/`, `db/` *and* `hitchhikers-guide/`. What didn't change comes from the cache, so the small ones cost little. The guide's chapters 9 and 10 once stopped being provable and nobody saw it, because only the other three were run.
 - **A theorem's steps call what the program calls.** Not a function written for the proof that does the same, and not another one in `src/` that the program never calls: `(l/reached-from 'raft.cli/run-node!)` says which it can. A restart written by hand hid that a crashed leader still led, and the "whole system" theorems checked tokens with a function that no node calls. Only what has no jank code (network, clock, disk, C calls) may be a model, and the docstring says which.
 - **Put a known mistake into the real function with `l/defmutant`**, next to the theorem that must notice it, not into a copy of the function: a copy says nothing of what the real one's theorems notice. After fixing a bug, add the bug as a mutant. One that nothing notices yet is `:expect :missed`, and its docstring says why.
 - **Prove cross-module seams and expand the model whenever a bug sits outside it.** Whenever a bug is discovered outside existing proofs (e.g. an RPC constructor rejected by a wire filter, a constant mismatch across files, a C++/jank resource ownership bug, a server-wiring gap, or an OS/socket option flag like `SO_NOSIGPIPE`), expand the model to cover that boundary and add a **cross-module or C++ theorem + negative mutant** so that bug class can never recur.
@@ -62,7 +72,7 @@ Follow these strictly on every change.
 ## 5. Practical Lean 4 / `jank2lean` gotchas
 
 - **The Lean version is the one in `lean-toolchain`**, and elan installs it. `build-bridge.sh` rebuilds the bridge by itself when Lean, jank, `kernel.cpp` or `JankHost.lean` changes.
-- **Run `../jank2lean/tools/prove-all.sh --jobs 6` in the project** (in all three after changing `jank2lean/src`) for full verification (uses the content-addressed on-disk check cache in `target/lean-cache` and cleans `/tmp/raft-*` automatically).
+- **Run `../jank2lean/tools/prove-all.sh --jobs 6` in the project** (in all three after changing `jank2lean/src`) for full verification (uses the content-addressed on-disk check cache in `target/lean-cache`, where a check depends on the definitions and automatic lemmas of the prelude and on the plain lemmas that it names, so a new plain lemma rechecks nothing, and cleans `/tmp/raft-*` automatically).
 - **Never leak `/tmp/raft-*` scratch directories** or leave large build caches around; check disk space if builds fail.
 - **Never file upstream issues to `jank-lang/jank`** — document jank compiler/runtime findings in `jank2lean/UPSTREAM.md` only.
 - **Push only to `origin/lean-kernel/sound-fast-general`** unless explicitly instructed otherwise.

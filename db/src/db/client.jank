@@ -17,7 +17,8 @@
 
   A connection is used by one thread."
   (:refer-clojure :exclude [get])
-  (:require [db.lease :as lease]
+  (:require [jankifier.math :as math]
+            [db.lease :as lease]
             [db.ranges :as ranges]
             [raft.bin :as bin]
             [raft.links :as links]))
@@ -253,15 +254,23 @@
 ;; Inside of a transaction
 ;; ---------------------------------------------------------------------------
 
+(defn has-read!
+  "Remember that `tx` has read `key`, which has the stored bytes `raw`, and until when they say
+  the same."
+  [tx key raw]
+  (swap! (:keys tx) conj key)
+  (swap! (:until tx) min (lease/holds-until raw (:version tx)))
+  nil)
+
 (defn raw-get
   "Raw stored bytes of `key` inside `tx` (without unescaping plain `\"P1:\"` envelopes)."
   [tx key]
   (let [mine (clojure.core/get (deref (:writes tx)) key)]
     (if (some? mine)
       (when (not= mine "") mine)
-      (do
-        (swap! (:keys tx) conj key)
-        (:value (told! (ask-read! (:conn tx) {:ask :read :version (:version tx) :key key})))))))
+      (let [raw (:value (told! (ask-read! (:conn tx) {:ask :read :version (:version tx) :key key})))]
+        (has-read! tx key raw)
+        raw))))
 
 (defn get
   "The value of `key`, or nil: resolves active leases and hides expired leases via
@@ -288,6 +297,7 @@
   "`found` and all that the database has from `from` on and before `end`."
   [tx found from end]
   (let [part (told! (ask-read! (:conn tx) {:ask :scan :version (:version tx) :from from :end end}))
+        _ (swap! (:until tx) min (:until part))
         found (reduce (fn [m [key value]] (assoc m key value)) found (:found part))]
     (if (nil? (:next part))
       found
@@ -388,6 +398,7 @@
                   (:version (told! (ask! conn {:ask :begin}))))]
     {:conn conn
      :version version
+     :until (atom math/i64-max)
      :keys (atom #{})
      :ranges (atom [])
      :writes (atom {})}))
@@ -399,6 +410,7 @@
         txn {:client (:name conn)
              :request (swap! (:request conn) inc)
              :seen (:version tx)
+             :until (deref (:until tx))
              :keys (vec (deref (:keys tx)))
              :ranges (deref (:ranges tx))
              :writes (deref (:writes tx))}]

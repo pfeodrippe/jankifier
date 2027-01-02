@@ -1,0 +1,83 @@
+(ns db.pages-test
+  "Pages of a range, one after the other, from either end, next to a plain map: every key that
+  users see has to be in one of them, once and in order, and each page has to fit into a message."
+  (:require [clojure.test :refer [deftest is testing]]
+            [db.engine :as engine]
+            [db.lease :as lease]
+            [db.pages :as pages]
+            [db.txn :as txn]
+            [raft.bin :as bin]
+            [raft.wire :as wire]))
+
+(cpp/raw "#include <cstdlib>
+extern \"C\" long db_pages_test_random(long n) { return (long)(arc4random_uniform((uint32_t)n)); }")
+
+(defn new-dir [] (str "/tmp/jank-db-pages-" (cpp/db_pages_test_random 1000000000)))
+
+(defn write! [e version writes]
+  (txn/apply! e version {:client "c" :request version :seen (dec version) :until 9223372036854775807
+                         :keys [] :ranges [] :writes writes}))
+
+(defn all-pages
+  "All pages of `[from, end)`, as a client asks for them: each from where the last one says."
+  [e from end version opts]
+  (loop [from from end end pages []]
+    (let [page (pages/page! e from end version opts)
+          pages (conj pages page)]
+      (cond
+        (nil? (:next page)) pages
+        (> (count pages) 2000) (conj pages :no-end)
+        (:reverse? opts) (recur from (:next page) pages)
+        :else (recur (:next page) end pages)))))
+
+(defn small-value [n version] (str "value " n " of " version))
+
+(defn key-of [n] (str "key/" (+ 1000 n)))
+
+(defn opened
+  "An engine with 400 keys in several files and in memory, every seventh deleted again."
+  []
+  (let [e (engine/open! (new-dir) {:db.limits/max-recent 4000})]
+    (doseq [version (range 1 401)]
+      (let [n (mod (* 7 version) 400)]
+        (write! e version {(key-of n) (small-value n version)})
+        (engine/tidy! e)))
+    (doseq [version (range 401 458)]
+      (write! e version {(key-of (* 7 (- version 401))) ""}))
+    e))
+
+(defn seen
+  "What users see of `[from, end)`, by reading every key."
+  [e from end version]
+  (vec (for [n (range 400)
+             :let [key (key-of n)
+                   stored (txn/read! e key version)
+                   value (when stored (lease/visible-value stored version))]
+             :when (and value (not (neg? (compare key from))) (or (nil? end) (neg? (compare key end))))]
+         [key value])))
+
+(deftest pages-have-everything-once
+  (let [e (opened)]
+    (is (pos? (count (:runs (deref (:state e))))))
+    (doseq [[from end] [["" nil] ["key/1100" "key/1300"] ["key/1007" "key/1008"] ["x" nil] ["key/1390" nil]]
+            limit [nil 1 7 1000]
+            keys-only? [false true]]
+      (let [want (mapv (fn [[key value]] [key (if keys-only? "" value)]) (seen e from end 457))
+            forward (all-pages e from end 457 {:limit limit :reverse? false :keys-only? keys-only?})
+            backward (all-pages e from end 457 {:limit limit :reverse? true :keys-only? keys-only?})]
+        (is (= want (vec (mapcat :found forward))))
+        (is (= (vec (reverse want)) (vec (mapcat :found backward))))
+        (when limit
+          (is (every? (fn [page] (<= (count (:found page)) limit)) (into forward backward))))))
+    (testing "a page from the end doesn't begin at the start of the range"
+      (is (not= "" (pages/near-the-end (:runs (deref (:state e))) "" nil))))))
+
+(deftest pages-fit-into-a-message
+  (let [e (engine/open! (new-dir))
+        large (apply str (repeat 300000 "x"))]
+    (doseq [n (range 1 11)]
+      (write! e n {(str "key/" (+ 10 n)) large}))
+    (doseq [reverse? [false true]]
+      (let [pages (all-pages e "" nil 10 {:limit nil :reverse? reverse? :keys-only? false})]
+        (is (= 10 (count (mapcat :found pages))))
+        (is (every? (fn [page] (< (bin/size page) (wire/max-frame-bytes))) pages))))))

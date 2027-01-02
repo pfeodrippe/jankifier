@@ -47,6 +47,7 @@
    [:nodes [:vec :i32]]
    [:found [:vec [:pair :string :string]]]
    [:next [:maybe :string]]
+   [:until :i64]
    [:id :i32]
    [:role :keyword]
    [:term :i64]
@@ -106,8 +107,8 @@
   "Whenever `ask-once!` returns nil (timeout or failed link), it hangs up and clears `:link`
   to nil so no late reply on the old socket can ever be read for a later request."
   [[w :world] [conn ClientConn] [request :any] [ms :i64]]
-  (l/given [back [(l/returns? w (client/ask-once! conn request ms)) "ask-once! returned without throwing"]
-            no-reply [(= (l/result w (client/ask-once! conn request ms)) nil) "no reply arrived before timeout or link failure"]]
+  (l/given [back [(l/returns? w (client/ask-once! conn request ms)) "an error that is thrown gives the caller no answer at all"]
+            no-reply [(= (l/result w (client/ask-once! conn request ms)) nil) "after an answer the link stays open for the next request"]]
     (= (l/deref-in (l/after w (client/ask-once! conn request ms)) (:link conn)) nil))
   {:effects #{:throw :uncaught :try}
    :proof [(l/if [got (l/returns? w (client/wait-for-reply! conn request ms))]
@@ -136,8 +137,8 @@
 
 (l/deflemma mod-bounds
   [[a :i64] [b :i64]]
-  (l/given [ha [(<= 0 a) "a is non-negative"]
-            hb [(< 0 b) "b is strictly positive"]]
+  (l/given [ha [(<= 0 a) "`mod` of a number below 0 is another case, and no round is below 0"]
+            hb [(< 0 b) "there is no remainder by 0"]]
     (and (<= 0 (mod a b))
          (< (mod a b) b)))
   {:proof [(l/simp [mod])
@@ -277,9 +278,9 @@
   [[all [:vec [:pair :string :i32]]] [now [:pair :string :i32]] [round :i64]
    [hint [:pair :string :i32]]]
   (and (= (client/next-address all now round nil)
-          (nth all (l/nat (mod round (count all)))))
+          (nth all (mod round (count all))))
        (= (client/next-address all now round (l/some-val now))
-          (nth all (l/nat (mod round (count all)))))
+          (nth all (mod round (count all))))
        (l/=> (not= hint now)
              (= (client/next-address all now round (l/some-val hint)) hint)))
   {:proof [(l/refine
@@ -292,7 +293,7 @@
   nil (e.g., after an off-list dead leader failed to connect), `:round` strictly advances
   instead of resetting back to the first address."
   [[w :world] [conn ClientConn] [address [:maybe [:pair :string :i32]]]]
-  (l/given [round-live [(l/in-world? w (:round conn)) "client round-robin counter atom is allocated in world w"]]
+  (l/given [round-live [(l/in-world? w (:round conn)) "the place in the list is kept in this atom, and only an atom that exists has a value"]]
     (and (= (l/deref-in (l/after w (client/turn-to! conn address)) (:link conn)) nil)
          (l/=> (= address nil)
                (= (l/deref-in (l/after w (client/turn-to! conn address)) (:round conn))
@@ -371,28 +372,30 @@
     (and falls back cleanly to `leader` on a single-node cluster)."
   [[all [:vec [:pair :string :i32]]] [leader [:pair :string :i32]]
    [f1 [:pair :string :i32]] [f2 [:pair :string :i32]] [round :i64]]
-  (l/given [nonempty [(not (empty? all)) "cluster address list is non-empty"]
-            d1 [(not= f1 leader) "f1 is a follower distinct from leader"]
-            d2 [(not= f2 leader) "f2 is a follower distinct from leader"]]
+  (l/given [nonempty [(not (empty? all)) "a client without addresses has nobody to ask"]
+            d1 [(not= f1 leader) "the leader itself is no follower"]
+            d2 [(not= f2 leader) "the leader itself is no follower"]]
     (and (= (client/pick-read-address all leader :leader round) leader)
          (= (client/pick-read-address all leader :any round)
-            (nth all (l/nat (mod (max 0 round) (count all)))))
+            (nth all (mod (max 0 round) (count all))))
          (= (client/pick-read-address [leader] leader :follower round) leader)
          (not= (client/pick-read-address [leader f1 f2] leader :follower round) leader)
          (or (= (client/pick-read-address [leader f1 f2] leader :follower round) f1)
              (= (client/pick-read-address [leader f1 f2] leader :follower round) f2))))
-  {:proof [(l/have h0 (<= 0 (mod (max 0 round) 2)) :by [(l/simp [mod Int/floor-mod-is-mod]) l/omega])
+  {:proof [(l/have turn := (l/position-from-0 (mod (max 0 round) 2)
+                                              (by (l/simp [mod Int/floor-mod-is-mod]) l/omega)))
+           (l/have h0 (<= 0 (mod (max 0 round) 2)) :by [(l/simp [mod Int/floor-mod-is-mod]) l/omega])
            (l/have h1 (< (mod (max 0 round) 2) 2) :by [(l/simp [mod Int/floor-mod-is-mod]) l/omega])
            (l/refine
              [(by (l/simp [client/pick-read-address nonempty]))
               (by (l/simp [client/pick-read-address nonempty]))
               (by (l/simp [client/pick-read-address]))
-              (by (l/simp [client/pick-read-address d1 d2])
+              (by (l/simp [client/pick-read-address d1 d2 turn])
                   (l/if [z (= (l/nat (mod (max 0 round) 2)) 0)]
                     [(l/simp [z d1])]
                     [(l/have o (= (l/nat (mod (max 0 round) 2)) 1) :by [l/omega])
                      (l/simp [o d2])]))
-              (by (l/simp [client/pick-read-address d1 d2])
+              (by (l/simp [client/pick-read-address d1 d2 turn])
                   (l/if [z (= (l/nat (mod (max 0 round) 2)) 0)]
                     [(l/simp [z])]
                     [(l/have o (= (l/nat (mod (max 0 round) 2)) 1) :by [l/omega])

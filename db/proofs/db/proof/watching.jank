@@ -7,6 +7,7 @@
             [db.watch :as watch]
             [jank2lean :as l :refer [<- by ?_]]
             [lean.and :as And]
+            [lean.bool :as Bool]
             [lean.core :as lean :refer [Int]]
             [lean.eq :as Eq]
             [lean.iff :as Iff]
@@ -35,8 +36,8 @@
 (l/deflemma a-page-ends-with-a-version
   "A page has all events up to its newest version, and no other."
   [[ordered [:vec WatchEvent]] [cap :i64] [from Int]]
-  (l/given [room [(<= 1 cap) "a page has room for one event"]
-            newer [(l/forall [ev :in ordered] (< from (:version ev))) "all events are newer than where one asks from"]]
+  (l/given [room [(<= 1 cap) "a page is cut at its event number `cap`, and there is no event number 0"]
+            newer [(l/forall [ev :in ordered] (< from (:version ev))) "an empty page ends at `from`, and an event up to there would be missing from it"]]
     (= (watch/take-whole-versions ordered cap)
        (filterv (fn [ev] (<= (:version ev) (watch/max-version-of (watch/take-whole-versions ordered cap) from)))
                 ordered)))
@@ -62,7 +63,7 @@
 
 (l/deflemma a-page-is-shorter-when-there-are-later-ones
   [[ordered [:vec WatchEvent]] [page [:vec WatchEvent]] [end Int]]
-  (l/given [is [(= page (filterv (fn [ev] (<= (:version ev) end)) ordered)) "the page has all up to the version end"]]
+  (l/given [is [(= page (filterv (fn [ev] (<= (:version ev) end)) ordered)) "only the page that was cut by version lacks exactly the later events"]]
     (l/iff (< (count page) (count ordered))
            (l/exists [ev :in ordered] (< end (:version ev)))))
   {:proof [(l/rw [is List/shorter-when-one-is-left-out])
@@ -73,7 +74,7 @@
   misses none and hears none twice. When there are events, a page has some, so everybody gets on.
   `:has-more?` says whether there are later ones."
   [[events [:vec WatchEvent]] [from :i64] [limit :i64]]
-  (l/given [newer [(l/forall [ev :in events] (< from (:version ev))) "all events are newer than where one asks from"]]
+  (l/given [newer [(l/forall [ev :in events] (< from (:version ev))) "an empty page says to go on from `from`, and who does that never hears of an older event"]]
     (l/let [page (watch/finish-changes-since events from limit)]
       (and (<= from (:next-version page))
            (l/forall [ev WatchEvent]
@@ -87,8 +88,9 @@
              :by [(l/intro ev) (l/simp [watch/sort-events (erg/sort-events-mem-iff events [] ev)])])
            (l/have newer-too (l/forall [ev :in (watch/sort-events events)] (< from (:version ev)))
              :by [(l/intro ev there) (l/exact (newer ev (Iff/mp (same ev) there)))])
-           (l/have is := (a-page-ends-with-a-version (watch/sort-events events) (max 1 limit) (by l/omega) from (by l/omega) newer-too))
-           (l/obtain [_ gets-on] := (erg/watch-take-whole-versions-never-splits-a-version (watch/sort-events events) (max 1 limit) (by l/omega) (by l/omega)))
+           (l/have room := (erg/there-is-room-for-an-event (watch/sort-events events) limit (by l/omega)))
+           (l/have is := (a-page-ends-with-a-version (watch/sort-events events) (watch/room-for (watch/sort-events events) limit) (by l/omega) from (by l/omega) newer-too))
+           (l/obtain [_ gets-on] := (erg/watch-take-whole-versions-never-splits-a-version (watch/sort-events events) (watch/room-for (watch/sort-events events) limit) (by l/omega) (by l/omega)))
            (l/refine
              [(by (l/simp [page watch/finish-changes-since])
                   (l/exact (erg/max-version-ge-fallback _ [from true])))
@@ -109,6 +111,90 @@
                   (l/have fewer := (a-page-is-shorter-when-there-are-later-ones _ _ _ is))
                   (l/simp [same] :at fewer)
                   (l/exact fewer))])]})
+
+;; ---------------------------------------------------------------------------
+;; Their order
+;; ---------------------------------------------------------------------------
+
+(l/defprop in-their-order?
+  "No change is behind one that came later: the versions go up, and the keys in each version."
+  [[events [:vec WatchEvent]]]
+  (l/pairwise? [a b] (= (watch/event-before? b a) false) events))
+
+(l/deflemma what-comes-first
+  [[a WatchEvent] [b WatchEvent]]
+  (l/iff (= (watch/event-before? a b) true)
+         (or (< (:version a) (:version b))
+             (and (= (:version a) (:version b)) (neg? (compare (:key a) (:key b))))))
+  {:proof [(l/simp [watch/event-before?])]})
+
+(l/deflemma it-is-not-before-what-is-before-it
+  [[a WatchEvent] [b WatchEvent]]
+  (l/given [ab [(= (watch/event-before? a b) true) "only the later of two events is sure not to come first"]]
+    (= (watch/event-before? b a) false))
+  {:proof [(l/if [later (= (watch/event-before? b a) true)]
+             [(l/simp :only [what-comes-first] :at [ab later])
+              (l/simp :at [ab later])
+              l/grind]
+             [(l/exact (Bool/not-true-is-false later))])]})
+
+(l/deflemma what-is-before-one-is-before-the-next
+  "What comes before `b` comes before all that `b` isn't behind."
+  [[a WatchEvent] [b WatchEvent] [c WatchEvent]]
+  (l/given [ab [(= (watch/event-before? a b) true) "`b` links the two: nothing is known of `a` and `c` directly"]
+            not-cb [(= (watch/event-before? c b) false) "an event that comes before `b` can come before `a` too"]]
+    (= (watch/event-before? c a) false))
+  {:proof [(l/if [ca (= (watch/event-before? c a) true)]
+             [(l/have cb (= (watch/event-before? c b) true)
+                :by [(l/simp :only [what-comes-first] :at [ab ca ⊢])
+                     (l/simp :at [ab ca ⊢])
+                     l/grind])
+              (l/simp [cb] :at not-cb)]
+             [(l/exact (Bool/not-true-is-false ca))])]})
+
+(l/deflemma a-new-one-gets-its-place
+  [[events [:vec WatchEvent]] [ev WatchEvent]]
+  (l/given [ordered (in-their-order? events)]
+    (in-their-order? (watch/insert-event-sorted events ev)))
+  {:proof [(l/simp :only [in-their-order?] :at [ordered ⊢])
+           (l/unfold watch/insert-event-sorted)
+           (l/simp :only [List/pairwise-append List/mem-filter List/mem-append List/mem-singleton])
+           (l/refine [[(List/pairwise-sublist List/filter-sublist ordered) (by (l/simp)) (fn [a [_ first] b is] ?_)]
+                      (List/pairwise-sublist List/filter-sublist ordered)
+                      (fn [a earlier b [_ behind]] ?_)])
+           [(l/rw [is])
+            (l/exact (it-is-not-before-what-is-before-it a ev first))]
+           [(l/simp :at behind)
+            (l/rcases earlier [[_ first] is])
+            [(l/exact (what-is-before-one-is-before-the-next a ev b first behind))]
+            [(l/rw [is]) (l/exact behind)]]]})
+
+(l/deflemma each-in-its-place
+  [[events [:vec WatchEvent]] [done [:vec WatchEvent]]]
+  (l/given [ordered (in-their-order? done)]
+    (in-their-order? (reduce watch/insert-event-sorted done events)))
+  {:proof [(l/induction events :generalizing [done] :ih ih
+             [] [(l/exact ordered)]
+             [e & more] [(l/simp)
+                         (l/exact (ih _ (a-new-one-gets-its-place done e ordered)))])]})
+
+(l/deflemma a-page-keeps-the-order
+  [[ordered [:vec WatchEvent]] [cap :i64]]
+  (l/given [in-order (in-their-order? ordered)]
+    (in-their-order? (watch/take-whole-versions ordered cap)))
+  {:proof [(l/obtain [in-it? is] := (a-page-is-some-of-them ordered cap (by l/omega)))
+           (l/rw [is])
+           (l/exact (List/pairwise-sublist List/filter-sublist in-order))]})
+
+(l/defthm changes-come-in-their-order
+  "Who watches gets the changes of a page in the order in which they happened, those of one
+  version by their keys, wherever they were found."
+  [[rows [:vec Row]] [from :i64] [prefix :string] [limit :i64] [up-to :i64]]
+  (in-their-order? (:events (watch/changes-since rows from prefix limit up-to)))
+  {:proof [(l/have room := (erg/there-is-room-for-an-event (watch/sort-events (watch/all-changes rows from prefix up-to)) limit (by l/omega)))
+           (l/simp :only [watch/changes-since watch/finish-changes-since])
+           (l/exact (a-page-keeps-the-order _ _ (by l/omega)
+                      (each-in-its-place (watch/all-changes rows from prefix up-to) [] (by (l/simp [in-their-order?])))))]})
 
 ;; ---------------------------------------------------------------------------
 ;; What a reader sees, and what one knows who follows
@@ -155,7 +241,7 @@
 
 (l/deflemma its-row-key
   [[row Row] [key :string]]
-  (l/given [its [(= (:key row) (str "k" key)) "the row is of the user's key"]]
+  (l/given [its [(= (:key row) (str "k" key)) "the database keeps rows of its own next to those of the users, and only the users' begin with \"k\""]]
     (and (= (watch/user-row? row) true)
          (= (watch/strip-user-key (:key row)) key)))
   {:proof [(l/simp [watch/user-row? watch/strip-user-key its subs])
@@ -167,8 +253,8 @@
 
 (l/deflemma whose-row-it-is
   [[row Row] [key :string]]
-  (l/given [users [(= (watch/user-row? row) true) "the row is of a user's key"]
-            its [(= (watch/strip-user-key (:key row)) key) "that key is it"]]
+  (l/given [users [(= (watch/user-row? row) true) "the first letter is cut off unseen, so a row of the database itself can leave the same key"]
+            its [(= (watch/strip-user-key (:key row)) key) "the key of the row is what this theorem finds out, and this is all that is known of it"]]
     (= (:key row) (str "k" key)))
   {:proof [(l/simp [watch/user-row? watch/strip-user-key subs] :at [users its])
            (l/obtain [some first-is] := users)
@@ -184,11 +270,11 @@
 (l/deflemma a-row-has-an-event
   "What was written since `from` is among the changes."
   [[rows [:vec Row]] [from :i64] [prefix :string] [up-to :i64] [key :string] [row Row]]
-  (l/given [there [(l/in? row rows) "row is one of rows"]
-            its [(= (:key row) (str "k" key)) "it is of the user's key"]
-            asked [(= (watch/starts-with-prefix? key prefix) true) "one asks for this key"]
-            after [(< from (:version row)) "it is newer than from"]
-            until [(<= (:version row) up-to) "it is there by up-to"]]
+  (l/given [there [(l/in? row rows) "only what is in the database can be told"]
+            its [(= (:key row) (str "k" key)) "rows that the database keeps for itself are told to nobody"]
+            asked [(= (watch/starts-with-prefix? key prefix) true) "who follows a prefix hears nothing of other keys"]
+            after [(< from (:version row)) "whoever asks from `from` on knows the older ones already"]
+            until [(<= (:version row) up-to) "a node tells only what it has applied"]]
     (and (l/in? (watch/row->event row) (watch/all-changes rows from prefix up-to))
          (= (:key (watch/row->event row)) key)
          (= (:version (watch/row->event row)) (:version row))
@@ -206,14 +292,14 @@
 (l/deflemma an-end-has-an-event
   "When a lease runs out, and its key has no newer row until then, that is among the changes."
   [[rows [:vec Row]] [from :i64] [prefix :string] [up-to :i64] [key :string] [row Row]]
-  (l/given [there [(l/in? row rows) "row is one of rows"]
-            its [(= (:key row) (str "k" key)) "it is of the user's key"]
-            asked [(= (watch/starts-with-prefix? key prefix) true) "one asks for this key"]
-            leased [(= (lease/leased-bytes? (:value row)) true) "its value is a lease"]
-            after [(< from (lease/decode-expires-at (:value row))) "it runs out after from"]
-            began [(< (:version row) (lease/decode-expires-at (:value row))) "it began before that"]
-            until [(<= (lease/decode-expires-at (:value row)) up-to) "it ran out by up-to"]
-            newest [(newest? rows row (lease/decode-expires-at (:value row))) "its key has no newer row until then"]]
+  (l/given [there [(l/in? row rows) "only leases that are in the database are looked through"]
+            its [(= (:key row) (str "k" key)) "rows that the database keeps for itself are told to nobody"]
+            asked [(= (watch/starts-with-prefix? key prefix) true) "who follows a prefix hears nothing of other keys"]
+            leased [(= (lease/leased-bytes? (:value row)) true) "a plain value never runs out"]
+            after [(< from (lease/decode-expires-at (:value row))) "whoever asks from `from` on knows of the earlier ends already"]
+            began [(< (:version row) (lease/decode-expires-at (:value row))) "a lease that had run out when it was written never gave its key a value, so nothing ends"]
+            until [(<= (lease/decode-expires-at (:value row)) up-to) "the end is told by nodes that have got that far"]
+            newest [(newest? rows row (lease/decode-expires-at (:value row))) "a newer row replaces the lease, and its end changes nothing for a reader"]]
     (l/in? {:key key :value "" :version (lease/decode-expires-at (:value row)) :deleted? true}
            (watch/all-changes rows from prefix up-to)))
   {:proof [(l/obtain [users is] := (its-row-key row key its))
@@ -233,7 +319,7 @@
 (l/deflemma where-a-change-comes-from
   "Each change is a row that was written, or a lease that ran out."
   [[rows [:vec Row]] [from :i64] [prefix :string] [up-to :i64] [ev WatchEvent]]
-  (l/given [in-all [(l/in? ev (watch/all-changes rows from prefix up-to)) "ev is one of the changes"]]
+  (l/given [in-all [(l/in? ev (watch/all-changes rows from prefix up-to)) "an event that somebody made up comes from no row"]]
     (l/exists [row Row]
       (and (l/in? row rows)
            (= (:key row) (str "k" (:key ev)))
@@ -261,7 +347,7 @@
 (l/deflemma nothing-newer
   "What `written-again?` denies."
   [[rows [:vec Row]] [row Row] [version :i64]]
-  (l/given [none [(= (watch/written-again? rows row version) false) "it wasn't written again"]]
+  (l/given [none [(= (watch/written-again? rows row version) false) "a key that was written again has a newer row"]]
     (l/forall [other :in rows]
       (l/=> (= (:key other) (:key row)) (<= (:version other) version) (<= (:version other) (:version row)))))
   {:proof [(l/intro other there same until-then)
@@ -273,7 +359,7 @@
 
 (l/deflemma a-value-stays-until-its-lease-runs-out
   [[raw :string] [early :i64] [late :i64]]
-  (l/given [order [(<= early late) "late isn't before early"]]
+  (l/given [order [(<= early late) "going back in time, a value that had run out is there again"]]
     (or (= (lease/visible-value (l/some-val raw) late) (lease/visible-value (l/some-val raw) early))
         (and (= (lease/leased-bytes? raw) true)
              (< early (lease/decode-expires-at raw))
@@ -290,8 +376,8 @@
 
 (l/deflemma an-ended-lease-has-no-value
   [[raw :string] [version :i64]]
-  (l/given [leased [(= (lease/leased-bytes? raw) true) "it is a lease"]
-            ended [(<= (lease/decode-expires-at raw) version) "that ran out"]]
+  (l/given [leased [(= (lease/leased-bytes? raw) true) "a plain value is there for good"]
+            ended [(<= (lease/decode-expires-at raw) version) "until then a reader gets the value"]]
     (= (lease/visible-value (l/some-val raw) version) nil))
   {:proof [(l/have not-alive (not (< version (lease/decode-expires-at raw))) :by [l/omega])
            (l/simp [lease/visible-value lease/value-at lease/alive? leased not-alive])]})
@@ -299,9 +385,9 @@
 (l/deflemma who-hears-all-knows
   [[rows [:vec Row]] [from :i64] [prefix :string] [up-to :i64] [version :i64] [key :string]
    [before [:maybe :string]] [value [:maybe :string]]]
-  (l/given [asked [(= (watch/starts-with-prefix? key prefix) true) "one asks for this key"]
-            from-there [(<= from version) "version isn't before from"]
-            until [(<= version up-to) "and there by up-to"]
+  (l/given [asked [(= (watch/starts-with-prefix? key prefix) true) "who follows a prefix hears nothing of other keys"]
+            from-there [(<= from version) "the changes begin at `from` and say nothing of what was before"]
+            until [(<= version up-to) "later changes aren't among them yet"]
             before-is (sees? rows (str "k" key) from before)
             value-is (knows? (watch/all-changes rows from prefix up-to) key version before value)]
     (sees? rows (str "k" key) version value))
@@ -377,10 +463,10 @@
   "To hear a page is as good as to hear all, up to where it ends, or to `up-to` when it is the last."
   [[events [:vec WatchEvent]] [from :i64] [limit :i64] [version Int] [key :string]
    [before [:maybe :string]] [value [:maybe :string]]]
-  (l/given [newer [(l/forall [ev :in events] (< from (:version ev))) "all events are newer than where one asks from"]
+  (l/given [newer [(l/forall [ev :in events] (< from (:version ev))) "an empty page says to go on from `from`, and who does that never hears of an older event"]
             heard [(or (<= version (:next-version (watch/finish-changes-since events from limit)))
                        (= (:has-more? (watch/finish-changes-since events from limit)) false))
-                   "the page goes up to version, or is the last"]
+                   "what comes after the end of a page is on the next one"]
             value-is (knows? (:events (watch/finish-changes-since events from limit)) key version before value)]
     (knows? events key version before value))
   {:proof
@@ -425,11 +511,11 @@
   [[rows [:vec Row]] [from :i64] [prefix :string] [limit :i64] [up-to :i64] [version :i64] [key :string]
    [before [:maybe :string]] [value [:maybe :string]]]
   (l/let [page (watch/changes-since rows from prefix limit up-to)]
-    (l/given [asked [(= (watch/starts-with-prefix? key prefix) true) "one asks for this key"]
-              from-there [(<= from version) "version isn't before from"]
-              until [(<= version up-to) "nor behind what this node has"]
+    (l/given [asked [(= (watch/starts-with-prefix? key prefix) true) "who follows a prefix hears nothing of other keys"]
+              from-there [(<= from version) "the changes begin at `from` and say nothing of what was before"]
+              until [(<= version up-to) "this node doesn't have later versions yet"]
               heard [(or (<= version (:next-version page)) (= (:has-more? page) false))
-                     "the page goes up to version, or is the last"]
+                     "what comes after the end of a page is on the next one"]
               before-is (sees? rows (str "k" key) from before)
               value-is (knows? (:events page) key version before value)]
       (sees? rows (str "k" key) version value)))
@@ -448,6 +534,7 @@
          (<= (:version ev) up-to)))
   {:proof [(l/intro ev there)
            (l/simp [watch/changes-since watch/finish-changes-since] :at there)
+           (l/have room := (erg/there-is-room-for-an-event (watch/sort-events (watch/all-changes rows from prefix up-to)) limit (by l/omega)))
            (l/have in-all := (Iff/mp (erg/sort-events-mem-iff _ [] ev) (erg/take-whole-versions-subset _ _ (by l/omega) ev there)))
            (l/simp [watch/all-changes watch/expired-lease-events] :at in-all)
            (l/rcases in-all [[row [[there asked until] is]] [row [[there users asked ends] is]]])
@@ -467,10 +554,22 @@
   {(> (count ordered) (count page)) false}
   {:noticed-by [a-page-is-all-up-to-its-end who-follows-the-changes-knows-what-a-reader-sees]})
 
+(l/defmutant changes-come-as-they-were-found
+  "A change that is in a file comes behind a later one that is still in memory."
+  watch/sort-events
+  {(reduce insert-event-sorted [] events) events}
+  {:noticed-by [changes-come-in-their-order]})
+
+(l/defmutant keys-have-no-order
+  "Two changes of one version come as they were found."
+  watch/event-before?
+  {(neg? (compare (:key a) (:key b))) false}
+  {:noticed-by [what-comes-first]})
+
 (l/defmutant watch-drops-all-events
   "An empty page: nobody hears of anything."
   watch/finish-changes-since
-  {(take-whole-versions ordered cap) (vec (take 0 ordered))}
+  {(take-whole-versions ordered (room-for ordered limit)) (vec (take 0 ordered))}
   {:noticed-by [a-page-is-all-up-to-its-end]})
 
 (l/defmutant watch-doesnt-go-on

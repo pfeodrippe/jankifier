@@ -24,4 +24,6 @@
             "prove" ["run" "-m" "jank2lean.main" "--"]}
   :jank {:optimization-level 0
          :static? false}
-  :profiles {:dev {:source-paths ["test" "../src"]}})
+  :profiles {:default [:leiningen/default :from-folders] ; not from jars: see db/project.clj
+             :from-folders {:exclusions [io.github.pfeodrippe/jankifier]}
+             :dev {:source-paths ["test" "../src"]}})

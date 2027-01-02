@@ -241,7 +241,8 @@ separate:
 ```clojure
 (l/defthm two-majorities-overlap
   [[n :nat] [a :nat] [b :nat]]
-  (l/given [ha (> a (quot n 2)) hb (> b (quot n 2))]
+  (l/given [ha [(> a (quot n 2)) "two halves need not meet"]
+            hb [(> b (quot n 2)) "two halves need not meet"]]
     (> (+ a b) n)
     {:proof [l/omega]}))
 ```

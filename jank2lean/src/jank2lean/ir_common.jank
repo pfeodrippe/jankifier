@@ -9,7 +9,7 @@
             [jank2lean.expr :refer [absent->lean arithmetic-fns collection-form-type fn-value-ret-type int-dec-note int-inc-note ir-collection-kind ir-jankval-unwrap ir-jankval-wrap item-type keyword->lean lean-map-key-type lean-map-type? lean-map-value-type list-element-type list-of literal? map-value-type note-int! of-two-kinds? option-inner option-type? pair-component-type pair-split pair-type? ref-value-type scalar-lean-types seq-type strip-outer-parens sum-type unique-struct-for-keys]]))
 
 (declare closure-type-info ir-any? ir-arithmetic-fn? ir-atom-def? ir-call-op ir-case-branch ir-empty-collection? ir-ends-in-local?)
-(declare ir-expand-args ir-field-name ir-find-throw ir-fn-result-type ir-form-name ir-global-atoms ir-heap-op)
+(declare ir-assoc-beyond-struct ir-expand-args ir-field-name ir-find-throw ir-fn-result-type ir-form-name ir-global-atoms ir-heap-op)
 (declare ir-let-types ir-let-value ir-local-use-type ir-map-key-set ir-map-value-type ir-mapv-shape ir-mark-local-atoms ir-nil-node?)
 (declare ir-nonlit-type ir-num-lit? ir-op-name ir-option-alias-name ir-recur-nodes ir-reduce-shape ir-some-shape ir-state-value-type)
 (declare ir-tail-recur? ir-tested-local? ir-type proof-script-source? struct-field-type)
@@ -670,7 +670,7 @@
     "transient" "persistent" "persistent!" "conj_in_place" "conj!" "is_transientable" "transientable?" "find" "with-meta" "meta"
     "mapv" "filterv" "foldl" "remove" "keep" "take" "drop" "take-while" "subvec" "some" "every?" "vals" "keys" "concat" "cons" "range"
     "distinct" "set" "sort" "reverse" "name" "namespace" "keyword" "pr-str" "join" "split" "split-lines" "blank?"
-    "starts-with?" "ends-with?" "read-string" "parse-long" "compare"})
+    "starts-with?" "ends-with?" "includes?" "read-string" "parse-long" "compare"})
 
 (def pure-cpp-builtin-ops
   #{5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 35 36})
@@ -689,7 +689,7 @@
     "transient" "persistent!" "conj!" "transientable?" "find" "with-meta" "meta"
     "mapv" "filterv" "foldl" "remove" "keep" "take" "drop" "take-while" "subvec" "some" "every?" "vals" "keys" "concat" "cons" "range"
     "distinct" "set" "sort" "reverse" "name" "namespace" "keyword" "pr-str" "join" "split" "split-lines" "blank?"
-    "starts-with?" "ends-with?" "read-string" "parse-long"
+    "starts-with?" "ends-with?" "includes?" "read-string" "parse-long"
     "last-index-of" "index-of" "subs" "compare" "ex-info" "ex-message" "ex-data" "char" "int"
     "ptr-new" "ptr-delete" "ptr-dead" "ptr-value" "ptr-alive" "ptr-addr"
     "push-thread-bindings" "pop-thread-bindings" "hash-map"
@@ -2270,6 +2270,7 @@
 (defn ir-type [e env]
   (cond
     (not (map? e)) nil
+    (get e "natural") "Nat"
     (get e "maybe")
       (str "Option " (schema/paren-type (ir-type (dissoc e "maybe") env)))
     (= (get e "kind") "map")
@@ -2396,6 +2397,8 @@
             (and (= et "JankVal") tt (not= tt "JankVal") (not= tt "Prop"))
               (if (and (:expect env) (not= (:expect env) "JankVal")) (:expect env) tt)
             (or (= tt "Bool") (= et "Bool")) "Bool"
+            ;; What may be nil in one branch may be nil.
+            (and tt (option-type? et) (= tt (option-inner et))) et
             :else (or (ir-wider-number te el env) tt et))))
     (= (get e "kind") "as_value") "JankVal"
     (= (get e "kind") "as_items") "List JankVal"
@@ -2446,6 +2449,7 @@
               (and (or (= opn "int") (= opn "to_int")) (= "Char" (ir-type (first args) env))) "Int"
               (ir-to-nat? e) "Nat"
               (and (= opn "vec") (= "String" (ir-type (first args) env))) "List Char"
+              (ir-assoc-beyond-struct opn args env) "JankVal"
               (or (= opn "assoc") (= opn "assoc_in_place") (= opn "assoc!")
                   (= opn "dissoc") (= opn "dissoc_in_place") (= opn "dissoc!")
                   (= opn "update") (= opn "assoc-in") (= opn "update-in")
@@ -2501,7 +2505,7 @@
               (= opn "keyword") "JankKw"
               (= opn "join") "String"
               (or (= opn "split") (= opn "split-lines")) "List String"
-              (or (= opn "blank?") (= opn "starts-with?") (= opn "ends-with?")) "Prop"
+              (contains? #{"blank?" "starts-with?" "ends-with?" "includes?"} opn) "Prop"
               (or (= opn "read-string") (= opn "parse-long"))
                 (if (= (:expect env) "Int") "Int" "Int32")
               (= opn "slurp") "String"
@@ -2596,6 +2600,20 @@
 (defn ir-struct-type [e env]
   (let [ty (ir-type e env)]
     (when (and ty (contains? (deref schema/structs) ty)) ty)))
+
+(defn ir-assoc-beyond-struct
+  "The struct of the value that a call of `assoc` adds to, when one of the keys is no field of it
+  (nor do the keys together make another struct). In jank that is a map like any other. nil when
+  all keys are its fields."
+  [opn args env]
+  (when (contains? #{"assoc" "assoc_in_place" "assoc!"} opn)
+    (when-let [struct (ir-struct-type (first args) (dissoc env :expect))]
+      (let [fields (set (map (fn [[f _]] (kw-field-name f)) (:fields (get (deref schema/structs) struct))))
+            added (map (fn [[k _]] (ir-field-name k)) (partition 2 (rest args)))]
+        (when (and (every? some? added)
+                   (not-every? fields added)
+                   (not (unique-struct-for-keys (into fields added))))
+          struct)))))
 
 (defn struct-field-type [target field env]
   (let [ty (ir-type target env)
@@ -2987,12 +3005,66 @@
     (sequential? x) (boolean (some (fn [y] (ir-tested-local? y nm)) x))
     :else false))
 
+(defn ir-uses-of-local
+  "How `x` uses the local `nm`: a set of :own (an argument from 0 on of a call of the function
+  itself), :natural (one of another function's call) and :other."
+  [x nm env]
+  (letfn [(passed [key args is? inside how]
+            (into #{} (mapcat (fn [i a]
+                                (cond
+                                  (not (is? a)) (inside a)
+                                  (= "Nat" (schema/lean-param-hint-at key i nil (count args))) [how]
+                                  :else [:other]))
+                              (range) args)))
+          (in-form [f]
+            (cond
+              (symbol? f) (when (= nm (str f)) [:other])
+              (map? f) (mapcat in-form (concat (keys f) (vals f)))
+              (coll? f) (mapcat in-form f)
+              :else nil))
+          (walk [x]
+            (let [kind (when (map? x) (get x "kind"))
+                  q (when (= kind "call") (get (get x "source") "qualified_name"))]
+              (cond
+                (= kind "local_reference") (if (= nm (str (get x "name"))) #{:other} #{})
+                ;; (The analyzer keeps such a call as it's written.)
+                (= kind "named_recursion")
+                  (passed (:current-key env) (rest (get x "form")) (fn [a] (= nm (str a))) in-form :own)
+                q (let [key (resolved-key (if (symbol? q) q (symbol (str q))) (:ns env))]
+                    (passed key (get x "args")
+                            (fn [a]
+                              (let [a (ir-unwrap-box a)]
+                                (and (map? a) (= "local_reference" (get a "kind")) (= nm (str (get a "name"))))))
+                            walk
+                            (if (= key (:current-key env)) :own :natural)))
+                (map? x) (into #{} (mapcat (fn [k] (when-not (ir-skip-key? k) (walk (get x k)))) (keys x)))
+                (sequential? x) (into #{} (mapcat walk x))
+                :else #{})))]
+    (walk x)))
+
+(defn ir-natural-difference?
+  "Whether `v`, bound to `nm`, is a difference of numbers from 0 on that `later` only passes on
+  where a schema wants one from 0 on, as the function does that gives itself one fuel less. It is
+  what the same difference is when it's written there: `(let [f (- fuel 1)] (run f x))` is
+  `(run (- fuel 1) x)`."
+  [v later nm env]
+  (let [args (when (and (map? v) (contains? #{"call" "cpp_call"} (get v "kind"))
+                        (contains? #{"sub" "-" "-'" "dec"} (ir-op-name v)))
+               (ir-expand-args (get v "args")))]
+    (and (seq args)
+         (some? (:current-key env))
+         (= "Nat" (ir-whole-numbers args env))
+         (let [uses (ir-uses-of-local later nm env)]
+           (and (contains? uses :own) (not (contains? uses :other)))))))
+
 (defn ir-let-value
   "What the first of `pairs` binds: a lookup, if the rest tests its result, is
-  an Option."
+  an Option, and a difference that is only passed on as a number from 0 on is one."
   [pairs body env]
   (let [[[b v] & more] pairs]
     (cond
+      (ir-natural-difference? v [(mapv (fn [p] (get p 1)) more) body] (name b) env)
+        (assoc v "natural" true)
       ;; The let gives it, where nil is a value.
       (and (nil-allowed? (or (:expect env) (:ret env)))
            (ir-ends-in-local? body (name b))

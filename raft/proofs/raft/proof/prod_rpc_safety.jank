@@ -97,9 +97,9 @@
       `can-accept-proposal? = false` and `accept-proposal` leaves `pending` unchanged.
    2. `complete-proposal` never underflows below 0."
   [[pending :i32] [max-p :i32]]
-  (l/given [hp0 [(<= 0 (l/int pending)) "pending proposal count is non-negative"]
-            hple [(<= (l/int pending) (l/int max-p)) "pending proposals do not already exceed configured cap"]
-            hpmax [(< (l/int max-p) 2147483647) "max-pending stays below i32 max so inc never wraps"]]
+  (l/given [hp0 [(<= 0 (l/int pending)) "nobody can wait for less than no answers"]
+            hple [(<= (l/int pending) (l/int max-p)) "too many that wait already stay there"]
+            hpmax [(< (l/int max-p) 2147483647) "the count has 32 bits, and one more would wrap around"]]
     (and (<= 0 (l/int (rpc/accept-proposal pending max-p)))
          (<= (l/int (rpc/accept-proposal pending max-p)) (l/int max-p))
          (<= 0 (l/int (rpc/complete-proposal pending))))
@@ -310,7 +310,7 @@
   Zero leaked TCP sockets (ffi/open-fds = 0)
   across listen/close and bounded client RPC redirect paths."
   [[op :i32]]
-  (l/given [h0 [(or (= op 0) (= op 1)) "case index selects one of the 2 concrete RPC transport scenarios"]]
+  (l/given [h0 [(or (= op 0) (= op 1)) "each number is one run that is written out, and there are no others"]]
     (= (run-real-rpc-transport! op) true)
     {:effects #{:try :throw :uncaught}
      :proof
@@ -361,6 +361,7 @@
 (l/defschema raft.protocol/read-index-ready? [[s NodeState]] :bool)
 (l/defschema raft.protocol/confirm-read-index [[s NodeState] [acks [:vec :i32]]] PrReadIdxRes)
 (l/defschema raft.ops/can-transfer-leadership? [[s NodeState] [target :i32]] :bool)
+(l/defschema raft.ops/answers? [[s NodeState] [heard NodeHeard] [peer :i32]] :bool)
 (l/defschema raft.ops/can-transfer-to? [[s NodeState] [heard NodeHeard] [target :i32]] :bool)
 (l/defschema raft.ops/timeout-now-msg [[s NodeState] [target :i32]] NodeMsg)
 (l/defschema raft.metrics/inc-counter! [[m [:atom [:map :keyword :i32]]] [k :keyword]] [:map :keyword :i32])
@@ -638,7 +639,7 @@
       `close-rpc-server!` leave zero leaked sockets."
   [[op :i32]]
   (l/given [h0 [(or (= op 0) (= op 1) (= op 2) (= op 3) (= op 4) (= op 5))
-                "case index selects one of the 6 concrete RPC handler scenarios"]]
+                "each number is one run that is written out, and there are no others"]]
     (= (run-real-rpc-handler! op) true)
     {:effects #{:try :throw :uncaught}
      :proof
@@ -672,8 +673,8 @@
   it, once its commit index reaches the write. (A leader never drops an entry
   of its log: cluster-leader-append-only.)"
   [[s NodeState] [w RpcWait] [now :i64]]
-  (l/given [hop [(not= (:op w) :read-index) "write/config waits complete by log commit rather than ReadIndex"]
-            hok [(= (rpc/wait-outcome s w now) :ok) "only waits answered :ok promise committed leadership"]]
+  (l/given [hop [(not= (:op w) :read-index) "a read is answered when enough nodes have, and brings no entry"]
+            hok [(= (rpc/wait-outcome s w now) :ok) "a write that isn't committed yet waits, or is refused"]]
     (and (= (:role s) :leader)
          (= (:current-term s) (:term w))
          (>= (:commit-index s) (:index w)))
@@ -687,7 +688,7 @@
   "Only the answer to this very check, asked in this very term, is counted."
   [[w RpcWait] [msg NodeMsg]]
   (l/given [hother [(or (not= (:term w) (:term msg)) (not= (:seq w) (:seq msg)))
-                    "ack belongs to a different term or read-check sequence number"]]
+                    "the answer to this question is counted"]]
     (= (rpc/add-read-ack w msg) w)
     {:proof [(l/unfold rpc/add-read-ack) l/grind]}))
 
@@ -765,9 +766,9 @@
   `:ok false`) so callers NEVER observe `:ok true` before the configuration entry commits
   in the same term (by `raft-rpc-write-ok-only-when-committed`)."
   [[w :world] [rs PrRpcState] [fd :i32] [op :keyword] [term :i32] [index :i32] [peer :i32] [now :i64]]
-  (l/given [waits-live [(l/in-world? w (:waits rs)) "RPC server :waits atom is allocated in world w"]
+  (l/given [waits-live [(l/in-world? w (:waits rs)) "the server keeps in this atom who waits"]
             admin-op [(rpc/config-op? op)
-                      "admin op is one of the membership-change RPCs"]]
+                      "the other requests have their own answers"]]
     (and (= (l/result w (rpc/wait-for-config! rs fd op term index peer now))
             (rpc/waiting-reply term))
          (= (:ok (l/result w (rpc/wait-for-config! rs fd op term index peer now))) false)
@@ -793,6 +794,21 @@
   (= (d4-admin-add-peer-waits-for-commit!) true)
   {:effects #{:try :throw :uncaught}
    :proof [l/decide-kernel]})
+
+(l/defthm who-lacks-committed-entries-is-no-member-yet
+  "Whichever way an operator asks for it, a learner that lacks something that is committed isn't
+  made a member: the answer is no, and nothing changes. It would count for a majority that it
+  can't be part of yet."
+  [[w :world] [srv NodeServer] [op :keyword] [peer :i32]]
+  (l/given [asks [(or (= op :add-peer) (= op :promote-learner)) "to take a node out, or to make it a learner, needs nothing from it"]
+            learner [(= (core/member? (core/learners (l/deref-in w (:state srv))) peer) true) "`add-peer` takes a node that the leader doesn't know, and so can't say what it lacks"]
+            lacks [(= (ops/learner-caught-up? (l/deref-in w (:state srv)) peer) false) "a learner that has everything becomes a member"]]
+    (and (= (l/result w (rpc/change-config! srv op peer)) false)
+         (= (l/after w (rpc/change-config! srv op peer)) w)))
+  {:effects #{:try :throw :uncaught}
+   :proof [(l/simp [List/getD-eq-getElem?-getD] :at [learner lacks])
+           (l/rcases asks [is is])
+           (l/all-goals (l/simp [is rpc/change-config! server/promote-learner! server/alive? ops/can-promote-learner? learner lacks]))]})
 
 (defn d6-client-id-zero-and-neg-rid! []
   (let [srv (pr-leader-of-three)
@@ -822,6 +838,12 @@
   (= (d6-client-id-zero-and-neg-rid!) true)
   {:effects #{:try :throw :uncaught}
    :proof [l/decide-kernel]})
+
+(l/defmutant who-is-added-is-a-member-at-once
+  "To add a node doesn't look whether it is a learner that lacks entries."
+  rpc/change-config!
+  {(core/member? (core/learners (deref (:state srv))) peer) false}
+  {:noticed-by [who-lacks-committed-entries-is-no-member-yet]})
 
 (l/defmutant start-put-skips-client-zero-dedup-mutant
   "Using `(pos? cid)` instead of `(>= cid 0)` bypasses dedup for `:client-id 0` (D-6)."

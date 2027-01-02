@@ -1,0 +1,232 @@
+;; The one door to the log for what clients send (db.requests/commit!).
+(ns db.proof.log-door
+  "Only transactions get into the queue for the log, whoever asks: a client of the database or
+  one of its HTTP side."
+  (:require [db.engine :as engine]
+            [db.http-kv :as http-kv]
+            [db.proof.ergonomics]
+            [db.proof.node-schema :refer [HttpKvSrv LiveNode ReqNewItem]]
+            [db.proof.reading :as pread :refer [Engine]]
+            [db.proof.rows :refer [Row]]
+            [db.proof.transactions]
+            [db.requests :as requests]
+            [db.txn :as txn]
+            [jank2lean :as l :refer [<- by ?_]]
+            [lean.and :as And]
+            [lean.core :as lean]
+            [lean.iff :as Iff]
+            [lean.int :as Int]
+            [lean.list :as List]
+            [lean.option :as Option]
+            [lean.or :as Or]
+            [raft.durable :as durable]
+            [raft.server :as server]))
+
+(l/defprop takes-only-transactions?
+  "What waits for the log in `v` is what waited in `w`, and behind it at most one more: `txn`
+  for `fd`, and only if it is a transaction."
+  [[w :world] [v :world] [node LiveNode] [fd :i32] [txn :any]]
+  (or (= (l/deref-in v (:new (:requests node))) (l/deref-in w (:new (:requests node))))
+      (and (= (txn/valid? txn) true)
+           (= (l/deref-in v (:new (:requests node)))
+              (conj (l/deref-in w (:new (:requests node))) {:fd fd :txn txn})))))
+
+(l/deflemma asking-for-an-answer-adds-nothing
+  [[w :world] [engine Engine] [client :string] [request lean/Int] [written [:fn :i64 [:vec [:vec Row]]]]
+   [queue [:atom [:vec ReqNewItem]]]]
+  (l/given [right (pread/right-engine? w engine written)
+            newest (pread/fits-i64? (:applied (l/deref-in w (:state engine))))]
+    (and (= (l/deref-in (l/after w (requests/answer-of engine client request)) queue) (l/deref-in w queue))
+         (l/iff (l/in-world? (l/after w (requests/answer-of engine client request)) queue) (l/in-world? w queue))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [[fates kept _ is] _] := (pread/a-read-gives-what-the-rows-say w engine (txn/client-key client) (:applied (l/deref-in w (:state engine))) (by l/omega) written right))
+           (l/have same (and (= (l/deref-in (l/after w (engine/read! engine (txn/client-key client) (:applied (l/deref-in w (:state engine))))) queue)
+                                (l/deref-in w queue))
+                             (l/iff (l/in-world? (l/after w (engine/read! engine (txn/client-key client) (:applied (l/deref-in w (:state engine))))) queue)
+                                    (l/in-world? w queue)))
+             :by [(l/rw [is]) (l/simp [pread/after-reads])])
+           ;; (What l/simp makes of it, which is how it finds it in the rest.)
+           (l/if [back (l/returns? w (engine/read! engine (txn/client-key client) (:applied (l/deref-in w (:state engine)))))]
+             [(l/obtain [value v does _] := (l/returned back))
+              (l/simp [List/getD-eq-getElem?-getD] :at does)
+              (l/simp [does] :at same)
+              (l/simp [requests/answer-of txn/last-answer engine/applied does])
+              (l/split)
+              (l/all-goals (l/exact same))]
+             [(l/obtain [thrown v does] := (l/threw back))
+              (l/simp [List/getD-eq-getElem?-getD] :at does)
+              (l/simp [does] :at same)
+              (l/simp [requests/answer-of txn/last-answer engine/applied does same])])]})
+
+(defn answer-to
+  "What `commit!` looks up first: whether the database knows the transaction already."
+  [engine txn]
+  (requests/answer-of engine (:client txn) (:request txn)))
+(l/defschema answer-to [[engine Engine] [txn :any]] [:maybe :any])
+
+(l/deflemma looking-it-up-adds-nothing
+  [[w :world] [engine Engine] [txn :any] [written [:fn :i64 [:vec [:vec Row]]]] [queue [:atom [:vec ReqNewItem]]]]
+  (l/given [right (pread/right-engine? w engine written)
+            newest (pread/fits-i64? (:applied (l/deref-in w (:state engine))))]
+    (and (= (l/deref-in (l/after w (answer-to engine txn)) queue) (l/deref-in w queue))
+         (l/iff (l/in-world? (l/after w (answer-to engine txn)) queue) (l/in-world? w queue))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/unfold answer-to)
+           (l/exact (asking-for-an-answer-adds-nothing w engine _ _ written queue right newest))]})
+
+(l/deflemma saying-who-leads-changes-nothing
+  [[w :world] [node LiveNode]]
+  (= (l/after w (requests/not-leader node)) w)
+  {:proof [(l/simp [requests/not-leader])
+           (l/rcases (Option/nothing-or-something (:live-nodes node)) [none [live some]])
+           [(l/simp [none]) (l/split) (l/all-goals l/rfl)]
+           [(l/simp [some]) (l/split) (l/all-goals (l/split)) (l/all-goals l/rfl)]]})
+
+(l/deflemma who-does-not-lead-takes-nothing
+  [[w :world] [node LiveNode] [fd :i32] [txn :any]]
+  (l/given [follows [(not= (:role (l/deref-in w (:state (:server node)))) :leader) "a leader takes each right transaction"]]
+    (and (= (l/after w (requests/commit! node fd txn)) w)
+         (= (map? (l/result w (requests/commit! node fd txn))) true)
+         (l/returns? w (requests/commit! node fd txn))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/simp [List/getD-eq-getElem?-getD] :at follows)
+           (l/if [valid (= (txn/valid? txn) true)]
+             [(l/simp [requests/commit! requests/leader? server/leader? (saying-who-leads-changes-nothing w node) valid follows])]
+             [(l/simp [requests/commit! valid])])]})
+
+(l/defthm only-transactions-wait-for-the-log
+  "Whatever a client sends to be committed, what waits for the log afterwards is what waited
+  before, and at most this one, if it is a transaction. So no client can put a command in the
+  log that only nodes may (what-a-client-asks-is-no-command-of-the-nodes)."
+  [[w :world] [node LiveNode] [fd :i32] [txn :any] [written [:fn :i64 [:vec [:vec Row]]]]]
+  (l/given [there [(l/in-world? w (:new (:requests node))) "what waits for the log is kept in this atom, and only an atom that exists has a value"]
+            right (pread/right-engine? w (l/deref-in w (:engine node)) written)
+            newest (pread/fits-i64? (:applied (l/deref-in w (:state (l/deref-in w (:engine node))))))]
+    (takes-only-transactions? w (l/after w (requests/commit! node fd txn)) node fd txn))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [same still-there] := (looking-it-up-adds-nothing w (l/deref-in w (:engine node)) txn written (:new (:requests node)) right newest))
+           (l/if [valid (= (txn/valid? txn) true)]
+             [(l/if [leads (= (:role (l/deref-in w (:state (:server node)))) :leader)]
+                [(l/if [full (= (requests/disk-full? node) true)]
+                   [(l/simp [List/getD-eq-getElem?-getD] :at leads)
+                    (l/simp [takes-only-transactions? requests/commit! requests/leader? server/leader? valid leads full])]
+                   [(l/simp [List/getD-eq-getElem?-getD] :at leads)
+                    (l/if [busy (= (l/result w (requests/crowded? node)) true)]
+                      [(l/simp [requests/crowded?] :at busy)
+                       (l/simp [takes-only-transactions? requests/commit! requests/leader? server/leader? requests/crowded? valid leads full busy])]
+                      [(l/simp [requests/crowded?] :at busy)
+                       (l/obtain [waiting files] := busy)
+                       (l/have few-wait := (Int/not-le-of-gt waiting))
+                       (l/have few-files := (Int/not-lt-of-ge files))
+                       (l/if [back (l/returns? w (answer-to (l/deref-in w (:engine node)) txn))]
+                         [(l/obtain [reply v does _] := (l/returned back))
+                          (l/simp [List/getD-eq-getElem?-getD] :at does)
+                          (l/simp [does there] :at [same still-there])
+                          (l/simp [answer-to] :at does)
+                          (l/rcases (Option/nothing-or-something reply) [none [known some]])
+                          [(l/simp [still-there] :at same)
+                           (l/simp [takes-only-transactions? requests/commit! requests/leader? server/leader? requests/crowded? valid leads full few-wait few-files does none same still-there there])]
+                          [(l/simp [takes-only-transactions? requests/commit! requests/leader? server/leader? requests/crowded? valid leads full few-wait few-files does some same there])]]
+                         [(l/obtain [thrown v does] := (l/threw back))
+                          (l/simp [List/getD-eq-getElem?-getD] :at does)
+                          (l/simp [does there] :at [same still-there])
+                          (l/simp [answer-to] :at does)
+                          (l/simp [takes-only-transactions? requests/commit! requests/leader? server/leader? requests/crowded? valid leads full few-wait few-files does same there])])])])]
+                [(l/simp [List/getD-eq-getElem?-getD] :at leads)
+                 (l/simp [takes-only-transactions? requests/commit! requests/leader? server/leader? (saying-who-leads-changes-nothing w node) valid leads])])]
+             [(l/simp [takes-only-transactions? requests/commit! valid])])]})
+
+(l/defspec asked-over-http
+  "The transaction that an HTTP write of `value` at `key` asks for in world `w`."
+  [[w :world] [node LiveNode] [hs HttpKvSrv] [key :string] [value :string]] :any
+  (http-kv/one-write (l/result w (http-kv/new-client! hs (:server node)))
+                     (:applied (l/deref-in w (:state (l/deref-in w (:engine node)))))
+                     key value))
+
+(l/defthm only-transactions-wait-for-the-log-over-http-too
+  "The same door for who writes over HTTP: whatever the key and the value are, what waits for the
+  log is what waited before, and at most one transaction more."
+  [[w :world] [node LiveNode] [hs HttpKvSrv] [cfd :i32] [key [:maybe :string]] [value :string] [written [:fn :i64 [:vec [:vec Row]]]]]
+  (l/given [there [(l/in-world? w (:new (:requests node))) "what waits for the log is kept in this atom, and only an atom that exists has a value"]
+            right (pread/right-engine? w (l/deref-in w (:engine node)) written)
+            newest (pread/fits-i64? (:applied (l/deref-in w (:state (l/deref-in w (:engine node))))))]
+    (l/exists [txn :any]
+      (takes-only-transactions? w (l/after w (http-kv/start-http-write! node hs cfd key value)) node -1 txn)))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/rcases (Option/nothing-or-something key) [none [k some]])
+           [(l/refine [nil (Or/inl ?_)])
+            (l/simp [none http-kv/start-http-write!])]
+           [(l/if [empty (= k "")]
+              [(l/refine [nil (Or/inl ?_)])
+               (l/simp [some empty http-kv/start-http-write!])]
+              [(l/have door := (only-transactions-wait-for-the-log (l/after w (http-kv/new-client! hs (:server node))) node -1
+                                 (asked-over-http w node hs k value) written there right newest))
+               (l/refine [(asked-over-http w node hs k value) ?_])
+               (l/if [back (l/returns? (l/after w (http-kv/new-client! hs (:server node))) (requests/commit! node -1 (asked-over-http w node hs k value)))]
+                 [(l/obtain [reply v does _] := (l/returned back))
+                  (l/simp [does takes-only-transactions?] :at door)
+                  (l/simp [asked-over-http http-kv/new-client!] :at [does door])
+                  (l/simp [takes-only-transactions? http-kv/start-http-write! engine/applied http-kv/new-client! asked-over-http some empty does])
+                  (l/cases reply
+                    nil         [(l/exact door)]
+                    (boolean b) [(l/cases b true [(l/exact door)] false [(l/exact door)])]
+                    (int n)     [(l/exact door)]
+                    (keyword k) [(l/exact door)]
+                    (string s)  [(l/exact door)]
+                    (vector xs) [(l/exact door)]
+                    (map m)     [(l/exact door)])]
+                 [(l/obtain [thrown v does] := (l/threw back))
+                  (l/simp [does takes-only-transactions?] :at door)
+                  (l/simp [asked-over-http http-kv/new-client!] :at [does door])
+                  (l/simp [takes-only-transactions? http-kv/start-http-write! engine/applied http-kv/new-client! asked-over-http some empty does])
+                  (l/exact door)])])]]})
+
+(l/defthm a-write-over-http-that-is-not-taken
+  "A write without a key gets a 400, and nothing at all changes. At a node that doesn't lead
+  nothing gets in the queue for the log, nobody waits for an answer, and who asks is told so at
+  once: with a 503 if nothing else is wrong with the write."
+  [[w :world] [node LiveNode] [hs HttpKvSrv] [cfd :i32] [key :string] [value :string]]
+  (l/given [follows [(not= (:role (l/deref-in w (:state (:server node)))) :leader)
+                     "a leader takes the write (only-transactions-wait-for-the-log-over-http-too)"]]
+    (and (= (l/result w (http-kv/start-http-write! node hs cfd nil value))
+            (http-kv/json-response 400 "Bad Request" "{\"ok\":false,\"error\":\"missing-key\"}"))
+         (= (l/after w (http-kv/start-http-write! node hs cfd nil value)) w)
+         (= (l/deref-in (l/after w (http-kv/start-http-write! node hs cfd key value)) (:new (:requests node)))
+            (l/deref-in w (:new (:requests node))))
+         (= (l/deref-in (l/after w (http-kv/start-http-write! node hs cfd key value)) (:http-waits hs))
+            (l/deref-in w (:http-waits hs)))
+         (not= (l/result w (http-kv/start-http-write! node hs cfd key value)) nil)
+         (= (http-kv/write-response {:ok false :error :not-leader :leader nil})
+            (http-kv/json-response 503 "Service Unavailable" "{\"ok\":false,\"error\":\"not-leader\"}"))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/obtain [same a-map back] := (who-does-not-lead-takes-nothing (l/after w (http-kv/new-client! hs (:server node))) node -1
+                                            (asked-over-http w node hs key value)
+                                            (by (l/simp [http-kv/new-client!]) (l/simp :at follows) (l/exact follows))))
+           (l/obtain [reply v does _] := (l/returned back))
+           (l/simp [does] :at [same a-map])
+           (l/simp [asked-over-http http-kv/new-client!] :at [same does])
+           (l/cases reply
+             nil         [(l/simp :at a-map)]
+             (boolean b) [(l/simp :at a-map)]
+             (int n)     [(l/simp :at a-map)]
+             (keyword k) [(l/simp :at a-map)]
+             (string s)  [(l/simp :at a-map)]
+             (vector xs) [(l/simp :at a-map)]
+             (map m)
+             [(l/refine [(by (l/simp [http-kv/start-http-write!])) (by (l/simp [http-kv/start-http-write!])) ?_ ?_ ?_
+                         (by l/decide)])
+              (l/all-goals (l/if [empty (= key "")]
+                             [(l/simp [http-kv/start-http-write! empty])]
+                             [(l/simp [http-kv/start-http-write! http-kv/new-client! engine/applied empty does same])]))])]})
+
+(l/defmutant anything-gets-in-the-log
+  "A client can have the nodes do a command that only a node may put in the log."
+  requests/commit!
+  {(not (txn/valid? txn)) false}
+  {:noticed-by [only-transactions-wait-for-the-log]})
+
+(l/defmutant another-one-is-queued
+  "The transaction that gets in isn't the one that the client sent."
+  requests/commit!
+  {{:fd fd :txn txn} {:fd fd :txn {}}}
+  {:noticed-by [only-transactions-wait-for-the-log]})

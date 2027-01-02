@@ -56,7 +56,7 @@
   (l/given [goes-on (goes-on-from? old n new)
             numbered-old (ns/numbered? old)
             numbered-new (ns/numbered? new)
-            inside [(<= n (l/len old)) "n is at most length of old"]]
+            inside [(<= n (l/len old)) "past the end of the old history there are no entries"]]
     (and (<= (+ n 1) (l/len new))
          (= (cluster/commands-of (List/take n new)) (cluster/commands-of (List/take n old)))
          (= (:command (nth new n)) 0)))
@@ -119,7 +119,7 @@
   "`apply!` of an entry that is no transaction changes nothing but the version."
   [[w :world] [engine Engine] [version :i64] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [log [:vec Command]]]
   (l/given [did (database/did-the-log? w engine written saved log)
-            back [(l/returns? w (txn/apply! engine version (txn/nothing))) "call (txn/apply! engine version (txn/nothing)) completes without throwing in w"]]
+            back [(l/returns? w (txn/apply! engine version (txn/nothing))) "when the disk fails, the files may already have another number"]]
     (= (:next-id (l/deref-in (l/after w (txn/apply! engine version (txn/nothing))) (:state engine)))
        (:next-id (l/deref-in w (:state engine)))))
   {:effects #{:throw :uncaught :try}
@@ -143,8 +143,13 @@
                 [(l/simp [txn/apply! txn/nothing is again])
                  (l/exact (stays _))]
                 [(l/if [seen (= (txn/readable? 0 version) true)]
-                   [(l/simp [txn/apply! txn/nothing is again seen txn/still-so? txn/no-key-changed? txn/no-range-changed?])
-                    (l/exact (stays _))]
+                   [(l/if [lasts (= (txn/none-ended? (:until txn/nothing) version) true)]
+                      [(l/simp [txn/nothing] :at lasts)
+                       (l/simp [txn/apply! txn/nothing is again seen lasts txn/still-so? txn/no-key-changed? txn/no-range-changed?])
+                       (l/exact (stays _))]
+                      [(l/simp [txn/nothing] :at lasts)
+                       (l/simp [txn/apply! txn/nothing is again seen lasts])
+                       (l/exact (stays _))])]
                    [(l/simp [txn/apply! txn/nothing is again seen])
                     (l/exact (stays _))])])]
              [(l/obtain [thrown v is] := (l/threw asked))
@@ -155,7 +160,7 @@
   [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [history [:vec Entry]] [n :nat]]
   (l/given [did (cluster/did-the-first? w engine written saved history n)
             room (pg/next-id-fits? w engine)
-            back [(l/returns? w (engine/flush! engine)) "call (engine/flush! engine) completes without throwing in w"]]
+            back [(l/returns? w (engine/flush! engine)) "when the disk fails, the rows are still only in memory"]]
     (l/exists [has [:fn :i64 [:vec [:vec Row]]] now [:vec State]]
       (and (cluster/did-the-first? (l/after w (engine/flush! engine)) engine has now history n)
            (= (:flushed (l/deref-in (l/after w (engine/flush! engine)) (:state engine))) n))))
@@ -175,7 +180,7 @@
             numbered-new (ns/numbered? new)
             short (cluster/history-fits? new)
             room (pg/next-id-fits? w engine)
-            back [(l/returns? w (backup/first-entry! engine)) "call (backup/first-entry! engine) completes without throwing in w"]]
+            back [(l/returns? w (backup/first-entry! engine)) "when the disk fails, the rows are still only in memory"]]
     (l/exists [has [:fn :i64 [:vec [:vec Row]]] now [:vec State]]
       (and (cluster/did-the-first? (l/after w (backup/first-entry! engine)) engine has now new (+ n 1))
            (= (:flushed (l/deref-in (l/after w (backup/first-entry! engine)) (:state engine))) (+ n 1))
@@ -223,7 +228,7 @@
             short (cluster/history-fits? new)
             room (pg/next-id-fits? w engine)
             back [(l/returns? w (backup/first-entry! engine))
-                  "appending and flushing the restore anchor entry succeeded without I/O error"]
+                  "when the disk fails, the rows are still only in memory"]
             crash (opening/after-a-crash? (l/deref-in (l/after w (backup/first-entry! engine)) disk/disk) (l/deref-in v disk/disk))]
     (and (= (:index (l/result w (backup/first-entry! engine))) (+ n 1))
          (cluster/has-the-first? v nil (:engine/dir engine) new (+ n 1))
@@ -244,16 +249,18 @@
 (l/defthm the-new-cluster-goes-on-from-the-backup
   "The new cluster begins with a node that has only the last entry in its log, but it is where a
   run comes to in which that node did all the entries itself
-  (raft.proof.first-state/a-cluster-can-begin-with-what-another-one-made). So whatever it does
+  (raft.proof.first-state/a-cluster-can-begin-with-what-another-one-made, for a log in which
+  nobody began or stopped to learn: a backup of one that has such entries isn't proved to be
+  like that). So whatever it does
   from there on, all its nodes keep to one history, and that begins with what the backup has."
   [[w :world] [token [:maybe :string]] [universe [:vec :i32]] [id :i32] [old [:vec Entry]] [n :nat] [actions [:vec SysAction]]]
   (l/let [commands (map (fn [e] (:command e)) (List/take n old))
           all (concat (first-state/the-beginning id commands 0) actions)]
     (l/given [ok (m/valid-dyn-cluster? universe [id])
-              there [(l/in? id universe) "restored single-node cluster member belongs to universe"]
-              inside [(<= n (l/len old)) "backup version n does not exceed old history length"]
+              there [(l/in? id universe) "an id that isn't among the possible nodes never does anything"]
+              inside [(<= n (l/len old)) "a backup has no more entries than there were"]
               few (sys/short-sys-work? all)
-              short [(< (+ n 1) 9223372036854775807) "restored version n + 1 fits in signed 64-bit log index"]
+              short [(< (+ n 1) 9223372036854775807) "the new cluster goes on one entry behind the backup, and positions in the log are 64-bit numbers"]
               fit (first-state/commands-fit-batch? (concat commands [0]))]
       (l/exists [new [:vec Entry]]
         (and (ns/numbered? new)
@@ -261,7 +268,8 @@
                (= (n/all-keep-to? (l/result w (sys/sys-run-cluster universe [id] token (List/take k all))) new)
                   true))
              (goes-on-from? old n new)))))
-  {:proof [(l/intro commands all ok there inside few short fit)
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/intro commands all ok there inside few short fit)
            (l/have long (= (l/len (map (fn [e] (:command e)) (List/take n old))) n) :by [(l/simp [inside])])
            (l/obtain [new numbered keep begins] := (first-state/its-history-begins-with-them w token universe id _ 0 actions ok there (by (l/unfold first-state/commands-fit-i64?) (l/rw [long]) (l/exact short)) few fit))
            (l/rw [long] :at begins)
@@ -362,13 +370,13 @@
             [(l/=> (l/returns? w (backup/check! engine))
                    (and (cluster/did-the-first? (l/after w (backup/check! engine)) engine written saved old n)
                         (< (:next-id (l/deref-in (l/after w (backup/check! engine)) (:state engine))) 9223372036854775807)))
-             "when check! succeeds, engine holds the first n entries of old with run-ID headroom"]
+             "a backup with broken files has to be refused by `check!`, and nothing is known of its rows"]
             goes-on (goes-on-from? old n new)
             numbered-old (ns/numbered? old)
             numbered-new (ns/numbered? new)
             short (cluster/history-fits? new)
             back [(l/returns? w (backup/prepare-restore! engine id))
-                  "restore preparation completed without throwing an I/O error"]]
+                  "when the disk fails, there is no node yet"]]
     (l/let [expected-entry (core/entry 1 (+ n 1) 0)
             expected-raft (core/first-state id expected-entry nil)
             plan (l/result w (backup/prepare-restore! engine id))

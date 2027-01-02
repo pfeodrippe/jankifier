@@ -1,0 +1,144 @@
+(ns db.proof.leases
+  "A lease runs out without a write, and still users see another value after it. So it isn't
+  enough that nothing was written which a transaction has read (db.proof.serializable): no lease
+  that it has read may have run out either."
+  (:require [db.lease :as lease]
+            [db.proof.ergonomics]
+            [db.proof.serializable :as serial]
+            [db.proof.transactions :as txns :refer [Command Outcome Txn]]
+            [db.txn :as txn]
+            [jank2lean :as l :refer [<- by ?_]]
+            [lean.and :as And]
+            [lean.core :as lean :refer [Int]]
+            [lean.iff :as Iff]
+            [lean.list :as List]
+            [lean.option :as Option]))
+
+;; ---------------------------------------------------------------------------
+;; Until when it says the same
+;; ---------------------------------------------------------------------------
+
+(l/defthm it-says-the-same-until-then
+  "Whatever bytes a key has, users see the same of them at each version from `seen` on that is
+  before `holds-until`."
+  [[raw [:maybe :string]] [seen :i64] [now :i64]]
+  (l/given [later [(<= seen now) "a lease that had ended at `seen` may still have run before"]
+            before [(< now (lease/holds-until raw seen)) "when the lease ends, users don't see the value any more"]]
+    (= (lease/visible-value raw now) (lease/visible-value raw seen)))
+  {:proof [(l/rcases (Option/nothing-or-something raw) [none [bytes some]])
+           [(l/simp [none lease/visible-value])]
+           [(l/simp [some lease/holds-until lease/alive?] :at before)
+            (l/simp [some lease/visible-value lease/value-at lease/alive?])
+            (l/if [leased (= (lease/leased-bytes? bytes) true)]
+              [(l/if [alive (< seen (lease/decode-expires-at bytes))]
+                 [(l/simp [leased alive] :at before)
+                  (l/simp [leased alive before])]
+                 [(l/have over (not (< now (lease/decode-expires-at bytes))) :by [l/omega])
+                  (l/simp [leased alive over])])]
+              [(l/simp [leased])])]]})
+
+(l/deflemma the-least-is-no-later-than-any
+  [[more [:vec [:pair :string :string]]] [first Int] [version :i64]]
+  (and (<= (reduce (fn [until kv] (min until (lease/holds-until (nth kv 1) version))) first more) first)
+       (l/forall [pair :in more]
+         (<= (reduce (fn [until kv] (min until (lease/holds-until (nth kv 1) version))) first more)
+             (lease/holds-until (l/some-val (second pair)) version))))
+  {:proof [(l/induction more :generalizing [first] :ih ih
+             []         [(l/simp)]
+             [p & rest] [(l/obtain [below each] := (ih (min first (lease/holds-until (l/some-val (second p)) version))))
+                         (l/simp :only [List/foldl-cons])
+                         (l/refine [?_ ?_])
+                         [l/omega]
+                         [(l/intro pair in)
+                          (l/rcases (Iff/mp List/mem-cons in) [is in-rest])
+                          [(l/subst is) l/omega]
+                          [(l/exact (each pair in-rest))]]])]})
+
+(l/defthm of-many-it-is-the-first-end
+  "What a node says with a part of a range is no later than the end of any lease in it."
+  [[pairs [:vec [:pair :string :string]]] [version :i64]]
+  (l/forall [pair :in pairs]
+    (<= (lease/all-hold-until pairs version) (lease/holds-until (l/some-val (second pair)) version)))
+  {:proof [(l/exact (And/right (the-least-is-no-later-than-any pairs 9223372036854775807 version (by l/omega))))]})
+
+;; ---------------------------------------------------------------------------
+;; What a transaction has read
+;; ---------------------------------------------------------------------------
+
+(l/deflemma a-committed-one-is-in-time
+  [[log [:vec Command]] [past [:vec Outcome]] [o Outcome]]
+  (l/given [before [(l/forall [x :in past] (l/=> (= (:committed? x) true) (= (txn/none-ended? (:until (:txn x)) (:version x)) true)))
+                    "of the transactions that were there before nothing else is known"]
+            in [(l/in? o (txns/outcomes-after past log)) "what wasn't there before can only come from `log`"]
+            yes [(= (:committed? o) true) "a transaction that saw a lease which has ended is refused"]]
+    (= (txn/none-ended? (:until (:txn o)) (:version o)) true))
+  {:proof [(l/induction log :generalizing [past] :ih ih
+             []         [(l/simp [txns/outcomes-after] :at in) (l/exact (before o in yes))]
+             [c & more] [(l/apply (ih (conj past (txns/outcome-of past (:version c) (:txn c)))))
+                         [(l/intro x there)
+                          (l/rcases (Iff/mp List/mem-append there) [old last])
+                          [(l/exact (before x old))]
+                          [(l/rw [(Iff/mp List/mem-singleton last)])
+                           (l/simp [txns/outcome-of])
+                           l/grind]]
+                         [(l/simp [txns/outcomes-after] :at in)
+                          (l/simp [txns/outcomes-after])
+                          (l/exact in)]])]})
+
+(l/defthm users-see-what-it-has-read
+  "A committed transaction has seen of each key that it read what users see of it right before
+  its own place in the log. This counts the leases that ran out in between, and not only what
+  was written."
+  [[log [:vec Command]] [o Outcome] [key :string]]
+  (l/given [right (serial/right-log? log)
+            in [(l/in? o (txns/outcomes log)) "only what the log does is known"]
+            yes [(= (:committed? o) true) "a transaction that read something old is refused, and its reads were wrong"]
+            read (serial/reads? (:txn o) key)
+            told [(<= (:until (:txn o))
+                      (lease/holds-until (get (serial/database (txns/outcomes log) (:seen (:txn o))) key) (:seen (:txn o))))
+                  "only the client knows which leases it saw, and it tells the first end of them (`db.client/has-read!`)"]]
+    (= (lease/visible-value (get (serial/database (txns/outcomes log) (dec (:version o))) key) (dec (:version o)))
+       (lease/visible-value (get (serial/database (txns/outcomes log) (:seen (:txn o))) key) (:seen (:txn o)))))
+  {:proof [(l/have same := (serial/it-read-what-was-there log o key right in yes read))
+           (l/have raw (= (get (serial/database (txns/outcomes log) (dec (:version o))) key)
+                          (get (serial/database (txns/outcomes log) (:seen (:txn o))) key))
+             :by [(l/unfold serial/same-value? :at same)
+                  (l/apply Option/ext)
+                  (l/intro value)
+                  (l/rw [(same value)])])
+           (l/have in-time := (a-committed-one-is-in-time log [] o (by (l/simp)) in yes))
+           (l/simp [txn/none-ended?] :at in-time)
+           (l/obtain [right-past [each _ _ _]] := (serial/right-outcomes log right))
+           (l/obtain [_ older] := (each o in yes))
+           (l/obtain [[_ _ [seen-from _]] _ [from most]] := (right-past o in))
+           (l/rw [raw])
+           (l/exact (it-says-the-same-until-then _ _ (by l/omega) _ (by l/omega) (by l/omega) (by l/omega)))]})
+
+;; ---------------------------------------------------------------------------
+;; Mistakes that the theorems notice
+;; ---------------------------------------------------------------------------
+
+(l/defmutant nobody-looks-whether-a-lease-ran-out
+  "One that read a lock while it was taken writes long after the lock was free again, and others
+  have seen it free."
+  txn/none-ended?
+  {(< (dec version) until) true}
+  {:noticed-by [users-see-what-it-has-read]})
+
+(l/defmutant a-lease-counts-one-version-too-long
+  "The transaction right after the end of a lease may still rely on it."
+  txn/none-ended?
+  {(< (dec version) until) (<= (dec version) until)}
+  {:noticed-by [users-see-what-it-has-read]})
+
+(l/defmutant leases-hold-for-ever
+  "The client isn't told that what it has read is a lease."
+  lease/holds-until
+  {(and (some? raw) (leased-bytes? raw) (alive? (decode-expires-at raw) version)) false}
+  {:noticed-by [it-says-the-same-until-then]})
+
+(l/defmutant only-the-last-of-a-range-counts
+  "Of a range with many leases the end of the last one is told."
+  lease/all-hold-until
+  {(min until (holds-until (nth kv 1) version)) (holds-until (nth kv 1) version)}
+  {:noticed-by [of-many-it-is-the-first-end]})

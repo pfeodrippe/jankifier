@@ -7,6 +7,7 @@
   `:next-version` cursor."
   (:require [db.engine :as engine]
             [db.lease :as lease]
+            [db.pages :as pages]
             [db.ranges :as ranges]
             [db.rows :as rows]
             [db.txn :as txn]
@@ -137,12 +138,18 @@
                         (expires? rows r from-version up-to-version)))
                  rows)))
 
+(defn room-for
+  "How many of the events `ordered` are told at once: about `limit`, or as many as a message has
+  room for."
+  [ordered limit]
+  (pages/room-for ordered limit))
+
 (defn finish-changes-since
-  "Sort, slice on atomic version boundaries around `(max 1 limit)`, and compute `:next-version`."
+  "The first of `events` by their order, `limit` of them or as many as a message has room for,
+  but no part of a version, and the version after which to go on."
   [events from-version limit]
-  (let [cap (max 1 limit)
-        ordered (sort-events events)
-        page (take-whole-versions ordered cap)
+  (let [ordered (sort-events events)
+        page (take-whole-versions ordered (room-for ordered limit))
         has-more? (> (count ordered) (count page))
         next-v (max-version-of page from-version)]
     {:events page
@@ -178,18 +185,10 @@
           nil)))))
 
 (defn rows-for-watch!
-  "Collect all raw MVCC rows in `engine` that could match `prefix` (including earlier lease
-  rows whose expiration falls after `from-version`)."
-  [engine from-version prefix]
-  (let [state (deref (:state engine))
-        u-from (txn/user-key prefix)
-        u-end (txn/end-key (prefix-end-key prefix))
-        mem-rows (engine/recent-rows (:recent state) u-from u-end)]
-    (reduce (fn [acc run]
-              (let [nums (ranges/blocks-of-range (:index run) u-from u-end)]
-                (ranges/rows-of-blocks! engine run acc nums)))
-            mem-rows
-            (:runs state))))
+  "All rows that `engine` has of keys with `prefix`, and some others. (Also the old ones: a lease
+  that was granted long ago may run out only now.)"
+  [engine prefix]
+  (ranges/all-rows! engine (txn/user-key prefix) (txn/end-key (prefix-end-key prefix))))
 
 (defn watch!
   "Extract resumable prefix changefeed events from `engine` starting strictly after `from-version`."
@@ -202,7 +201,7 @@
         eff-prefix (or prefix "")]
     (when (version-too-old? from-version oldest)
       (throw (ex-info "db: watch version too old" {:from-version from-version :oldest oldest})))
-    (changes-since (rows-for-watch! engine from-version eff-prefix)
+    (changes-since (rows-for-watch! engine eff-prefix)
                    from-version
                    eff-prefix
                    eff-limit

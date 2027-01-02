@@ -55,7 +55,7 @@
 (l/defthm the-next-entry-is-sent
   "With any room, the first entry of a message is the first that the peer lacks."
   [[log [:vec Entry]] [next Int] [room :i64]]
-  (l/given [some-room [(< 0 room) "replication window has positive byte room for at least the next entry"]]
+  (l/given [some-room [(< 0 room) "a peer that still has to answer gets nothing"]]
     (= (first (cluster/entries-for log next room))
        (first (filter (fn [e] (>= (:index e) next)) log)))
     {:proof
@@ -91,12 +91,12 @@
 (l/deflemma taken-stay-small
   "What is taken has at most one entry more than there was room for."
   [[log [:vec Entry]] [next Int] [most :i64] [start :i64] [taken Taken]]
-  (l/given [each [(l/forall [e :in log] (and (<= 0 (cluster/entry-size e)) (<= (cluster/entry-size e) most))) "every e in log satisfies (and (<= 0 (cluster/entry-size e)) (<= (cluster/entry-siz..."]
-            until-now [(or (= (+' (size-of-all (:entries taken)) (:room taken)) start) (<= (:room taken) 0)) "at least one case holds: (= (+' (size-of-all (:entries taken)) (:room taken)) start) or (<= (:room taken) 0)"]
-            small [(<= (size-of-all (:entries taken)) (+' start most)) "(size-of-all (:entries taken)) is at most start + most"]
-            start-fits [(<= start 2147483647) "start does not exceed 2147483647"] most-fits [(<= most 2147483647) "most does not exceed 2147483647"]
-            room-fits [(<= (:room taken) start) "taken.room is at most start"]
-            real [(<= 0 most) "most is non-negative"]]
+  (l/given [each [(l/forall [e :in log] (and (<= 0 (cluster/entry-size e)) (<= (cluster/entry-size e) most))) "one larger entry would be sent alone, and be more than that"]
+            until-now [(or (= (+' (size-of-all (:entries taken)) (:room taken)) start) (<= (:room taken) 0)) "the room that is left has to be what the entries so far didn't take"]
+            small [(<= (size-of-all (:entries taken)) (+' start most)) "entries that are too many already stay in the message"]
+            start-fits [(<= start 2147483647) "the room is a 64-bit number, and far enough below 0 it would wrap around"] most-fits [(<= most 2147483647) "the room is a 64-bit number, and far enough below 0 it would wrap around"]
+            room-fits [(<= (:room taken) start) "more room than in the beginning would take more entries"]
+            real [(<= 0 most) "no entry has less than 0 bytes"]]
     (<= (size-of-all (:entries (reduce (fn [t e] (cluster/take-entry next t e)) taken log))) (+' start most))
     {:proof
      [(l/induction log :generalizing [taken] :ih ih
@@ -128,9 +128,9 @@
 (l/defthm a-message-stays-small
   "The entries of a message have at most 512 KiB and one entry more."
   [[log [:vec Entry]] [next Int] [most :i64]]
-  (l/given [each [(l/forall [e :in log] (and (<= 0 (cluster/entry-size e)) (<= (cluster/entry-size e) most))) "every log entry has a non-negative serialized size bounded by most"]
-            real [(<= 0 most) "maximum per-entry byte bound is non-negative"]
-            fits [(<= most 2147483647) "maximum per-entry byte bound fits in signed 32-bit arithmetic without wrap"]]
+  (l/given [each [(l/forall [e :in log] (and (<= 0 (cluster/entry-size e)) (<= (cluster/entry-size e) most))) "one larger entry would be sent alone, and be more than that"]
+            real [(<= 0 most) "no entry has less than 0 bytes"]
+            fits [(<= most 2147483647) "the room is a 64-bit number, and far enough below 0 it would wrap around"]]
     (<= (size-of-all (cluster/entries-for log next (cluster/max-room))) (+' (cluster/max-room) most))
     {:proof
      [(l/have room (= (cluster/max-room) 524288) := rfl)
@@ -141,7 +141,7 @@
 
 (l/deflemma entries-in-a-message
   [[entries [:vec Entry]] [before Int] [n Int] [m Int]]
-  (l/given [until-now [(<= n (+' before m)) "n is at most before + m"]]
+  (l/given [until-now [(<= n (+' before m)) "what was added up already stays in the sum"]]
     (<= (reduce (fn [n e] (+' n (bin/value-size e 31))) n entries)
         (+' before (reduce (fn [[total :i64] [e Entry]] (+' total (cluster/entry-size e))) m entries))))
   {:proof [(l/induction entries :generalizing [n m] :ih ih
@@ -155,7 +155,7 @@
   a leader takes in one write. A frame has 2 MiB (raft.wire/max-frame-bytes), so half a MiB is
   left for the rest: some numbers and the cluster's token."
   [[log [:vec Entry]] [next Int]]
-  (l/given [each [(l/forall [e :in log] (<= (cluster/entry-size e) (cluster/max-batch-bytes))) "every entry in the log was admitted within cluster/max-batch-bytes"]]
+  (l/given [each [(l/forall [e :in log] (<= (cluster/entry-size e) (cluster/max-batch-bytes))) "a larger command is refused before it gets into the log"]]
     (<= (+' 524000 (bin/value-size (cluster/entries-for log next (cluster/max-room)) 32))
         (l/int (wire/max-frame-bytes))))
   {:proof [(l/have some (l/forall [e :in log] (and (<= 0 (cluster/entry-size e)) (<= (cluster/entry-size e) 1048576)))
@@ -216,7 +216,7 @@
 (l/deflemma after-asking
   "What a server knows after it sent the entries of `msg`."
   [[w :world] [server Sender] [peer :i32] [msg Message]]
-  (l/given [there [(l/in-world? w (:asked server)) "atom server.asked is allocated in world w"] entries [(= (empty? (:entries msg)) false) "(empty? (:entries msg)) is false"]]
+  (l/given [there [(l/in-world? w (:asked server)) "the server keeps in this atom who has to answer"] entries [(= (empty? (:entries msg)) false) "a message without entries needs no answer"]]
     (= (l/deref-in (l/after w (server/note-asked! server peer msg)) (:asked server))
        (assoc (l/deref-in w (:asked server)) peer
               {:up-to (core/last-new-index msg) :until (+' (time-of server) (server/answer-ms))}))
@@ -232,7 +232,7 @@
 (l/deflemma after-the-answer
   "What a server knows after the answer `msg`."
   [[w :world] [server Sender] [msg Message]]
-  (l/given [there [(l/in-world? w (:asked server)) "atom server.asked is allocated in world w"]]
+  (l/given [there [(l/in-world? w (:asked server)) "the server keeps in this atom who has to answer"]]
     (= (l/deref-in (l/after w (server/note-answer! server msg)) (:asked server))
        (if (= (answers? (l/deref-in w (:asked server)) msg) true)
          (dissoc (l/deref-in w (:asked server)) (:from msg))
@@ -255,7 +255,7 @@
   "A peer that was sent entries gets no more for `answer-ms`, and then all the room again."
   [[w :world] [server Sender] [peer :i32] [msg Message] [now :i64] [later :i64]]
   (l/given [there (server-asked-live? w server)
-            entries [(= (empty? (:entries msg)) false) "message carries at least one log entry (not a pure heartbeat)"]]
+            entries [(= (empty? (:entries msg)) false) "a message without entries needs no answer"]]
     (= (l/result (l/after w (server/note-asked! (at server now) peer msg)) (server/room (at server later) peer))
        (if (< later (+' now 300)) 0 (:raft.limits/max-room server)))
     {:proof
@@ -269,7 +269,7 @@
 (l/defthm a-heartbeat-asks-nothing
   "A message without entries needs no answer."
   [[w :world] [server Sender] [peer :i32] [msg Message]]
-  (l/given [none [(= (empty? (:entries msg)) true) "message is a heartbeat with zero log entries"]]
+  (l/given [none [(= (empty? (:entries msg)) true) "a message with entries is one that the peer has to answer"]]
     (= (l/after w (server/note-asked! server peer msg)) w)
     {:proof [(l/simp :at none) (l/simp [server/note-asked! none])]}))
 
@@ -277,7 +277,7 @@
   "When a peer answers for all that it was sent, or refuses, it gets all the room again."
   [[w :world] [server Sender] [msg Message]]
   (l/given [there (server-asked-live? w server)
-            answers [(= (answers? (l/deref-in w (:asked server)) msg) true) "reply acknowledges up to the outstanding index or rejects"]]
+            answers [(= (answers? (l/deref-in w (:asked server)) msg) true) "an answer for a part of it leaves the rest open"]]
     (= (l/result (l/after w (server/note-answer! server msg)) (server/room server (:from msg)))
        (:raft.limits/max-room server))
     {:proof
@@ -289,7 +289,7 @@
   "What one peer is sent, and what it answers, changes nothing for another one."
   [[w :world] [server Sender] [peer :i32] [other :i32] [msg Message]]
   (l/given [there (server-asked-live? w server)
-            apart [(not= other peer) "other is a distinct peer from the one sending or receiving"]]
+            apart [(not= other peer) "the peer itself gets less until it answers"]]
     (and (= (l/result (l/after w (server/note-asked! server peer msg)) (server/room server other))
             (l/result w (server/room server other)))
          (l/implies (= (:from msg) peer)
@@ -326,8 +326,8 @@
   into `protocol/heard-from`, so a delayed reply from an earlier CheckQuorum round leaves
   `(:heard server)` completely unchanged."
   [[w :world] [server Sender] [msg Message]]
-  (l/given [heard-live [(l/in-world? w (:heard server)) "server :heard CheckQuorum atom is allocated in world w"]
-            wrong-round [(not= (:round msg) (:round (l/deref-in w (:heard server)))) "reply carries a CheckQuorum round different from the server's active window"]]
+  (l/given [heard-live [(l/in-world? w (:heard server)) "the server keeps in this atom who was heard"]
+            wrong-round [(not= (:round msg) (:round (l/deref-in w (:heard server)))) "an answer of this round is counted"]]
     (= (l/deref-in (l/after w (server/note-answer! server msg)) (:heard server))
        (l/deref-in w (:heard server)))
     {:proof [(l/simp [server/note-answer! protocol/heard-from heard-live wrong-round])

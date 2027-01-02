@@ -31,9 +31,8 @@
 (l/defschema raft.ops/next-index-64 [[idx :nat]] :nat)
 (l/defschema raft.ops/can-transfer-leadership? [[state RaftState] [target :i32]] :bool)
 (l/defschema raft.ops/can-transfer-to? [[state RaftState] [heard raft.proof.model/Heard] [target :i32]] :bool)
-(l/defschema raft.ops/pick-transfer-target
-  ([[state RaftState]] [:maybe :i32])
-  ([[state RaftState] [heard raft.proof.model/Heard]] [:maybe :i32]))
+(l/defschema raft.ops/answers? [[state RaftState] [heard raft.proof.model/Heard] [peer :i32]] :bool)
+(l/defschema raft.ops/pick-transfer-target [[state RaftState] [heard raft.proof.model/Heard]] [:maybe :i32])
 (l/defschema raft.ops/graceful-handoff-step? [[role :keyword] [elapsed-ms :i64] [max-grace-ms :i64]] :bool)
 (l/defschema raft.ops/timeout-now-msg [[leader RaftState] [target :i32]] Message)
 (l/defschema raft.ops/timeout-now-accepted? [[state RaftState] [msg Message]] :bool)
@@ -70,7 +69,7 @@
   "64-bit log index advancement steps cleanly past i32max (2147483647 -> 2147483648)
   and increases strictly without wrapping across the entire signed 64-bit range."
   [[idx :nat]]
-  (l/given [_ [(< idx 9223372036854775807) "current log index is strictly below INT64_MAX so incrementing does not overflow"]]
+  (l/given [_ [(< idx 9223372036854775807) "the number after the last 64-bit one wraps around"]]
     (and (= (ops/next-index-64 2147483647) 2147483648)
          (< idx (ops/next-index-64 idx))
          (<= (ops/next-index-64 idx) 9223372036854775807))))
@@ -139,7 +138,7 @@
   "Only a node that is a learner, and has answered that it has every committed entry, can
   become a member, and only when the members may change (core/can-add-peer?)."
   [[state RaftState] [id :i32]]
-  (l/given [can [(= (ops/can-promote-learner? state id) true) "the promotion is accepted"]]
+  (l/given [can [(= (ops/can-promote-learner? state id) true) "a learner that lacks something is refused"]]
     (and (= (core/member? (core/learners state) id) true)
          (= (core/member? (:peers state) id) false)
          (<= (:commit-index state) (get (:match state) id 0))
@@ -226,56 +225,31 @@
 ;; Theorem 6: Graceful SIGTERM leadership handoff target selection & termination
 ;; ---------------------------------------------------------------------------
 
-(l/deflemma find-in-peers-satisfies
-  [[state RaftState] [peers [:vec :i32]] [target :i32]]
-  (l/given [hfind [(= (first (filter (fn [p] (ops/can-transfer-leadership? state p)) peers)) (l/some-val target)) "first((filter (fn [p] (ops/can-transfer-leadership? state p)) p...) resolves to target"]]
-    (= (ops/can-transfer-leadership? state target) true))
-  {:proof [(l/induction peers :ih ih
-             [] [(l/simp :at hfind)]
-             [x & xs]
-             [(l/if [ok (= (ops/can-transfer-leadership? state x) true)]
-                [(l/simp [ok] :at hfind) (l/rw [(<- hfind)]) (l/exact ok)]
-                [(l/simp [ok] :at [hfind ih]) (l/exact (ih hfind))])])]})
-
-(l/defthm pick-transfer-target-is-always-eligible
-  "Whenever `pick-transfer-target` (1-arity) returns a peer `target`, that peer satisfies
-  `can-transfer-leadership?` AND `last-index > 0` (Specular D-9A fix). A non-leader or
-  empty-log leader never picks an uncontacted target."
-  [[state RaftState] [target :i32]]
-  (and (l/=> (= (ops/pick-transfer-target state) (l/some-val target))
-             (and (= (ops/can-transfer-leadership? state target) true)
-                  (< 0 (core/last-index (:log state)))))
-       (l/=> (not= (:role state) :leader)
-             (= (ops/pick-transfer-target state) l/none-val))
-       (l/=> (<= (core/last-index (:log state)) 0)
-             (= (ops/pick-transfer-target state) l/none-val)))
-  {:proof [(l/refine
-             [(by (l/intro hpick)
-                  (l/unfold ops/pick-transfer-target :at hpick)
-                  (l/if [hpos (< 0 (core/last-index (:log state)))]
-                    [(l/rw [(if-holds hpos)] :at hpick)
-                     (l/exact [(find-in-peers-satisfies state (:peers state) target hpick) hpos])]
-                    [(l/rw [(if-fails hpos)] :at hpick) (l/simp :at hpick)]))
-              (by (l/intro hnl)
-                  (l/unfold ops/pick-transfer-target)
-                  (l/if [hpos (< 0 (core/last-index (:log state)))]
-                    [(l/simp [hpos ops/can-transfer-leadership? hnl])]
-                    [(l/simp [hpos])]))
-              (by (l/intro hle)
-                  (l/unfold ops/pick-transfer-target)
-                  (l/have hnot (not (< 0 (core/last-index (:log state)))) :by [l/omega])
-                  (l/simp [hnot]))])]} )
+(l/defthm a-leader-hands-over-to-one-that-can-lead
+  "A node that stops asks one of the others to lead that has the whole log and has answered
+  lately, and asks nobody only if there is no such node. Before, it asked the first that had the
+  log, also when that one had stopped, and never another."
+  [[state RaftState] [heard raft.proof.model/Heard] [target :i32]]
+  (and (l/=> (= (ops/pick-transfer-target state heard) (l/some-val target))
+             (and (l/in? target (:peers state))
+                  (= (ops/can-transfer-leadership? state target) true)
+                  (= (ops/answers? state heard target) true)))
+       (l/=> (= (ops/pick-transfer-target state heard) l/none-val)
+             (l/forall [peer :in (:peers state)]
+               (not (and (= (ops/can-transfer-leadership? state peer) true)
+                         (= (ops/answers? state heard peer) true))))))
+  {:proof [(l/unfold ops/pick-transfer-target) l/grind]})
 
 (l/defthm can-transfer-to-rejects-uncontacted-at-zero
   "Specular D-9A fix: at `last-index <= 0`, `can-transfer-to?` rejects any peer that
   has not answered in the leader's current-term `heard` set."
   [[state RaftState] [heard raft.proof.model/Heard] [target :i32]]
-  (l/given [hzero [(<= (core/last-index (:log state)) 0) "leader has no committed log entries yet so match-index 0 cannot prove contact"]
-            unheard [(= (core/member? (:from heard) target) false) "target peer has not answered in the leader's current-term heard set"]]
+  (l/given [hzero [(<= (core/last-index (:log state)) 0) "with entries in the log, the leader goes by how many the other has"]
+            unheard [(= (core/member? (:from heard) target) false) "a node that answered in this term can take over"]]
     (= (ops/can-transfer-to? state heard target) false))
   {:proof [(l/unfold ops/can-transfer-to?)
            (l/have hnot (not (< 0 (core/last-index (:log state)))) :by [l/omega])
-           (l/simp [hnot unheard])]})
+           (l/simp [hnot ops/answers? unheard])]})
 
 (l/defthm graceful-handoff-terminates
   "A stopping node only continues its graceful handoff loop while still `:leader` AND strictly
@@ -292,19 +266,22 @@
               (by (l/intro h) (l/simp [ops/graceful-handoff-step?]) l/omega)
               (by (l/intro h) (l/simp [ops/graceful-handoff-step? (And/left h) (And/right h)]))])]} )
 
-(l/defmutant pick-transfer-target-ignores-eligibility
-  "Returning the first peer unconditionally lets a non-leader or lagging peer be selected."
+(l/defmutant one-that-lacks-entries-is-asked
+  "Whoever answers is asked to lead, also a node that doesn't have the whole log."
   ops/pick-transfer-target
-  {(filter (fn [p] (can-transfer-leadership? state p)) (:peers state)) (:peers state)}
-  {:noticed-by [pick-transfer-target-is-always-eligible]})
+  {(and (answers? state heard p) (can-transfer-leadership? state p)) (answers? state heard p)}
+  {:noticed-by [a-leader-hands-over-to-one-that-can-lead]})
+
+(l/defmutant a-dead-node-is-asked
+  "What it did before: the first node with the whole log is asked, and it may have stopped."
+  ops/pick-transfer-target
+  {(and (answers? state heard p) (can-transfer-leadership? state p)) (can-transfer-leadership? state p)}
+  {:noticed-by [a-leader-hands-over-to-one-that-can-lead]})
 
 (l/defmutant can-transfer-to-picks-uncontacted-at-zero
   "Ignoring `heard` at `last-index = 0` sends TimeoutNow to uncontacted term-0 peers (D-9A)."
   ops/can-transfer-to?
-  {(or (> (core/last-index (:log state)) 0)
-       (and (= (:term heard) (:current-term state))
-            (core/member? (:from heard) target)))
-   true}
+  {(or (> (core/last-index (:log state)) 0) (answers? state heard target)) true}
   {:noticed-by [can-transfer-to-rejects-uncontacted-at-zero]})
 
 (l/defmutant graceful-handoff-ignores-timeout

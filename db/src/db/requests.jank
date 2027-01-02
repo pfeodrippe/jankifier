@@ -19,12 +19,10 @@
 
   A reply has :ok true, or false with an :error. After :unknown nobody knows whether the
   transaction is in the log: the client asks again, with the same request number."
-  (:require [clojure.string :as str]
-            [jankifier.math :as math]
+  (:require [jankifier.math :as math]
             [db.copy :as copy]
             [db.engine :as engine]
-            [db.lease :as lease]
-            [db.ranges :as ranges]
+            [db.pages :as pages]
             [db.txn :as txn]
             [db.watch :as watch]
             [raft.bin :as bin]
@@ -138,14 +136,8 @@
            (or (nil? limit) (and (int? limit) (pos? limit))))
     (read-with node version
                (fn [engine]
-                 (if (or (some? limit) reverse? keys-only?)
-                   (let [all-raw (ranges/scan-all! engine (txn/user-key from) (txn/end-key end) version)
-                         all-user (lease/project-visible-pairs
-                                    (mapv (fn [[k v]] [(subs k 1) v]) all-raw)
-                                    version)]
-                     (ranges/shape-scan-page all-user limit (boolean reverse?) (boolean keys-only?)))
-                   (let [res (txn/scan! engine from end version)]
-                     (assoc res :found (lease/project-visible-pairs (:found res) version))))))
+                 (pages/page! engine from end version
+                              {:limit limit :reverse? (boolean reverse?) :keys-only? (boolean keys-only?)})))
     (failed :bad-request)))
 
 (defn watch!
@@ -154,7 +146,7 @@
   (let [engine (deref (:engine node))
         oldest (engine/oldest engine)]
     (cond
-      (not (int? from-version)) (failed :bad-request)
+      (or (not (int? from-version)) (neg? from-version)) (failed :bad-request)
       (and (some? prefix) (not (string? prefix))) (failed :bad-request)
       (and (some? limit) (or (not (int? limit)) (<= limit 0))) (failed :bad-request)
       (watch/version-too-old? from-version oldest) (failed :too-old)
@@ -360,8 +352,9 @@
 
 (defn add-node!
   "Have the node `id` belong to the database. It gets all data before it gets a vote: until
-  then the reply is :not-yet. Optional `addr` (`[host peer-port client-port]`) registers the
-  new node dynamically across all peers without restarting existing nodes."
+  then the reply is :not-yet. Optional `addr` (`[host peer-port client-port]`) goes into the
+  log, and from there to all nodes, which need no restart for it. One that was away while it was
+  added hears of it from the others when it asks for votes (`db.node/tell-addresses!`)."
   ([node id] (add-node! node id nil))
   ([{:keys [server peer-applied engine] :raft.io/keys [observer] :as node} id addr]
    (let [state (deref (:state server))]
@@ -381,18 +374,22 @@
                  (server/change-learner! server id true))
                (failed :not-yet))))))
 
+(defn who-can-lead
+  "The first node that can lead at once: it has the whole log and all rows, and it answers. Or
+  nil."
+  [state heard peer-applied]
+  (first (filter (fn [p]
+                   (and (ops/answers? state heard p)
+                        (ops/can-transfer-leadership? state p)
+                        (peer-has-rows? state peer-applied p)))
+                 (:peers state))))
+
 (defn hand-over!
-  "Have another node lead, one that has the whole log and all database rows. Whether there was
-  one to ask."
+  "Have another node lead, if one can (`who-can-lead`). Whether there was one to ask."
   [server peer-applied]
-  (let [state (deref (:state server))
-        pa (deref peer-applied)]
-    (if-let [next (first (filter (fn [p]
-                                   (and (ops/can-transfer-leadership? state p)
-                                        (peer-has-rows? state pa p)))
-                                 (:peers state)))]
-      (server/transfer-leadership! server next)
-      false)))
+  (if-let [next (who-can-lead (deref (:state server)) (deref (:heard server)) (deref peer-applied))]
+    (server/transfer-leadership! server next)
+    false))
 
 (defn remove-node!
   "Have the node `id` no longer belong to the database, also one that didn't get its vote yet.
@@ -417,8 +414,13 @@
 ;; The links
 ;; ---------------------------------------------------------------------------
 
-(defn reply! [node fd reply]
-  (links/post! (:req/links (:requests node)) fd (bin/encode-frame reply))
+(defn reply!
+  "Send `reply`. A client that waits hears something in any case: when the reply has no room in
+  a message or on the link, it hears that."
+  [node fd reply]
+  (let [links (:req/links (:requests node))]
+    (when (neg? (links/post! links fd (bin/encode-frame reply)))
+      (links/post! links fd (bin/encode-frame (failed :reply-too-large)))))
   nil)
 
 (defn token-ok? [node request]
@@ -475,7 +477,7 @@
     (doseq [fd (deref clients)]
       (let [frame (links/next-frame! links fd)]
         (when (seq frame)
-          (when-let [reply (handle! node fd (bin/decode-frame frame))]
+          (when-let [reply (handle! node fd (bin/decode-frame-from frame (:token node)))]
             (reply! node fd reply))))
       (when (links/gone? links fd)
         (hang-up! node fd)))

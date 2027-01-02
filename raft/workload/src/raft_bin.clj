@@ -1,8 +1,8 @@
 ;; SPDX-License-Identifier: MIT
 (ns raft-bin
-  "Pure Clojure encoder/decoder for jankifier's `raft.bin` v3 framed binary protocol
-  (4-byte big-endian length + 'RAFT' magic + version 3 + payload length + header CRC32 +
-  payload + payload CRC32). Shared by Raft and DB Determinismo workloads."
+  "Pure Clojure encoder/decoder for jankifier's `raft.bin` framed binary protocol
+  (4-byte big-endian length + 'RAFT' magic + version + payload length + header checksum +
+  payload + payload checksum, each a CRC32 made odd). Shared by Raft and DB Determinismo workloads."
   (:import (java.io ByteArrayOutputStream DataInputStream DataOutputStream EOFException)
            (java.net InetSocketAddress Socket)
            (java.nio.charset StandardCharsets)
@@ -11,14 +11,15 @@
 (set! *warn-on-reflection* true)
 
 (def magic 0x52414654) ;; "RAFT"
-(def version 3)
+;; What `raft.bin/version` says: 5 where the payload has 128 zeros in a row, which only files need.
+(def versions #{4 5})
 (def head-size 13) ;; 4 magic + 1 ver + 4 len + 4 header-crc
 (def crc-size 4)
 
-(defn- crc32-bytes ^long [^bytes bs ^long off ^long len]
+(defn- checksum ^long [^bytes bs ^long off ^long len]
   (let [c (CRC32.)]
     (.update c bs (int off) (int len))
-    (.getValue c)))
+    (bit-or 1 (.getValue c))))
 
 (defn- write-sized! [^DataOutputStream out ^long tag ^String s]
   (let [bs (.getBytes s StandardCharsets/UTF_8)]
@@ -49,7 +50,7 @@
     :else (throw (ex-info (str "raft-bin: unsupported value type " (type v)) {:value v}))))
 
 (defn encode-frame
-  "Encode Clojure value `v` into a length-prefixed `raft.bin` v3 wire byte array."
+  "Encode Clojure value `v` into a length-prefixed `raft.bin` wire byte array."
   ^bytes [v]
   (let [payload-baos (ByteArrayOutputStream. 256)
         payload-dos (DataOutputStream. payload-baos)]
@@ -60,12 +61,12 @@
           head-baos (ByteArrayOutputStream. 16)
           head-dos (DataOutputStream. head-baos)]
       (.writeInt head-dos (int magic))
-      (.writeByte head-dos (int version))
+      (.writeByte head-dos 4)
       (.writeInt head-dos plen)
       (.flush head-dos)
       (let [head9 (.toByteArray head-baos)
-            hcrc (crc32-bytes head9 0 9)
-            pcrc (crc32-bytes payload 0 plen)
+            hcrc (checksum head9 0 9)
+            pcrc (checksum payload 0 plen)
             frame-len (+ head-size plen crc-size)
             out-baos (ByteArrayOutputStream. (+ 4 frame-len))
             out-dos (DataOutputStream. out-baos)]
@@ -131,7 +132,7 @@
       (throw (ex-info (str "raft-bin: bad tag " tag) {:tag tag})))))
 
 (defn decode-frame
-  "Decode a `raft.bin` v3 frame (bytes AFTER the 4-byte length prefix). Returns the
+  "Decode a `raft.bin` frame (bytes AFTER the 4-byte length prefix). Returns the
   decoded Clojure value or throws on bad magic/version/length/CRC."
   [^bytes frame]
   (let [flen (alength frame)]
@@ -141,14 +142,14 @@
           ver (bit-and (long (aget frame 4)) 0xff)
           plen (read-u32 frame 5)
           hcrc (read-u32 frame 9)]
-      (when (or (not= m magic) (not= ver version))
+      (when (or (not= m magic) (not (versions ver)))
         (throw (ex-info "raft-bin: bad header" {:magic m :version ver})))
       (when (not= (+ head-size plen crc-size) flen)
         (throw (ex-info "raft-bin: length mismatch" {:plen plen :flen flen})))
-      (when (not= hcrc (crc32-bytes frame 0 9))
+      (when (not= hcrc (checksum frame 0 9))
         (throw (ex-info "raft-bin: header crc mismatch" {})))
       (let [pcrc (read-u32 frame (+ head-size plen))]
-        (when (not= pcrc (crc32-bytes frame head-size plen))
+        (when (not= pcrc (checksum frame head-size plen))
           (throw (ex-info "raft-bin: payload crc mismatch" {})))
         (let [[v end-pos] (read-val frame head-size (+ head-size plen) 0)]
           (when (not= end-pos (+ head-size plen))
@@ -156,7 +157,7 @@
           v)))))
 
 (defn rpc-call-once
-  "Open a fresh TCP connection to `host:port`, send one `raft.bin` v3 frame, read one reply frame.
+  "Open a fresh TCP connection to `host:port`, send one `raft.bin` frame, read one reply frame.
   Returns `{:status :reply :value v}`, `{:status :unsent}`, `{:status :unknown}`, or `{:status :bad-frame :size n}`."
   [^String host port req timeout-ms max-frame-bytes]
   (let [port (long port)

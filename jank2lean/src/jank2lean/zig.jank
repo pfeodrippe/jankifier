@@ -19,6 +19,7 @@
     LLVM requirement) and assert bit-for-bit identical outputs against live jank."
   (:require [clojure.string :as str]
             [jankifier.math :as math]
+            [jank2lean.expr :as expr]
             [jank2lean.host :as host]
             [jank2lean.runtime :as rt]
             [jank2lean.schema :as schema]))
@@ -101,29 +102,27 @@
     (zig-ident (str (namespace kw) "__" (name kw)))
     (zig-ident (name kw))))
 
-(defn zig-escape-string [s]
+(defn zig-byte
+  "The byte `b` inside of a Zig text."
+  [b]
+  (case b
+    92 "\\\\"
+    34 "\\\""
+    10 "\\n"
+    13 "\\r"
+    9 "\\t"
+    (if (< 31 b 127)
+      (str (char b))
+      (str "\\x" (nth "0123456789abcdef" (quot b 16)) (nth "0123456789abcdef" (rem b 16))))))
+
+(defn zig-escape-string
+  "The bytes of `s` as a Zig text. In jank a character can have more than one (`expr/utf-8`)."
+  [s]
   (let [s (str s)
-        n (count s)
-        hex "0123456789abcdef"
-        sb (loop [i 0
-                  acc ""]
-             (if (>= i n)
-               acc
-               (let [ch (nth s i)
-                     b (bit-and (int ch) 255)]
-                 (recur (inc i)
-                        (cond
-                          (= b 92) (str acc "\\\\")
-                          (= b 34) (str acc "\\\"")
-                          (= b 10) (str acc "\\n")
-                          (= b 13) (str acc "\\r")
-                          (= b 9)  (str acc "\\t")
-                          (or (< b 32) (> b 126))
-                            (let [hi (nth hex (quot b 16))
-                                  lo (nth hex (rem b 16))]
-                              (str acc "\\x" hi lo))
-                          :else (str acc ch))))))]
-    (str "\"" sb "\"")))
+        bytes (mapcat (fn [c] (expr/utf-8 (int c))) (vec s))]
+    (when (not= (count s) (count bytes))
+      (throw (ex-info "This text isn't UTF-8, and can't be written in a Zig program" {:bytes (count s)})))
+    (str "\"" (str/join (map zig-byte bytes)) "\"")))
 
 (defn zig-keyword-lit [kw]
   (let [ns-p (namespace kw)
@@ -1140,6 +1139,57 @@
 
 (declare infer-ir-schema)
 
+(defn- counted-texts
+  "Which arguments of a call of C++ with the signature `sig` are texts that go there as they are:
+  the next argument is the length of the same text, so C++ doesn't look for the zero that ends a
+  text in C. It may not read past the length that it gets."
+  [sig args env]
+  (let [kinds (mapv :c-kind (:params sig))
+        local (fn [e] (let [u (unwrap-ir e)]
+                        (when (and (map? u) (= (get u "kind") "local_reference")) (str (get u "name")))))
+        counted (fn counted [e]
+                  (let [u (unwrap-ir e)
+                        inner (when (map? u) (rt/ir-expand-args (get u "args")))]
+                    (cond
+                      (not= 1 (count inner)) nil
+                      ;; the length as another type of C++
+                      (= "cpp_constructor_call" (get u "kind")) (counted (first inner))
+                      (or (= "count" (ir-short-op u env))
+                          (= "jank.runtime.sequence_length" (ir-cpp-fn-name u)))
+                        (local (first inner))
+                      :else nil)))]
+    (set (filter (fn [i]
+                   (let [text (local (nth args i))]
+                     (and (= :cstr (nth kinds i))
+                          (= :i64 (get kinds (inc i)))
+                          (some? text)
+                          (= text (counted (nth args (inc i)))))))
+                 (range (min (count kinds) (count args)))))))
+
+(defn- cpp-call-without-memory?
+  "A call of C++ that needs no memory: it gives no object, and each text goes there as it is."
+  [cpp-nm args env]
+  (when-let [sig (get (:cpp-ffi-fns env) cpp-nm)]
+    (let [as-they-are (counted-texts sig args env)]
+      (and (not= :object-ref (:c-kind (:ret sig)))
+           (every? (fn [i]
+                     (case (:c-kind (nth (:params sig) i))
+                       :object-ref false
+                       :cstr (contains? as-they-are i)
+                       true))
+                   (range (count (:params sig))))))))
+
+(defn- range-bounds
+  "The first number of `(range n)` or `(range from end)`, nil for 0, and the end; else nil."
+  [e env]
+  (let [u (unwrap-ir e)]
+    (when (and (map? u) (contains? #{"call" "cpp_call"} (get u "kind")) (= "range" (ir-short-op u env)))
+      (let [args (vec (rt/ir-expand-args (get u "args")))]
+        (case (count args)
+          1 [nil (first args)]
+          2 args
+          nil)))))
+
 (defn ir-node-needs-alloc?
   "Conservative static effect analysis: does IR node `e` require `std.mem.Allocator`?"
   [e env alloc-fns]
@@ -1189,6 +1239,8 @@
                     cpp-ck-arity (when cpp-ck (fn-arity-key cpp-ck (count args)))
                     adt-ctor (when ck (get (deref schema/adt-ctors) ck))]
                 (cond
+                  (and cpp-nm (nil? (resolve-cpp-to-jank-key cpp-nm)) (cpp-call-without-memory? cpp-nm args env))
+                    (boolean (some (fn [a] (ir-node-needs-alloc? a env alloc-fns)) args))
                   ;; Verbatim C++ FFI call: needs alloc for jankToCStr / jank_c_alloc arena
                   (and cpp-nm
                        (not (str/starts-with? cpp-nm "jank.runtime."))
@@ -1269,7 +1321,11 @@
                                         (ir-node-needs-alloc? (get arity "body") env alloc-fns))
                                       (ir-node-needs-alloc? (first args) env alloc-fns))]
                       (or (boolean fn-alloc?)
-                          (boolean (some (fn [a] (ir-node-needs-alloc? a env alloc-fns)) (rest args)))))
+                          ;; A `range` is counted through, without a list of its numbers.
+                          (boolean (some (fn [a] (ir-node-needs-alloc? a env alloc-fns))
+                                         (if-let [bounds (range-bounds (last args) env)]
+                                           (concat (butlast (rest args)) (remove nil? bounds))
+                                           (rest args))))))
                   ;; Calling a closure/fn value (local, struct field, etc.) passes `alloc`
                   (and (nil? ck) (nil? cpp-nm) (nil? op))
                     true
@@ -1428,7 +1484,7 @@
 
 (defn compute-fn-effects
   "Fixed-point computation of `{:alloc-fns #{...} :throw-fns #{...} :uses-posix? bool :uses-tick-reset? bool}` across `fn-order`."
-  [fn-order]
+  [fn-order cpp-ffi-fns]
   (let [uses-posix? (boolean (some (fn [f] (when (:arity f) (ir-uses-posix? (get (:arity f) "body")))) fn-order))
         uses-tick-reset? (boolean (some (fn [f] (when (:arity f) (ir-uses-tick-reset? (get (:arity f) "body")))) fn-order))]
     (loop [alloc-fns #{}
@@ -1443,7 +1499,8 @@
                                            (concat
                                              (map (fn [[p t]] [(name p) t]) sch-ps)
                                              (map (fn [ap [_ t]] [(name ap) t]) actual-ps sch-ps)))
-                              env {:ns (:ns f) :local-types ltypes :current-base-fn (or (:base-key f) (:key f))}
+                              env {:ns (:ns f) :local-types ltypes :current-base-fn (or (:base-key f) (:key f))
+                                   :cpp-ffi-fns cpp-ffi-fns}
                               body (get (:arity f) "body")
                               na? (ir-node-needs-alloc? body env af)
                               nt? (ir-node-can-throw? body tf env)]
@@ -1482,6 +1539,23 @@
   [f init-t item-t env]
   (let [step-t (reduce-step-schema f init-t item-t env)]
     (if (int-schema? step-t) (wider-int-schema init-t step-t) init-t)))
+
+(defn- keywords-set
+  "The keywords among the keys that `(assoc x k v ...)` sets, for its `args`."
+  [args]
+  (keep (fn [[k _]]
+          (let [u (unwrap-ir k)]
+            (when (and (map? u) (= (get u "kind") "primitive_literal") (keyword? (get u "data")))
+              (get u "data"))))
+        (partition 2 (rest args))))
+
+(defn- struct-after-assoc
+  "The struct that one of the type `t` is after `(assoc x k v ...)`: its own, or the `expected`
+  one when only that has all the keys. With a key that neither has it is no struct: nil."
+  [t expected args]
+  (let [kws (keywords-set args)]
+    (first (filter (fn [sn] (every? (fn [kw] (some? (struct-field-schema sn kw))) kws))
+                   (keep struct-schema-name [t expected])))))
 
 (defn infer-ir-schema
   "Infer the `jank2lean.schema` type of Analyzer IR node `e` in `env`."
@@ -1679,6 +1753,9 @@
                     (cond
                       (and (contains? #{"filter" "filterv" "remove" "cons"} op) (>= (count args) 2))
                         (infer-ir-schema (second args) env)
+                      (= op "assoc")
+                        (let [t (infer-ir-schema (first args) env)]
+                          (if (and (struct-schema-name t) (nil? (struct-after-assoc t (:expect env) args))) :any t))
                       :else (infer-ir-schema (first args) env))
                   (contains? #{"map" "mapv"} op)
                     (let [xs-t (infer-ir-schema (second args) (dissoc env :expect))
@@ -2414,10 +2491,19 @@
                 (resolve-fbip-reduce-step fv (assoc env :ns ns-str) (inc depth))))))
       :else nil)))
 
+(defn- or-empty
+  "The code `c` of a collection, or of one that may be nil, of the type `t`: nil is an empty one.
+  And the type that it has then."
+  [[c t]]
+  (if (maybe-schema? t)
+    (let [inner (maybe-inner-schema t)]
+      [(str "(" c " orelse " (zero-value-zig inner) ")") inner])
+    [c t]))
+
 (defn emit-reduce-expr [args env]
   (let [blk (fresh-blk! env "blk")
         has-init? (= 3 (count args))
-        [xsc0 xst] (emit-expr (if has-init? (nth args 2) (second args)) (dissoc env :expect))
+        [xsc0 xst] (or-empty (emit-expr (if has-init? (nth args 2) (second args)) (dissoc env :expect)))
         [xsc elt] (cond
                     (map-schema? xst) (let [[kt vt] (map-kv-schema xst)] [(str "(" xsc0 ").entries") [:entry kt vt]])
                     (= xst :any) [(str "try jankValSeq(alloc, " xsc0 ")") :any]
@@ -2569,10 +2655,16 @@
             init-c (if has-init?
                      (emit-typed init-ir env acc-t)
                      (zero-value-zig acc-t))
-            [step-c _] (emit-inline-lambda-call (first args) [[accv acc-t] [item elt]] env acc-t)]
+            [step-c _] (emit-inline-lambda-call (first args) [[accv acc-t] [item elt]] env acc-t)
+            bounds (range-bounds (last args) env)
+            end (when bounds (fresh-blk! env "__end"))]
         [(str blk ": {\n"
               "    var " accv ": " (schema-type->zig acc-t) " = " init-c ";\n"
-              "    for (" xsc ") |" item "| {\n"
+              (if bounds
+                (str "    var " item ": i64 = " (if-let [from (first bounds)] (emit-typed from env :i64) "0") ";\n"
+                     "    const " end ": i64 = " (emit-typed (second bounds) env :i64) ";\n"
+                     "    while (" item " < " end ") : (" item " += 1) {\n")
+                (str "    for (" xsc ") |" item "| {\n"))
               "        " accv " = " step-c ";\n"
               "    }\n"
               "    break :" blk " " accv ";\n}")
@@ -2845,18 +2937,21 @@
                   ret-schema (:schema-t ret-info)
                   zffi (str "__jank_zig_ffi_" (zig-ident cpp-nm))
                   cstr-decls (atom [])
-                  cargs (mapv (fn [a pinfo]
+                  as-they-are (counted-texts sig args env)
+                  cargs (mapv (fn [i a pinfo]
                                 (case (:c-kind pinfo)
                                   :cstr
-                                    (let [cv (fresh-blk! env "__cs")]
-                                      (swap! cstr-decls conj
-                                             (str "var " cv " = try JankCStrTmp.init(" (emit-typed a env :string) "); defer " cv ".deinit();"))
-                                      (str cv ".ptr()"))
+                                    (if (contains? as-they-are i)
+                                      (str "(" (emit-typed a env :string) ").ptr")
+                                      (let [cv (fresh-blk! env "__cs")]
+                                        (swap! cstr-decls conj
+                                               (str "var " cv " = try JankCStrTmp.init(" (emit-typed a env :string) "); defer " cv ".deinit();"))
+                                        (str cv ".ptr()")))
                                   :object-ref (str "jankToJankCStr(" (emit-typed a env :string) ")")
                                   :bool (emit-typed a env :bool)
                                   :f64 (emit-typed a env :f64)
                                   (emit-typed a env :i64)))
-                              args (:params sig))
+                              (range) args (:params sig))
                   raw-call (str zffi "(" (str/join ", " cargs) ")")
                   blk (fresh-blk! env "ffi_blk")
                   wrapped (if (= ret-kind :object-ref)
@@ -2865,7 +2960,8 @@
                   pre (if (seq (deref cstr-decls))
                         (str " " (str/join " " (deref cstr-decls)))
                         "")]
-              [(str blk ": { jank_c_alloc = alloc;" pre " break :" blk " " wrapped "; }")
+              [(str blk ": { jank_c_alloc = " (if (cpp-call-without-memory? cpp-nm args env) "null" "alloc") ";"
+                    pre " break :" blk " " wrapped "; }")
                ret-schema])
 
           ;; ADT constructor call (`l/defdata`)
@@ -3546,17 +3642,8 @@
                   sn0 (struct-schema-name t0)
                   exp-sn (struct-schema-name (:expect env))
                   pairs (partition 2 (rest args))
-                  assoc-kws (keep (fn [[k _]]
-                                    (let [u (unwrap-ir k)]
-                                      (when (and (map? u) (= (get u "kind") "primitive_literal") (keyword? (get u "data")))
-                                        (get u "data"))))
-                                  pairs)
-                  sn (if (and sn0 exp-sn (not= sn0 exp-sn)
-                              (some (fn [kw] (and (nil? (struct-field-schema sn0 kw))
-                                                  (some? (struct-field-schema exp-sn kw))))
-                                    assoc-kws))
-                       exp-sn
-                       sn0)]
+                  assoc-kws (keywords-set args)
+                  sn (when sn0 (struct-after-assoc t0 (:expect env) args))]
               (cond
                 sn (emit-struct-assoc (first args) (rest args) sn env)
                 (and (maybe-schema? t0) (struct-schema-name (maybe-inner-schema t0)))
@@ -3601,7 +3688,8 @@
                                     ", alloc, " acc ", " (emit-typed k env kt) ", " (emit-typed v env vt) ")"))
                              c0 pairs)
                      inner])
-                (= t0 :any)
+                ;; (With a key that its type doesn't have, it is no longer of that type.)
+                (or sn0 (= t0 :any))
                   (let [c0 (emit-typed (first args) env :any)
                         pairs (partition 2 (rest args))]
                     [(reduce (fn [acc [k v]]
@@ -4426,7 +4514,7 @@
   "Lower `(doseq [x coll] body...)` -> idiomatic Zig `for (coll) |x| { body... }`."
   [{:keys [coll binding body]} env]
   (let [blk (fresh-blk! env "doseq_blk")
-        [cc0 ct] (emit-expr coll (dissoc env :expect))
+        [cc0 ct] (or-empty (emit-expr coll (dissoc env :expect)))
         [cc et] (cond
                   (= ct :string) [cc0 :char]
                   (map-schema? ct) (let [[kt vt] (map-kv-schema ct)] [(str "(" cc0 ").entries") [:entry kt vt]])
@@ -5431,7 +5519,9 @@
                         (and (vec-schema? tt) (vec-schema? et) (ir-empty-vec-lit? else-u)) tt
                         (and (int-schema? tt) (int-schema? et)) (wider-int-schema tt et)
                         :else tt)]
-            [(str "(if (" cond-c ") " (coerce-zig tc tt res-t) " else " (coerce-zig ec et res-t) ")")
+            ;; (With a text that is written out in a branch, Zig has to hear that it is a string.)
+            [(str (if (= res-t :string) "@as([]const u8, " "(")
+                  "if (" cond-c ") " (coerce-zig tc tt res-t) " else " (coerce-zig ec et res-t) ")")
              res-t])))
 
         (= kind "case_")
@@ -8026,7 +8116,8 @@ namespace jank::runtime {
          (str/join "\n"
                    (map (fn [[nm sig]]
                           (let [zname (str "__jank_zig_ffi_" (zig-ident nm))
-                                ps (map-indexed (fn [i p] (str "p" i ": " (:zig-t p))) (:params sig))]
+                                ps (map-indexed (fn [i p] (str "p" i ": " (if (= :cstr (:c-kind p)) "[*]const u8" (:zig-t p))))
+                                                (:params sig))]
                             (str "pub extern \"C\" fn " zname "(" (str/join ", " ps) ") " (:zig-t (:ret sig)) ";")))
                         (sort-by first (:fns ffi-info)))))))
 
@@ -8261,7 +8352,7 @@ namespace jank::runtime {
                                 [(:key f) (atom-inner-schema (:ret (:schema f)))]))
         def-consts (into {} (for [f fn-order :when (= (:kind f) :def-const)]
                               [(:key f) (:ret (:schema f))]))
-        effects (assoc (compute-fn-effects fn-order)
+        effects (assoc (compute-fn-effects fn-order (:fns cpp-ffi))
                        :cpp-ffi-fns (:fns cpp-ffi)
                        :global-atoms global-atoms
                        :def-consts def-consts)
@@ -9302,7 +9393,8 @@ namespace jank::runtime {
        (let [src-p (str dir "/bench.zig")
              bin-p (str dir "/bench")]
          (host/write-text-file src-p full-src)
-         (let [b (host/exec-command (str "zig build-exe " src-p " -O ReleaseFast -femit-bin=" bin-p " 2>&1"))]
+         (let [ffi-flags (write-cpp-ffi-files! dir (:cpp-ffi emitted) opts)
+               b (host/exec-command (str "zig build-exe " src-p ffi-flags " -O ReleaseFast -femit-bin=" bin-p " 2>&1"))]
            (if (not= 0 (:exit b))
              {:ok? false :stage :compile :exit (:exit b) :out (:out b) :zig full-src}
              (let [r (host/exec-command (str bin-p " 2>&1"))]

@@ -24,6 +24,7 @@
             [raft.cluster :as cluster]
             [raft.core :as core]
             [raft.ops :as ops]
+            [raft.protocol :as protocol]
             [raft.sm :as sm]
             [raft.durable :as durable]
             [raft.storage :as storage]
@@ -40,6 +41,8 @@
 #include <iostream>
 #include <csignal>
 #include <atomic>
+#include <fcntl.h>
+#include <unistd.h>
 #include <jank/runtime/core/make_box.hpp>
 #include <jank/runtime/obj/persistent_string.hpp>
 
@@ -53,6 +56,11 @@ static void raft_cli_reload_handler(int) {
 }
 
 extern \"C\" long raft_install_signal_handlers() {
+  // A process can be started without 0, 1 or 2. The first socket would have that number then, and
+  // 0 is none here.
+  for(int fd = open(\"/dev/null\", O_RDWR); fd >= 0; fd = open(\"/dev/null\", O_RDWR)) {
+    if(fd > 2) { close(fd); break; }
+  }
   std::setvbuf(stdout, nullptr, _IOLBF, 0);
   std::cout.setf(std::ios::unitbuf);
   raft_cli_stop_flag.store(0, std::memory_order_relaxed);
@@ -100,11 +108,20 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
        (>= (- commit-idx snap-idx) threshold)))
 
 (defn valid-node-config?
-  "Validate that every id is positive and that the node's own is among them, before binding
-  network listeners or starting consensus: nobody hears a node 0, and it would count."
+  "Validate that every id can be one of a node (`rpc/node-id?`) and that the node's own is among
+  them, before binding network listeners or starting consensus: nobody hears a node 0, or one
+  past 32 bits, and it would count."
   [node-id peer-ids]
-  (and (core/member? peer-ids node-id)
-       (every? pos? peer-ids)))
+  (and (every? rpc/node-id? peer-ids)
+       (boolean (some (fn [id] (= id node-id)) peer-ids))))
+
+(defn election-timeout-of
+  "How long the node `id` waits for its leader, in ms, when `timeout` was asked for (0: nothing).
+  All nodes are asked for the same, and those with ids one after another wait differently."
+  [id timeout]
+  (if (> timeout 0)
+    (+' timeout (*' 300 (mod id 8)))
+    (protocol/default-election-timeout id)))
 
 (defn valid-port?
   "TCP/TLS listen port must lie in the valid 1..65535 range."
@@ -188,7 +205,7 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
                        :else (throw (ex-info "RAFT_TLS_VERIFY_HOST must be one of 0, 1, false, true"
                                              {:value raw-verify-host})))]
     (when-not (valid-node-config? id peers)
-      (throw (ex-info "The ids in RAFT_PEERS must be positive, and RAFT_NODE_ID one of them" {:id id :peers peers})))
+      (throw (ex-info "The ids in RAFT_PEERS must be from 1 to 2147483647, and RAFT_NODE_ID one of them" {:id id :peers peers})))
     (when-not (every? (fn [[_ [_ port]]] (valid-port? port)) addresses)
       (throw (ex-info "RAFT_PEERS ports must lie in 1..65535" {:addrs addresses})))
     (when-not (valid-optional-port? client-port)
@@ -208,7 +225,7 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
      :dir dir
      :client-port client-port
      :http-port http-port
-     :election-timeout (if (> timeout 0) (+ timeout (* 300 id)) (+ 400 (* 120 id)))
+     :election-timeout (election-timeout-of id timeout)
      :token (if (empty? token) nil token)
      :tls? all-tls?
      :cert cert
@@ -428,8 +445,9 @@ extern \"C\" jank::runtime::object_ref raft_getenv(const char* k) {
 
 (defn run-node! []
   (let [rounds (read-string (env-str "RAFT_RUN_TICKS" "0"))
+        ;; Before any socket is there.
+        _ (cpp/raft_install_signal_handlers)
         node (start! (settings))]
-    (cpp/raft_install_signal_handlers)
     (try
       (loop [done 0]
         (when-not (stop? done rounds)

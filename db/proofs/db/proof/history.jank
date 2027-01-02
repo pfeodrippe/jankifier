@@ -230,7 +230,7 @@
    [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [history [:vec Transaction]]]
   (l/given [ok (has-the-history? w engine written saved history)
             back [(l/returns? w (engine/read! engine key version))
-                  "read completes without throwing (e.g., version not yet compacted and I/O succeeded)"]]
+                  "a read of a version that is gone, or from a disk that fails, gives nothing"]]
     (= (l/result w (engine/read! engine key version)) (get (map-at history version) key)))
   {:effects #{:throw :uncaught :try}
    :proof [(l/obtain [[right _] _ _ ordered _ reads _] := ok)
@@ -264,7 +264,7 @@
 
 (l/deflemma all-up-to
   [[history [:vec Transaction]] [version :i64]]
-  (l/given [all [(l/forall [t :in history] (<= (:version t) version)) "every t in history satisfies (<= (:version t) version)"]]
+  (l/given [all [(l/forall [t :in history] (<= (:version t) version)) "what came after `version` is left out"]]
     (= (up-to history version) history))
   {:proof [(l/simp [up-to])
            (l/exact all)]})
@@ -272,7 +272,7 @@
 
 (l/deflemma same-files-same-rows
   [[runs [:vec Run]] [written [:fn :i64 [:vec [:vec Row]]]] [has [:fn :i64 [:vec [:vec Row]]]]]
-  (l/given [each [(l/forall [run :in runs] (= (has (:id run)) (written (:id run)))) "every run in runs satisfies (= (has (:id run)) (written (:id run)))"]]
+  (l/given [each [(l/forall [run :in runs] (= (has (:id run)) (written (:id run)))) "the rows of a file are found under its number"]]
     (= (pg/rows-of-runs runs has) (pg/rows-of-runs runs written)))
   {:proof [(l/have rows (l/forall [run :in runs] (= (pg/rows-of (has (:id run))) (pg/rows-of (written (:id run)))))
              :by [(l/intro run in) (l/rw [(each run in)])])
@@ -317,7 +317,7 @@
   [[state State] [other State] [written [:fn :i64 [:vec [:vec Row]]]] [has [:fn :i64 [:vec [:vec Row]]]] [history [:vec Transaction]]]
   (l/given [as-flushed (flushing/as-if-flushed? other has state written)
             numbers (flushing/numbers-in-order? state)
-            applied [(l/forall [t :in history] (<= (:version t) (:applied state))) "every t in history satisfies (<= (:version t) (:applied state))"]
+            applied [(l/forall [t :in history] (<= (:version t) (:applied state))) "a file can only say what was applied before it was written"]
             reads (merging/reads-the-same? (pg/rows-of-state state written) (rows-of-history history) (:oldest state))]
     (files-say? other has history))
   {:proof [(l/obtain [flushed oldest _ same] := as-flushed)
@@ -339,7 +339,7 @@
 (l/deflemma one-with-rows-has-a-number
   [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [id :i64]]
   (l/given [right (flushing/right? w engine written saved)
-            some [(not= (written id) []) "(written id) is non-empty"]]
+            some [(not= (written id) []) "a number that no file has can be any, and has no rows"]]
     (< id (:next-id (l/deref-in w (:state engine)))))
   {:proof [(l/obtain [_ _ _ _ _ _ _ _ free] := right)
            (l/if [small (< id (:next-id (l/deref-in w (:state engine))))]
@@ -523,7 +523,7 @@
 (l/deflemma up-to-an-older-one
   "What came later isn't up to `version`."
   [[history [:vec Transaction]] [t Transaction] [version :i64]]
-  (l/given [later [(< version (:version t)) "version is strictly less than t.version"]]
+  (l/given [later [(< version (:version t)) "a transaction up to `version` is one of them"]]
     (= (up-to (conj history t) version) (up-to history version)))
   {:proof [(l/have no (not (<= (:version t) version)) :by [l/omega])
            (l/simp [up-to no])]})
@@ -532,7 +532,7 @@
   "All rows of a right engine are at most as new as its last transaction."
   [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [row Row]]
   (l/given [ok (flushing/right? w engine written saved)
-            in [(l/in? row (pg/rows-of-state (l/deref-in w (:state engine)) written)) "row is present in (pg/rows-of-state (l/deref-in w (:state engine)) written)"]]
+            in [(l/in? row (pg/rows-of-state (l/deref-in w (:state engine)) written)) "a row that isn't in the database can have any version"]]
     (<= (:version row) (:applied (l/deref-in w (:state engine)))))
   {:proof [(l/obtain [_ _ _ _ _ _ on-disk [_ _ behind _ _ runs _ memory] _] := ok)
            (l/simp :only [pg/rows-of-state List/mem-append] :at in)
@@ -552,7 +552,7 @@
    [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]]
   (l/given [ok (flushing/right? w engine written saved)
             once (writing/each-key-once? writes)
-            newer [(< (:applied (l/deref-in w (:state engine))) version) "engine.state in w.applied is strictly less than version"]]
+            newer [(< (:applied (l/deref-in w (:state engine))) version) "rows in memory are newest first, and a new one is put in front"]]
     (and (flushing/right? (l/after w (engine/add! engine version writes)) engine written saved)
          (l/forall [row Row]
            (l/iff (l/in? row (pg/rows-of-state (l/deref-in (l/after w (engine/add! engine version writes)) (:state engine)) written))
@@ -628,7 +628,7 @@
 (l/deflemma ordered-with-one-more
   [[history [:vec Transaction]] [t Transaction]]
   (l/given [ordered (one-after-another? history)
-            newest [(l/forall [other :in history] (< (:version other) (:version t))) "every other in history satisfies (< (:version other) (:version t))"]
+            newest [(l/forall [other :in history] (< (:version other) (:version t))) "a new transaction comes after all others"]
             once (writing/each-key-once? (:writes t))]
     (one-after-another? (conj history t)))
   {:proof [(l/obtain [apart all-once] := ordered)
@@ -640,8 +640,8 @@
 
 (l/deflemma older-than-what-is-written
   [[rows [:vec Row]] [last-one :i64] [version :i64] [writes [:map :string :string]]]
-  (l/given [at-most [(l/forall [row :in rows] (<= (:version row) last-one)) "every row in rows satisfies (<= (:version row) last-one)"]
-            newer [(< last-one version) "last-one is strictly less than version"]]
+  (l/given [at-most [(l/forall [row :in rows] (<= (:version row) last-one)) "a row that is newer than `last-one` can be newer than what is written"]
+            newer [(< last-one version) "what is written with an old version is no newer than what was there"]]
     (pv/older-than? rows (writing/rows-written version writes)))
   {:proof [(l/intro a a-in b b-in _)
            (l/have old := (at-most a a-in))
@@ -652,7 +652,7 @@
 
 (l/deflemma rows-of-a-history-are-as-old
   [[history [:vec Transaction]] [last-one :i64]]
-  (l/given [at-most [(l/forall [t :in history] (<= (:version t) last-one)) "every t in history satisfies (<= (:version t) last-one)"]]
+  (l/given [at-most [(l/forall [t :in history] (<= (:version t) last-one)) "a row has the version of its transaction"]]
     (l/forall [row :in (rows-of-history history)] (<= (:version row) last-one)))
   {:proof [(l/intro row in)
            (l/simp [rows-of-history writing/rows-written] :at in)
@@ -856,10 +856,10 @@
   "It begins with an empty directory: that has all transactions of no history."
   [[d Disk] [dir :string] [written [:fn :i64 [:vec [:vec Row]]]]]
   (l/given [no-files [(and (= (disk/names (:files d)) []) (= (disk/synced-names (:files d)) []) (= (:seen d) []))
-                      "fresh directory has no existing files, synced names, or prior crash snapshots"]
-            its-dir [(= (:dir d) dir) "simulated disk root equals the target directory"]
+                      "files from an earlier time have rows that are in no history"]
+            its-dir [(= (:dir d) dir) "the disk of this model has one directory, and knows nothing of others"]
             its-parent [(= (durable/parent-dir (engine/files-path dir)) dir)
-                        "manifest path lives directly inside the target directory"]]
+                        "a file is only made in a directory that is there"]]
     (has-it-on-disk? d dir written [(engine/no-rows)] [] 0 0))
   {:proof [(l/obtain [no-names none-synced none-seen] := no-files)
            (l/refine [[?_ (Eq/symm its-dir) (by (l/rw [its-dir]) (l/exact its-parent)) (Or/inr [l/rfl ?_]) (fn [state in] ?_)] ?_ (fn [state in] ?_)])

@@ -34,6 +34,10 @@ extern \"C\" int zig_posix_atomic_save(const char* tmp_path, const char* final_p
   return 0;
 }
 
+extern \"C\" long zig_byte_of(const char* text, long length, long i) {
+  return i < 0 || i >= length ? -1 : (long)(unsigned char)text[i];
+}
+
 extern \"C\" int zig_opaque_unparsed_fn(int x) {
   static int counter = 0;
   counter += x;
@@ -159,6 +163,28 @@ extern \"C\" int zig_opaque_unparsed_fn(int x) {
 (defn z-step-down [st new-term]
   (assoc st :term new-term :role :follower :votes []))
 (l/defschema z-step-down [[st ZNode] [new-term :nat]] ZNode)
+
+;; What may be nil is empty then, for whoever goes over it.
+(defn z-sum-of-maybe [m]
+  (reduce (fn [sum [k v]] (+' sum (*' k v))) 0 m))
+(l/defschema z-sum-of-maybe [[m [:maybe [:map :i64 :i64]]]] :i64)
+(defn z-noted-of-maybe [xs]
+  (let [sum (atom 0)]
+    (doseq [x xs]
+      (swap! sum +' x))
+    (deref sum)))
+(l/defschema z-noted-of-maybe [[xs [:maybe [:vec :i64]]]] :i64)
+(defn z-no-name? [s] (empty? (or s "")))
+(l/defschema z-no-name? [[s [:maybe :string]]] :bool)
+
+;; Keys that the type of the map doesn't have: what comes out is a map like any other.
+(defn z-reply [term]
+  (assoc (z-missing-entry) :ok true :term term))
+(l/defschema z-reply [[term :nat]] :any)
+(defn z-told [term]
+  (let [reply (assoc (z-missing-entry) :ok true :term term)]
+    (if (:ok reply) (:term reply) -1)))
+(l/defschema z-told [[term :nat]] :any)
 
 (defn z-up-to-date? [st term index]
   (let [last-e (z-last-entry (:log st))
@@ -354,6 +380,10 @@ extern \"C\" int zig_opaque_unparsed_fn(int x) {
   (reduce (fn [acc x] (+' acc x)) 0 (range lo hi)))
 (l/defschema z-range-sum [[lo :i64] [hi :i64]] :i64)
 
+(defn z-sum-of-bytes [text]
+  (reduce (fn [acc i] (+' (*' 3 acc) (cpp/zig_byte_of text (count text) i))) 7 (range (count text))))
+(l/defschema z-sum-of-bytes [[text :string]] :i64)
+
 (defn z-save-atomic! [tmp-path final-path data]
   (cpp/zig_posix_atomic_save tmp-path final-path data (count data)))
 (l/defschema z-save-atomic! [[tmp-path :string] [final-path :string] [data :string]] :i64)
@@ -427,6 +457,11 @@ extern \"C\" int zig_opaque_unparsed_fn(int x) {
             [["raft:node1" "raft:"] ["hello" "raft:"] ["" "x"]]]
            ['zig-codegen-test/z-step-down
             [[{:id 1 :term 2 :role :leader :log [{:term 0 :index 0 :cmd 0}] :votes [1 2]} 5]]]
+           ['zig-codegen-test/z-reply [[0] [7]]]
+           ['zig-codegen-test/z-told [[0] [7]]]
+           ['zig-codegen-test/z-sum-of-maybe [[nil] [{}] [{2 3 5 7}]]]
+           ['zig-codegen-test/z-noted-of-maybe [[nil] [[]] [[4 5 6]]]]
+           ['zig-codegen-test/z-no-name? [[nil] [""] ["a"]]]
            ['zig-codegen-test/z-up-to-date?
             [[{:id 1 :term 2 :role :follower :log [{:term 0 :index 0 :cmd 0} {:term 2 :index 3 :cmd 7}] :votes []} 2 3]
              [{:id 1 :term 2 :role :follower :log [{:term 0 :index 0 :cmd 0} {:term 2 :index 3 :cmd 7}] :votes []} 2 2]
@@ -498,7 +533,9 @@ extern \"C\" int zig_opaque_unparsed_fn(int x) {
            ['zig-codegen-test/z-parent-dir
             [["/a/b/c"] ["/foo"] ["bar"] [""]]]
            ['zig-codegen-test/z-range-sum
-            [[0 0] [0 5] [3 8] [-2 3]]]]]
+            [[0 0] [0 5] [3 8] [-2 3] [3 -2]]]
+           ['zig-codegen-test/z-sum-of-bytes
+            [[""] ["a"] ["user/42"] ["\u00e9\u20ac"]]]]]
       (let [r1 (zig/verify-diff! 'zig-codegen-test/z-wrap-add [[1 2] [2147483647 1]])
             rb (zig/verify-diff-batch! suite)]
         (is (:ok? r1) (str "single verify-diff! failed:\n" (:out r1)))
@@ -509,6 +546,15 @@ extern \"C\" int zig_opaque_unparsed_fn(int x) {
   ;; 1. Zero-alloc rolling hash over string bytes (`(vec s)`) needs NO Allocator!
   (let [e-hash (zig/emit-zig ['zig-codegen-test/z-rolling-hash])]
     (is (not (contains? (:alloc-fns e-hash) "zig-codegen-test/z-rolling-hash"))))
+  ;;    Nor to count through a `range`, or to give C++ a text with its length.
+  (let [{:keys [zig alloc-fns throw-fns]} (zig/emit-zig ['zig-codegen-test/z-sum-of-bytes 'zig-codegen-test/z-range-sum])
+        code (subs zig (str/index-of zig "=== JANK2LEAN_USER_CODE_START"))]
+    (is (empty? alloc-fns))
+    (is (empty? throw-fns))
+    (is (not (str/includes? code "jankRange")))
+    (is (not (str/includes? code "JankCStrTmp"))))
+  ;;    A text in the code has all its bytes, also those of an accent.
+  (is (= "\"\\xc3\\xa9a\\n\"" (zig/zig-escape-string "\u00e9a\n")))
   ;; 2. Opaque `cpp/raw` C++ function compiles the real C++17 source verbatim (`extern "c"`),
   ;;    NEVER silently substituting its `l/defcpp-model`!
   (let [e-opaque (zig/emit-zig ['zig-codegen-test/z-calls-opaque])]

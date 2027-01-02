@@ -10,10 +10,11 @@
     7 a map: 4 bytes of count, then its keys and values in turn, each counted
 
   A frame is a value that shows whether it is whole:
-    RAFT, a byte of version, 4 bytes of length and the CRC-32 of these 9 bytes,
-    then the value and its CRC-32.
+    RAFT, a byte of version, 4 bytes of length and the checksum of these 9 bytes,
+    then the value and its checksum (`checksum`).
   So of a file cut short, or of a stream, one knows for sure how much is missing."
-  (:require [jankifier.math :as math]))
+  (:require [clojure.string :as str]
+            [jankifier.math :as math]))
 
 (cpp/raw "#include <cstdint>
 namespace raft_cpp {
@@ -140,7 +141,6 @@ extern \"C\" jank::runtime::object_ref raft_bin_9_bytes(long tag, long long n) {
 }")
 
 (defn magic [] 1380009556)
-(defn version [] 3)
 (defn max-levels
   "How deep a value may be: one that comes from outside can't use up the stack."
   []
@@ -293,12 +293,40 @@ extern \"C\" jank::runtime::object_ref raft_bin_9_bytes(long tag, long long n) {
 (defn body-bytes [v]
   (value-bytes v (max-levels)))
 
+(defn zero-until? [raw from to]
+  (cond
+    (>= from to) true
+    (= 0 (byte-at raw from)) (recur raw (inc from) to)
+    :else false))
+
+(defn empty-stretch?
+  "Whether `raw`, taken 128 bytes at a time from `off` on, has such a piece that is all zeros.
+  Without one no 255 bytes in a row are."
+  [raw off]
+  (cond
+    (> 128 (- (count raw) off)) false
+    (zero-until? raw off (+ off 128)) true
+    :else (recur raw (+ off 128))))
+
+(defn version
+  "The byte behind a frame's magic: 4, or 5 when its body has an `empty-stretch?`, which looks
+  like a part of the disk that was never written (`torn?`)."
+  [body]
+  (if (empty-stretch? body 0) 5 4))
+
+(defn checksum
+  "The CRC-32 of the `n` bytes from `off` on, made odd. So the last byte of a head and of a frame
+  isn't 0, and no piece of a disk that has one of them looks like one that was never written."
+  [raw off n]
+  (let [crc (crc32 raw off n)]
+    (if (= 0 (mod crc 2)) (inc crc) crc)))
+
 (defn frame
   "The frame that holds the value whose bytes are `body`."
   [body]
   (let [n (count body)
-        head (str (u32-bytes (magic)) (byte-str (version)) (u32-bytes n))]
-    (str head (u32-bytes (crc32 head 0 9)) body (u32-bytes (crc32 body 0 n)))))
+        head (str (u32-bytes (magic)) (byte-str (version body)) (u32-bytes n))]
+    (str head (u32-bytes (checksum head 0 9)) body (u32-bytes (checksum body 0 n)))))
 
 (defn encode-frame [v]
   (when-not (encodable? v (max-levels))
@@ -373,9 +401,9 @@ extern \"C\" jank::runtime::object_ref raft_bin_9_bytes(long tag, long long n) {
   [raw off]
   (and (<= 13 (- (count raw) off))
        (= (u32-at raw off) (magic))
-       (= (byte-at raw (+ off 4)) (version))
+       (<= 4 (byte-at raw (+ off 4)) 5)
        (<= (u32-at raw (+ off 5)) (max-bytes))
-       (= (u32-at raw (+ off 9)) (crc32 raw off 9))))
+       (= (u32-at raw (+ off 9)) (checksum raw off 9))))
 
 (defn frame-size
   "How many bytes the frame at `off` has, as its head says."
@@ -384,7 +412,7 @@ extern \"C\" jank::runtime::object_ref raft_bin_9_bytes(long tag, long long n) {
 
 (defn body-ok? [raw off]
   (let [n (u32-at raw (+ off 5))]
-    (= (u32-at raw (+ off 13 n)) (crc32 raw (+ off 13) n))))
+    (= (u32-at raw (+ off 13 n)) (checksum raw (+ off 13) n))))
 
 (defn frame-end
   "Where the frame at `off` ends, or -1 when no whole one is there."
@@ -411,6 +439,18 @@ extern \"C\" jank::runtime::object_ref raft_bin_9_bytes(long tag, long long n) {
 (defn decode-frame [raw]
   (:val (decode-frame-checked raw)))
 
+(defn may-say?
+  "Whether the frame `raw` can have `token` in it, if one is needed: what has it has its bytes."
+  [raw token]
+  (or (nil? token) (str/includes? raw token)))
+
+(defn decode-frame-from
+  "The value of a frame that somebody sent, or nil when `token` can't be in it. To decode a large
+  frame can take more than a second: nobody without the token can have this node do that."
+  [raw token]
+  (when (may-say? raw token)
+    (decode-frame raw)))
+
 ;; ---------------------------------------------------------------------------
 ;; A file of frames
 ;; ---------------------------------------------------------------------------
@@ -423,12 +463,6 @@ extern \"C\" jank::runtime::object_ref raft_bin_9_bytes(long tag, long long n) {
     (head-ok? raw off) true
     :else (recur raw (inc off))))
 
-(defn zero-until? [raw from to]
-  (cond
-    (>= from to) true
-    (= 0 (byte-at raw from)) (recur raw (inc from) to)
-    :else false))
-
 (defn unwritten-sector?
   "Whether the bytes from `off` to `end` cover a disk sector (512 bytes of the
   file, or what `off` and `end` leave of it) that is all zeros: room made, never
@@ -436,15 +470,25 @@ extern \"C\" jank::runtime::object_ref raft_bin_9_bytes(long tag, long long n) {
   [raw off end]
   (if (>= off end)
     false
-    (let [to (min end (* 512 (inc (quot off 512))))]
+    (let [to (min end (+' off (-' 512 (mod off 512))))]
       (if (zero-until? raw off to)
         true
         (recur raw to end)))))
 
+(defn unwritten-head?
+  "Whether a sector that has a part of the 13 bytes from `off` on is all zeros, as far as it is
+  behind `off` and in the file."
+  [raw off]
+  (let [next (+' off (-' 512 (mod off 512)))]
+    (or (zero-until? raw off (min (count raw) next))
+        (and (< next (+' off 13))
+             (zero-until? raw next (min (count raw) (+' next 512)))))))
+
 (defn torn?
   "Whether what is at `off` is a frame that a crash cut short: the last of the
   file, and running past its end or with a sector never written. A whole frame
-  that doesn't add up is damage instead."
+  that doesn't add up is damage instead, and so is one that has empty stretches
+  of its own: nobody can say then whether a crash made the sector empty."
   [raw off]
   (let [left (- (count raw) off)]
     (cond
@@ -452,8 +496,9 @@ extern \"C\" jank::runtime::object_ref raft_bin_9_bytes(long tag, long long n) {
       (< left 13) true
       (head-ok? raw off) (or (< left (frame-size raw off))
                              (and (= left (frame-size raw off))
+                                  (not= 5 (byte-at raw (+ off 4)))
                                   (unwritten-sector? raw off (count raw))))
-      :else (and (unwritten-sector? raw off (+ off 13))
+      :else (and (unwritten-head? raw off)
                  (not (frame-from? raw (inc off)))))))
 
 (defn scan-from

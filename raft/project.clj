@@ -18,7 +18,9 @@
          :static? false}
   ;; The library needs nothing else. Its proofs and tests need jank2lean, the project next
   ;; to this one (and ../src, jankifier's, which jank2lean needs).
-  :profiles {:dev {:main raft-main
+  :profiles {:default [:leiningen/default :from-folders] ; not from jars: see db/project.clj
+             :from-folders {:exclusions [io.github.pfeodrippe/jankifier]}
+             :dev {:main raft-main
                    :source-paths ["proofs" "sim" "../jank2lean/src" "../jank2lean/test" "../src"]
                    :jank {:include-dirs ["../jank2lean"]}}
              ;; `lein run` and the REPL load compiled modules that they find in target/_cache,

@@ -163,12 +163,25 @@
 (l/deflemma a-send-goes-on
   "By a byte or more, and not further than to the end."
   [[sent :i32] [len :i32] [n :i32]]
-  (l/given [begun [(and (<= 0 (l/int sent)) (< (l/int sent) (l/int len))) "something is still to send"]
-            some [(< 0 (l/int n)) "the system took some of it"]]
+  (l/given [begun [(and (<= 0 (l/int sent)) (< (l/int sent) (l/int len))) "when all is sent, nothing more goes out"]
+            some [(< 0 (l/int n)) "the system can also take nothing, or fail"]]
     (and (< (l/int sent) (l/int (tcp/next-send-total sent len n)))
          (<= (l/int (tcp/next-send-total sent len n)) (l/int len))))
   {:proof [(l/simp [tcp/next-send-total])
            l/grind]})
+
+(defn length-of
+  "How much there is to send, as `send-some!` tells the system."
+  [out]
+  (count out))
+(l/defschema length-of [[out :string]] :i32)
+
+(l/deflemma its-length
+  [[out :string]]
+  (l/given [small [(< (count out) 2147483647) "a length in C++ is a 32-bit number here, and a link never has more than four megabytes to send"]]
+    (= (l/int (length-of out)) (count out)))
+  {:proof [(l/simp [length-of])
+           l/omega]})
 
 (l/defprop untouched?
   "Between the worlds `a` and `b` nothing was opened or closed, and nobody's state changed."
@@ -204,9 +217,9 @@
 (l/deflemma sending-touches-nothing
   "However much the system takes at a time."
   [[depth :nat] [w :world] [fd :i32] [out :string] [sent :i32]]
-  (l/given [small [(< (count out) 2147483647) "a link never has more than four megabytes to send"]
-            begun [(and (<= 0 (l/int sent)) (<= (l/int sent) (l/int (count out)))) "so many bytes are sent already"]
-            enough [(< (- (l/int (count out)) (l/int sent)) (l/int depth)) "each send but the last takes a byte or more"]]
+  (l/given [small [(< (count out) 2147483647) "a length in C++ is a 32-bit number here, and a link never has more than four megabytes to send"]
+            begun [(and (<= 0 (l/int sent)) (<= (l/int sent) (l/int (count out)))) "no more than all can have been sent already"]
+            enough [(< (- (l/int (count out)) (l/int sent)) (l/int depth)) "each send but the last takes a byte or more, and the loop needs a step for each"]]
     (untouched? w (l/after w (l/to-depth depth (tcp/send-some! fd out sent)))))
   {:proof
    [(l/induction depth :generalizing [w sent] :ih ih
@@ -219,7 +232,9 @@
                [(l/simp [Int32/<=-by-value whole] :at at-the-end)
                 (l/then l/split (l/rename some))
                 [(l/simp [Int32/less-by-value] :at some)
-                 (l/have on := (a-send-goes-on sent (Int32/of-count (count out)) _ [(by l/omega) (by l/omega)] some))
+                 (l/have len := (its-length out small))
+                 (l/have on := (a-send-goes-on sent (length-of out) _ [(by l/omega) (by l/omega)] some))
+                 (l/simp :only [length-of] :at on)
                  (l/exact (still-untouched _ _ _ (one-send-touches-nothing w fd out sent _)
                             (ih _ _ [(by l/omega) (by l/omega)] (by l/omega))))]
                 [(l/exact (one-send-touches-nothing w fd out sent _))]]])]})
@@ -243,7 +258,7 @@
   "One that is there already."
   [[w :world] [fd :i32] [out :string] [since Int]]
   (l/given [there [(= (contains? (l/deref-in w tcp/tcp-links) fd) true) "a link that isn't there would be remembered from now on"]
-            small [(< (count out) 2147483647) "a link never has more than four megabytes to send"]
+            small [(< (count out) 2147483647) "a length in C++ is a 32-bit number here, and a link never has more than four megabytes to send"]
             before (small-links? w)]
     (and (same-lists? w (l/after w (tcp/keep-link! fd out since)))
          (small-links? (l/after w (tcp/keep-link! fd out since)))))
@@ -262,7 +277,7 @@
 
 (l/deflemma flushing-a-link-changes-no-list
   [[w :world] [fd :i32] [out :string] [since Int] [now Int]]
-  (l/given [small [(< (count out) 2147483647) "a link never has more than four megabytes to send"]
+  (l/given [small [(< (count out) 2147483647) "a length in C++ is a 32-bit number here, and a link never has more than four megabytes to send"]
             there [(= (contains? (l/deref-in w tcp/tcp-links) fd) true) "a link that isn't there would be remembered from now on"]
             before (small-links? w)]
     (and (same-lists? w (l/after w (tcp/flush-link! fd out since now)))
@@ -345,7 +360,7 @@
 
 (l/deflemma a-link-that-is-found-is-there
   [[w :world] [fd :i32] [link Link]]
-  (l/given [found [(= (get (l/deref-in w tcp/tcp-links) fd) (l/some-val link)) "one without a link isn't found"]]
+  (l/given [found [(= (get (l/deref-in w tcp/tcp-links) fd) (l/some-val link)) "for a number without a link nothing is found"]]
     (= (contains? (l/deref-in w tcp/tcp-links) fd) true))
   {:proof [(l/rw [l/get-by-lookup] :at found)
            (l/rcases (Option/nothing-or-something (List/lookup fd (l/deref-in w tcp/tcp-links))) [is [it is]])
@@ -476,8 +491,8 @@
   [[w :world] [fd :i32] [link Link] [data :string]]
   (l/given [small (small-links? w)
             there [(= (contains? (l/deref-in w tcp/tcp-links) fd) true) "a link that isn't there would be remembered from now on"]
-            unsent [(< (count (:out link)) 2147483647) "a link never has more than four megabytes to send"]
-            room [(= (tcp/room-in-queue? (count (:out link)) (count data)) true) "nothing is queued on a full link"]]
+            unsent [(< (count (:out link)) 2147483647) "a length in C++ is a 32-bit number here, and a link never has more than four megabytes to send"]
+            room [(= (tcp/room-in-queue? (count (:out link)) (count data)) true) "a full link is closed, and nothing is queued on it"]]
     (and (same-lists? w (l/after w (tcp/queue-bytes! fd link data)))
          (small-links? (l/after w (tcp/queue-bytes! fd link data)))))
   {:proof [(l/have counted (<= (l/int (count (:out link))) 2147483647) :by [l/omega])
@@ -563,7 +578,7 @@
   "Whoever has a number that is open and nobody's may be remembered."
   [[w :world] [n :i32] [listener :i32] [now Int]]
   (l/given [before (in-order? w) small (small-links? w) free (nobody-elses? w n)
-            here [(l/in? n (l/deref-in w open)) "who isn't there can't be let in"]
+            here [(l/in? n (l/deref-in w open)) "a number that isn't open belongs to nobody"]
             door [(l/in? listener (l/deref-in w doors)) "nobody comes in where no door is"]]
     (still-in-order? w (l/after (l/after w (tcp/keep-accepted! n)) (guests/came! listener n now))))
   {:proof [(l/have r (l/forall [x :i32]
@@ -656,7 +671,7 @@
 (l/deflemma one-more-let-in-in-order
   [[w :world] [v :world] [listener :i32] [now Int]]
   (l/given [so-far (still-in-order? w v)
-            came [(< 0 (l/int (l/result v (tcp/accept! listener)))) "somebody knocked"]
+            came [(< 0 (l/int (l/result v (tcp/accept! listener)))) "when nobody knocked, there is nobody to remember"]
             door [(l/in? listener (l/deref-in w doors)) "nobody comes in where no door is"]]
     (let [in (l/after v (tcp/accept! listener))
           n (l/result v (tcp/accept! listener))]
@@ -945,7 +960,7 @@
   "A server that stops isn't one of the servers any more, and nobody else has its number."
   [[w :world] [door :i32]]
   (l/given [before (all-well? w)
-            here [(l/in? door (l/deref-in w doors)) "a server stops once"]]
+            here [(l/in? door (l/deref-in w doors)) "a number that is no door can be a guest's"]]
     (let [v (l/reset-in w doors (without (l/deref-in w doors) door))]
       (and (in-order? v) (small-links? v) (nobody-elses? v door))))
   {:proof [(l/obtain [ordered small] := before)
@@ -978,7 +993,7 @@
 (l/deflemma a-guest-is-ours
   [[w :world] [fd :i32]]
   (l/given [before (all-well? w)
-            here [(= (l/result w (a-guest? fd)) true) "a server hangs up on its own guests"]]
+            here [(= (l/result w (a-guest? fd)) true) "a number that is no guest's can be somebody else's"]]
     (nobody-elses? w fd))
   {:proof [(l/refine (ours-is-nobody-elses w fd (And/left before) ?_))
            (l/unfold remembered?)
@@ -1095,7 +1110,7 @@
 
 (l/deflemma everybody-hung-up-on-is-gone
   [[fds [:vec :i32]] [w :world] [x :i32]]
-  (l/given [one [(l/in? x fds) "the others may stay"]]
+  (l/given [one [(l/in? x fds) "those that weren't hung up on stay"]]
     (gone? (l/after w (hang-up-on! fds)) x))
   {:proof [(l/induction fds :generalizing [w] :ih ih
              []         [(l/simp :at [one])]
@@ -1164,7 +1179,7 @@
             same [(and (l/forall [x :i32] (= (List/lookup x (l/deref-in v guests/inside)) (List/lookup x (l/deref-in w guests/inside))))
                        (l/forall [x :i32] (l/implies (remembered? v x) (remembered? w x)))
                        (l/forall [x :i32] (l/implies (l/in? x (l/deref-in w doors)) (l/in? x (l/deref-in v doors)))))
-                  "whoever came or went is another matter"]]
+                  "somebody who came in can be behind a door that isn't open"]]
     (behind-open-doors? v))
   {:proof [(l/obtain [inside ours doors-stay] := same)
            (l/intro x is)

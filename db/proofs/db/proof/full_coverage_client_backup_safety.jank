@@ -18,7 +18,7 @@
             [db.ranges :as ranges]
             [db.proof.client :as pclient]
             [db.proof.copying :as pcopy :refer [Copy Question Reply]]
-            [db.proof.disk :as pdisk :refer [DbDiskHandle]]
+            [db.proof.disk :as pdisk]
             [db.proof.ergonomics :as perg :refer [ScanPage]]
             [db.proof.opening :as popen :refer [EngineOpts]]
             [db.proof.reading :as pread :refer [Engine]]
@@ -32,6 +32,7 @@
             [lean.eq :as Eq]
             [lean.list :as List]
             [lean.option :as Option]
+            [lean.or :as Or]
             [raft.bin :as bin]
             [raft.core :as core]
             [raft.durable :as durable]
@@ -77,6 +78,7 @@
 (l/defstruct-model FullTx
   [[:conn FullClientConn]
    [:version :i64]
+   [:until [:atom :i64]]
    [:keys [:atom [:vec :string]]]
    [:ranges [:atom [:vec [:pair :string [:maybe :string]]]]]
    [:writes [:atom [:map :string :string]]]])
@@ -98,6 +100,7 @@
 (l/defrecursion-fuel db.client/ask! 8)
 (l/defschema db.client/ask-read-peer! [[conn FullClientConn] [target [:maybe [:pair :string :i32]]] [request :any] [ms :i64]] :any)
 (l/defschema db.client/ask-read! [[conn FullClientConn] [request :any]] :any)
+(l/defschema db.client/has-read! [[tx FullTx] [key :string] [raw [:maybe :string]]] :nil)
 (l/defschema db.client/raw-get [[tx FullTx] [key :string]] [:maybe :string])
 (l/defschema db.client/get [[tx FullTx] [key :string]] [:maybe :string])
 (l/defschema db.client/put-raw! [[tx FullTx] [key :string] [raw :string]] :nil)
@@ -181,6 +184,8 @@
 ;; db.backup (4)
 (l/defschema db.backup/ask! [[conn FullClientConn] [question Question]] Reply)
 (l/defschema db.backup/ask-for! [[d DbDiskHandle] [dir :string] [conn FullClientConn] [question Question]] Reply)
+(l/defschema db.backup/go-on-with-what-is-here
+  [[d DbDiskHandle] [dir :string] [least :i64] [saved :any] [files Reply]] Copy)
 (l/defschema db.backup/backup!
   ([[conn FullClientConn] [least :i64] [dir :string]] :i64)
   ([[conn FullClientConn] [least :i64] [dir :string] [opts EngineOpts]] :i64))
@@ -201,8 +206,8 @@
 (l/defthm client-hang-up-read-clears-read-link
   "`hang-up-read!` always closes any open read link and resets `:read-link` to `nil`."
   [[w :world] [conn FullClientConn] [rl [:atom [:maybe :i32]]]]
-  (l/given [hrl [(= (:read-link conn) rl) "conn has a read-link atom"]
-            hmem [(l/in-world? w rl) "read-link atom is allocated in world w"]]
+  (l/given [hrl [(= (:read-link conn) rl) "a connection without a second link has nothing to close"]
+            hmem [(l/in-world? w rl) "the link is kept in this atom, and only an atom that exists has a value"]]
     (= (l/deref-in (l/after w (client/hang-up-read! conn)) rl) nil))
   {:proof [(l/simp [client/hang-up-read! hrl links/close! links/PlainLinks-Links-close!
                     links/TlsLinks-Links-close! tcp/close! tcp/drop-link!
@@ -219,9 +224,9 @@
   the transaction sees `v` if non-empty and `nil` if empty — even when `v` starts with
   reserved lease prefixes `\"L1:\"`, `\"L2:\"`, or `\"P1:\"` — with ZERO network RPCs."
   [[w :world] [tx FullTx] [key :string] [v :string]]
-  (l/given [hmem [(l/in-world? w (:writes tx)) "writes atom is allocated in world w"]
+  (l/given [hmem [(l/in-world? w (:writes tx)) "the writes are kept in this atom, and only an atom that exists has a value"]
             hv [(and (<= -9223372036854775808 (:version tx)) (<= (:version tx) 9223372036854775807))
-                "tx version is a signed 64-bit integer"]]
+                "versions are 64-bit numbers, and a lease is compared with the version"]]
     (let [w1 (l/after w (client/put! tx key v))]
       (and (= (l/result w1 (client/get tx key)) (if (= v "") nil v))
            (= (l/after w1 (client/get tx key)) w1))))
@@ -238,11 +243,27 @@
               (l/simp [client/put! client/put-raw! client/get client/raw-get
                        hmem hemp hnesc List/getD-eq-getElem?-getD l/get-after-assoc hrt perg/shown])])]} )
 
+(l/defthm what-was-read-is-remembered
+  "A transaction is done only if nobody wrote what it has read, and only as long as no lease that
+  it saw has ended. So each read adds its key to those that are looked at then, next to all from
+  before, and the end never moves behind that of what was read, nor behind an earlier one."
+  [[w :world] [tx FullTx] [key :string] [raw [:maybe :string]]]
+  (l/given [keys-there [(l/in-world? w (:keys tx)) "the keys are kept in this atom, which `begin!` makes"]
+            until-there [(l/in-world? w (:until tx)) "the end of the first lease is kept in this atom, which `begin!` makes"]]
+    (l/let [then (l/after w (client/has-read! tx key raw))]
+      (and (l/in? key (l/deref-in then (:keys tx)))
+           (l/forall [earlier :in (l/deref-in w (:keys tx))]
+             (l/in? earlier (l/deref-in then (:keys tx))))
+           (<= (l/deref-in then (:until tx)) (lease/holds-until raw (:version tx)))
+           (<= (l/deref-in then (:until tx)) (l/deref-in w (:until tx))))))
+  {:proof [(l/simp [client/has-read! keys-there until-there List/getD-eq-getElem?-getD])
+           (l/refine [(fn [_ was] (Or/inl was)) (by l/omega) (by l/omega)])]})
+
 (l/defthm client-delete-then-get-returns-nil
   "After `(client/delete! tx key)`, `(client/get tx key)` immediately returns `nil`
   from the local write-set without issuing a network read."
   [[w :world] [tx FullTx] [key :string]]
-  (l/given [hmem [(l/in-world? w (:writes tx)) "writes atom is allocated in world w"]]
+  (l/given [hmem [(l/in-world? w (:writes tx)) "the writes are kept in this atom, and only an atom that exists has a value"]]
     (let [w1 (l/after w (client/delete! tx key))]
       (and (= (l/result w1 (client/get tx key)) nil)
            (= (l/after w1 (client/get tx key)) w1))))
@@ -254,7 +275,7 @@
   "`revoke-leased!` records an explicit empty-string tombstone `\"\"` in `(:writes tx)` so
   subsequent `get-leased` returns `nil` (Phase P.6 H-7)."
   [[w :world] [tx FullTx] [key :string]]
-  (l/given [hmem [(l/in-world? w (:writes tx)) "writes atom is allocated in world w"]]
+  (l/given [hmem [(l/in-world? w (:writes tx)) "the writes are kept in this atom, and only an atom that exists has a value"]]
     (let [w1 (l/after w (client/revoke-leased! tx key))]
       (and (= (get (l/deref-in w1 (:writes tx)) key) "")
            (= (l/result w1 (client/get-leased tx key)) nil))))
@@ -267,7 +288,7 @@
   "`put-leased!` writes a commit-anchored pending grant envelope and returns
   `(lease/grant-expiry-for-tx (:version tx) ttl)`."
   [[w :world] [tx FullTx] [key :string] [val :string] [ttl :i64]]
-  (l/given [hmem [(l/in-world? w (:writes tx)) "writes atom is allocated in world w"]]
+  (l/given [hmem [(l/in-world? w (:writes tx)) "the writes are kept in this atom, and only an atom that exists has a value"]]
     (and (= (l/result w (client/put-leased! tx key val ttl))
             (lease/grant-expiry-for-tx (:version tx) ttl))
          (= (get (l/deref-in (l/after w (client/put-leased! tx key val ttl)) (:writes tx)) key)
@@ -282,9 +303,9 @@
   returns `{:done true :result res}` immediately with world `w1` completely unchanged (ZERO RPC
   or commit side effects, Phase P.6 H-7)."
   [[w :world] [w1 :world] [tx FullTx] [res :any] [f [:sefn FullTx :any]]]
-  (l/given [hf [(= (f w tx) (except-ok (prod-mk res w1))) "callback f returns [res w1] without throwing"]
+  (l/given [hf [(= (f w tx) (except-ok (prod-mk res w1))) "what the user's function throws goes to the caller, and nothing is done"]
             hro [(empty? (l/deref-in w1 (:writes tx)))
-                 "transaction write-set is empty after callback f"]]
+                 "a transaction that writes has to go to the leader"]]
     (and (l/returns? w (client/attempt! tx f))
          (= (l/result w (client/attempt! tx f)) {:done true :result res})
          (= (l/after w (client/attempt! tx f)) w1)))
@@ -300,10 +321,10 @@
   "`backup/backup!` throws immediately when `dir` already exists on disk, leaving world
   completely unchanged after the existence check (zero files/dirs created, Phase P.6 H-7)."
   [[w :world] [conn FullClientConn] [least :i64] [dir :string] [d DbDiskHandle] [opts EngineOpts]]
-  (l/given [hdisk [(= (:db.io/disk opts) d) "binds the injected disk handle so backup/backup! checks the same filesystem as the premise"]
-            hok [(l/returns? w (durable/file-exists? d dir)) "existence probe must return rather than throw so the overwrite guard runs"]
+  (l/given [hdisk [(= (:db.io/disk opts) d) "another disk could have other files"]
+            hok [(l/returns? w (durable/file-exists? d dir)) "when the disk can't tell whether the directory is there, that error is thrown"]
             hexists [(= (l/result w (durable/file-exists? d dir)) true)
-                     "exercises the overwrite-protection branch when the target backup path already exists"]]
+                     "a directory that isn't there yet is made, and the backup goes on"]]
     (and (not (l/returns? w (backup/backup! conn least dir opts)))
          (= (l/after w (backup/backup! conn least dir opts))
             (l/after w (durable/file-exists? d dir)))))
@@ -313,15 +334,62 @@
            (l/subst hexists)
            (l/simp [backup/backup! hdisk is1])]})
 
+(l/defthm a-backup-goes-on-only-with-files-of-the-same-source
+  "An incremental backup copies what the node tells of now. Files that are in the directory count
+  as copied only if the note there names the same incarnation of the same directory as the node's
+  reply: with any other note, and without one, all files are asked for."
+  [[w :world] [d DbDiskHandle] [dir :string] [least :i64] [saved :any] [files Reply]]
+  (l/given [elsewhere [(= (backup/same-source? (:of saved) (:of files) (:incarnation saved) (:incarnation files)) false)
+                       "files of the same source never change, and aren't copied twice (incremental-backup-skips-complete-runs)"]]
+    (let [begun (l/result w (backup/go-on-with-what-is-here d dir least saved files))]
+      (and (= (:have begun) {})
+           (= (:of begun) (:of files))
+           (= (:incarnation begun) (:incarnation files))
+           (= (:told begun) (:told files))
+           (= (:to begun) dir)
+           (= (:least begun) least)
+           (= (l/after w (backup/go-on-with-what-is-here d dir least saved files)) w))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/simp :at elsewhere)
+           (l/simp [backup/go-on-with-what-is-here backup/existing-run-bytes copy/new-copy elsewhere])]})
+
+(l/defthm the-old-note-goes-before-other-files-come
+  "Whenever the node that is asked tells of its files, what is in the directory is looked at
+  before any of them comes: `forget-other-source!` is done by when `ask-for!` returns
+  (only-files-from-the-same-source-are-kept, nothing-says-that-it-is-a-backup). What the node
+  said is returned as it is, and any other reply touches nothing."
+  [[w :world] [d DbDiskHandle] [dir :string] [conn FullClientConn] [question Question]]
+  (l/given [back [(l/returns? w (backup/ask-for! d dir conn question)) "a backup that can't delete the old note stops, and no file comes"]]
+    (let [reply (l/result w (backup/ask! conn question))
+          asked (l/after w (backup/ask! conn question))]
+      (and (= (l/result w (backup/ask-for! d dir conn question)) reply)
+           (if (= (:say reply) :files)
+             (and (l/returns? asked (backup/forget-other-source! d dir (:of reply) (:incarnation reply)))
+                  (= (l/after w (backup/ask-for! d dir conn question))
+                     (l/after asked (backup/forget-other-source! d dir (:of reply) (:incarnation reply)))))
+             (= (l/after w (backup/ask-for! d dir conn question)) asked)))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/if [told (l/returns? w (backup/ask! conn question))]
+             [(l/obtain [reply w1 is1 _] := (l/returned told))
+              (l/if [files (= (:say reply) :files)]
+                [(l/if [done (l/returns? w1 (backup/forget-other-source! d dir (l/some-val (:of reply)) (:incarnation reply)))]
+                   [(l/obtain [_ w2 is2 _] := (l/returned done))
+                    (l/simp [backup/ask-for! is1 files is2])]
+                   [(l/obtain [_ w2 is2] := (l/threw done))
+                    (l/simp [backup/ask-for! is1 files is2] :at back)])]
+                [(l/simp [backup/ask-for! is1 files])])]
+             [(l/obtain [_ w1 is1] := (l/threw told))
+              (l/simp [backup/ask-for! is1] :at back)])]})
+
 (l/defthm backup-verify-refuses-missing-manifest
   "`backup/verify-backup!` throws immediately when `dir/files` does not exist on disk,
   leaving world unchanged after the existence check (Phase P.6 H-7)."
   [[w :world] [dir :string] [d DbDiskHandle] [opts EngineOpts]]
-  (l/given [hdisk [(= (:db.io/disk opts) d) "binds the injected disk handle so verify-backup! checks the same filesystem as the premise"]
+  (l/given [hdisk [(= (:db.io/disk opts) d) "another disk could have other files"]
             hok [(l/returns? w (durable/file-exists? d (engine/files-path dir)))
-                 "existence probe must return rather than throw so the missing-manifest guard runs"]
+                 "when the disk can't tell whether the file is there, that error is thrown"]
             hmissing [(= (l/result w (durable/file-exists? d (engine/files-path dir))) false)
-                      "exercises the rejection branch when no manifest exists in the backup directory"]]
+                      "a backup that has the file is read and checked"]]
     (and (not (l/returns? w (backup/verify-backup! dir opts)))
          (= (l/after w (backup/verify-backup! dir opts))
             (l/after w (durable/file-exists? d (engine/files-path dir))))))
@@ -335,7 +403,7 @@
   "`backup/restore!` separately refuses BOTH (1) an already-initialized node directory AND
   (2) a missing backup manifest, leaving world unchanged after the failing guard check (Phase P.6 H-7)."
   [[w :world] [id :i32] [from :string] [dir :string] [d DbDiskHandle] [opts EngineOpts]]
-  (l/given [hdisk [(= (:db.io/disk opts) d) "binds the injected disk handle so restore! checks the same filesystem as the guard premises"]]
+  (l/given [hdisk [(= (:db.io/disk opts) d) "another disk could have other files"]]
     (and (l/=> (and (l/returns? w (node/made? d dir))
                     (= (l/result w (node/made? d dir)) true))
                (and (not (l/returns? w (backup/restore! id from dir opts)))
@@ -368,6 +436,18 @@
 ;; 4. Non-Vacuity Mutation Tests
 ;; ---------------------------------------------------------------------------
 
+(l/defmutant a-read-is-forgotten
+  "Somebody else writes what the transaction has read, and it is done all the same."
+  client/has-read!
+  {(swap! (:keys tx) conj key) nil}
+  {:noticed-by [what-was-read-is-remembered]})
+
+(l/defmutant the-last-lease-counts
+  "A lease that the transaction has seen ends, and it is done all the same, until the last of them has."
+  client/has-read!
+  {(swap! (:until tx) min (lease/holds-until raw (:version tx))) (swap! (:until tx) max (lease/holds-until raw (:version tx)))}
+  {:noticed-by [what-was-read-is-remembered]})
+
 (l/defmutant client-delete-mutant-writes-nonempty
   "Writing a non-empty value in `client/delete!` must be caught by `client-delete-then-get-returns-nil`."
   client/delete!
@@ -385,6 +465,26 @@
   backup/backup!
   {(durable/file-exists? d dir) false}
   {:noticed-by [backup-refuses-existing-target-directory]})
+
+(l/defmutant any-file-that-is-there-counts
+  "The note isn't compared with what the node says: files of another directory that happen to have
+  the same size get into the backup."
+  backup/go-on-with-what-is-here
+  {(:of saved) of}
+  {:noticed-by [a-backup-goes-on-only-with-files-of-the-same-source]})
+
+(l/defmutant files-of-an-earlier-database-count
+  "The directory was made again on the node, with other files of the same numbers."
+  backup/go-on-with-what-is-here
+  {(:incarnation saved) incarnation}
+  {:noticed-by [a-backup-goes-on-only-with-files-of-the-same-source]})
+
+(l/defmutant the-old-note-stays
+  "A backup from elsewhere that stops halfway leaves files of two databases, and a note that says
+  that they are one."
+  backup/ask-for!
+  {(forget-other-source! d dir (:of reply) (:incarnation reply)) nil}
+  {:noticed-by [the-old-note-goes-before-other-files-come]})
 
 (l/defmutant backup-verify-mutant-skip-manifest-check
   "Skipping the missing-manifest guard in `verify-backup!` must be caught by `backup-verify-refuses-missing-manifest`."

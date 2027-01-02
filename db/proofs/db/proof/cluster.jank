@@ -38,14 +38,12 @@
 ;; The transactions of a history
 ;; ---------------------------------------------------------------------------
 
-(l/defschema txn/range? [[x :any]] :bool)
-(l/defschema txn/valid? [[x :any]] :bool)
 (l/defschema txn/nothing [] Txn)
 (l/defschema txn/in-command [[command :any]] Txn)
 
 (l/deflemma an-entry-after-one-more
   [[m [:map :string :string]] [key :string] [value :string] [e [:pair :string :string]]]
-  (l/given [in [(l/in? e (assoc m key value)) "e is present in (assoc m key value)"]]
+  (l/given [in [(l/in? e (assoc m key value)) "a map says nothing of an entry that it doesn't have"]]
     (or (= (first e) key) (l/in? e m)))
   {:proof [(l/induction m :ih ih
              [] [(l/simp [assoc] :at in) (l/simp [in])]
@@ -83,7 +81,7 @@
 
 (l/deflemma what-a-valid-one-has
   [[x :any]]
-  (l/given [valid [(= (txn/valid? x) true) "input passes txn/valid? validation"]]
+  (l/given [valid [(= (txn/valid? x) true) "anything can be in a log that a client writes to, also what is no transaction"]]
     (and (int? (:request x)) (int? (:seen x)) (map? (:writes x))))
   {:proof [(l/simp :only [txn/valid?] :at valid)
            (l/if [request (int? (:request x))]
@@ -130,7 +128,7 @@
 
 (l/deflemma a-history-is-a-right-log
   [[entries [:vec Entry]]]
-  (l/given [numbered (ns/numbered? entries) short [(< (l/len entries) 9223372036854775808) "length of entries stays within signed 64-bit bounds"]]
+  (l/given [numbered (ns/numbered? entries) short [(< (l/len entries) 9223372036854775808) "versions are 64-bit numbers, and the one after the last would be below 0"]]
     (serial/right-log? (commands-of entries)))
   {:proof [(l/refine [?_ (fn [c in] ?_)])
            [(l/unfold serial/numbers-go-up? commands-of)
@@ -190,7 +188,7 @@
   (l/given [did (did-the-first? w engine written saved history n)
             numbered (ns/numbered? history)
             short (history-fits? history)
-            more [(< n (l/len history)) "n is strictly less than length of history"]]
+            more [(< n (l/len history)) "at the end of the history there is no next entry"]]
     (l/let [e (nth history n)]
       (and (l/=> (l/returns? w (txn/apply! engine (l/int (:index e)) (txn/in-command (:command e))))
                  (did-the-first? (l/after w (txn/apply! engine (l/int (:index e)) (txn/in-command (:command e)))) engine written saved history (+ n 1)))
@@ -216,7 +214,7 @@
   (l/given [did (did-the-first? w engine written saved history n)
             numbered (ns/numbered? history)
             short (history-fits? history)
-            inside [(<= top (l/len history)) "top is at most length of history"]]
+            inside [(<= top (l/len history)) "past the end of the history there are no entries"]]
     (l/let [entries (List/drop n (List/take top history))]
       (and (l/=> (l/returns? w (node/apply-entries! engine entries))
                  (did-the-first? (l/after w (node/apply-entries! engine entries)) engine written saved history (+ n (l/len entries))))
@@ -322,7 +320,7 @@
 (l/deflemma more-of-the-log-changes-nothing-before
   "What the database has at `version` stays so, whatever is done later."
   [[log [:vec Command]] [past [:vec Outcome]] [m [:map :string :string]] [version :i64]]
-  (l/given [later [(l/forall [c :in log] (< version (:version c))) "every c in log satisfies (< version (:version c))"]]
+  (l/given [later [(l/forall [c :in log] (< version (:version c))) "a command up to `version` changes what the database has there"]]
     (= (serial/database-from m (txns/outcomes-after past log) version)
        (serial/database-from m past version)))
   {:proof [(l/induction log :generalizing [past] :ih ih
@@ -339,7 +337,7 @@
   "The first `n` entries of a history make the database at `n`, and at every version before."
   [[history [:vec Entry]] [n :nat] [version :i64]]
   (l/given [numbered (ns/numbered? history)
-            before [(<= version n) "version is at most n"]]
+            before [(<= version n) "entries after the first `n` write versions above `n`, and a later version would see them"]]
     (= (serial/database (txns/outcomes (commands-of (List/take n history))) version)
        (serial/database (txns/outcomes (commands-of history)) version)))
   {:proof [(l/have both (= (commands-of history) (concat (commands-of (List/take n history)) (commands-of (List/drop n history))))
@@ -371,7 +369,7 @@
    [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [history [:vec Entry]] [n :nat]]
   (l/given [did (did-the-first? w engine written saved history n)
             numbered (ns/numbered? history)
-            before [(<= version n) "requested read version does not exceed the prefix applied on this node"]]
+            before [(<= version n) "a node that hasn't got as far as `version` doesn't know what was written until then"]]
     (and (did-the-first? (l/after w (txn/read! engine key version)) engine written saved history n)
          (l/=> (l/returns? w (txn/read! engine key version))
                (= (l/result w (txn/read! engine key version))
@@ -388,7 +386,7 @@
    [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [history [:vec Entry]] [n :nat]]
   (l/given [did (did-the-first? w engine written saved history n)
             numbered (ns/numbered? history)
-            before [(<= version n) "requested scan version does not exceed the prefix applied on this node"]]
+            before [(<= version n) "a node that hasn't got as far as `version` doesn't know what was written until then"]]
     (and (did-the-first? (l/after w (txn/scan! engine from end version)) engine written saved history n)
          (l/=> (l/returns? w (txn/scan! engine from end version))
                (in-ranges/shows-the-range? (l/result w (txn/scan! engine from end version))
@@ -419,7 +417,7 @@
 (l/deflemma the-first-ones-by-number
   "In entries that are number `o` + 1, `o` + 2 and so on, those up to `m` are the first `m` - `o`."
   [[entries [:vec Entry]] [o :nat] [m :nat]]
-  (l/given [numbered [(l/forall [i :nat] (l/=> (< i (l/len entries)) (= (l/int (:index (nth entries i))) (+ o i 1)))) "universally quantified invariant holds for all i"]]
+  (l/given [numbered [(l/forall [i :nat] (l/=> (< i (l/len entries)) (= (l/int (:index (nth entries i))) (+ o i 1)))) "an entry is found by its number, which has to be its place"]]
     (= (database/commands-up-to (commands-of entries) m) (commands-of (List/take (- m o) entries))))
   {:proof [(l/induction entries :generalizing [o] :ih ih
              [] [(l/simp [commands-of database/commands-up-to])]
@@ -449,7 +447,7 @@
 
 (l/deflemma up-to-one-of-the-first
   [[history [:vec Entry]] [n :nat] [version :i64]]
-  (l/given [numbered (ns/numbered? history) inside [(<= n (l/len history)) "n is at most length of history"] real [(<= 0 version) "version is non-negative"] before [(<= version n) "version is at most n"]]
+  (l/given [numbered (ns/numbered? history) inside [(<= n (l/len history)) "past the end of the history there are no entries"] real [(<= 0 version) "a version below 0 is before the first entry, and no place in the history"] before [(<= version n) "entries after the first `n` are cut off"]]
     (= (database/commands-up-to (commands-of (List/take n history)) version)
        (commands-of (List/take (l/nat version) history))))
   {:proof [(l/have as-nat (= (l/int (l/nat version)) version) :by [l/omega])
@@ -630,9 +628,9 @@
   [[history [:vec Entry]] [n :nat] [version :i64]]
   (l/given [numbered (ns/numbered? history)
             short (history-fits? history)
-            inside [(<= n (l/len history)) "n is at most length of history"]
-            real [(<= 0 version) "version is non-negative"]
-            before [(<= version n) "version is at most n"]]
+            inside [(<= n (l/len history)) "past the end of the history there are no entries"]
+            real [(<= 0 version) "a version below 0 is before the first entry, and no place in the history"]
+            before [(<= version n) "entries after the first `n` are cut off"]]
     (and (serial/right-log? (commands-of (List/take (l/nat version) history)))
          (= (history/up-to (txns/history-of (txns/outcomes (commands-of (List/take n history)))) version)
             (txns/history-of (txns/outcomes (commands-of (List/take (l/nat version) history)))))))
@@ -651,7 +649,7 @@
   [[w :world] [dir :string] [history [:vec Entry]] [n :nat] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]]
   (l/given [numbered (ns/numbered? history)
             short (history-fits? history)
-            inside [(<= n (l/len history)) "n is at most length of history"]
+            inside [(<= n (l/len history)) "past the end of the history there are no entries"]
             there (history/has-it-on-disk? (l/deref-in w disk/disk) dir written saved
                                            (txns/history-of (txns/outcomes (commands-of (List/take n history)))) 0 n)]
     (and (l/exists [now [:vec State]]
@@ -680,7 +678,7 @@
   "Whenever an engine stops, its disk has all that was in files, and nothing that it hasn't done."
   [[w :world] [v :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [done [:vec Transaction]] [n :nat]]
   (l/given [ok (history/has-the-history? w engine written saved done)
-            applied [(= (:applied (l/deref-in w (:state engine))) n) "engine.state in w.applied equals n"]
+            applied [(= (:applied (l/deref-in w (:state engine))) n) "what the engine hasn't done can't be on its disk"]
             crash (opening/after-a-crash? (l/deref-in w disk/disk) (l/deref-in v disk/disk))]
     (history/has-it-on-disk? (l/deref-in v disk/disk) (:engine/dir engine) written saved done 0 n))
   {:proof [(l/have there := (history/all-that-was-flushed-is-on-disk w engine written saved done ok))
@@ -765,10 +763,10 @@
   [[worlds [:fn :nat :world]] [engines [:fn :nat [:maybe Engine]]] [dirs [:fn :nat :string]] [history [:vec Entry]] [committed [:fn :nat :nat]]
    [s :nat] [id :i64] [blocks [:vec [:vec Row]]] [k :nat]]
   (l/given [there (still-has-the-file? (worlds s) (engines s) (dirs s) history id blocks)
-            some [(not= blocks []) "blocks is non-empty"]
+            some [(not= blocks []) "a file without blocks is no file of a state, and may be deleted"]
             numbered (ns/numbered? history)
             short (history-fits? history)
-            life [(l/forall [i :nat] (l/=> (< i (+ s k)) (goes-on-or-moves? worlds engines dirs history committed i))) "universally quantified invariant holds for all i"]]
+            life [(l/forall [i :nat] (l/=> (< i (+ s k)) (goes-on-or-moves? worlds engines dirs history committed i))) "a node that does anything else could delete or overwrite the file"]]
     (or (not= (dirs (+ s k)) (dirs s))
         (still-has-the-file? (worlds (+ s k)) (engines (+ s k)) (dirs s) history id blocks)))
   {:effects #{:throw :uncaught :try}
@@ -816,14 +814,14 @@
 (l/deflemma the-same-bytes-later
   [[worlds [:fn :nat :world]] [engines [:fn :nat [:maybe Engine]]] [dirs [:fn :nat :string]] [history [:vec Entry]] [committed [:fn :nat :nat]]
    [now :nat] [s :nat] [k :nat] [e Engine] [other Engine] [of :string] [id :i64] [data [:vec :char]] [text [:vec :char]]]
-  (l/given [has-them [(l/forall [i :nat] (l/=> (<= i now) (l/exists [n :nat] (has-the-first? (worlds i) (engines i) (dirs i) history n)))) "universally quantified invariant holds for all i"]
+  (l/given [has-them [(l/forall [i :nat] (l/=> (<= i now) (l/exists [n :nat] (has-the-first? (worlds i) (engines i) (dirs i) history n)))) "what is known of a node's files comes from the history that it did"]
             numbered (ns/numbered? history)
             short (history-fits? history)
-            life [(l/forall [i :nat] (l/=> (< i now) (goes-on-or-moves? worlds engines dirs history committed i))) "universally quantified invariant holds for all i"]
-            before [(<= (+ s k) now) "s + k is at most now"]
-            runs [(= (engines s) (l/some-val e)) "(engines s) resolves to e"]
+            life [(l/forall [i :nat] (l/=> (< i now) (goes-on-or-moves? worlds engines dirs history committed i))) "a node that does anything else could overwrite the file"]
+            before [(<= (+ s k) now) "nothing is known yet of what the node does later"]
+            runs [(= (engines s) (l/some-val e)) "a node that is down sends nothing"]
             has (copying/has-a-file-with? (worlds s) e of id data)
-            runs-then [(= (engines (+ s k)) (l/some-val other)) "(engines (+ s k)) resolves to other"]
+            runs-then [(= (engines (+ s k)) (l/some-val other)) "a node that is down sends nothing"]
             has-then (copying/has-a-file-with? (worlds (+ s k)) other of id text)]
     (= data text))
   {:effects #{:throw :uncaught :try}
@@ -862,10 +860,10 @@
 
 (l/deflemma the-same-bytes-whenever-it-is-asked
   [[worlds [:fn :nat :world]] [engines [:fn :nat [:maybe Engine]]] [dirs [:fn :nat :string]] [history [:vec Entry]] [committed [:fn :nat :nat]] [now :nat]]
-  (l/given [has-them [(l/forall [i :nat] (l/=> (<= i now) (l/exists [n :nat] (has-the-first? (worlds i) (engines i) (dirs i) history n)))) "universally quantified invariant holds for all i"]
+  (l/given [has-them [(l/forall [i :nat] (l/=> (<= i now) (l/exists [n :nat] (has-the-first? (worlds i) (engines i) (dirs i) history n)))) "what is known of a node's files comes from the history that it did"]
             numbered (ns/numbered? history)
             short (history-fits? history)
-            life [(l/forall [i :nat] (l/=> (< i now) (goes-on-or-moves? worlds engines dirs history committed i))) "universally quantified invariant holds for all i"]]
+            life [(l/forall [i :nat] (l/=> (< i now) (goes-on-or-moves? worlds engines dirs history committed i))) "a node that does anything else could overwrite the file"]]
     (copying/files-never-change-until? worlds engines now))
   {:effects #{:throw :uncaught :try}
    :proof [(l/intro s e t other of id range data text s-in runs has t-in runs-too has-too _)
@@ -1017,7 +1015,7 @@
             numbered (ns/numbered? history)
             short (history-fits? history)
             life (lives? worlds engines committed dirs history nodes now)
-            real [(< p nodes) "p is a valid node index in the cluster"]]
+            real [(< p nodes) "only the nodes of the cluster are known to begin and to go on rightly"]]
     (l/exists [n :nat]
       (and (has-the-first? ((worlds p) now) ((engines p) now) ((dirs p) now) history n)
            (or (<= n base) (l/exists [i :nat] (and (< i now) (<= n (committed i))))))))

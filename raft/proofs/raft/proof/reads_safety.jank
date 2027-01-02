@@ -177,7 +177,7 @@
 
 (l/deflemma sends-write-nothing
   [[st RaftState] [events [:vec WorldEvent]]]
-  (l/given [send [(l/forall [e :in events] (= (:kind e) :send)) "every e in events satisfies (= (:kind e) :send)"]]
+  (l/given [send [(l/forall [e :in events] (= (:kind e) :send)) "another save could go back to an earlier state"]]
     (writes-go-on? st events)
     {:proof
      [(l/intro e e-in persist)
@@ -187,7 +187,7 @@
 
 (l/deflemma one-write-then-sends
   [[st RaftState] [st2 RaftState] [id :i32] [events [:vec WorldEvent]]]
-  (l/given [goes (goes-on? st st2) send [(l/forall [e :in events] (= (:kind e) :send)) "every e in events satisfies (= (:kind e) :send)"]]
+  (l/given [goes (goes-on? st st2) send [(l/forall [e :in events] (= (:kind e) :send)) "another save could go back to an earlier state"]]
     (writes-go-on? st (cons {:kind :persist :node id :msgs [] :state st2} events))
     {:proof
      [(l/intro e e-in persist)
@@ -391,8 +391,8 @@
 (l/deflemma nodes-go-on
   "One node of the cluster takes a step."
   [[w :world] [nodes [:vec Node]] [target :i32] [step Step]]
-  (l/given [saved [(l/forall [n :in nodes] (ns/synced? n)) "every n in nodes satisfies (ns/synced? n)"]
-            sent [(l/implies (= (:kind step) :deliver) (ns/node-msg? (:msg step))) "conditional precondition: when (= (:kind step) :deliver), (ns/node-msg? (:msg step))"]]
+  (l/given [saved [(l/forall [n :in nodes] (ns/synced? n)) "a crash takes a node back to what is on its disk"]
+            sent [(l/implies (= (:kind step) :deliver) (ns/node-msg? (:msg step))) "only what a node really sent keeps to the rules"]]
     (came-from? nodes (l/result w (n/step-and-restart nodes target step)))
     {:proof
      [(l/rw [(ns/real-step-and-restart w nodes target step sent)])
@@ -409,7 +409,7 @@
 
 (l/deflemma nodes-go-on-with-an-action
   [[w :world] [token [:maybe :string]] [nodes [:vec Node]] [a SysAction]]
-  (l/given [saved [(l/forall [n :in nodes] (ns/synced? n)) "every n in nodes satisfies (ns/synced? n)"] sent (ns/only-node-msgs? nodes)]
+  (l/given [saved [(l/forall [n :in nodes] (ns/synced? n)) "a crash takes a node back to what is on its disk"] sent (ns/only-node-msgs? nodes)]
     (came-from? nodes (l/result w (sys/sys-step token nodes a)))
     {:proof
      [(l/have acts (came-from? nodes (l/result w (n/cluster-step nodes (:action a))))
@@ -446,7 +446,7 @@
   got, too, and each node goes on."
   [[w :world] [token [:maybe :string]] [universe [:vec :i32]] [init [:vec :i32]] [before [:vec SysAction]]
    [history [:vec Entry]] [least [:fn :nat :nat]] [size :nat]]
-  (l/given [ok [(= (m/dyn-ids-ok? universe init) true) "(m/dyn-ids-ok? universe init) holds"]
+  (l/given [ok [(= (m/dyn-ids-ok? universe init) true) "with one id for two nodes, two leaders could be elected in one term"]
             inv (ns/run-inv? universe init (sys/work before) (l/result w (sys/sys-run-cluster universe init token before)) history least)]
     (l/forall [later [:vec SysAction]]
       (l/implies (= (l/len later) size) (< (sys/work (concat before later)) 9223372036854775807)
@@ -483,22 +483,35 @@
 ;; ---------------------------------------------------------------------------
 
 (l/deflemma first-entry-past
-  "Where the terms go up along a log, the entries past the term `t` have a first one."
+  "A log with an entry past the term `t` has a first one."
   [[xs [:vec Entry]] [t :nat] [top :nat]]
-  (l/given [up [(l/forall [i :nat j :nat] (l/implies (<= i j) (<= j top) (<= (:term (nth xs i)) (:term (nth xs j))))) "universally quantified invariant holds for all i"]
-            past [(< t (:term (nth xs top))) "t is strictly less than xs[top].term"]]
+  (l/given [past [(< t (:term (nth xs top))) "a log can also have no such entry"]]
     (l/exists [k :nat]
       (and (<= k top) (< t (:term (nth xs k)))
            (l/forall [i :nat] (l/implies (< i k) (<= (:term (nth xs i)) t)))))
     {:proof
-     [(l/induction top :ih ih
-        0 [(l/exact [0 (Nat/le-refl _) past (fn [i small] (by l/omega))])]
-        (inc top)
-        [(l/if [earlier (< t (:term (nth xs top)))]
-           [(l/obtain [k small its before] := (ih (fn [i j le le2] (up i j le (by l/omega))) earlier))
-            (l/exact [k (by l/omega) its before])]
-           [(l/exact [(+ top 1) (Nat/le-refl _) past
-                      (fn [i small] (by (l/have less := (up i top (by l/omega) (by l/omega))) l/omega))])])])]}))
+     [(l/have each (l/forall [n :nat m :nat]
+                     (l/implies (<= m n) (< t (:term (nth xs m)))
+                       (l/exists [k :nat]
+                         (and (<= k m) (< t (:term (nth xs k)))
+                              (l/forall [i :nat] (l/implies (< i k) (<= (:term (nth xs i)) t)))))))
+        :by [(l/intro n)
+             (l/induction n :ih ih
+               0 [(l/intro m le its)
+                  (l/exact [m (Nat/le-refl _) its (fn [i small] (by l/omega))])]
+               (inc n)
+               [(l/intro m le its)
+                (l/if [earlier (l/exists [i :nat] (and (< i m) (< t (:term (nth xs i)))))]
+                  [(l/obtain [i less more] := earlier)
+                   (l/obtain [k small past-t before] := (ih i (by l/omega) more))
+                   (l/exact [k (by l/omega) past-t before])]
+                  [(l/exact [m (Nat/le-refl _) its
+                             (fn [i small]
+                               (by (l/if [more (< t (:term (nth xs i)))]
+                                     [(l/have some (l/exists [i :nat] (and (< i m) (< t (:term (nth xs i))))) := [i small more])
+                                      (l/exact (absurd some earlier))]
+                                     l/omega)))])])])])
+      (l/exact (each top top (Nat/le-refl _) past))]}))
 
 (l/deflemma in-its-own-log
   "What the leader of a term committed is in the log of its term."
@@ -554,7 +567,7 @@
             chains (ms/dyn-chains? nodes G L)
             inside (cs/idx-in-bounds? k (G u))
             some (cs/positive-term? k)
-            before [(< (:term (nth (G u) (- k 1))) (:term (nth (G u) k))) "(G u)[k - 1].term is strictly less than (G u)[k].term"]]
+            before [(< (:term (nth (G u) (- k 1))) (:term (nth (G u) k))) "later entries of the term were made by the leader, after its election"]]
     (= (ms/base-cfg init (G (:term (nth (G u) k))) (:term (nth (G u) k)))
        (ms/cfg-at init (G u) (- k 1)))
     {:proof
@@ -590,7 +603,7 @@
    [L [:fn :i32 [:vec Entry]]] [t :nat] [u :nat] [top :nat]]
   (l/given [inv (ms/dyn-inv? universe init cap nodes G lid L)
             real (who/reached? init nodes G lid u top)
-            later [(< t u) "t is strictly less than u"]]
+            later [(< t u) "the same leader can go on committing in its term"]]
     (l/exists [k :nat q [:vec :i32]]
       (and (<= 1 k) (<= k top)
            (< t (:term (nth (G u) k)))
@@ -600,8 +613,7 @@
     {:proof
      [(l/obtain [_ ghost led _ chains _ _ _ _ _ _ _ _ _ _ _ terms] := inv)
       (l/obtain [_ inside its] := (in-its-own-log init cap nodes G lid u top ghost real))
-      (l/have ups := (terms-go-up init cap nodes G lid L u ghost chains (by l/omega)))
-      (l/obtain [k small past before] := (first-entry-past (G u) t top (fn [i j le le2] (ups i j le (by l/omega))) (by (l/rw [its]) (l/exact later))))
+      (l/obtain [k small past before] := (first-entry-past (G u) t top (by (l/rw [its]) (l/exact later))))
       (l/have some (<= 1 k)
         :by [(l/if [zero (= k 0)]
                [(l/rw [zero (first-entry-of-all init cap nodes G lid L u ghost chains (by l/omega))] :at past)
@@ -628,8 +640,8 @@
 (l/deflemma members-up-to
   "Without a change of the members in between they are the same."
   [[init [:vec :i32]] [xs [:vec Entry]] [a :nat] [b :nat]]
-  (l/given [le [(<= a b) "a is at most b"] inside (cs/idx-in-bounds? b xs)
-            none [(l/forall [i :nat] (l/implies (< a i) (<= i b) (not (= (core/config-entry? (nth xs i)) true)))) "universally quantified invariant holds for all i"]]
+  (l/given [le [(<= a b) "the members can have changed between the later place and the earlier one"] inside (cs/idx-in-bounds? b xs)
+            none [(l/forall [i :nat] (l/implies (< a i) (<= i b) (not (= (core/config-entry? (nth xs i)) true)))) "each change brings another member, or takes one away"]]
     (ms/one-diff? (ms/cfg-at init xs a) (ms/cfg-at init xs b))
     {:proof
      [(l/rw [(ms/cfg-at-eq-between init xs a b le inside none)])
@@ -642,8 +654,8 @@
   (l/given [inv (ms/dyn-inv? universe init cap nodes G lid L)
             y-in (cs/in-cluster? y nodes)
             leads (cs/leader-role? (:disk y))
-            some [(<= 1 (:commit-index (:disk y))) "y.disk.commit-index is at least 1"]
-            ready [(= (:term (core/entry-at (:log (:disk y)) (:commit-index (:disk y)))) (:current-term (:disk y))) "(core/entry-at (:log (:disk y)) (:commit-index (:disk y))).term equals y.disk.current-term"]]
+            some [(<= 1 (:commit-index (:disk y))) "a leader that has committed nothing yet doesn't know what was committed before"]
+            ready [(= (:term (core/entry-at (:log (:disk y)) (:commit-index (:disk y)))) (:current-term (:disk y))) "with only entries of earlier terms, a leader doesn't know how far those were committed"]]
     (and (ms/dyn-commit-ok? init nodes G lid (:current-term (:disk y)) (G (:current-term (:disk y))) (:commit-index (:disk y)))
          (< (l/nat (:commit-index (:disk y))) (l/len (G (:current-term (:disk y)))))
          (= (:term (nth (G (:current-term (:disk y))) (l/nat (:commit-index (:disk y))))) (:current-term (:disk y)))
@@ -673,14 +685,14 @@
   (l/given [inv (ms/dyn-inv? universe init cap nodes G lid L)
             y-in (cs/in-cluster? y nodes)
             leads (cs/leader-role? (:disk y))
-            some [(<= 1 (:commit-index (:disk y))) "y.disk.commit-index is at least 1"]
-            ready [(= (:term (core/entry-at (:log (:disk y)) (:commit-index (:disk y)))) (:current-term (:disk y))) "(core/entry-at (:log (:disk y)) (:commit-index (:disk y))).term equals y.disk.current-term"]
+            some [(<= 1 (:commit-index (:disk y))) "a leader that has committed nothing yet doesn't know what was committed before"]
+            ready [(= (:term (core/entry-at (:log (:disk y)) (:commit-index (:disk y)))) (:current-term (:disk y))) "with only entries of earlier terms, a leader doesn't know how far those were committed"]
             ok (ms/dyn-commit-ok? init nodes G lid t xs c)
-            further [(<= (:commit-index (:disk y)) c) "y.disk.commit-index is at most c"]
+            further [(<= (:commit-index (:disk y)) c) "a log that is committed less far has no entry past the leader's"]
             k-some (cs/positive-term? k)
-            k-small [(<= k (l/nat c)) "k is at most c"]
-            past [(< (:current-term (:disk y)) (:term (nth xs k))) "y.disk.current-term is strictly less than xs[k].term"]
-            before [(l/forall [i :nat] (l/implies (< i k) (<= (:term (nth xs i)) (:current-term (:disk y))))) "universally quantified invariant holds for all i"]]
+            k-small [(<= k (l/nat c)) "an entry that isn't committed can be replaced"]
+            past [(< (:current-term (:disk y)) (:term (nth xs k))) "in the leader's own term it can have changed the members many times"]
+            before [(l/forall [i :nat] (l/implies (< i k) (<= (:term (nth xs i)) (:current-term (:disk y))))) "many members can have changed by a later term"]]
     (ms/one-diff? (ms/cfg-at init xs (- k 1)) (:peers (:disk y)))
     {:proof
      [(l/obtain [its-ok its-inside its-term started members _] := (where-a-leader-stands universe init cap nodes G lid L y inv y-in leads some ready))
@@ -751,7 +763,7 @@
 
 (l/deflemma nth-of-the-first
   [[xs [:vec Entry]] [i :nat] [n :nat]]
-  (l/given [small [(< i n) "i is strictly less than n"]]
+  (l/given [small [(< i n) "past the first `n` there is nothing"]]
     (= (nth (List/take n xs) i) (nth xs i))
     {:proof [(l/rw [List/nth-by-lookup List/nth-by-lookup (List/lookup-after-take small)])]}))
 
@@ -832,7 +844,7 @@
 (l/deflemma member-acks-mem
   "Every peer kept by `protocol/member-acks` is both in `acks` and in `peers`."
   [[peers [:vec :i32]] [acks [:vec :i32]] [id :i32]]
-  (l/given [h [(l/in? id (protocol/member-acks peers acks)) "id is present in (protocol/member-acks peers acks)"]]
+  (l/given [h [(l/in? id (protocol/member-acks peers acks)) "the others aren't members, or haven't answered"]]
     (and (l/in? id acks) (l/in? id peers)))
   {:proof [(l/simp [protocol/member-acks] :at h)
            (l/obtain [h1 h2] := h)
@@ -842,7 +854,7 @@
   "A leader that confirms a read committed an entry of its term, reads at its commit index, and
   a majority of its members answered or is itself."
   [[st RaftState] [acks [:vec :i32]]]
-  (l/given [ok [(= (:ok (protocol/confirm-read-index st acks)) true) "only confirmed reads are guaranteed to have a committed current-term entry and a majority of member acks"]]
+  (l/given [ok [(= (:ok (protocol/confirm-read-index st acks)) true) "a read that is refused promises nothing"]]
     (and (= (:role st) :leader)
          (<= 1 (:commit-index st))
          (= (:term (core/entry-at (:log st) (:commit-index st))) (:current-term st))
@@ -884,12 +896,12 @@
    [history [:vec Entry]] [least [:fn :nat :nat]] [acks [:vec :i32]] [y Node] [x Node]]
   (l/given [inv (ns/inv? universe init cap nodes history least)
             stays [(l/forall [history [:vec Entry] least [:fn :nat :nat]]
-                    (l/implies (ns/inv? universe init cap nodes history least) (ns/inv? universe init cap2 nodes2 history least))) "cluster transitions from nodes to nodes2 must preserve the safety invariant for any ghost history"]
+                    (l/implies (ns/inv? universe init cap nodes history least) (ns/inv? universe init cap2 nodes2 history least))) "a leader that forgets what was committed could confirm an old state"]
             came (came-from? nodes nodes2)
             y-in (cs/in-cluster? y nodes2)
-            ok [(= (:ok (protocol/confirm-read-index (:mem y) acks)) true) "only a leader that confirms ReadIndex with a quorum of acks is guaranteed to be up to date with prior commits"]
+            ok [(= (:ok (protocol/confirm-read-index (:mem y) acks)) true) "a leader that was cut off doesn't know what was committed since"]
             told [(l/forall [id :in acks]
-                   (l/exists [v :in nodes] (and (= (:id (:mem v)) id) (<= (:current-term (:mem v)) (:current-term (:mem y)))))) "each peer acknowledging the read must not have been past the leader's term before the read began, blocking stale leaders"]
+                   (l/exists [v :in nodes] (and (= (:id (:mem v)) id) (<= (:current-term (:mem v)) (:current-term (:mem y)))))) "a node that is already in a later term can have committed more with its new leader"]
             x-in (cs/in-cluster? x nodes)]
     (<= (:commit-index (:mem x)) (:commit-index (:mem y)))
     {:proof
@@ -1056,7 +1068,7 @@
    [before [:vec SysAction]] [since [:vec SysAction]] [later [:vec SysAction]] [wait ReadWait] [now :i64]]
   (l/given [ok (m/valid-dyn-cluster? universe init)
             short (sys/short-sys-work? (concat before (concat since later)))
-            read [(= (:op wait) :read-index) "wait entry represents a client ReadIndex request"]]
+            read [(= (:op wait) :read-index) "a wait for a write ends with an entry, and not with answers"]]
     (l/forall [leader :in (l/result w (sys/sys-run-cluster universe init token (concat before (concat since later))))]
       (l/implies
         (= (rpc/wait-outcome (:mem leader) wait now) :ok)
@@ -1144,7 +1156,7 @@
   read check whose `:term` matches the responder's `:current-term`."
   [[state RaftState] [msg ReadCheckMsg]]
   (l/given [answered [(= (rpc/read-check-answer? state msg) true)
-                      "only positive read-check answers vouch for the leader's term"]]
+                      "all other messages can be of any term"]]
     (= (:term msg) (:current-term state)))
   {:proof [(l/simp [rpc/read-check-answer?] :at answered) l/grind]})
 
@@ -1194,7 +1206,7 @@
    [before [:vec SysAction]] [later [:vec SysAction]] [wait ReadWait] [rep ReadCheckReply]]
   (l/given [hprev [(l/forall [id :in (:acks wait)]
                      (was-in-term? w token universe init before later id (:term wait)))
-                   "every ack already recorded in wait came from a node in wait.term during later"]
+                   "the answers that are there already are kept"]
             hrep (valid-read-check-reply? w token universe init before later rep)]
     (and (= (:op (rpc/add-read-ack wait (:msg rep))) (:op wait))
          (= (:term (rpc/add-read-ack wait (:msg rep))) (:term wait))
@@ -1227,10 +1239,10 @@
   (`valid-read-check-reply?`, which is assumed of each one)."
   [[w :world] [token [:maybe :string]] [universe [:vec :i32]] [init [:vec :i32]]
    [before [:vec SysAction]] [later [:vec SysAction]] [wait ReadWait] [replies [:vec ReadCheckReply]]]
-  (l/given [hempty [(= (:acks wait) []) "ensures no unverified pre-existing acks can slip into the fold before real replies arrive"]
+  (l/given [hempty [(= (:acks wait) []) "an answer that is there from the beginning can be older than the question"]
             hvalid [(l/forall [rep :in replies]
                       (valid-read-check-reply? w token universe init before later rep))
-                    "prevents forged replies by requiring each ack to originate from a live cluster node answering read-check-answer?"]]
+                    "an answer that no node gave says nothing about the cluster"]]
     (and (= (:op (apply-read-replies wait replies)) (:op wait))
          (= (:term (apply-read-replies wait replies)) (:term wait))
          (l/forall [id :in (:acks (apply-read-replies wait replies))]
@@ -1278,11 +1290,11 @@
    [wait ReadWait] [replies [:vec ReadCheckReply]] [now :i64]]
   (l/given [ok (m/valid-dyn-cluster? universe init)
             short (sys/short-sys-work? (concat before (concat since later)))
-            read [(= (:op wait) :read-index) "wait-outcome only confirms a linearizable read via quorum acks when the wait is a :read-index request"]
-            hempty [(= (:acks wait) []) "prevents unverified pre-existing acks from satisfying quorum before real cluster replies are folded"]
+            read [(= (:op wait) :read-index) "a wait for a write ends with an entry, and not with answers"]
+            hempty [(= (:acks wait) []) "an answer that is there from the beginning can be older than the question"]
             hvalid [(l/forall [rep :in replies]
                       (valid-read-check-reply? w token universe init (concat before since) later rep))
-                    "prevents forged replies by requiring each ack to originate from a live cluster node answering read-check-answer?"]]
+                    "an answer that no node gave says nothing about the cluster"]]
     (l/forall [leader :in (l/result w (sys/sys-run-cluster universe init token (concat before (concat since later))))]
       (l/implies
         (= (rpc/wait-outcome (:mem leader) (apply-read-replies wait replies) now) :ok)

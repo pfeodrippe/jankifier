@@ -26,7 +26,8 @@
   has to be removed, and another one added.
 
   DB_TOKEN is a secret that nodes and clients have to know, and DB_ELECTION_TIMEOUT_MS how
-  long a node waits for its leader. Both may be left out.
+  long a node waits for its leader. With DB_HTTP_PORT a node also talks HTTP there, and who asks
+  about data says `Authorization: Bearer` and the secret. All three may be left out.
 
   With these all links are encrypted, and nodes and clients have to show a certificate:
 
@@ -41,9 +42,12 @@
             [db.backup :as backup]
             [db.client :as client]
             [db.node :as node]
-            [raft.metrics :as metrics]))
+            [raft.metrics :as metrics]
+            [raft.rpc :as rpc]))
 
 (cpp/raw "#include <csignal>
+#include <fcntl.h>
+#include <unistd.h>
 #include <cstdlib>
 #include <cstdio>
 #include <string>
@@ -57,6 +61,11 @@ static volatile sig_atomic_t db_cli_reload = 0;
 static void db_cli_on_hangup(int) { db_cli_reload = 1; }
 
 extern \"C\" long db_cli_set_up() {
+  // A process can be started without 0, 1 or 2. The first socket would have that number then, and
+  // 0 is none here.
+  for(int fd = open(\"/dev/null\", O_RDWR); fd >= 0; fd = open(\"/dev/null\", O_RDWR)) {
+    if(fd > 2) { close(fd); break; }
+  }
   // What is logged is there also when the process is killed.
   std::setvbuf(stdout, nullptr, _IOLBF, BUFSIZ);
   std::signal(SIGINT, db_cli_on_signal);
@@ -99,6 +108,14 @@ extern \"C\" jank::runtime::object_ref db_cli_env(const char* name) {
      :client-ca (env "DB_TLS_CLIENT_CA")
      :verify-hostname (= "1" (env "DB_TLS_VERIFY_HOST"))}))
 
+(defn node-id
+  "The number of a node that `text` is. Nobody hears a node with another number."
+  [text]
+  (let [id (parse-long (or text ""))]
+    (when-not (rpc/node-id? id)
+      (throw (ex-info (str "db: the number of a node is from 1 to 2147483647, not " text) {:node text})))
+    id))
+
 (defn parse-nodes
   "The nodes that `text` names, as db.node/start! wants them."
   [text]
@@ -106,7 +123,7 @@ extern \"C\" jank::runtime::object_ref db_cli_env(const char* name) {
             (let [[id host port client-port :as fields] (str/split part #":")]
               (when-not (= 4 (count fields))
                 (throw (ex-info (str "db: a node is number:host:port:client-port, not " part) {:node part})))
-              (assoc nodes (parse-long id) [host (parse-long port) (parse-long client-port)])))
+              (assoc nodes (node-id id) [host (parse-long port) (parse-long client-port)])))
           {}
           (str/split text #",")))
 
@@ -116,12 +133,21 @@ extern \"C\" jank::runtime::object_ref db_cli_env(const char* name) {
 (defn make-dir!
   "Make this node's data directory, for a database of `members` (db.node/make!)."
   [members]
-  (node/make! (parse-long (needed "DB_NODE")) members (needed "DB_DIR")))
+  (node/make! (node-id (needed "DB_NODE")) members (needed "DB_DIR")))
+
+(defn election-timeout
+  "How long the node waits for its leader, in ms, or nil when nothing was asked for."
+  []
+  (when-let [text (env "DB_ELECTION_TIMEOUT_MS")]
+    (let [ms (parse-long text)]
+      (when-not (and (int? ms) (pos? ms))
+        (throw (ex-info (str "db: DB_ELECTION_TIMEOUT_MS has to be more than 0, not " text) {:value text})))
+      ms)))
 
 (defn run!
   "Run the node that the environment describes, until the process is told to stop."
   []
-  (let [id (parse-long (needed "DB_NODE"))
+  (let [id (node-id (needed "DB_NODE"))
         _ (cpp/db_cli_set_up)
         node (node/start! id
                           (nodes)
@@ -130,7 +156,7 @@ extern \"C\" jank::runtime::object_ref db_cli_env(const char* name) {
                            :tls (certificates)
                            :http-port (if-let [p (env "DB_HTTP_PORT")] (parse-long p) 0)
                            :db.limits/min-free-bytes (if-let [m (env "DB_MIN_FREE_BYTES")] (parse-long m) 67108864)
-                           :election-timeout (when-let [ms (env "DB_ELECTION_TIMEOUT_MS")] (parse-long ms))})]
+                           :election-timeout (election-timeout)})]
     (metrics/log-event! :info id :node-start {})
     (node/run! node (fn []
                       (when (pos? (cpp/db_cli_reload_asked))
@@ -188,16 +214,16 @@ extern \"C\" jank::runtime::object_ref db_cli_env(const char* name) {
     nil (run!)
     "new" (make-dir! (vec (sort (keys (nodes)))))
     "join" (make-dir! [])
-    "add" (println (ask! (nodes) (patience) (fn [conn] (client/add-node! conn (parse-long a) (parse-addr b)))))
-    "remove" (println (ask! (nodes) (patience) (fn [conn] (client/remove-node! conn (parse-long a)))))
+    "add" (println (ask! (nodes) (patience) (fn [conn] (client/add-node! conn (node-id a) (parse-addr b)))))
+    "remove" (println (ask! (nodes) (patience) (fn [conn] (client/remove-node! conn (node-id a)))))
     "status" (status!)
     "get" (println (pr-str (ask! (nodes) 30000 (fn [conn] (client/transact! conn (fn [tx] (client/get tx a)))))))
     "put" (println (pr-str (ask! (nodes) 30000 (fn [conn] (client/transact! conn (fn [tx] (client/put! tx a b) :ok))))))
     "delete" (println (pr-str (ask! (nodes) 30000 (fn [conn] (client/transact! conn (fn [tx] (client/delete! tx a) :ok))))))
     "scan" (println (pr-str (ask! (nodes) 30000 (fn [conn] (client/transact! conn (fn [tx] (client/scan tx (or a "") b (when c {:limit (parse-long c)}))))))))
     "watch" (println (pr-str (ask! (nodes) 30000 (fn [conn] (client/watch! conn (parse-long (or a "0")) {:prefix (or b "") :limit (when c (parse-long c))})))))
-    "backup" (println "has all up to the version" (backup! (parse-long a) b))
-    "backup-inc" (println (backup-inc! (parse-long a) b))
+    "backup" (println "has all up to the version" (backup! (node-id a) b))
+    "backup-inc" (println (backup-inc! (node-id a) b))
     "verify-backup" (println (backup/verify-backup! a))
-    "restore" (println "begins with the version" (backup/restore! (parse-long (needed "DB_NODE")) a (needed "DB_DIR")))
+    "restore" (println "begins with the version" (backup/restore! (node-id (needed "DB_NODE")) a (needed "DB_DIR")))
     (throw (ex-info (str "db: there is no command " what) {:command what}))))

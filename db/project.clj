@@ -19,7 +19,12 @@
          :static? false}
   ;; The proofs and tests need jank2lean too (and ../src, jankifier's, which it needs), and
   ;; what is proved of raft.
-  :profiles {:dev {:main db-main
+  ;; jank takes the last of two files for the same namespace, and lein puts the jars last. So
+  ;; there are none here: what runs, is tested and proved is what is in the folders.
+  ;; (Not in :dev, which has a say in the package's own dependencies.)
+  :profiles {:default [:leiningen/default :from-folders]
+             :from-folders {:exclusions [io.github.pfeodrippe/jankifier io.github.pfeodrippe/raft]}
+             :dev {:main db-main
                    :source-paths ["proofs" "sim" "../raft/src" "../raft/proofs" "../raft/sim" "../jank2lean/src" "../src"]
                    :jank {:include-dirs ["../jank2lean"]}}
              ;; `lein run` and the REPL load compiled modules that they find in target/_cache,

@@ -1,0 +1,104 @@
+(ns db.pages
+  "What a node tells of many keys at once. All of it may be more than one message takes, and
+  whoever asks may want less, so it is told in pages: a part of it, and where to go on.
+
+  A page may have less than was asked for, even nothing, and still not be the last one: that is
+  only the one without a :next."
+  (:require [db.engine :as engine]
+            [db.lease :as lease]
+            [db.ranges :as ranges]
+            [db.rows :as rows]
+            [db.txn :as txn]
+            [raft.storage :as storage]))
+
+(defn room-for
+  "How many of `entries`, from the first one on, a page has room for: `limit` (nil: as many as
+  there are), as long as they are no larger than a transaction may be. One always."
+  [entries limit]
+  (let [fit (storage/how-many-fit entries 0 (txn/max-size))]
+    (max 1 (if (nil? limit) fit (min limit fit)))))
+
+(defn forward
+  "A page of `entries`, which are all up to the key `next` (nil: all there are): the first ones,
+  and the key from which to go on."
+  [entries next limit]
+  (let [n (room-for entries limit)]
+    {:found (vec (take n entries))
+     :next (if (< n (count entries)) (first (nth entries n)) next)}))
+
+(defn backward
+  "A page of `entries`, the last one first, which are all from the key `next` on (nil: all there
+  are): the first ones, and the key before which to go on."
+  [entries next limit]
+  (let [n (room-for entries limit)]
+    {:found (vec (take n entries))
+     :next (if (< n (count entries)) (first (nth entries (dec n))) next)}))
+
+(defn told-of
+  "What a page says at `version` of a key that has the bytes `stored`: the value that users see,
+  or only that there is one. nil when they see none."
+  [stored version keys-only?]
+  (when-some [value (lease/visible-value stored version)]
+    (if keys-only? "" value)))
+
+(defn for-users
+  "What a page says at `version` of the stored `pairs`."
+  [pairs version keys-only?]
+  (vec (mapcat (fn [pair]
+                 (if-some [told (told-of (second pair) version keys-only?)]
+                   [[(first pair) told]]
+                   []))
+               pairs)))
+
+(defn later-one
+  "`other`, if it is behind `key` and before `end`, and else `key`."
+  [key other end]
+  (if (and (neg? (compare key other)) (engine/before-key? other end)) other key))
+
+(defn nearer
+  "The last key of the block of `run` before the last one that has something of the range, if it's
+  in the range and behind `key`: or `key`."
+  [key run end]
+  (let [index (:index run)
+        last (min (dec (count index)) (rows/first-from index (ranges/before-all (txn/end-key end))))]
+    (if (pos? last)
+      (later-one key (subs (:key (nth index (dec last))) 1) end)
+      key)))
+
+(defn near-the-end
+  "A key of the range `[from, end)` behind which there is little of it, in each of the files
+  `runs` about a block: or `from`, when there is no more of the range than that."
+  [runs from end]
+  (reduce (fn [key run] (nearer key run end)) from runs))
+
+(defn last-part!
+  "What is stored at the end of `[from, end)`, read from near the end on: {:found :next}, where
+  `:next` is the key before which there is more, or nil."
+  [engine from end version]
+  (let [start (near-the-end (:runs (deref (:state engine))) from end)]
+    {:found (:found (txn/scan-whole! engine start end version))
+     :next (if (= start from) nil start)}))
+
+(defn page-of
+  "The page that is made of `part`, which has what is stored at one end of a range."
+  [part version {:keys [limit reverse? keys-only?]}]
+  (let [entries (for-users (:found part) version keys-only?)
+        page (if reverse?
+               (backward (vec (reverse entries)) (:next part) limit)
+               (forward entries (:next part) limit))]
+    {:found (:found page)
+     :next (:next page)
+     :until (lease/all-hold-until (:found part) version)}))
+
+(defn page!
+  "A page of what users see at `version` of the keys from `from` on and before `end` (nil: all):
+  {:found :next :until}. `asked` is {:limit :reverse? :keys-only?}. `:next` is the `from` of the
+  next page, and nil when there is none. With `:reverse?` the pages go from the end of the range
+  to its start, and `:next` is the `end` of the next one. What the page says holds before the
+  version `:until`."
+  [engine from end version asked]
+  (page-of (if (:reverse? asked)
+             (last-part! engine from end version)
+             (txn/scan! engine from end version))
+           version
+           asked))

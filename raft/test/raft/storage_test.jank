@@ -3,10 +3,14 @@
   in raft.proof.disk, about a model of the disk; here is that the real one works with it."
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is]]
+            [raft.bin :as bin]
             [raft.core :as core]
             [raft.durable :as durable]
             [raft.sm :as sm]
             [raft.storage :as storage]))
+
+(cpp/raw "#include <sys/stat.h>
+extern \"C\" long raft_storage_test_mode(const char* path, long mode) { return chmod(path, (mode_t)mode); }")
 
 (defn new-dir
   "A path where nothing is yet, two directories deep."
@@ -48,6 +52,24 @@
   (doseq [theirs ["/" "." "/usr" "/usr/lib" "/tmp"]]
     (is (= theirs (durable/make-os-dir! theirs)))))
 
+(deftest a-slash-behind-a-name-changes-nothing
+  (let [dir (new-dir)]
+    (storage/save! (storage/open! (str dir "/") start) voted)
+    (is (= voted (what-a-restart-reads dir)))
+    (is (= voted (what-a-restart-reads (str dir "//"))))))
+
+(deftest a-directory-whose-name-may-get-lost-is-not-made
+  ;; This process may write in its parent, but not open it, so it can't sync it.
+  (let [parent (new-dir)
+        dir (str parent "/data")]
+    (durable/make-os-dir! parent)
+    (cpp/raft_storage_test_mode parent 219)
+    (is (some? (why-not (fn [] (durable/make-os-dir! dir)))))
+    (is (some? (why-not (fn [] (durable/make-os-dir! dir)))))
+    (is (not (durable/os-file-exists? dir)))
+    (cpp/raft_storage_test_mode parent 493)
+    (is (= dir (durable/make-os-dir! dir)))))
+
 (deftest what-was-saved-comes-back
   (let [dir (new-dir)
         store (storage/open! dir start)]
@@ -74,6 +96,19 @@
   (let [dir (filled-dir)]
     (durable/append! durable/os-disk (storage/path-in dir) (str/join (repeat 40 "x")))
     (is (some? (why-not (fn [] (what-a-restart-reads dir)))))))
+
+(deftest a-record-that-lost-a-sector-is-refused
+  ;; What is behind it was written later, so it was there whole, and may have been answered.
+  (let [dir (new-dir)
+        store (storage/open! dir start)
+        path (storage/path-in dir)
+        long-entry (assoc start :current-term 1 :log (conj (:log start) (core/entry 1 1 {:put [1 (str/join (repeat 4096 "x"))]})))]
+    (storage/save! store long-entry)
+    (storage/save! store (assoc long-entry :current-term 9))
+    (let [data (durable/read-file durable/os-disk path)]
+      (is (= 9 (:current-term (what-a-restart-reads dir))))
+      (durable/replace! durable/os-disk path (str (subs data 0 1024) (str/join (repeat 512 (bin/byte-str 0))) (subs data 1536)))
+      (is (some? (why-not (fn [] (what-a-restart-reads dir))))))))
 
 (deftest the-file-of-another-node-is-refused
   (let [dir (filled-dir)]

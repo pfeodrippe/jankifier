@@ -5,17 +5,19 @@
   Nobody else sees it until then. It is a command of the log, a map:
     {:client \"c1\" :request 7   who asks, and the number of the request, which goes up
      :seen 41                 the version that it has read
+     :until 99                the first version at which a lease that it has read is over
      :keys [\"a\"]              the keys that it has read,
      :ranges [[\"b\" \"c\"]]      and the ranges: from the first key on, before the second (nil: all)
      :writes {\"a\" \"...\"}}     the new value of each key, \"\" to delete it
 
   Its version is its place in the log. It is committed when nothing that it has read was
-  written since, and otherwise it does nothing: so it is as if it had done all at once, in
+  written since, and no lease that it has read ran out, and otherwise it does nothing: so it is as if it had done all at once, in
   its place in the log. Every node does the same, as all see the same log.
 
   A client that gets no answer asks again, with the same number. It is done once: the
   database also has a row for each client, with its last request and what became of it."
-  (:require [db.engine :as engine]
+  (:require [jankifier.math :as math]
+            [db.engine :as engine]
             [db.lease :as lease]
             [db.ranges :as ranges]
             [raft.bin :as bin]))
@@ -41,11 +43,12 @@
   has other commands, which only the nodes themselves may put there."
   [x]
   (and (map? x)
-       (every? #{:client :request :seen :keys :ranges :writes} (keys x))
+       (every? #{:client :request :seen :until :keys :ranges :writes} (keys x))
        (string? (:client x))
        (int? (:request x))
        (<= 0 (:request x))
        (int? (:seen x))
+       (int? (:until x))
        (vector? (:keys x))
        (every? string? (:keys x))
        (vector? (:ranges x))
@@ -57,7 +60,7 @@
 (defn nothing
   "A transaction that does nothing: no client has a request before 0."
   []
-  {:client "" :request -1 :seen 0 :keys [] :ranges [] :writes {}})
+  {:client "" :request -1 :seen 0 :until math/i64-max :keys [] :ranges [] :writes {}})
 
 (defn in-command
   "The transaction that a command of the log is. Others do nothing: raft has some of its own."
@@ -111,6 +114,13 @@
   [engine ranges seen]
   (not-any? (fn [[from end]] (ranges/changed-between? engine (user-key from) (end-key end) seen)) ranges))
 
+(defn none-ended?
+  "Whether no lease that a transaction with the number `version` has read ran out since. `until`
+  is the first version at which one of them had (db.lease/holds-until). It happens without a
+  write, and what comes before `version` has to be what the transaction saw."
+  [until version]
+  (< (dec version) until))
+
 (defn still-so?
   "Whether nothing that `txn` has read was written since."
   [engine txn]
@@ -130,7 +140,7 @@
   [engine version txn]
   (if (<= (:request txn) (:request (last-answer engine (:client txn))))
     (engine/add! engine version {})
-    (let [ok (and (readable? (:seen txn) version) (still-so? engine txn))]
+    (let [ok (and (readable? (:seen txn) version) (none-ended? (:until txn) version) (still-so? engine txn))]
       (engine/add! engine version
                    (assoc (if ok (user-writes (:writes txn) version) {})
                           (client-key (:client txn)) (answer-bytes (:request txn) ok version))))))
@@ -151,3 +161,8 @@
   {:found [[key value] ...] :next <the key to go on from, or nil when there are no more>}."
   [engine from end version]
   (in-users-words (ranges/scan! engine (user-key from) (end-key end) version)))
+
+(defn scan-whole!
+  "All keys from `from` on and before `end` with their values at `version`, where there are few."
+  [engine from end version]
+  (in-users-words (ranges/scan-whole! engine (user-key from) (end-key end) version)))

@@ -1,0 +1,598 @@
+;; What a client is told of many keys, page after page (db.pages).
+(ns db.proof.pages
+  "Who follows the pages of a range, from either end, sees each key that users see in it, once and
+  in order, and no other: each page has exactly its part of the range, and the next page begins
+  where it ends. It is so for any limit, and however the page was cut to fit into a message."
+  (:require [db.engine :as engine]
+            [db.lease :as lease]
+            [db.pages :as pages]
+            [db.proof.database :as database]
+            [db.proof.ergonomics :as erg]
+            [db.proof.ranges :as in-ranges :refer [Scan]]
+            [db.proof.reading :refer [Engine Run State]]
+            [db.proof.rows :refer [Row]]
+            [db.proof.serializable :as serial]
+            [db.proof.transactions :as txns :refer [Command]]
+            [db.ranges :as ranges]
+            [db.rows :as rows]
+            [db.txn :as txn]
+            [jank2lean :as l :refer [<- by ?_]]
+            [lean.and :as And]
+            [lean.core :as lean]
+            [lean.iff :as Iff]
+            [lean.list :as List]
+            [lean.option :as Option]
+            [lean.or :as Or]
+            [lean.order :as Order]
+            [raft.bin :as bin]
+            [raft.storage :as storage]))
+
+(l/defstruct-model PageOpts [[:limit [:maybe :i64]] [:reverse? :bool] [:keys-only? :bool]])
+(l/defstruct-model Page [[:found [:vec [:pair :string :string]]] [:next [:maybe :string]] [:until :i64]])
+
+(l/defschema db.txn/max-size [] :i64)
+(l/defschema pages/forward [[entries [:vec [:pair :string :string]]] [next [:maybe :string]] [limit [:maybe :i64]]] Scan)
+(l/defschema pages/backward [[entries [:vec [:pair :string :string]]] [next [:maybe :string]] [limit [:maybe :i64]]] Scan)
+
+;; ---------------------------------------------------------------------------
+;; What users see of what is stored
+;; ---------------------------------------------------------------------------
+
+(l/defschema pages/told-of [[stored [:maybe :string]] [version :i64] [keys-only? :bool]] [:maybe :string])
+(l/defschema pages/for-users [[pairs [:vec [:pair :string :string]]] [version :i64] [keys-only? :bool]] [:vec [:pair :string :string]])
+
+(l/deflemma what-is-told
+  [[pairs [:vec [:pair :string :string]]] [version :i64] [keys-only? :bool] [key :string] [told :string]]
+  (l/iff (l/in? [key told] (pages/for-users pairs version keys-only?))
+         (l/exists [stored :string]
+           (and (l/in? [key stored] pairs)
+                (= (pages/told-of (l/some-val stored) version keys-only?) (l/some-val told)))))
+  {:proof [(l/simp [pages/for-users])
+           (l/constructor)
+           [(l/intro [k stored in says])
+            (l/rcases (Option/nothing-or-something (pages/told-of (l/some-val stored) version keys-only?)) [none [t is]])
+            [(l/simp [none] :at says)]
+            [(l/simp [is] :at says)
+             (l/obtain [its-key its-value] := says)
+             (l/subst its-key)
+             (l/subst its-value)
+             (l/exact [stored in is])]]
+           [(l/intro [stored in is])
+            (l/refine [key stored in ?_])
+            (l/simp [is])]]})
+
+(l/deflemma what-is-told-is-in-order
+  [[pairs [:vec [:pair :string :string]]] [version :i64] [keys-only? :bool]]
+  (l/given [ordered [(l/pairwise? [a b] (neg? (compare (first a) (first b))) pairs) "leaving out deleted keys keeps an order, and makes none"]]
+    (l/pairwise? [a b] (neg? (compare (first a) (first b))) (pages/for-users pairs version keys-only?)))
+  {:proof [(l/simp [pages/for-users List/pairwise-of-mapcat])
+           (l/refine [(fn [k stored in] ?_) (List/pairwise-implied ?_ ordered)])
+           [(l/rcases (Option/nothing-or-something (pages/told-of (l/some-val stored) version keys-only?)) [none [t is]])
+            [(l/simp [none])]
+            [(l/simp [is])]]
+           [(l/intro a b less c told in-a d told-too in-b)
+            (l/obtain [a-key a-stored] := a)
+            (l/obtain [b-key b-stored] := b)
+            (l/rcases (Option/nothing-or-something (pages/told-of (l/some-val a-stored) version keys-only?)) [none [t is]])
+            [(l/simp [none] :at in-a)]
+            [(l/rcases (Option/nothing-or-something (pages/told-of (l/some-val b-stored) version keys-only?)) [none [u is-too]])
+             [(l/simp [none] :at in-b)]
+             [(l/simp [is] :at in-a)
+              (l/simp [is-too] :at in-b)
+              (l/simp :at less)
+              (l/rw [(And/left in-a) (And/left in-b)])
+              (l/exact less)]]]]})
+
+;; ---------------------------------------------------------------------------
+;; The first ones of a part, and the last ones
+;; ---------------------------------------------------------------------------
+
+(l/deflemma before-the-next-one
+  "What is before a key that is before `end` is before `end`."
+  [[a :string] [b :string] [end [:maybe :string]]]
+  (l/given [less [(< a b) "a key after `b` can be behind the end"]
+            before [(= (engine/before-key? b end) true) "when `b` is behind the end, so can `a` be"]]
+    (= (engine/before-key? a end) true))
+  {:proof [(l/rcases (Option/nothing-or-something end) [none [last is]])
+           [(l/simp [none engine/before-key?])]
+           [(l/simp [is engine/before-key?] :at before)
+            (l/simp [is engine/before-key?])
+            (l/exact (Order/less-then-less less before))]]})
+
+;; ---------------------------------------------------------------------------
+;; Where a part is cut
+;; ---------------------------------------------------------------------------
+
+(l/deflemma cut-after-the-first-ones
+  "When the first ones of a part are told, and the key behind them to go on from, they are all
+  up to there."
+  [[front [:vec [:pair :string :string]]] [x [:pair :string :string]] [rest [:vec [:pair :string :string]]] [next [:maybe :string]]
+   [value-of [:fn :string [:maybe :string]]] [from :string] [end [:maybe :string]]]
+  (l/given [shown (in-ranges/shows-the-range? {:found (into front (cons x rest)) :next next} value-of from end)
+            some-told [(not= front []) "a page without a key would go on from where it began, for ever"]]
+    (in-ranges/shows-the-range? {:found front :next (l/some-val (first x))} value-of from end))
+  {:proof [(l/obtain [ordered found next-is] := shown)
+           (l/obtain [in-front in-rest across] := (Iff/mp List/pairwise-append ordered))
+           (l/obtain [x-first _] := (Iff/mp List/pairwise-cons in-rest))
+           (l/obtain [x-near _] := (Iff/mp (found (first x) (second x)) (by (l/simp))))
+           (l/simp [ranges/in-range?] :at x-near)
+           (l/refine [in-front (fn [key value] ?_) (fn [k is] ?_)])
+           [(l/simp [ranges/in-range?] :at found)
+            (l/constructor)
+            [(l/intro in)
+             (l/have less := (across _ in _ List/first-is-in))
+             (l/obtain [[behind _] its-value] := (Iff/mp (found key value) (Or/left in)))
+             (l/simp [ranges/in-range? engine/before-key?])
+             (l/simp :at less)
+             (l/exact [[behind less] its-value])]
+            [(l/intro [near its-value])
+             (l/simp [ranges/in-range? engine/before-key?] :at near)
+             (l/obtain [behind less] := near)
+             (l/rcases (Iff/mpr (found key value) [[behind (before-the-next-one _ _ _ less (And/right x-near))] its-value]) [in behind-it])
+             [(l/exact in)]
+             [(l/rcases behind-it [is later])
+              [(l/subst is)
+               (l/exact (lean/absurd less Order/never-less-than-itself))]
+              [(l/have more := (x-first _ later))
+               (l/simp :at more)
+               (l/exact (lean/absurd less (Order/less-one-way-only more)))]]]]
+           [(l/simp :at is)
+            (l/subst is)
+            (l/obtain [[y y-value] y-in] := (List/has-an-item _ some-told))
+            (l/have less := (across _ y-in _ List/first-is-in))
+            (l/simp [ranges/in-range?] :at found)
+            (l/obtain [[y-near _] _] := (Iff/mp (found y y-value) (Or/left y-in)))
+            (l/refine [?_ ?_])
+            [(l/simp :at [less y-near])
+             (l/simp)
+             (l/exact (Order/le-then-less y-near less))]
+            [(l/rcases (Option/nothing-or-something next) [none [m is-m]])
+             [(l/simp [none] :at x-near)
+              (l/exact (And/right x-near))]
+             [(l/simp [is-m engine/before-key?] :at x-near)
+              (l/exact (before-the-next-one _ _ _ (And/right x-near) (And/right (next-is m is-m))))]]]]})
+
+(defn begins-at
+  "The first key of a part that goes back to `next`, or to the start `from` of the range."
+  [next from]
+  (if-some [next next] next from))
+(l/defschema begins-at [[next [:maybe :string]] [from :string]] :string)
+
+(l/defprop shows-the-end-of-it?
+  "Whether `scan` has, the last one first, what `value-of` says of the keys before `end`: of all
+  from its :next on, which is in the range and behind `from`, or of the whole range when that is
+  nil."
+  [[scan Scan] [value-of [:fn :string [:maybe :string]]] [from :string] [end [:maybe :string]]]
+  (and (l/pairwise? [a b] (neg? (compare (first b) (first a))) (:found scan))
+       (l/forall [key :string value :string]
+         (l/iff (l/in? [key value] (:found scan))
+                (and (= (ranges/in-range? key (begins-at (:next scan) from) end) true)
+                     (= (value-of key) (l/some-val value)))))
+       (l/forall [next :string]
+         (l/=> (= (:next scan) (l/some-val next))
+               (and (neg? (compare from next)) (= (engine/before-key? next end) true))))))
+
+(l/deflemma cut-before-the-last-ones
+  "The same from the other end: the last one that is told is where the next page ends."
+  [[front [:vec [:pair :string :string]]] [x [:pair :string :string]] [y [:pair :string :string]] [rest [:vec [:pair :string :string]]]
+   [next [:maybe :string]] [value-of [:fn :string [:maybe :string]]] [from :string] [end [:maybe :string]]]
+  (l/given [shown (shows-the-end-of-it? {:found (into front (cons x (cons y rest))) :next next} value-of from end)]
+    (shows-the-end-of-it? {:found (conj front x) :next (l/some-val (first x))} value-of from end))
+  {:proof [(l/obtain [ordered found next-is] := shown)
+           (l/obtain [in-front in-rest across] := (Iff/mp List/pairwise-append ordered))
+           (l/obtain [x-first _] := (Iff/mp List/pairwise-cons in-rest))
+           (l/simp [ranges/in-range?] :at found)
+           (l/obtain [[x-behind x-before] x-value] := (Iff/mp (found (first x) (second x)) (by (l/simp))))
+           (l/obtain [[y-behind _] _] := (Iff/mp (found (first y) (second y)) (by (l/simp))))
+           (l/have y-less := (x-first y List/first-is-in))
+           (l/simp :at y-less)
+           (l/refine [(Iff/mpr List/pairwise-append [in-front (by (l/simp)) (fn [a a-in b b-in] ?_)]) (fn [key value] ?_) (fn [k is] ?_)])
+           [(l/rw [(Iff/mp List/mem-singleton b-in)])
+            (l/exact (across a a-in x List/first-is-in))]
+           [(l/simp :only [begins-at ranges/in-range?])
+            (l/constructor)
+            [(l/intro in)
+             (l/rcases (Iff/mp List/mem-append in) [there last])
+             [(l/have less := (across _ there x List/first-is-in))
+              (l/obtain [[_ before] its-value] := (Iff/mp (found key value) (Or/left there)))
+              (l/simp :at less)
+              (l/simp [before its-value])
+              (l/exact (Order/less-one-way-only less))]
+             [(l/have is := (Iff/mp List/mem-singleton last))
+              (l/subst is)
+              (l/simp [x-before x-value])
+              (l/exact Order/never-less-than-itself)]]
+            [(l/intro near)
+             (l/simp :at near)
+             (l/obtain [[behind before] its-value] := near)
+             (l/rcases (Iff/mpr (found key value) [[(fn [less] (behind (Order/less-then-le less x-behind))) before] its-value]) [there not-there])
+             [(l/exact (Iff/mpr List/mem-append (Or/left there)))]
+             [(l/rcases not-there [is later])
+              [(l/simp [is])]
+              [(l/have less := (x-first _ (Iff/mpr List/mem-cons later)))
+               (l/simp :at less)
+               (l/exact (lean/absurd less behind))]]]]
+           [(l/simp :at is)
+            (l/subst is)
+            (l/refine [?_ x-before])
+            (l/simp)
+            (l/rcases (Option/nothing-or-something next) [none [m is-m]])
+            [(l/simp [none begins-at] :at y-behind)
+             (l/exact (Order/le-then-less y-behind y-less))]
+            [(l/simp [is-m begins-at] :at y-behind)
+             (l/have m-behind := (And/left (next-is m is-m)))
+             (l/simp :at m-behind)
+             (l/exact (Order/less-then-less m-behind (Order/le-then-less y-behind y-less)))]]]})
+
+(l/defprop in-the-range?
+  "Whether `key` is where the range begins, or a key in it."
+  [[key :string] [from :string] [end [:maybe :string]]]
+  (or (= key from)
+      (and (neg? (compare from key)) (= (engine/before-key? key end) true))))
+
+(l/deflemma from-the-other-end
+  "All from `start` on up to the end of the range, turned around."
+  [[entries [:vec [:pair :string :string]]] [value-of [:fn :string [:maybe :string]]] [start :string] [from :string] [end [:maybe :string]]]
+  (l/given [shown (in-ranges/shows-the-range? {:found entries :next nil} value-of start end)
+            inside (in-the-range? start from end)]
+    (shows-the-end-of-it? {:found (vec (reverse entries)) :next (if (= start from) nil (l/some-val start))} value-of from end))
+  {:proof [(l/obtain [ordered found _] := shown)
+           (l/have first-of-all (= (begins-at (if (= start from) nil (l/some-val start)) from) start)
+             :by [(l/if [whole (= start from)]
+                    [(l/simp [whole begins-at])]
+                    [(l/simp [whole begins-at])])])
+           (l/refine [(Iff/mpr List/pairwise-of-reverse ordered) (fn [key value] ?_) (fn [k is] ?_)])
+           [(l/simp :only [first-of-all])
+            (l/simp)
+            (l/simp :at found)
+            (l/exact (found key value))]
+           [(l/if [whole (= start from)]
+              [(l/simp [whole] :at is)]
+              [(l/simp [whole] :at is)
+               (l/subst is)
+               (l/simp [in-the-range? whole] :at inside)
+               (l/simp)
+               (l/exact inside)])]]})
+
+(l/deflemma a-page-from-the-front
+  [[entries [:vec [:pair :string :string]]] [next [:maybe :string]] [limit [:maybe :i64]]
+   [value-of [:fn :string [:maybe :string]]] [from :string] [end [:maybe :string]]]
+  (l/given [shown (in-ranges/shows-the-range? {:found entries :next next} value-of from end)]
+    (in-ranges/shows-the-range? (pages/forward entries next limit) value-of from end))
+  {:proof [(l/have room (<= 1 (pages/room-for entries limit)) :by [(l/exact (erg/there-is-room-for-one _ limit))])
+           (l/simp [pages/forward])
+           (l/if [cut (< (pages/room-for entries limit) (l/int (count entries)))]
+             [(l/have inside (< (l/nat (pages/room-for entries limit)) (count entries)) :by [l/omega])
+              (l/have position := (l/position-from-0 (pages/room-for entries limit) (by l/omega)))
+              (l/simp [cut position inside])
+              (l/refine (cut-after-the-first-ones _ _ (drop (+ (l/nat (pages/room-for entries limit)) 1) entries) next value-of from end ?_ ?_))
+              [(l/rw [(<- (List/drop-is-nth-and-rest inside)) List/take-append-drop])
+               (l/exact shown)]
+              [(l/intro none)
+               (l/have size (= (count (take (l/nat (pages/room-for entries limit)) entries)) 0) :by [(l/rw [none]) (l/simp)])
+               (l/simp :only [List/length-take] :at size)
+               l/omega]]
+             [(l/simp [cut])
+              (l/rw [(List/take-all (by l/omega))])
+              (l/exact shown)])]})
+
+(l/deflemma a-page-from-the-back
+  [[entries [:vec [:pair :string :string]]] [next [:maybe :string]] [limit [:maybe :i64]]
+   [value-of [:fn :string [:maybe :string]]] [from :string] [end [:maybe :string]]]
+  (l/given [shown (shows-the-end-of-it? {:found entries :next next} value-of from end)]
+    (shows-the-end-of-it? (pages/backward entries next limit) value-of from end))
+  {:proof [(l/have room (<= 1 (pages/room-for entries limit)) :by [(l/exact (erg/there-is-room-for-one _ limit))])
+           (l/simp [pages/backward])
+           (l/if [cut (< (pages/room-for entries limit) (l/int (count entries)))]
+             [(l/have one-before (l/exists [before :nat] (= (pages/room-for entries limit) (l/int (+ before 1))))
+                :by [(l/exact [(l/nat (-' (pages/room-for entries limit) 1)) (by l/omega)])])
+              (l/obtain [before is] := one-before)
+              (l/have n-is (= (l/nat (pages/room-for entries limit)) (+ before 1)) :by [l/omega])
+              (l/have last-is (= (l/nat (-' (pages/room-for entries limit) 1)) before) :by [l/omega])
+              (l/have position := (l/position-from-0 (-' (pages/room-for entries limit) 1) (by l/omega)))
+              (l/have inside (< before (count entries)) :by [l/omega])
+              (l/have next-inside (< (+ before 1) (count entries)) :by [l/omega])
+              (l/have parts := (List/take-append-drop before entries))
+              (l/rw [(List/drop-is-nth-and-rest inside) (List/drop-is-nth-and-rest next-inside)] :at parts)
+              (l/rw [(<- parts)] :at shown)
+              (l/have done := (cut-before-the-last-ones _ _ _ _ _ _ _ _ shown))
+              (l/simp [inside] :at done)
+              (l/simp [cut position last-is n-is inside])
+              (l/exact done)]
+             [(l/simp [cut])
+              (l/rw [(List/take-all (by l/omega))])
+              (l/exact shown)])]})
+
+;; ---------------------------------------------------------------------------
+;; What is read of the files
+;; ---------------------------------------------------------------------------
+
+(l/defschema pages/later-one [[key :string] [other :string] [end [:maybe :string]]] :string)
+(l/defschema pages/nearer [[key :string] [run Run] [end [:maybe :string]]] :string)
+(l/defschema pages/near-the-end [[runs [:vec Run]] [from :string] [end [:maybe :string]]] :string)
+
+(l/deflemma the-later-one-is-in-the-range
+  [[key :string] [other :string] [from :string] [end [:maybe :string]]]
+  (l/given [inside (in-the-range? key from end)]
+    (in-the-range? (pages/later-one key other end) from end))
+  {:proof [(l/if [less (neg? (compare key other))]
+             [(l/if [before (= (engine/before-key? other end) true)]
+                [(l/have behind (neg? (compare from other))
+                   :by [(l/rcases inside [is [behind _]])
+                        [(l/rw [(<- is)]) (l/exact less)]
+                        [(l/simp :at [behind less]) (l/simp) (l/exact (Order/less-then-less behind less))]])
+                 (l/simp :at less)
+                 (l/simp [pages/later-one less before])
+                 (l/exact (Or/right [behind before]))]
+                [(l/simp [pages/later-one before])
+                 (l/exact inside)])]
+             [(l/simp :at less)
+              (l/simp [pages/later-one less])
+              (l/exact inside)])]})
+
+(l/deflemma nearer-is-in-the-range
+  [[key :string] [run Run] [from :string] [end [:maybe :string]]]
+  (l/given [inside (in-the-range? key from end)]
+    (in-the-range? (pages/nearer key run end) from end))
+  {:proof [(l/simp :only [pages/nearer])
+           (l/split)
+           [(l/exact (the-later-one-is-in-the-range key _ from end inside))]
+           [(l/exact inside)]]})
+
+(l/deflemma each-one-is-in-the-range
+  [[runs [:vec Run]] [key :string] [from :string] [end [:maybe :string]]]
+  (l/given [inside (in-the-range? key from end)]
+    (in-the-range? (reduce (fn [key run] (pages/nearer key run end)) key runs) from end))
+  {:proof [(l/induction runs :generalizing [key] :ih ih
+             [] [(l/exact inside)]
+             [run & more] [(l/exact (ih _ (nearer-is-in-the-range key run from end inside)))])]})
+
+(l/deflemma near-the-end-is-in-the-range
+  [[runs [:vec Run]] [from :string] [end [:maybe :string]]]
+  (in-the-range? (pages/near-the-end runs from end) from end)
+  {:proof [(l/simp :only [pages/near-the-end])
+           (l/exact (each-one-is-in-the-range runs from from end (Or/left l/rfl)))]})
+
+(l/defschema pages/last-part! [[engine Engine] [from :string] [end [:maybe :string]] [version :i64]] Scan)
+(l/defschema pages/page-of [[part Scan] [version :i64] [asked PageOpts]] Page)
+(l/defschema pages/page! [[engine Engine] [from :string] [end [:maybe :string]] [version :i64] [asked PageOpts]] Page)
+
+(l/deflemma without-a-next-one
+  [[scan Scan] [value-of [:fn :string [:maybe :string]]] [from :string] [end [:maybe :string]]]
+  (l/given [shown (in-ranges/shows-the-range? scan value-of from end)
+            none [(= (:next scan) nil) "a part that stops early lacks the keys behind it"]]
+    (in-ranges/shows-the-range? {:found (:found scan) :next nil} value-of from end))
+  {:proof [(l/obtain [found next] := scan)
+           (l/simp :at none)
+           (l/subst none)
+           (l/exact shown)]})
+
+(l/deflemma the-last-part-is-of-the-database
+  [[w :world] [engine Engine] [from :string] [end [:maybe :string]] [version :i64]
+   [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [log [:vec Command]]]
+  (l/given [did (database/did-the-log? w engine written saved log)]
+    (and (database/did-the-log? (l/after w (pages/last-part! engine from end version)) engine written saved log)
+         (l/=> (l/returns? w (pages/last-part! engine from end version))
+               (l/exists [start :string]
+                 (and (in-the-range? start from end)
+                      (= (:next (l/result w (pages/last-part! engine from end version))) (if (= start from) nil (l/some-val start)))
+                      (in-ranges/shows-the-range? {:found (:found (l/result w (pages/last-part! engine from end version))) :next nil}
+                                                  (fn [key] (get (serial/database (txns/outcomes log) version) key)) start end))))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/have inside := (near-the-end-is-in-the-range (:runs (l/deref-in w (:state engine))) from end))
+           (l/obtain [still _ shows] := (database/a-whole-scan-is-of-the-database w engine (pages/near-the-end (:runs (l/deref-in w (:state engine))) from end)
+                                                                                  end version (by l/omega) written saved log did))
+           (l/if [back (l/returns? w (txn/scan-whole! engine (pages/near-the-end (:runs (l/deref-in w (:state engine))) from end) end version))]
+             [(l/obtain [no-next shown] := (shows back))
+              (l/obtain [part v is _] := (l/returned back))
+              (l/simp :only [is] :at [still no-next shown])
+              (l/simp :at [still no-next])
+              (l/simp :only [pages/last-part! is])
+              (l/refine [still (fn [_] [_ inside l/rfl (without-a-next-one part _ _ end shown no-next)])])]
+             [(l/obtain [thrown v is] := (l/threw back))
+              (l/simp :only [is] :at still)
+              (l/simp :only [pages/last-part! is])
+              (l/refine [still (fn [no] ?_)])
+              (l/simp :at no)])]})
+
+(l/defprop a-right-page?
+  "Whether `page` has, in order, what `value-of` says of its part of the range, and this part is
+  all of the range up to where the next page begins."
+  [[page Page] [value-of [:fn :string [:maybe :string]]] [from :string] [end [:maybe :string]] [reverse? :bool]]
+  (and (l/=> (= reverse? false)
+             (in-ranges/shows-the-range? {:found (:found page) :next (:next page)} value-of from end))
+       (l/=> (= reverse? true)
+             (shows-the-end-of-it? {:found (:found page) :next (:next page)} value-of from end))))
+
+(l/deflemma what-users-see-of-a-part
+  [[part Scan] [version :i64] [keys-only? :bool] [value-of [:fn :string [:maybe :string]]] [from :string] [end [:maybe :string]]]
+  (l/given [shown (in-ranges/shows-the-range? part value-of from end)]
+    (in-ranges/shows-the-range? {:found (pages/for-users (:found part) version keys-only?) :next (:next part)}
+                                (fn [key] (pages/told-of (value-of key) version keys-only?)) from end))
+  {:proof [(l/obtain [ordered found next-is] := shown)
+           (l/refine [(what-is-told-is-in-order _ version (by l/omega) keys-only? ordered) (fn [key told] ?_) next-is])
+           (l/refine (Iff/trans (what-is-told _ version (by l/omega) keys-only? key told) ?_))
+           (l/constructor)
+           [(l/intro [its-bytes in says])
+            (l/obtain [near has] := (Iff/mp (found key its-bytes) in))
+            (l/refine [near ?_])
+            (l/simp :only [has])
+            (l/exact says)]
+           [(l/intro [near says])
+            (l/rcases (Option/nothing-or-something (value-of key)) [none [its-bytes has]])
+            [(l/simp [none pages/told-of lease/visible-value] :at says)]
+            [(l/simp :only [has] :at says)
+             (l/exact [its-bytes (Iff/mpr (found key its-bytes) [near has]) says])]]]})
+
+(l/deflemma a-page-of-a-part
+  [[part Scan] [version :i64] [asked PageOpts] [value-of [:fn :string [:maybe :string]]] [start :string] [from :string] [end [:maybe :string]]]
+  (l/given [forward [(l/=> (= (:reverse? asked) false) (in-ranges/shows-the-range? part value-of from end)) "forward, the part that was read begins at `from`"]
+            backward [(l/=> (= (:reverse? asked) true)
+                            (and (in-the-range? start from end)
+                                 (= (:next part) (if (= start from) nil (l/some-val start)))
+                                 (in-ranges/shows-the-range? {:found (:found part) :next nil} value-of start end)))
+                      "backward, a page is the end of the range, and the part that was read may begin behind `from`"]]
+    (a-right-page? (pages/page-of part version asked)
+                   (fn [key] (pages/told-of (value-of key) version (:keys-only? asked))) from end (:reverse? asked)))
+  {:proof [(l/refine [(fn [no] ?_) (fn [yes] ?_)])
+           [(l/have seen := (what-users-see-of-a-part part version (by l/omega) (:keys-only? asked) value-of from end (forward no)))
+            (l/have page := (a-page-from-the-front _ _ (:limit asked) _ from end seen))
+            (l/simp [pages/page-of no])
+            (l/exact page)]
+           [(l/obtain [inside next-is shown] := (backward yes))
+            (l/have seen := (what-users-see-of-a-part {:found (:found part) :next nil} version (by l/omega) (:keys-only? asked) value-of start end shown))
+            (l/have turned := (from-the-other-end _ _ start from end seen inside))
+            (l/have page := (a-page-from-the-back _ _ (:limit asked) _ from end turned))
+            (l/simp [pages/page-of yes next-is])
+            (l/simp :at page)
+            (l/exact page)]]})
+
+(l/defthm pages-have-the-range-between-them
+  "Whatever a client asks for, a page has exactly what users see of its part of the range, once
+  and in order, and the next page begins where it ends. So who follows `:next` from page to page,
+  from either end, sees every key of the range and no other, at any limit. Or it throws, when
+  the disk fails or the version is too old, and then the database is as it was."
+  [[w :world] [engine Engine] [from :string] [end [:maybe :string]] [version :i64] [asked PageOpts]
+   [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [log [:vec Command]]]
+  (l/given [did (database/did-the-log? w engine written saved log)]
+    (and (database/did-the-log? (l/after w (pages/page! engine from end version asked)) engine written saved log)
+         (l/=> (l/returns? w (pages/page! engine from end version asked))
+               (a-right-page? (l/result w (pages/page! engine from end version asked))
+                              (fn [key] (pages/told-of (get (serial/database (txns/outcomes log) version) key) version (:keys-only? asked)))
+                              from end (:reverse? asked)))))
+  {:effects #{:throw :uncaught :try}
+   :proof [(l/if [turned (= (:reverse? asked) true)]
+             [(l/obtain [still shows] := (the-last-part-is-of-the-database w engine from end version (by l/omega) written saved log did))
+              (l/if [back (l/returns? w (pages/last-part! engine from end version))]
+                [(l/have shown := (shows back))
+                 (l/obtain [part v is _] := (l/returned back))
+                 (l/simp :only [is] :at [still shown])
+                 (l/obtain [start inside next-is all] := shown)
+                 (l/simp :at still)
+                 (l/have page := (a-page-of-a-part part version (by l/omega) asked _ start from end (fn [no] (by (l/simp [turned] :at no))) (fn [_] [inside next-is all])))
+                 (l/simp [turned] :at page)
+                 (l/simp [pages/page! turned is])
+                 (l/exact [still page])]
+                [(l/obtain [thrown v is] := (l/threw back))
+                 (l/simp :only [is] :at still)
+                 (l/simp :at still)
+                 (l/simp [pages/page! turned is])
+                 (l/exact still)])]
+             [(l/obtain [still _ shows] := (database/a-scan-is-of-the-database w engine from end version (by l/omega) written saved log did))
+              (l/simp :at turned)
+              (l/if [back (l/returns? w (txn/scan! engine from end version))]
+                [(l/have shown := (shows back))
+                 (l/obtain [part v is _] := (l/returned back))
+                 (l/simp :only [is] :at [still shown])
+                 (l/simp :at still)
+                 (l/have page := (a-page-of-a-part part version (by l/omega) asked _ from from end (fn [_] shown) (fn [yes] (by (l/simp [turned] :at yes)))))
+                 (l/simp [turned] :at page)
+                 (l/simp [pages/page! turned is])
+                 (l/exact [still page])]
+                [(l/obtain [thrown v is] := (l/threw back))
+                 (l/simp :only [is] :at still)
+                 (l/simp :at still)
+                 (l/simp [pages/page! turned is])
+                 (l/exact still)])])]})
+
+(l/defthm a-page-is-no-longer-than-asked-for
+  [[part Scan] [version :i64] [asked PageOpts] [limit :i64]]
+  (l/given [some-limit [(= (:limit asked) (l/some-val limit)) "a client that gives no limit gets as much as fits in one answer"]
+            positive [(< 0 limit) "`requests/scan!` refuses a limit of 0 and less"]]
+    (<= (l/int (count (:found (pages/page-of part version asked)))) limit))
+  {:proof [(l/simp [pages/page-of pages/forward pages/backward pages/room-for some-limit])
+           (l/split)
+           [(l/simp) l/omega]
+           [(l/simp) l/omega]]})
+
+(l/deflemma each-beginning-fits
+  "`how-many-fit` counts entries of which not only all but also the first few have `most` bytes at
+  most."
+  [[depth :nat] [entries [:vec :any]] [n :nat] [most lean/Int] [until-now lean/Int]]
+  (l/given [enough [(< (- (l/int (count entries)) (l/int n)) (l/int depth)) "each step looks at one entry, and with too few steps the last ones aren't counted"]
+            inside [(<= n (count entries)) "behind the last entry there is nothing to count"]
+            some-room [(<= 0 most) "with less than no room even no entries would be too many"]]
+    (l/exists [k :nat]
+      (and (= (l/to-depth depth (storage/how-many-fit entries n most)) (+ n k))
+           (l/forall [m :nat]
+             (l/=> (<= m k)
+                   (<= (reduce (fn [t e] (+' t (bin/size e))) until-now (take m (drop n entries)))
+                       (+' until-now most)))))))
+  {:proof [(l/induction depth :generalizing [n most until-now] :ih ih
+             0       l/omega
+             (inc d) [(l/if [more (< n (count entries))]
+                        [(l/if [fits (<= (bin/size (nth entries n)) most)]
+                           [(l/obtain [k is sums] :=
+                                      (ih (+ n 1) (-' most (bin/size (nth entries n))) (+' until-now (bin/size (nth entries n)))
+                                          (by l/omega) (by l/omega) (by l/omega)))
+                            (l/refine [(+ k 1) ?_ (fn [m few] ?_)])
+                            [(l/simp [more] :at fits)
+                             (l/simp [storage/how-many-fit more fits])
+                             (l/simp [more] :at is)
+                             (l/rw [is])
+                             l/omega]
+                            [(l/rw [(List/drop-is-nth-and-rest more)])
+                             (l/if [none (= m 0)]
+                               [(l/simp [none]) l/omega]
+                               [(l/have one-less (l/exists [p :nat] (= m (+ p 1))) :by [(l/exact [(- m 1) (by l/omega)])])
+                                (l/obtain [p p-is] := one-less)
+                                (l/have total := (sums p (by l/omega)))
+                                (l/subst p-is)
+                                (l/simp [more] :at [total fits])
+                                (l/simp :only [List/take-succ-cons List/foldl-cons])
+                                l/omega])]]
+                           [(l/refine [0 ?_ (fn [m none] ?_)])
+                            [(l/simp [more] :at fits)
+                             (l/simp [storage/how-many-fit more fits])
+                             (l/intro small)
+                             l/omega]
+                            [(l/have is (= m 0) :by [l/omega]) (l/simp [is]) l/omega]])]
+                        [(l/refine [0 ?_ (fn [m none] ?_)])
+                         [(l/simp [storage/how-many-fit more])]
+                         [(l/have is (= m 0) :by [l/omega]) (l/simp [is]) l/omega]])])]})
+
+(l/defthm a-page-fits-into-a-message
+  "All entries of a page together are no larger than a transaction, if there is more than one.
+  (One alone was written by a transaction.) A message takes twice as much. It is so for the
+  events of a watch too (watch/finish-changes-since)."
+  [[entries [:vec :any]] [limit [:maybe :i64]]]
+  (or (= (pages/room-for entries limit) 1)
+      (<= (bin/size-together bin/size (take (l/nat (pages/room-for entries limit)) entries))
+          (txn/max-size)))
+  {:proof [(l/obtain [k is sums] := (each-beginning-fits (+ (count entries) 1) entries 0 (txn/max-size) 0 (by l/omega) (by l/omega) (by (l/simp [txn/max-size]))))
+           (l/have found (= (storage/how-many-fit entries 0 (txn/max-size)) k) :by [(l/simp :at is) (l/exact is)])
+           (l/if [one (= (pages/room-for entries limit) 1)]
+             [(l/left) (l/exact one)]
+             [(l/right)
+              (l/have few (<= (l/nat (pages/room-for entries limit)) k)
+                :by [(l/rcases (Option/nothing-or-something limit) [none [most some]])
+                     [(l/simp [none pages/room-for found] :at [one ⊢]) l/omega]
+                     [(l/simp [some pages/room-for found] :at [one ⊢]) l/omega]])
+              (l/have total := (sums _ few))
+              (l/simp :at total)
+              (l/simp [bin/size-together])
+              (l/exact total)])]})
+
+(l/defmutant the-next-page-has-the-last-one-again
+  "`from` is in a range, so a page must not say its own last key."
+  pages/forward
+  {(nth entries n) (nth entries (dec n))}
+  {:noticed-by [pages-have-the-range-between-them]})
+
+(l/defmutant the-page-before-has-the-last-one-again
+  "`end` isn't in a range, so a page must not say the key before its last one."
+  pages/backward
+  {(nth entries (dec n)) (nth entries n)}
+  {:noticed-by [pages-have-the-range-between-them]})
+
+(l/defmutant what-was-skipped-is-not-told
+  "The last page of a range says that there is nothing before it."
+  pages/last-part!
+  {(if (= start from) nil start) nil}
+  {:noticed-by [pages-have-the-range-between-them]})
+
+(l/defmutant a-page-has-all-at-once
+  "The limit is taken for how many there have to be."
+  pages/room-for
+  {(min limit fit) (max limit fit)}
+  {:noticed-by [a-page-is-no-longer-than-asked-for]})

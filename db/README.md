@@ -122,6 +122,28 @@ export DB_TLS_CERT=node.crt DB_TLS_KEY=node.key DB_TLS_CA=nodes-ca.crt DB_TLS_CL
   files can't be used, the old certificates stay, and the log says so.
 - `tools/make-certificates.sh DIR` makes some to try it out.
 
+### Over HTTP
+
+With `DB_HTTP_PORT` a node also talks HTTP and JSON there. When the nodes have a `DB_TOKEN`, whoever
+asks about data has to say it; `/healthz`, `/readyz` and `/metrics` are for everybody.
+
+```bash
+AUTH='Authorization: Bearer a-secret'
+curl -H "$AUTH" -X POST --data-binary 'a value' 'http://10.0.0.1:9801/kv?key=a'
+curl -H "$AUTH" 'http://10.0.0.1:9801/kv?key=a'                    # 404 when there is none
+curl -H "$AUTH" -X DELETE 'http://10.0.0.1:9801/kv?key=a'
+curl -H "$AUTH" 'http://10.0.0.1:9801/scan?from=a&end=b&limit=100'  # also reverse=true, keys_only=true
+curl -H "$AUTH" 'http://10.0.0.1:9801/watch?from_version=0&prefix=a'
+```
+
+- A `scan` gives a page: `limit` is how many keys it has at most. It may have fewer, even none, and
+  there can still be more: go on with its `next` as the next `from` (with `reverse=true`, as the
+  next `end`) until that is `null`.
+- Only the leader writes. Another node says `not-leader`, and where the leader is. Any node reads,
+  at the version that it has, which can be behind the newest one.
+- A value that isn't UTF-8 comes as `{"hex":"00ff"}`.
+- This port is never encrypted, also not when the other links are.
+
 ## How it works
 
 | File | What it does |
@@ -203,6 +225,7 @@ See [../PROOFS.md](../PROOFS.md) for the full proof methodology and living seam 
 - All data is on every node, and all writes go through one leader.
 - A transaction, with what it says that it has read, may have up to 1,000,000 bytes. The
   client gets `:too-large` for a larger one.
+- A reply that has no room in a message, or on the link, comes as `:reply-too-large`.
 - One that takes so long that 10,000 others are committed meanwhile starts again.
 - Without certificates nothing is encrypted: the token keeps out mistakes, not somebody who
   listens.

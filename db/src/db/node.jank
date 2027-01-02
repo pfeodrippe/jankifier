@@ -15,7 +15,6 @@
             [db.engine :as engine]
             [db.file :as file]
             [db.http-kv :as http-kv]
-            [db.ranges :as ranges]
             [db.requests :as requests]
             [db.txn :as txn]
             [raft.cluster :as cluster]
@@ -25,6 +24,7 @@
             [raft.links :as links]
             [raft.metrics :as metrics]
             [raft.ops :as ops]
+            [raft.protocol :as protocol]
             [raft.rpc :as rpc]
             [raft.server :as server]
             [raft.storage :as storage]
@@ -57,17 +57,29 @@
             (or base {})
             post)))
 
+(defn link-to-heard!
+  "Have the links know the addresses that another node told of (`hear-addresses!`), as long as
+  the log here isn't as far as the other's was. From then on it says them all itself."
+  [net heard commit-index]
+  (when (and (some? heard) (< commit-index (:index heard)))
+    (doseq [[id addr] (:addrs heard)]
+      (when (and (rpc/node-id? id) (requests/valid-node-addr? addr))
+        (transport/set-peer-address! net id [(nth addr 0) (nth addr 1)]))))
+  nil)
+
 (defn sync-committed-node-addrs!
   "Have the addresses of the nodes that were added be those that the log says
   (`persisted-node-addrs`), here and for the links between nodes. One that the log lost with a
-  change of leader is forgotten."
+  change of leader is forgotten. The links also know those that `link-to-heard!` adds."
   [node]
-  (let [addrs (persisted-node-addrs (deref (:state (:server node))))
+  (let [state (deref (:state (:server node)))
+        addrs (persisted-node-addrs state)
         live (:live-nodes node)]
     (when (some? live)
       (reset! live {}))
     (when-let [net (:net node)]
-      (transport/forget-peer-addresses! net))
+      (transport/forget-peer-addresses! net)
+      (link-to-heard! net (deref (:heard node)) (:commit-index state)))
     (doseq [[nid addr] addrs]
       (requests/register-node-addr! node nid addr)))
   nil)
@@ -203,6 +215,25 @@
     (swap! peer-applied assoc (:from msg) (:version msg)))
   nil)
 
+(defn tell-addresses!
+  "A node that hears no leader asks for votes. It may be that it was away while a node was added
+  that leads now: it doesn't know that one, and so doesn't listen to it. So it is told of the
+  nodes that the log here has added for sure, and up to where that was."
+  [{:keys [server]} msg]
+  (when (= (:type msg) :pre-vote)
+    (let [addrs (server/contents server)]
+      (when (seq addrs)
+        (server/send! server (:from msg) {:type :app :say :node-addrs :addrs addrs
+                                          :index (:commit-index (deref (:state server)))}))))
+  nil)
+
+(defn hear-addresses!
+  "Remember what another node told (`tell-addresses!`)."
+  [heard msg]
+  (when (and (= (:type msg) :app) (= (:say msg) :node-addrs) (map? (:addrs msg)) (int? (:index msg)))
+    (reset! heard {:addrs (:addrs msg) :index (:index msg)}))
+  nil)
+
 (defn handle!
   "What another node says: to Raft, or to db.copy."
   [node msg]
@@ -211,6 +242,8 @@
     (rpc/record-leader-hint! (:rpc node) (:current-term (deref (:state server))) msg)
     (rpc/handle-read-msg! server (:rpc node) msg)
     (record-applied! (:peer-applied node) msg)
+    (tell-addresses! node msg)
+    (hear-addresses! (:heard node) msg)
     (copy/handle! node msg)
     (server/handle-ext! server msg)
     (when (or (= (:type msg) :append-entries) (= (:type msg) :install-snapshot))
@@ -379,13 +412,14 @@
                                            {:store store
                                             :apply requests/apply-node-addr-cmd
                                             :clock (:clock opts)
-                                            :election-timeout (or (:election-timeout opts) (+ 400 (* 120 id)))
+                                            :election-timeout (or (:election-timeout opts) (protocol/default-election-timeout id))
                                             :raft.io/observer observer
                                             :raft.limits/max-room (or (:raft.limits/max-room opts) (cluster/max-room))})
                 :net net
                 :store store
                 :nodes nodes
                 :live-nodes (atom nodes)
+                :heard (atom nil)
                 :dir dir
                 :token (:token opts)
                 :files (:tls opts)
@@ -432,20 +466,22 @@
 
 (defn hand-off-before-stop!
   "When a leader stops gracefully (SIGTERM/SIGINT), have a peer lead that has the whole log and
-  all database rows, as soon as there is one within `max-grace-ms`, and go on until it does."
+  all database rows, as soon as there is one within `max-grace-ms`, and go on until it does. It
+  is asked again each 100 ms: the question can get lost, or the peer with it."
   [{:keys [server peer-applied] :raft.io/keys [observer] :as node} max-grace-ms]
   (when (requests/leader? node)
     (let [start-ms ((:clock server))]
-      (loop [asked? false]
+      (loop [next-ms start-ms]
         (when (ops/graceful-handoff-step? (:role (deref (:state server)))
                                           (-' ((:clock server)) start-ms)
                                           max-grace-ms)
-          (let [asks? (and (not asked?) (requests/hand-over! server peer-applied))]
+          (let [now ((:clock server))
+                asks? (and (>= now next-ms) (requests/hand-over! server peer-applied))]
             (when asks?
               (metrics/emit-event! observer :info (:id server) :graceful-handoff {}))
             (step! node)
             (wait! node 5)
-            (recur (or asked? asks?)))))))
+            (recur (if asks? (+' now 100) next-ms)))))))
   nil)
 
 (defn run!

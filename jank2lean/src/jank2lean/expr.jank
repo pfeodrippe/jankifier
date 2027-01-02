@@ -6,10 +6,10 @@
             [jankifier.math :as math]
             [jank2lean.schema :as schema]
             [jank2lean.lean-core :refer [contains-sym? cpp-raw-decls dynamic-defaults effect-names fresh-result-types int-notes ir-fresh ir-last-name join-str lean-fns lean-ident lean-name loop-proof-obligations named-fuels named-measures nil-default-notes plain-int-def? projection-lets? spec-registry strict-int? strict-names? strict-nil? symbol-key unsupported!]]
-            [jank2lean.slicing :refer [binder-triples core-stdlib-registry cpp-arguments cpp-model-key expand-in-ns fn-clauses head-name kw-field-name lean-fact-of library-fn method-not-read model-op no-translation resolved-key spec-lean-name spec-of-sym split-binders symbol->lean theorem-op var-in]]))
+            [jank2lean.slicing :refer [binder-triples core-stdlib-registry cpp-arguments cpp-method cpp-model-key expand-in-ns fn-clauses head-name kw-field-name lean-fact-of library-fn method-not-read model-op no-translation resolved-key spec-lean-name spec-of-sym split-binders symbol->lean theorem-op var-in]]))
 
 (declare arg->lean binder-type default-for-type env-struct-type expr->lean form-mentions? heap-field infer-type)
-(declare ir-call-name ir-initial-dyn ir-initial-state ir-jankval-unwrap ir-jankval-wrap jank-val-literal joined->lean joins-strings? keyword->lean)
+(declare ir-call-name ir-initial-dyn ir-initial-state ir-jankval-unwrap ir-jankval-wrap ir-number-as items-as-any jank-val-literal joined->lean joins-strings? keyword->lean)
 (declare lean-map-key-type lean-map-parts lean-map-value-type list-element-type literal? of-two-kinds? pair-component-type pair-type?)
 (declare ref-value-type source-struct-field-type state-replace stateful-op-key strip-outer-parens text->lean theorem-state->lean unique-struct-for-keys)
 
@@ -38,6 +38,24 @@
   (swap! int-notes conj what)
   (when (deref strict-int?)
     (unsupported! (str "soundness: " what " (strict int mode)"))))
+
+(defn of-the-proofs?
+  "Whether the functions of the namespace `ns-name` are only there for proofs: it has
+  theorems. What runs has none."
+  [ns-name]
+  (when-let [found (and ns-name (find-ns (symbol (str ns-name))))]
+    (boolean (some (fn [v] (let [x (deref v)] (and (map? x) (contains? x :stmt))))
+                   (vals (ns-interns found))))))
+
+(defn no-characters!
+  "The model has a text as its bytes, and so has jank, but for `what`, which goes over characters:
+  it gives others where one has many bytes, and throws where the bytes aren't UTF-8. So it is
+  refused in a function that runs. A proof means the bytes by it."
+  [what env]
+  (when-not (of-the-proofs? (:ns env))
+    (unsupported! (str "soundness: " what " of a text goes over its characters in jank, and throws "
+                       "when its bytes aren't UTF-8, but the model has its bytes: go over those with "
+                       "count and a function for the byte at a place (raft.bin/byte-at)"))))
 
 (defn int32-type? [t]
   (or (nil? t) (= t "Int32")))
@@ -477,7 +495,18 @@
 (defn- asks-some? [x env]
   (and (seq? x) (symbol? (first x)) (= "clojure.core/some" (resolved-key (first x) (:ns env)))))
 
+(defn same-kind-of-number!
+  "jank has no float that is equal to a whole number, (= 1.0 1) is false, and for Lean they are
+  the same number."
+  [types]
+  (let [types (remove (fn [t] (or (nil? t) (= t "JankVal"))) types)
+        float? (fn [t] (str/includes? t "Float"))]
+    (when (and (some float? types) (not-every? float? types))
+      (unsupported! "soundness: a float beside a whole number in =, or as the key of a map or a set: they are never equal in jank"))))
+
 (defn comparison->lean [op args env]
+  (when (or (= op "=") (= op "≠"))
+    (same-kind-of-number! (map (fn [x] (infer-type x env)) args)))
   (when (some (fn [x] (asks-some? x env)) args)
     (unsupported! "a comparison with (some f xs), which is nil rather than false: write (boolean (some f xs))"))
   (chained->lean op args
@@ -555,23 +584,47 @@
       [n inner])
     [nil call]))
 
+(defn integer-for-natural?
+  "Whether `x` is a name of an integer where a number from 0 on goes."
+  [x env ty]
+  (and (= ty "Nat") (symbol? x) (= "Int" (get (:local-types env) (name x)))))
+
 (defn placed->lean
   "`x` where a value of type `ty` goes (nil if that isn't known)."
   [x env ty]
   (cond
+    (integer-for-natural? x env ty) (ir-number-as (expr->lean x env) "Int" ty)
     (= ty "JankVal") (arg->lean x env ty)
     (option-type? ty) (optional->lean x env ty)
     :else (expr->lean x env ty)))
+
+(defn world-call-of-function?
+  "Whether `call` calls a function that isn't clojure.core's: that one may touch an atom, as swap!
+  does, or call a function that does. A macro or a special form isn't called at all."
+  [call env]
+  (let [f (first call)
+        v (when (symbol? f) (var-in f (:ns env)))]
+    (or (some? (stateful-op-key f env))
+        (and (some? v)
+             (not (:macro (meta v)))
+             (not (str/starts-with? (str v) "#'clojure.core/"))))))
 
 (defn world-call->lean
   "(after w (f args…)) is the world after running (f args…) from world w;
   (result w (f args…)) is the value it returns; (returns? w (f args…)) says
   that it returns rather than throws. A call that touches no atom leaves the
-  world as it is. A call that throws leaves the world as the throw found it,
-  and has no result: nothing can be proved of one."
+  world as it is: one of a function of yours that is known not to. What else may
+  touch one, like (swap! a f) or a macro, has to be in a function. A call that
+  throws leaves the world as the throw found it, and has no result: nothing can be
+  proved of one."
   [op w call env]
-  (if-not (and (seq? call) (symbol? (first call)))
-    (unsupported! "after, result and returns? take a world and a call (f args…)")
+  (cond
+    (not (and (seq? call) (symbol? (first call))))
+      (unsupported! "after, result and returns? take a world and a call (f args…)")
+    (not (world-call-of-function? (second (split-depth call env)) env))
+      (unsupported! (str "soundness: after, result and returns? are of a call of a function of yours: put "
+                         (pr-str call) " into one (a defn with a defschema)"))
+    :else
     (let [[depth call] (split-depth call env)
           f (first call)
           args (vec (rest call))
@@ -599,12 +652,13 @@
                 :after (str "(" call-s ").2")
                 :result (str "(" call-s ").1")
                 :returns? "True")))
-        (= op :after) ws
+        ;; (The call is translated to see that the model knows what it does.)
+        (= op :after) (do (expr->lean call env) ws)
         (= op :returns?)
           (let [key (resolved-key f (:ns env))]
             (if (contains? (or (:except-result-keys env) #{}) key)
               (str "((" (expr->lean call env) ").isOk = true)")
-              "True"))
+              (do (expr->lean call env) "True")))
         :else (expr->lean call env)))))
 
 (defn deref-in->lean
@@ -1301,14 +1355,27 @@
            (every? (fn [a] (or (integer? a) (natural? a env))) (rest n)))))
 
 (defn position->lean
-  "A position in a string or a collection, as a Nat: a negative one is 0."
+  "A position in a string or a collection, as a Nat. Nothing is known of one below 0
+  (`jank_pos` in the prelude)."
+  [n env]
+  (let [ty (if (natural? n env) "Nat" (infer-type n env))
+        lean (expr->lean n env)]
+    (cond (and (integer? n) (not (neg? n))) (str n)
+          (integer? n) (str "(jank_pos (" n "))")
+          (= ty "Nat") lean
+          (= ty "Int") (str "(jank_pos " lean ")")
+          (untyped? n env) (str "(jank_pos% (" lean "))")
+          :else (str "(jank_pos (" lean ").toInt)"))))
+
+(defn how-many->lean
+  "How many items to take or to drop, as a Nat: below 0 is none."
   [n env]
   (let [ty (if (natural? n env) "Nat" (infer-type n env))
         lean (expr->lean n env)]
     (cond (integer? n) (str (max n 0))
           (= ty "Nat") lean
           (= ty "Int") (str "(" lean ").toNat")
-          (untyped? n env) (str "(jank_pos% (" lean "))")
+          (untyped? n env) (str "(jank_how_many% (" lean "))")
           :else (str "(" lean ").toInt.toNat"))))
 
 (defn part-of-vector
@@ -1649,7 +1716,7 @@
       (= op "empty?") (str "((" (expr->lean a env) ").isEmpty = true)")
       (= op "is_empty") (str "((" (expr->lean a env) ").isEmpty = true)")
       (and (or (= op "take") (= op "drop")) (= 2 (count args)))
-        (str "(List." op " " (position->lean a env) " " (expr->lean b env) ")")
+        (str "(List." op " " (how-many->lean a env) " " (expr->lean b env) ")")
       (and (= op "take-while") (= 2 (count args)))
         (let [elem (list-element-type (infer-type b env))]
           (if-let [f (form-fn-value->lean a env [elem])]
@@ -2019,8 +2086,27 @@
           [(str (char n))
            (str "\\x" (nth "0123456789abcdef" (quot n 16)) (nth "0123456789abcdef" (mod n 16)))])))
 
-(defn string->lean [s]
-  (str "\"" (reduce (fn [t [c escaped]] (str/replace t c escaped)) s lean-escapes) "\""))
+(defn utf-8
+  "The bytes of the character with the number `code`."
+  [code]
+  (let [more (fn [at] (+ 128 (mod (quot code at) 64)))]
+    (cond
+      (< code 128) [code]
+      (< code 2048) [(+ 192 (quot code 64)) (more 1)]
+      (< code 65536) [(+ 224 (quot code 4096)) (more 64) (more 1)]
+      :else [(+ 240 (quot code 262144)) (more 4096) (more 64) (more 1)])))
+
+(defn string->lean
+  "A text is its bytes, as in jank: each is one character of the Lean string, also those of a
+  character that has many."
+  [s]
+  (let [hex (fn [n] (str "\\x" (nth "0123456789abcdef" (quot n 16)) (nth "0123456789abcdef" (mod n 16))))
+        escaped (reduce (fn [t [c escaped]] (str/replace t c escaped)) s lean-escapes)
+        codes (mapv int (vec escaped))]
+    (str "\"" (if (every? (fn [n] (< n 128)) codes)
+                escaped
+                (str/join (mapcat (fn [n] (if (< n 128) [(str (char n))] (map hex (utf-8 n)))) codes)))
+         "\"")))
 
 (defn char->lean [c]
   (let [n (int c)]
@@ -2094,7 +2180,7 @@
       (and (nil? x) ty) (absent->lean ty)
       ;; A count, where jank has an i32.
       (and (= ty "Int32") (symbol? x) (= "Nat" (get (:local-types env) (name x))))
-        (str "(Int32.ofNat " (expr->lean x env) ")")
+        (ir-number-as (expr->lean x env) "Nat" ty)
       (and any? (literal? x)) (jank-val-literal x)
       (and any? (vector? x))
         (str "(JankVal.vvec [" (join-str ", " (map (fn [y] (arg->lean y env ty)) x)) "])")
@@ -2104,6 +2190,9 @@
              "])")
       (and known (not (contains? #{"JankVal" "Prop"} known))) (ir-jankval-wrap (expr->lean x env) known)
       (and ty (or (vector? x) (map? x) (set? x))) (expr->lean x env ty)
+      (= ty "List JankVal")
+        (or (items-as-any (expr->lean x env) (when-not (untyped? x env) (infer-type x env)))
+            (expr->lean x env))
       :else (expr->lean x env))))
 
 (defn value-call->lean
@@ -2319,7 +2408,7 @@
               (str (note-cut! opn args env) (fold-op (if (= opn "*") "1" "0") opn args env)))
           (and (= opn "mod") (= 2 (count args)) (every? (fn [a] (math-expr? a env)) args))
             (str "(" (expr->lean (first args) env) " % " (expr->lean (second args) env) ")")
-          (= opn "inc") (do (if (= "Int" (infer-type (first args) env))
+          (= opn "inc") (do (if (contains? #{"Int" "Nat"} (infer-type (first args) env))
                               (note-int! int-inc64-note)
                               (when (int32-type? (infer-type (first args) env)) (note-int! int-inc-note)))
                             (str "(" (expr->lean (first args) env) " + 1)"))
@@ -2473,7 +2562,7 @@
           (= key-op "clojure.core/keyword")
             (str "(JankKw.mk " (expr->lean (first args) env) ")")
           (= key-op "clojure.core/char")
-            (str "(Char.ofNat (Int.toNat " (expr->lean (first args) env) "))")
+            (str "(Char.ofNat " (position->lean (first args) env) ")")
           (and (= key-op "clojure.core/int") (= "Char" (infer-type (first args) env)))
             (str "(Int.ofNat (Char.toNat " (expr->lean (first args) env) "))")
           (and (contains? #{"clojure.core/int" "clojure.core/long"} key-op)
@@ -2573,6 +2662,14 @@
                                      (:fields sdef))))]
         (when ft (schema/lean-type-name ft))))))
 
+(defn member-type
+  "The type of `(.-field x)`, or of what the method in `(.method x …)` returns, or nil."
+  [member target env]
+  (if (str/starts-with? member ".-")
+    (source-struct-field-type target (subs member 2) env)
+    (when-let [ret (:ret (cpp-method (infer-type target env) (subs member 1)))]
+      (schema/lean-type-name ret))))
+
 (defn joins-strings?
   "Whether a call of `op` is (str/join xs), (str/join sep xs) or (apply str xs)."
   [op args env]
@@ -2595,6 +2692,7 @@
     (map? e) (collection-form-type e)
     (set? e) (collection-form-type e)
     (keyword? e) "JankKw"
+    (float? e) "Float"
     (number? e) "Int32"
     (string? e) "String"
     (true? e) "Bool"
@@ -2646,6 +2744,8 @@
           (library-fn op env) (schema/lean-ret-hint (library-fn op env) (count args))
           (and (keyword? op) (= "JankVal" (infer-type (first args) env))) "JankVal"
           (keyword? op) (source-struct-field-type (first args) (kw-field-name op) env)
+          (and (symbol? op) (str/starts-with? (name op) ".") (seq args))
+            (or (member-type (name op) (first args) env) "Int32")
           (= opn "->")
             (let [threaded (reduce (fn [acc step]
                                      (if (seq? step)
@@ -2791,6 +2891,7 @@
               (= opn "bit-and") (= opn "bit-or") (= opn "bit-xor") (= opn "bit-not")
               (= opn "bit-shift-left") (= opn "bit-shift-right") (= opn "unsigned-bit-shift-right"))
             (cond
+              (some (fn [a] (= "Float" (infer-type a env))) args) "Float"
               (some (fn [a] (= "Int" (infer-type a env))) args) "Int"
               (some (fn [a] (= "Nat" (infer-type a env))) args) "Nat"
               :else "Int32")
@@ -3330,6 +3431,14 @@
         (str "(JankVal.vvec (List.map (fun (__jv : " elt ") => " (ir-jankval-wrap "__jv" elt) ") " s "))"))
     :else (str "(JankVal.vint (" s ").toInt)")))
 
+(defn items-as-any
+  "The vector `s` of the type `ty` where a vector of any values is wanted: each item made one.
+  nil when it is one already, or no vector."
+  [s ty]
+  (when (and (string? ty) (str/starts-with? ty "List ") (not= ty "List JankVal") (not (lean-map-type? ty)))
+    (let [item (strip-outer-parens (subs ty 5))]
+      (str "(List.map (fun (__jv : " item ") => " (ir-jankval-wrap "__jv" item) ") " s ")"))))
+
 (defn ir-jankval-unwrap
   "Unwrap a dynamic `JankVal` Lean expression `s` into a known typed Lean type `ty`.
   Purely structural and kernel-reducible (zero axioms), matching runtime EDN/TLV decoding."
@@ -3381,7 +3490,7 @@
   "The Lean code `s`, a whole number of the type `ty`, as one of the type `wanted`."
   [s ty wanted]
   (cond
-    (and (= ty "Nat") (= wanted "Int32")) (str "(Int32.ofNat " s ")")
+    (and (= ty "Nat") (= wanted "Int32")) (str "(jank_i32 (Int.ofNat " s "))")
     (and (= ty "Nat") (= wanted "Int")) (str "(Int.ofNat " s ")")
     (and (= ty "Int") (= wanted "Int32")) (str "(jank_i32 " s ")")
     ;; Nothing is known of a number below 0 where one from 0 on is wanted.

@@ -54,6 +54,45 @@
 
 (def health "GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
 
+(defn heard-over
+  "What node 2, which has the token `wants`, hears of `msg` from node 1, which says `says`: over
+  real sockets, until it is there or a moment has passed."
+  [port says wants msg]
+  (let [from (transport/tcp-network {1 ["127.0.0.1" port]} {:token says})
+        to (transport/tcp-network {2 ["127.0.0.1" (inc port)]} {:token wants})]
+    (transport/set-peer-address! from 2 ["127.0.0.1" (inc port)])
+    (transport/set-peer-address! to 1 ["127.0.0.1" port])
+    (try
+      (loop [left 200 heard []]
+        (when (= 200 left)
+          (transport/send! from 1 2 msg))
+        (transport/poll! from)
+        (transport/poll! to)
+        (let [heard (into heard (transport/take! to 2))]
+          (cond
+            (seq heard) (mapv (fn [m] (dissoc m :auth)) heard)
+            (zero? left) :nothing
+            :else (do (tcp/sleep! 2) (recur (dec left) heard)))))
+      (finally
+        (transport/close-network! from)
+        (transport/close-network! to)))))
+
+(deftest a-peer-is-heard-that-says-the-token
+  (let [vote {:type :request-vote :from 1 :to 2 :term 3 :last-log-index 0 :last-log-term 0}]
+    (is (= [vote] (heard-over 9461 "secret" "secret" vote)))
+    (is (= [vote] (heard-over 9463 nil nil vote)))
+    (is (= [vote] (heard-over 9465 "nobody asks for it" nil vote)))
+    (is (= :nothing (heard-over 9467 nil "secret" vote)))
+    (is (= :nothing (heard-over 9469 "another" "secret" vote)))
+    ;; (Its bytes are in the message, and it isn't what the message says for a token.)
+    (is (= :nothing (heard-over 9471 nil "secret" (assoc vote :of "secret"))))))
+
+(deftest what-cant-have-the-token-is-not-read
+  (let [frame (bin/encode-frame {:auth "secret" :a [1 2 3]})]
+    (is (= {:auth "secret" :a [1 2 3]} (bin/decode-frame-from frame "secret") (bin/decode-frame-from frame nil)))
+    (is (nil? (bin/decode-frame-from frame "secret!")))
+    (is (nil? (bin/decode-frame-from frame "Secret")))))
+
 (deftest talkers-without-end-keep-nobody-out
   (let [srv (node)
         http (http-obs/start-http-server! 9451)

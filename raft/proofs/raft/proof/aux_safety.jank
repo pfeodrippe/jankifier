@@ -12,7 +12,10 @@
             [raft.metrics :as metrics]
             [raft.storage :as storage]
             [raft.cli :as cli]
+            [raft.protocol :as protocol]
+            [raft.rpc :as rpc]
             [raft.proof.model :refer [ClusterState Entry RaftState]]
+            [lean.int :as Int]
             [lean.int32 :as Int32]
             [lean.core :refer [Int32 Bool Nat]]))
 
@@ -22,7 +25,10 @@
 (l/defschema raft.metrics/role->code [[role :keyword]] :i32)
 (l/defschema raft.cli/noop-needed? [[role :keyword] [current-term :i32] [last-noop-term :i32]] :bool)
 (l/defschema raft.cli/should-auto-compact? [[commit-idx :nat] [snap-idx :nat] [threshold :nat]] :bool)
-(l/defschema raft.cli/valid-node-config? [[node-id :i32] [peer-ids [:vec :i32]]] :bool)
+(l/defschema raft.rpc/node-id? [[x :any]] :bool)
+(l/defschema raft.cli/valid-node-config? [[node-id :i64] [peer-ids [:vec :i64]]] :bool)
+(l/defschema raft.protocol/default-election-timeout [[id :i64]] :i64)
+(l/defschema raft.cli/election-timeout-of [[id :i64] [timeout :i64]] :i64)
 (l/defschema raft.cli/valid-port? [[port :i32]] :bool)
 (l/defschema raft.transport/valid-listener-fd? [[fd :i64]] :bool)
 (l/defschema raft.transport/valid-tls-handles? [[server-ctx :i64] [client-ctx :i64] [listeners-ok :bool]] :bool)
@@ -37,17 +43,16 @@
 (l/defthm linearizable-seq-ok-write-read
   "Writing any positive value v and immediately reading -v passes `lin/seq-ok`."
   [[v :i32]]
-  (l/given [_ [(< 0 v) "positive encoding distinguishes write v from negated read -v"]
-            _ [(<= (l/int v) 2147483647) "v fits in signed 32-bit int32 so -v does not overflow"]]
+  (l/given [_ [(< 0 v) "here a write of v is the number v, and a read of v is -v"]]
     (= (lin/seq-ok [v (- 0 v)]) 1)))
 
 (l/defthm linearizable-seq-ok-rejects-stale-read
   "Writing v1, overwriting with distinct v2 >= 0, then reading stale -v1
   always fails `lin/seq-ok` (returns 0)."
   [[v1 :i32] [v2 :i32]]
-  (l/given [h1 [(< 0 v1) "positive encoding distinguishes write v1 from read -v1"]
-            h2 [(<= 0 v2) "non-negative encoding represents an overwrite value"]
-            hne [(not= v1 v2) "second write changes the register value so reading v1 is stale"]]
+  (l/given [h1 [(< 0 v1) "here a write of v is the number v, and a read of v is -v"]
+            h2 [(<= 0 v2) "here a write of v is the number v, and a read of v is -v"]
+            hne [(not= v1 v2) "after a write of the same value the read is right"]]
     (= (lin/seq-ok [v1 v2 (- 0 v1)]) 0)
     {:proof
      [(l/simp [lin/seq-ok lin/seq-check Int32/<=-by-value Int32/less-by-value] :at [h1 h2 :goal])
@@ -99,19 +104,41 @@
              (= (cli/should-auto-compact? commit-idx snap-idx threshold) true))))
 
 (l/defthm cli-valid-node-config-safe
-  "A node starts iff its id is one of the cluster's and all of those are positive: nobody hears
-  a node 0, and it would count for the majority."
-  [[node-id :i32] [peer-ids [:vec :i32]]]
+  "A node starts iff its id is one of the cluster's and all of those are from 1 to 2147483647:
+  nobody hears a node with another number, and it would count for the majority."
+  [[node-id :i64] [peer-ids [:vec :i64]]]
   (l/iff (= (cli/valid-node-config? node-id peer-ids) true)
          (and (l/in? node-id peer-ids)
-              (l/forall [id :i32] (l/implies (l/in? id peer-ids) (< 0 id)))))
-  {:proof [(l/simp [cli/valid-node-config? core/member?])]})
+              (l/forall [id :in peer-ids] (<= 1 id 2147483647))))
+  {:proof [(l/simp [cli/valid-node-config? rpc/node-id?]) l/grind]})
 
 (l/defmutant a-cluster-with-a-node-nobody-hears
   "Only the node's own id was looked at: peers with id 0 counted for the majority."
   cli/valid-node-config?
-  {(every? pos? peer-ids) (pos? node-id)}
+  {(every? rpc/node-id? peer-ids) (rpc/node-id? node-id)}
   {:noticed-by [cli-valid-node-config-safe]})
+
+(l/defmutant ids-past-32-bits-are-taken
+  "What it did before: the node 4294967297 starts, and the others never listen to it."
+  cli/valid-node-config?
+  {(every? rpc/node-id? peer-ids) (every? pos? peer-ids)}
+  {:noticed-by [cli-valid-node-config-safe]})
+
+(l/defthm cli-waits-for-a-leader
+  "Whatever id a node has, it waits for its leader at least the time that was asked for, and at
+  most 2.1 s longer. With the id itself in it, the wait of the node 20000000 was below 0, and it
+  could never lead."
+  [[id :i64] [timeout :i64]]
+  (and (<= 400 (protocol/default-election-timeout id) 1240)
+       (= (cli/election-timeout-of id 0) (protocol/default-election-timeout id))
+       (l/=> (< 0 timeout) (<= timeout (cli/election-timeout-of id timeout) (+' timeout 2100))))
+  {:proof [(l/simp [cli/election-timeout-of protocol/default-election-timeout mod Int/fmod-eq-emod]) l/omega]})
+
+(l/defmutant the-wait-grows-with-the-id
+  "The node 1000 waited for two minutes before it asked for votes."
+  protocol/default-election-timeout
+  {(mod id 8) id}
+  {:noticed-by [cli-waits-for-a-leader]})
 
 (l/defthm cli-valid-port-bounds-safe
   "Bug #35 fix: `cli/valid-port?` accepts iff port lies in [1, 65535]."
@@ -158,9 +185,9 @@
 
 (l/defclaim stale-read-accepted [f]
   [[v1 :i32] [v2 :i32]]
-  (l/given [_ [(< 0 v1) "positive encoding distinguishes write v1 from read -v1"]
-            _ [(<= 0 v2) "non-negative encoding represents an overwrite value"]
-            _ [(not= v1 v2) "second write changes the register value so reading v1 is stale"]]
+  (l/given [_ [(< 0 v1) "here a write of v is the number v, and a read of v is -v"]
+            _ [(<= 0 v2) "here a write of v is the number v, and a read of v is -v"]
+            _ [(not= v1 v2) "after a write of the same value the read is right"]]
     (= (f [v1 v2 (- 0 v1)]) 1)))
 
 (l/defsearch aux-mutant-stale-read-accepted-fails
@@ -173,6 +200,6 @@
   "Mutant (Bug #32): checking sctx != 0 instead of sctx > 0 accepts negative
   error codes (-2..-5) and fails TLS init safety."
   [[sctx :i64] [cctx :i64]]
-  (l/given [_ [(<= sctx 0) "non-positive server SSL_CTX handle represents a failed init code"]]
+  (l/given [_ [(<= sctx 0) "a number above 0 is a context that works"]]
     (= (mutant-tls-handles-nonzero sctx cctx true) false))
   {:expect :error})

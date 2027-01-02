@@ -9,6 +9,7 @@
             [db.lease :as lease]
             [db.proof.reading :refer [Engine]]
             [db.proof.rows :as pr :refer [Row]]
+            [db.pages :as pages]
             [db.ranges :as ranges]
             [db.rows :as rows]
             [db.watch :as watch]
@@ -29,6 +30,17 @@
 ;; D.1 Bounded, paginated, reverse & keys-only scans
 ;; ---------------------------------------------------------------------------
 
+;; What has room in one message (db.pages): of the entries of a scan and of the events of a watch.
+(l/defschema raft.storage/how-many-fit [[entries [:vec :any]] [n :nat] [most :i64]] :nat)
+(l/defrecursion-fuel raft.storage/how-many-fit (inc (- (count entries) n)))
+(l/defschema pages/room-for [[entries [:vec :any]] [limit [:maybe :i64]]] :i64)
+
+(l/deflemma there-is-room-for-one
+  "So whoever asks for the next page, and the next, gets to the end."
+  [[entries [:vec :any]] [limit [:maybe :i64]]]
+  (<= 1 (pages/room-for entries limit))
+  {:proof [(l/simp [pages/room-for]) l/omega]})
+
 (l/defstruct-model ScanPage
   [[:found [:vec [:pair :string :string]]]
    [:next [:maybe :string]]])
@@ -48,7 +60,7 @@
      reverse `:next` is the last included reversed key `(first (nth (reverse entries) (dec limit)))`.
   3. With `keys-only? = true`: every returned pair has value `\"\"` while preserving the exact keys."
   [[entries [:vec [:pair :string :string]]] [lim :i64]]
-  (l/given [pos-lim [(< 0 lim) "page limit must be positive to paginate scan results"]]
+  (l/given [pos-lim [(< 0 lim) "a page for no rows never gets on, and `requests/scan!` refuses such a limit"]]
     (and (= (ranges/shape-scan-page entries nil false false) {:found entries :next nil})
          (l/=> (< lim (l/int (count entries)))
                (and (= (count (:found (ranges/shape-scan-page entries (l/some-val lim) false false))) (l/nat lim))
@@ -68,7 +80,10 @@
              [(by (l/simp [ranges/shape-scan-page]))
               (by (l/intro hlt)
                   (l/have hpos (not (<= lim 0)) :by [l/omega])
-                  (l/simp [ranges/shape-scan-page hlt pos-lim])
+                  (l/have from-0 (<= 0 (-' lim 1)) :by [l/omega])
+                  (l/have one-less (= (l/nat (-' lim 1)) (- (l/nat lim) 1)) :by [l/omega])
+                  (l/simp [ranges/shape-scan-page hlt pos-lim (l/position-from-0 (-' lim 1) from-0) one-less
+                          (l/position-from-0 lim (by l/omega))])
                   l/omega)
               (by (l/intro hge)
                   (l/have hnot (not (< lim (l/int (count entries)))) :by [l/omega])
@@ -132,7 +147,8 @@
 (l/defschema db.lease/resolve-write [[value :string] [commit-version :i64]] :string)
 (l/defschema db.lease/value-at [[raw :string] [version :i64]] :string)
 (l/defschema db.lease/visible-value [[raw [:maybe :string]] [version :i64]] [:maybe :string])
-(l/defschema db.lease/project-visible-pairs [[pairs [:vec [:pair :string :string]]] [version :i64]] [:vec [:pair :string :string]])
+(l/defschema db.lease/holds-until [[raw [:maybe :string]] [version :i64]] :i64)
+(l/defschema db.lease/all-hold-until [[pairs [:vec [:pair :string :string]]] [version :i64]] :i64)
 (l/defschema db.lease/client-row-expired? [[row-version :i64] [current-version :i64] [retention-versions :i64]] :bool)
 (l/defschema db.lease/safe-retention [[requested-retention :i64] [min-kept :i64]] :i64)
 
@@ -267,8 +283,8 @@
   3. Never shorten `old-exp` on renewal, and expire at `max(min-exp, commit-v + max(1, ttl))`."
   [[ttl :i64] [old-exp :i64] [value :string] [commit-v :i64]]
   (l/given [small-val (small-payload? value)
-            nonneg-cv [(<= 0 commit-v) "negative versions are invalid Raft log indices and saturating-add clamps them to 0"]
-            below-max [(< commit-v 9223372036854775807) "at INT64_MAX no strictly greater signed 64-bit expiration version exists"]]
+            nonneg-cv [(<= 0 commit-v) "no version is below 0, and one below 0 is taken for 0"]
+            below-max [(< commit-v 9223372036854775807) "a lease ends at a later version than its own, and after the last 64-bit number there is none"]]
     (let [pg (lease/encode-pending-grant ttl value)
           rg (lease/resolve-write pg commit-v)
           pr (lease/encode-pending-renew old-exp ttl value)
@@ -454,7 +470,7 @@
   and ANY `delta` (including `INT64_MAX`), always stays in `[base, INT64_MAX]`, and strictly
   exceeds `base` whenever `base < INT64_MAX`."
   [[base :i64] [delta :i64]]
-  (l/given [hnn [(<= 0 base) "negative inputs are clamped to 0 by (max 0 base), whereas valid Raft log versions are non-negative"]]
+  (l/given [hnn [(<= 0 base) "no version is below 0, and a `base` below 0 is taken for 0"]]
     (let [r (lease/saturating-add-version base delta)]
       (and (<= base r)
            (<= r 9223372036854775807)
@@ -476,9 +492,9 @@
   is ALWAYS strictly alive at `(inc read-v)` even for `ttl = INT64_MAX` (no upper-bound cap on
   `ttl`), and renewals never shorten `old-exp`."
   [[read-v :i64] [ttl :i64] [old-exp :i64]]
-  (l/given [hnn [(<= 0 read-v) "negative versions are clamped to 0 by saturating-add-version; valid MVCC read versions are non-negative"]
+  (l/given [hnn [(<= 0 read-v) "no version is below 0, and one below 0 is taken for 0"]
             room [(< (+' read-v 1) 9223372036854775807)
-                  "the commit version (inc read-v) must leave at least one signed 64-bit version above it so a lease can be strictly alive at commit"]]
+                  "a lease ends at a later version than its own, and after the last 64-bit number there is none"]]
     (and (= (lease/alive? (lease/grant-expiry-for-tx read-v ttl) (inc read-v)) true)
          (= (lease/alive? (lease/renew-expiry-for-tx old-exp read-v ttl) (inc read-v)) true)
          (<= old-exp (lease/renew-expiry-for-tx old-exp read-v ttl))))
@@ -526,13 +542,14 @@
 (l/defschema db.watch/written-again? [[rows [:vec Row]] [row Row] [version :i64]] :bool)
 (l/defschema db.watch/expires? [[rows [:vec Row]] [row Row] [from-version :i64] [up-to-version :i64]] :bool)
 (l/defschema db.watch/expired-lease-events [[rows [:vec Row]] [from-version :i64] [prefix :string] [up-to-version :i64]] [:vec WatchEvent])
+(l/defschema db.watch/room-for [[ordered [:vec WatchEvent]] [limit :i64]] :i64)
 (l/defschema db.watch/finish-changes-since [[events [:vec WatchEvent]] [from-version :i64] [limit :i64]] WatchResult)
 (l/defschema db.watch/all-changes [[rows [:vec Row]] [from-version :i64] [prefix :string] [up-to-version :i64]] [:vec WatchEvent])
 (l/defschema db.watch/changes-since [[rows [:vec Row]] [from-version :i64] [prefix :string] [limit :i64] [up-to-version :i64]] WatchResult)
 (l/defschema db.watch/default-limit [] :i64)
 (l/defschema db.watch/prefix-end-key [[prefix :string]] [:maybe :string])
-(l/defschema db.watch/rows-for-watch! [[engine Engine] [from-version :i64] [prefix :string]] [:vec Row])
-(l/defschema db.watch/watch! [[engine Engine] [from-version :i64] [prefix :string] [limit [:maybe :i64]]] :any)
+(l/defschema db.watch/rows-for-watch! [[engine Engine] [prefix :string]] [:vec Row])
+(l/defschema db.watch/watch! [[engine Engine] [from-version :i64] [prefix :string] [limit [:maybe :i64]]] WatchResult)
 
 (l/deflemma max-version-ge-fallback
   [[events [:vec WatchEvent]] [fb-box [:pair :i64 :bool]]]
@@ -549,10 +566,19 @@
 (l/deflean string-length-to-list "String.length_toList")
 (l/defschema db.rows/deleted-by? [[row Row] [oldest :i64]] :bool)
 
+(l/deflemma there-is-room-for-an-event
+  [[ordered [:vec WatchEvent]] [limit :i64]]
+  (and (<= 1 (watch/room-for ordered limit))
+       (<= (watch/room-for ordered limit) 9223372036854775807))
+  {:proof [(l/simp :only [watch/room-for])
+           (l/refine [(there-is-room-for-one _ _) ?_])
+           (l/simp [pages/room-for])
+           l/omega]})
+
 (l/deflemma take-whole-versions-subset
   "Every event returned by `take-whole-versions` comes from `ordered`."
   [[ordered [:vec WatchEvent]] [cap :i64] [ev WatchEvent]]
-  (l/given [in-page [(l/in? ev (watch/take-whole-versions ordered cap)) "ev is present in (watch/take-whole-versions ordered cap)"]]
+  (l/given [in-page [(l/in? ev (watch/take-whole-versions ordered cap)) "an event that wasn't told can come from anywhere"]]
     (l/in? ev ordered))
   {:proof [(l/unfold watch/take-whole-versions :at in-page)
            (l/split :at in-page)
@@ -565,7 +591,7 @@
 (l/deflemma max-version-ge-member
   "Every event in `events` has `:version <= (max-version-of events fallback)`."
   [[events [:vec WatchEvent]] [fb-box [:pair :i64 :bool]] [ev WatchEvent]]
-  (l/given [in-evs [(l/in? ev events) "ev is present in events"]]
+  (l/given [in-evs [(l/in? ev events) "an event from elsewhere can have any version"]]
     (<= (:version ev) (watch/max-version-of events (first fb-box))))
   {:proof [(l/induction events :generalizing [fb-box] :ih ih
              [] [(l/simp :at in-evs)]
@@ -589,7 +615,7 @@
      drops any sibling key written in the same or earlier version!).
   2. PROGRESS: if `ordered` is non-empty, `page` is non-empty."
   [[ordered [:vec WatchEvent]] [cap :i64]]
-  (l/given [pos-cap [(<= 1 cap) "page capacity is at least 1 event"]]
+  (l/given [pos-cap [(<= 1 cap) "a page for no events has none, and who follows would never get on"]]
     (l/let [page (watch/take-whole-versions ordered cap)]
       (and (l/forall [a :in page b :in ordered]
              (l/=> (<= (:version b) (:version a))
@@ -602,6 +628,7 @@
            [(l/refine [(by (l/intro _ _ b hb _) (l/exact hb))
                        (by (l/intro h) (l/exact h))])]
            [(l/rename hnotfits)
+            (l/rw [(l/position-from-0 (-' cap 1) (by l/omega))])
             (l/have cut-in (l/in? (nth ordered (l/nat (-' cap 1))) ordered)
               :by [(l/rw [List/nth-by-lookup (List/lookup-inside (by l/omega))]) (l/simp)])
             l/dsimp
@@ -745,6 +772,37 @@
               (by (l/intro [h1 h2 h3 h4 h5 h6])
                   (l/simp [http-kv/kv-route-kind h1 h2 h3 h4 h5 h6]))])]} )
 
+(l/defschema db.http-kv/route
+  [[token [:maybe :string]] [method :string] [path :string] [authorization [:maybe :string]]] :keyword)
+(l/defschema db.http-kv/header-value [[hname :string] [lines [:vec :string]]] [:maybe :string])
+
+(l/defthm who-has-no-token-gets-no-data
+  "When the nodes have a token, a request over HTTP that doesn't say it is told how the node is,
+  or nothing: none reads or writes any data. With the token, or when there is none, each request
+  goes where it is meant to go."
+  [[token :string] [method :string] [path :string] [authorization [:maybe :string]]]
+  (and (l/=> (not= authorization (l/some-val (str "Bearer " token)))
+             (or (= (http-kv/route (l/some-val token) method path authorization) :obs)
+                 (= (http-kv/route (l/some-val token) method path authorization) :not-found)
+                 (= (http-kv/route (l/some-val token) method path authorization) :unauthorized)))
+       (= (http-kv/route (l/some-val token) method path (l/some-val (str "Bearer " token)))
+          (http-kv/kv-route-kind method path))
+       (= (http-kv/route l/none-val method path authorization)
+          (http-kv/kv-route-kind method path)))
+  {:proof [(l/simp [http-kv/route]) l/grind]})
+
+(l/defmutant http-asks-for-no-token
+  "What it did before: whoever reached the port could read and write everything."
+  http-kv/route
+  {:unauthorized kind}
+  {:noticed-by [who-has-no-token-gets-no-data]})
+
+(l/defmutant any-token-is-good
+  "A request says some token, and nobody looks which."
+  http-kv/route
+  {(= authorization (str "Bearer " token)) (some? authorization)}
+  {:noticed-by [who-has-no-token-gets-no-data]})
+
 (l/defmutant http-kv-router-allows-get-delete
   "Routing `DELETE /kv` to `:kv-get` silently ignores HTTP deletes."
   http-kv/kv-route-kind
@@ -783,6 +841,8 @@
 (l/defschema db.http-kv/percent-parts [[s :string] [i :i64] [parts [:vec :string]]] [:vec :string])
 (l/defrecursion-fuel db.http-kv/percent-parts (inc (count s)))
 (l/defschema db.http-kv/percent-decode [[s :string]] :string)
+(l/defschema db.http-kv/with-parameter [[params [:map :string :string]] [pair :string]] [:map :string :string])
+(l/defschema db.http-kv/parse-query [[q :string]] [:map :string :string])
 (l/defschema db.http-kv/index-of-byte-at [[s :string] [target-byte :i64] [i :i64]] [:maybe :i64])
 (l/defrecursion-fuel db.http-kv/index-of-byte-at (inc (count s)))
 (l/defschema db.http-kv/index-of-char [[s :string] [target :char]] [:maybe :i64])
@@ -807,7 +867,7 @@
   "Specular D-3: distinct startup `:http-boot` tokens always yield distinct HTTP client-id
   prefixes, preventing post-restart sequence reset from colliding with persisted `c<client>` rows."
   [[b1 :string] [b2 :string]]
-  (l/given [hne [(not= b1 b2) "two restarts receive distinct startup boot tokens"]]
+  (l/given [hne [(not= b1 b2) "the same token gives the same names, and then a new request looks like an old one"]]
     (not= (http-kv/http-boot-prefix b1) (http-kv/http-boot-prefix b2)))
   {:proof [(l/intro heq)
            (l/simp [http-kv/http-boot-prefix] :at heq)
@@ -822,8 +882,8 @@
   - fewer than `cl` buffered body bytes -> `:incomplete`
   - at least `cl` buffered body bytes -> `:complete` with exact slice `(subs buf body-start (+' body-start cl))` and length `cl`."
   [[buf :string] [head :string] [body-start :i64] [cl :i64]]
-  (l/given [nonneg-start [(<= 0 body-start) "body-start offset is non-negative"]
-            start-in [(<= body-start (l/int (count buf))) "body-start lies within accumulated receive buffer"]]
+  (l/given [nonneg-start [(<= 0 body-start) "there is no text before the start of what was received"]
+            start-in [(<= body-start (l/int (count buf))) "a body begins behind the headers, which have to be there already"]]
     (and (= (:status (http-kv/frame-http-body buf head body-start -2)) :not-implemented)
          (l/=> (and (< cl 0) (not= cl -2))
                (= (:status (http-kv/frame-http-body buf head body-start cl)) :bad-request))

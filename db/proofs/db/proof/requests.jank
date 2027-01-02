@@ -33,6 +33,7 @@
             [raft.guests :as guests]
             [raft.links :as links]
             [raft.metrics :as metrics]
+            [raft.ops :as ops]
             [raft.proof.model :refer [RaftState]]
             [raft.proof.common-schema :refer [Backoff PeerWireHandle]]
             [raft.proof.link-schemas :as link-schemas :refer [LinksHandle TlsCtxPair]]
@@ -93,7 +94,7 @@
   (l/given [stale [(or (not= (:op w) :read-index)
                        (not= (:term w) (:term msg))
                        (not= (:seq w) (:seq msg)))
-                   "wait is not a read-index wait or ack carries mismatched term/seq"]]
+                   "an answer to this very question is counted"]]
     (= (rpc/add-read-ack w msg) w))
   {:proof [(l/unfold rpc/add-read-ack) l/grind]})
 
@@ -102,7 +103,7 @@
   and appends a `:read-index` wait whose `:seq` is `(inc (deref (:read-seq rpc)))` — strictly
   newer than every read-check already sent. A non-leader leaves `:waits` untouched."
   [[w :world] [node LiveNode] [fd :i32]]
-  (l/given [waits-live [(l/in-world? w (:waits (:rpc node))) "RPC wait queue atom is allocated in world w"]]
+  (l/given [waits-live [(l/in-world? w (:waits (:rpc node))) "the requests that wait are kept in this atom, and only an atom that exists has a value"]]
     (and (l/=> (= (:role (l/deref-in w (:state (:server node)))) :leader)
                (and (= (l/result w (requests/begin! node fd)) nil)
                     (= (l/deref-in (l/after w (requests/begin! node fd)) (:read-seq (:rpc node)))
@@ -161,6 +162,35 @@
                   (l/simp [requests/has-all-rows? engine/flushed] :at *)
                   l/grind)])]})
 
+(l/defprop can-lead?
+  "Whether `peer` could lead at once: it answers, and it has the whole log and all rows."
+  [[state RaftState] [heard raft.proof.model/Heard] [peer-applied [:map :i32 :i64]] [peer :i32]]
+  (and (= (ops/answers? state heard peer) true)
+       (= (ops/can-transfer-leadership? state peer) true)
+       (= (requests/peer-has-rows? state peer-applied peer) true)))
+
+(l/defthm a-node-that-can-lead-is-found
+  "A leader that stops or is removed asks a node to lead that can, and asks none only if none
+  can. So the leader of a cluster with a node that has stopped can be removed too."
+  [[state RaftState] [heard raft.proof.model/Heard] [peer-applied [:map :i32 :i64]] [id :i32]]
+  (and (l/=> (= (requests/who-can-lead state heard peer-applied) (l/some-val id))
+             (and (l/in? id (:peers state)) (can-lead? state heard peer-applied id)))
+       (l/=> (= (requests/who-can-lead state heard peer-applied) l/none-val)
+             (l/forall [peer :in (:peers state)] (not (can-lead? state heard peer-applied peer)))))
+  {:proof [(l/unfold can-lead?) (l/unfold requests/who-can-lead) l/grind]})
+
+(l/defmutant the-first-with-the-log-is-asked
+  "What it did before: that one may have stopped, and then the leader could never be removed."
+  requests/who-can-lead
+  {(ops/answers? state heard p) true}
+  {:noticed-by [a-node-that-can-lead-is-found]})
+
+(l/defmutant one-without-the-rows-is-asked
+  "A node that is still copying rows leads."
+  requests/who-can-lead
+  {(peer-has-rows? state peer-applied p) true}
+  {:noticed-by [a-node-that-can-lead-is-found]})
+
 (l/defmutant has-rows-up-to-reports-volatile-applied
   "Reporting volatile in-memory `applied` instead of durable `flushed` lets a crashed learner
   lose un-flushed rows and still get promoted (Specular D-1)."
@@ -188,11 +218,11 @@
   reported durable `version` instead of latching `(max old new)`, so a restarted peer
   reporting a lower post-crash version immediately clears its stale pre-crash high-water mark."
   [[w :world] [peer-applied [:atom [:map :i32 :i64]]] [msg RecordAppliedMsg]]
-  (l/given [live [(l/in-world? w peer-applied) "peer-applied map atom is allocated in world w"]
-            is-app [(= (:type msg) :app) "message is a db application-level peer message"]
-            is-applied [(= (:say msg) :applied) "application message reports peer durable applied version"]
-            nonneg [(<= 0 (:version msg)) "reported durable version is non-negative"]
-            in-i64 [(<= (:version msg) 9223372036854775807) "reported durable version fits in signed 64-bit integer"]]
+  (l/given [live [(l/in-world? w peer-applied) "what the others have is kept in this atom, and only an atom that exists has a value"]
+            is-app [(= (:type msg) :app) "Raft's own messages are for the server, and this function ignores them"]
+            is-applied [(= (:say msg) :applied) "other messages between the databases say nothing of a version"]
+            nonneg [(<= 0 (:version msg)) "no node has a version below 0, and a message that says so is ignored"]
+            in-i64 [(<= (:version msg) 9223372036854775807) "versions are 64-bit numbers, and a message with a bigger one is ignored"]]
     (= (get (l/deref-in (l/after w (node/record-applied! peer-applied msg)) peer-applied)
             (:from msg) -1)
        (:version msg)))
@@ -288,7 +318,7 @@
   [[w :world] [node LiveNode]]
   (l/given [no-waiter [(l/forall [wait :in (l/deref-in w (:waits (:rpc node)))]
                          (not= (:seq wait) (inc (l/deref-in w (:read-seq (:rpc node))))))
-                       "no waiting :begin request matches the next read-check sequence number"]]
+                       "the others are asked as soon as one request waits for the next question"]]
     (and (l/returns? w (requests/check-leader! node))
          (= (l/after w (requests/check-leader! node)) w)))
   {:effects #{:throw :uncaught :try}
@@ -311,7 +341,7 @@
   and `:partition`."
   [[w :world] [srv DbServer] [to :i32] [term :nat] [seq Int] [rseq [:atom :i64]]]
   (l/given [clean (clean-memory-net? w (:net srv))
-            q-live [(l/in-world? w (:queues (:net srv))) "atom srv.net.queues is allocated in world w"]]
+            q-live [(l/in-world? w (:queues (:net srv))) "the network keeps its messages in this atom, and only an atom that exists has a value"]]
     (l/let [msg (mk-read-check (:id srv) to term seq)
             sent (mk-read-check-sent (:id srv) to (:token (:net srv)) term seq)]
       (and (l/returns? w (server/send! srv to msg))
@@ -356,7 +386,7 @@
   `q ≠ (:id srv)`, never touches `(:id srv)`'s own queue or non-members, and preserves `rseq`."
   [[w :world] [srv DbServer] [term :nat] [seq Int] [peers [:vec :i32]] [rseq [:atom :i64]]]
   (l/given [clean (clean-memory-net? w (:net srv))
-            q-live [(l/in-world? w (:queues (:net srv))) "atom srv.net.queues is allocated in world w"]]
+            q-live [(l/in-world? w (:queues (:net srv))) "the network keeps its messages in this atom, and only an atom that exists has a value"]]
     (l/let [net (:net srv)
             after (l/after w (broadcast-loop! srv term seq peers))]
       (and (l/returns? w (broadcast-loop! srv term seq peers))
@@ -410,10 +440,10 @@
   advances `:read-seq` to `next`, broadcasts `{:type :read-check :from (:id srv) :to p :term term :seq next}`
   to every peer `p ∈ (:peers state)` with `p ≠ (:id srv)`, and never sends to itself."
   [[w :world] [node LiveNode] [wait ReqReadWait]]
-  (l/given [has-wait [(l/in? wait (l/deref-in w (:waits (:rpc node)))) "wait is queued in (:waits (:rpc node))"]
-            matches [(= (:seq wait) (inc (l/deref-in w (:read-seq (:rpc node))))) "wait targets the next read-check sequence number"]
-            rseq-live [(l/in-world? w (:read-seq (:rpc node))) "RPC :read-seq atom is allocated in world w"]
-            q-live [(l/in-world? w (:queues (:net (:server node)))) "network :queues atom is allocated in world w"]
+  (l/given [has-wait [(l/in? wait (l/deref-in w (:waits (:rpc node)))) "nobody is asked while no request waits for it"]
+            matches [(= (:seq wait) (inc (l/deref-in w (:read-seq (:rpc node))))) "a request that waits for an earlier question needs no new one"]
+            rseq-live [(l/in-world? w (:read-seq (:rpc node))) "the number of the last question is kept in this atom, and only an atom that exists has a value"]
+            q-live [(l/in-world? w (:queues (:net (:server node)))) "the network keeps its messages in this atom, and only an atom that exists has a value"]
             clean (clean-memory-net? w (:net (:server node)))]
     (l/let [srv (:server node)
             net (:net srv)
@@ -568,9 +598,9 @@
   commands, AND rejects invalid addresses (leaving `contents` unchanged)."
   [[contents [:map :any :any]] [id :i64] [other :i64]
    [host :string] [pport :i64] [cport :i64]]
-  (l/given [can-be [(= (rpc/node-id? id) true) "a request with another id is answered :bad-request"]
+  (l/given [can-be [(= (rpc/node-id? id) true) "a request with an id that no node can have is answered :bad-request"]
             addr-ok (valid-addr-tuple? host pport cport)
-            ne-other [(not= other id) "other is a distinct node ID to verify map isolation"]]
+            ne-other [(not= other id) "the address of the node `id` itself is the one that changes"]]
     (let [res (requests/apply-node-addr-cmd (l/some-val contents) {:sys :node-addr :id id :addr [host pport cport]})]
       (and (= (get res id) [host pport cport])
            (= (get res other) (get contents other))
@@ -630,7 +660,7 @@
 
 (l/deflemma it-has-no-other-key
   [[ps [:map :any :any]] [k :any]]
-  (l/given [none [(l/forall [key :in (keys ps)] (not= key k)) "k is not one of the keys"]]
+  (l/given [none [(l/forall [key :in (keys ps)] (not= key k)) "a key that is there has a value"]]
     (= (get ps k) nil))
   {:proof [(l/induction ps :ih ih
              []         [(l/simp [get])]
@@ -642,18 +672,18 @@
 
 (l/deflemma it-has-only-its-own-keys
   [[x :any]]
-  (l/given [taken [(= (txn/valid? x) true) "x is a transaction"]]
-    (and (map? x) (every? #{:client :request :seen :keys :ranges :writes} (keys x))))
+  (l/given [taken [(= (txn/valid? x) true) "a value that is refused as a transaction can have any keys"]]
+    (and (map? x) (every? #{:client :request :seen :until :keys :ranges :writes} (keys x))))
   {:proof [(l/simp :only [txn/valid?] :at taken)
            (l/if [is-map (map? x)]
-             [(l/if [known (every? #{:client :request :seen :keys :ranges :writes} (keys x))]
+             [(l/if [known (every? #{:client :request :seen :until :keys :ranges :writes} (keys x))]
                 [(l/exact [is-map known])]
                 [(l/simp :only [known] :at taken) l/grind])]
              [(l/simp :only [is-map] :at taken) l/grind])]})
 
 (l/deflemma it-has-no-key-of-the-nodes
   [[x :any]]
-  (l/given [taken [(= (txn/valid? x) true) "x is a transaction"]]
+  (l/given [taken [(= (txn/valid? x) true) "a value that is refused as a transaction can have any keys"]]
     (and (= (get x :sys) nil) (= (get x :raft/learner) nil)))
   {:proof [(l/obtain [is-map known] := (it-has-only-its-own-keys x taken))
            (l/clear taken)
@@ -672,7 +702,7 @@
   command that only nodes put in the log: the addresses of the nodes stay as they are, and so
   does who learns."
   [[contents [:map :any :any]] [x :any]]
-  (l/given [taken [(= (txn/valid? x) true) "db.requests/commit! puts nothing else in the log"]]
+  (l/given [taken [(= (txn/valid? x) true) "`db.requests/commit!` refuses everything else, and puts it in no log"]]
     (and (= (requests/apply-node-addr-cmd (l/some-val contents) x) contents)
          (= (core/learner-change? x) false)))
   {:proof [(l/obtain [no-address no-learner] := (it-has-no-key-of-the-nodes x taken))
@@ -684,7 +714,7 @@
 (l/defmutant a-client-may-send-any-key
   "A transaction with `:sys :node-addr` in it changes where the nodes are looked for."
   txn/valid?
-  {(every? #{:client :request :seen :keys :ranges :writes} (keys x)) true}
+  {(every? #{:client :request :seen :until :keys :ranges :writes} (keys x)) true}
   {:noticed-by [what-a-client-asks-is-no-command-of-the-nodes]})
 
 (l/defthm node-addr-committed-rejects-nil-or-mismatch
@@ -728,68 +758,6 @@
   {(= (get committed-addrs id) addr) false}
   {:noticed-by [node-addr-committed-rejects-nil-or-mismatch]})
 
-;; Specular DB D-1: `node/persisted-node-addrs` recovers pre-compaction dynamic peer addresses across restart
-(l/defstruct-model AddrSnapStore
-  [[:contents [:maybe [:map :any :any]]]])
-
-(l/defstruct-model AddrEntry
-  [[:term :i64]
-   [:index :i64]
-   [:command :any]
-   [:kind :keyword]
-   [:config [:vec :i32]]])
-
-(l/defstruct-model AddrRaftState
-  [[:snapshot-index :i64]
-   [:commit-index :i64]
-   [:snapshot-store AddrSnapStore]
-   [:log [:vec AddrEntry]]])
-
-(l/defschema core/config-entry? [[e AddrEntry]] :bool)
-(l/defschema node/persisted-node-addrs [[state AddrRaftState]] [:map :any :any])
-
-(l/defthm persisted-node-addrs-survives-restart-before-compaction
-  "Specular DB D-1 & Phase P.6 M-3: `node/persisted-node-addrs` folds BOTH arbitrary
-  `:snapshot-store` contents `snap-map` and post-snapshot persisted `:log` entries
-  independently of volatile `:commit-index`, preserving snapshot entries while letting
-  newer log entries override/augment them on pre-compaction restart!"
-  [[snap-idx :i64] [commit-idx :i64] [entry-idx :i64] [snap-map [:map :any :any]] [id0 :i64] [id :i64]
-   [host :string] [pport :i64] [cport :i64]]
-  (l/given [after-snap [(< snap-idx entry-idx) "persisted-node-addrs only folds log entries strictly after :snapshot-index"]
-            can-be [(= (rpc/node-id? id) true) "a request with another id is answered :bad-request"]
-            hne [(not= id0 id) "distinct keys ensure the post-snapshot entry augments rather than overwrites the snapshot entry at id0"]
-            addr-ok (valid-addr-tuple? host pport cport)]
-    (let [entry {:term 1 :index entry-idx :command {:sys :node-addr :id id :addr [host pport cport]} :kind :client :config []}
-          live-st {:snapshot-index snap-idx :commit-index commit-idx :snapshot-store {:contents snap-map} :log [entry]}
-          restarted-st {:snapshot-index snap-idx :commit-index snap-idx :snapshot-store {:contents snap-map} :log [entry]}]
-      (and (= (node/persisted-node-addrs restarted-st) (node/persisted-node-addrs live-st))
-           (= (get (node/persisted-node-addrs restarted-st) id0) (get snap-map id0))
-           (= (get (node/persisted-node-addrs restarted-st) id) [host pport cport]))))
-  {:proof [(l/have hvalid (= (requests/valid-node-addr? [host pport cport]) true)
-             :by [(l/exact (Iff/mpr (valid-node-addr-checks-host-and-ports host pport (by l/omega) cport (by l/omega)) addr-ok))])
-           (l/have hne-sym (not= id id0) :by [(l/intro h) (l/exact (hne (Eq/symm h)))])
-           (l/refine
-             [(by (l/simp [node/persisted-node-addrs]))
-              (by (l/simp [node/persisted-node-addrs core/config-entry? requests/apply-node-addr-cmd
-                           get after-snap can-be hvalid l/get-after-assoc hne hne-sym]))
-              (by (l/simp [node/persisted-node-addrs core/config-entry? requests/apply-node-addr-cmd
-                           get after-snap can-be hvalid l/get-after-assoc]))])]})
-
-(l/defmutant persisted-node-addrs-ignores-log
-  "Specular DB D-1 mutant: reading only `:snapshot-store` loses dynamic peer addresses on pre-compaction restart."
-  node/persisted-node-addrs
-  {(reduce (fn [acc e] (requests/apply-node-addr-cmd acc (:command e)))
-           (or base {})
-           post)
-   (or base {})}
-  {:noticed-by [persisted-node-addrs-survives-restart-before-compaction]})
-
-(l/defmutant persisted-node-addrs-drops-snapshot-store
-  "Phase P.6 M-3 mutant: dropping `:snapshot-store` base loses compacted dynamic peer addresses."
-  node/persisted-node-addrs
-  {(or base {}) {}}
-  {:noticed-by [persisted-node-addrs-survives-restart-before-compaction]})
-
 ;; Proofs D-10: Wrapper theorem over `requests/watch!` validating bad params & `:too-old` without throwing
 (l/defstruct-model WatchReq
   [[:from-version :i64]
@@ -807,10 +775,11 @@
   2. When `limit <= 0`, `requests/watch!` returns `{:ok false :error :bad-request}`."
   [[w :world] [node LiveNode] [from-v :i64] [bad-lim :i64]]
   (l/given [pos-old [(< 0 (:oldest (l/deref-in w (:state (l/deref-in w (:engine node))))))
-                     "engine has already compacted versions up to a positive oldest watermark"]
+                     "with 0 nothing was thrown away yet, and every version can be asked for"]
+            from-0 [(<= 0 from-v) "no version is below 0, and who names one gets :bad-request instead (what-is-no-request-does-nothing)"]
             too-old [(< from-v (:oldest (l/deref-in w (:state (l/deref-in w (:engine node))))))
-                     "requested watch cursor precedes the engine's oldest retained version"]
-            nonpos-lim [(<= bad-lim 0) "invalid non-positive watch limit"]]
+                     "from `:oldest` on all changes are there, and they are told"]
+            nonpos-lim [(<= bad-lim 0) "a limit of 1 and more is fine"]]
     (l/let [r1 (l/result w (requests/watch! node {:from-version from-v :prefix nil :limit nil}))
             r2 (l/result w (requests/watch! node {:from-version from-v :prefix nil :limit (l/some-val bad-lim)}))]
       (and (= r1 (requests/failed :too-old))
@@ -822,13 +791,14 @@
   {:effects #{:throw :uncaught :try}
    :proof [(l/intro r1 r2)
            (l/simp :only [List/getD-eq-getElem?-getD] :at [pos-old too-old])
+           (l/have not-below (not (< from-v 0)) :by [l/omega])
            (l/have hnf (not (l/=> (<= -9223372036854775808 from-v) (< 9223372036854775807 from-v)))
              :by [(l/intro h) (l/have hbad := (h (by l/omega))) l/omega])
            (l/have hnl (not (l/=> (<= -9223372036854775808 bad-lim) (< 9223372036854775807 bad-lim)))
              :by [(l/intro h) (l/have hbad := (h (by l/omega))) l/omega])
            (l/simp :at [hnf hnl])
            (l/refine
-             [(by (l/simp [r1 requests/watch! requests/failed engine/oldest watch/version-too-old? pos-old too-old hnf]))
+             [(by (l/simp [r1 requests/watch! requests/failed engine/oldest watch/version-too-old? pos-old too-old not-below hnf]))
               (by (l/simp [requests/failed]))
               (by (l/simp [requests/failed]))
               (by (l/simp [r2 requests/watch! requests/failed engine/oldest nonpos-lim hnf hnl]))

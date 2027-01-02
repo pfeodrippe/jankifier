@@ -157,7 +157,7 @@ DB_NODES="$NODES_1" ./target/db status >/dev/null
 cat > "$DIR/check_diskfull.jank" <<'JANK'
 (ns diskfull-check (:require [db.client :as client]))
 (let [c (client/connect [["127.0.0.1" 19719]] {:timeout 3000})
-      r (client/ask! c {:ask :commit :txn {:client "t1" :request 1 :seen 0 :keys [] :ranges [] :writes {"k" "v"}}})]
+      r (client/ask! c {:ask :commit :txn {:client "t1" :request 1 :seen 0 :until 9223372036854775807 :keys [] :ranges [] :writes {"k" "v"}}})]
   (println "DISKFULL_REPLY:" (pr-str r))
   (when (not= (:error r) :disk-full)
     (throw (ex-info (str "Expected :disk-full, got " (pr-str r)) {:reply r}))))

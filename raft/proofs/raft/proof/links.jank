@@ -81,7 +81,7 @@
   [[w :world] [ctx-id :i64] [link :i32] [c TlsLink]]
   (l/given [pending (unhandshaken-tls-link? w link c)
             not-done [(not= (l/deref-in w encrypted/handshake-says) 1)
-                      "OpenSSL handshake has not yet returned 1 (success)"]]
+                      "1 means that the certificate is right, and then messages are read"]]
     (and (= (l/result w (links/next-frame! (links/->TlsLinks ctx-id) link)) "")
          (= (l/deref-in (l/after w (links/next-frame! (links/->TlsLinks ctx-id) link)) wire) (l/deref-in w wire))))
   {:proof [(l/unfold unhandshaken-tls-link? :at pending)
@@ -99,7 +99,7 @@
   [[w :world] [ctx-id :i64] [link :i32] [c TlsLink]]
   (l/given [pending (unhandshaken-tls-link? w link c)
             refused [(< (l/deref-in w encrypted/handshake-says) 0)
-                     "OpenSSL handshake returned a negative error/verification failure"]]
+                     "0 means that the handshake still goes on"]]
     (= (l/result (l/after w (links/next-frame! (links/->TlsLinks ctx-id) link)) (links/gone? (links/->TlsLinks ctx-id) link)) true))
   {:proof [(l/unfold unhandshaken-tls-link? :at pending)
            (l/obtain [there before] := pending)
@@ -148,9 +148,9 @@
   "Forgetting them frees both contexts, and doing it once more changes nothing."
   [[w :world] [ctx-id :i64] [pair LinksCtxPair]]
   (l/given [there [(= (get (l/deref-in w links/tls-contexts) ctx-id) (l/some-val pair))
-                   "context pair is currently registered under ctx-id"]
-            server [(< 0 (:server-ctx pair)) "server SSL_CTX handle is valid and positive"]
-            client [(< 0 (:client-ctx pair)) "client SSL_CTX handle is valid and positive"]]
+                   "certificates that were forgotten already aren't freed again"]
+            server [(< 0 (:server-ctx pair)) "0 or less stands for certificates that were never loaded"]
+            client [(< 0 (:client-ctx pair)) "0 or less stands for certificates that were never loaded"]]
     (and (= (l/deref-in (l/after w (links/forget-certificates! (links/->TlsLinks ctx-id))) contexts) (dec (dec (l/deref-in w contexts))))
          (= (l/after (l/after w (links/forget-certificates! (links/->TlsLinks ctx-id))) (links/forget-certificates! (links/->TlsLinks ctx-id)))
             (l/after w (links/forget-certificates! (links/->TlsLinks ctx-id))))))
@@ -241,7 +241,7 @@
 (l/deflemma accept-one-keeps-the-limit
   "Accepting at most one connection keeps silent guests at every door at most 256."
   [[w :world] [door :i32] [l LinksHandle] [listener :i32]]
-  (l/given [before [(<= (guests/silent-at (l/deref-in w guests/silent-guests) door) 256) "(guests/silent-at (l/deref-in w guests/silent-guests) door) is at most 256"]]
+  (l/given [before [(<= (guests/silent-at (l/deref-in w guests/silent-guests) door) 256) "guests that are there already aren't sent away"]]
     (<= (guests/silent-at (l/deref-in (l/after w (links/accept-one! l listener)) guests/silent-guests) door) 256))
   {:proof [(l/cases l
              (:PlainLinks)
@@ -301,15 +301,21 @@
              (l/simp :at [kept]) (l/try-step (l/exact kept)))]})
 
 (l/defthm a-server-that-closes-closes-its-door
-  "As raft.tcp or raft.tls does, and not only its listener. Who is hung up on then, say
+  "A server closes its door the way its links were made: with raft.tcp when they are plain, and
+  with raft.tls when they are encrypted, and not only its listener. Who is hung up on then, say
   raft.proof.doors and raft.proof.tls-links."
-  [[w :world] [l LinksHandle] [door :i32]]
-  (let [closed (l/after w (links/close-listener! l door))]
-    (or (= closed (l/after w (tcp/close-door! door)))
-        (= closed (l/after w (tls/close-door! door)))))
-  {:proof [(l/cases l
-             (:PlainLinks) [l/or-left (l/simp [links/close-listener! links/PlainLinks-Links-close-listener!])]
-             (:TlsLinks ctx-id) [l/or-right (l/simp [links/close-listener! links/TlsLinks-Links-close-listener!])])]})
+  [[w :world] [ctx-id :i64] [door :i32]]
+  (and (= (l/after w (links/close-listener! (links/->PlainLinks) door)) (l/after w (tcp/close-door! door)))
+       (= (l/after w (links/close-listener! (links/->TlsLinks ctx-id) door)) (l/after w (tls/close-door! door))))
+  {:proof [(l/refine [?_ ?_])
+           [(l/simp [links/close-listener! links/PlainLinks-Links-close-listener!])]
+           [(l/simp [links/close-listener! links/TlsLinks-Links-close-listener!])]]})
+
+(l/defmutant plain-links-close-as-encrypted-ones
+  "Who came over a plain link stays connected: raft.tls knows nothing of them."
+  links/PlainLinks-Links-close-listener!
+  {(tcp/close-door! listener) (tls/close-door! listener)}
+  {:noticed-by [a-server-that-closes-closes-its-door]})
 
 (l/defmutant a-server-that-closes-its-listener-only
   "Those who waited for an answer stayed connected to a server that was gone."
@@ -331,7 +337,7 @@
   [[w :world] [l LinksHandle] [link :i32]]
   (l/given [bad [(or (= (l/result w (links/failed? l link)) true)
                      (= (l/result w (guests/overstays? link (l/deref-in w clock))) true))
-                 "link either failed at transport level or exceeded the silent-guest timeout"]]
+                 "whoever has said something valid may stay"]]
     (= (l/result w (links/gone? l link)) true))
   {:proof [(l/cases l
              (:PlainLinks)

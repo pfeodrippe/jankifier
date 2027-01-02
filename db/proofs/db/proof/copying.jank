@@ -100,12 +100,12 @@
   the others."
   [[w :world] [copy Copy] [text [:fn :i64 [:vec :char]]] [id :i64] [bytes :string] [have :nat] [data [:vec :char]]]
   (l/given [right (right-so-far? (l/deref-in w disk/disk) copy text)
-            here [(= (get (:have copy) id 0) have) "copy tracks have bytes already written for SST file id"]
-            its-text [(l/=> (not= have 0) (= (text id) data)) "if any bytes of id were already written, they came from data"]
-            part [(= (vec bytes) (List/take (l/len (vec bytes)) (List/drop have data))) "incoming chunk bytes matches the next slice of data at offset have"]
-            some [(< 0 (count bytes)) "incoming chunk is non-empty"]
+            here [(= (get (:have copy) id 0) have) "a part is written behind what the copy thinks it has"]
+            its-text [(l/=> (not= have 0) (= (text id) data)) "two parts of different files make a file that nobody had"]
+            part [(= (vec bytes) (List/take (l/len (vec bytes)) (List/drop have data))) "a part from another place would leave a hole, or be there twice"]
+            some [(< 0 (count bytes)) "an empty part would count as the beginning of a file that isn't there"]
             small (bytes/fits-i32-len? bytes)
-            back [(l/returns? w (copy/write-part! copy id bytes)) "writing the part succeeded without disk I/O fault"]]
+            back [(l/returns? w (copy/write-part! copy id bytes)) "when the disk fails, any beginning of the part can be in the file"]]
     (right-so-far? (l/deref-in (l/after w (copy/write-part! copy id bytes)) disk/disk) (l/result w (copy/write-part! copy id bytes)) (with-text text id data)))
   {:effects #{:throw :uncaught :try}
    :proof [(l/obtain [sound its-dir its-parent [before files] each] := right)
@@ -158,7 +158,7 @@
 
 (l/deflemma what-a-copy-has-then
   [[w :world] [copy Copy] [id :i64] [bytes :string]]
-  (l/given [back [(l/returns? w (copy/write-part! copy id bytes)) "call (copy/write-part! copy id bytes) completes without throwing in w"]]
+  (l/given [back [(l/returns? w (copy/write-part! copy id bytes)) "when the disk fails, there is no copy to go on with"]]
     (= (l/result w (copy/write-part! copy id bytes))
        (assoc copy :have (assoc (:have copy) id (+' (get (:have copy) id 0) (count bytes))))))
   {:effects #{:throw :uncaught :try}
@@ -173,8 +173,8 @@
   [[d Disk] [copy Copy] [text [:fn :i64 [:vec :char]]] [run Run] [blocks [:vec [:vec Row]]]]
   (l/given [right (right-so-far? d copy text)
             whole (flushing/whole-text? (text (:id run)) run blocks)
-            in-range [(and (<= 0 (:id run)) (<= (:id run) 9223372036854775807)) "combined bounds/conditions: (<= 0 (:id run)) and (<= (:id run) 9223372036854775807)"]
-            here [(<= (+ (l/int (:at run)) (l/int (:size run))) (l/int (get (:have copy) (:id run) 0))) "run.at + run.size is at most copy.have[run.id]"]]
+            in-range [(and (<= 0 (:id run)) (<= (:id run) 9223372036854775807)) "the name of the file is made from a 64-bit number, and they are given out from 0 on"]
+            here [(<= (+ (l/int (:at run)) (l/int (:size run))) (l/int (get (:have copy) (:id run) 0))) "the index is at the end of the file, and nothing can be read before it is here"]]
     (disk/here? d (engine/run-path (:to copy) (:id run)) [(l/some-val (text (:id run)))]))
   {:proof [(l/obtain [_ _ _ _ each] := right)
            (l/obtain [not-empty length] := (a-file-has-bytes _ run blocks whole))
@@ -224,7 +224,7 @@
             says (tells-of? copy state)
             good (good-files? state written text)
             none (next-part-none? copy)
-            back [(l/returns? w (copy/keep-files! copy)) "persisting the copied manifest succeeded without I/O fault"]]
+            back [(l/returns? w (copy/keep-files! copy)) "when the disk fails, the directory isn't ready yet"]]
     (opening/left-behind? (l/deref-in (l/after w (copy/keep-files! copy)) disk/disk) (:to copy) written [state]))
   {:effects #{:throw :uncaught :try}
    :proof [(l/have right-too := right)
@@ -275,7 +275,7 @@
 
 (l/deflemma a-read-gives-a-piece
   [[w :world] [path :string] [data [:vec :char]] [at :nat] [n :nat]]
-  (l/given [has [(= (disk/contents (:files (l/deref-in w disk/disk)) path) (l/some-val data)) "(disk/contents (:files (l/deref-in w disk/disk)) path) resolves to data"]]
+  (l/given [has [(= (disk/contents (:files (l/deref-in w disk/disk)) path) (l/some-val data)) "a file that isn't there, or has something else, gives something else"]]
     (and (= (vec (l/result w (disk/read-part path at n)))
             (List/take (l/len (vec (l/result w (disk/read-part path at n)))) (List/drop at data)))
          (<= (count (l/result w (disk/read-part path at n))) n)))
@@ -288,15 +288,13 @@
              :by [(l/intro m) (l/simp [subs]) l/omega])
            (l/simp :only [disk/read-part disk/part-of has])
            (l/if [works (= (:works (disk/next-fate (l/deref-in w disk/disk))) true)]
-             [(l/have ends (= (l/nat (+' (l/int at) (l/int n))) (+ at n)) :by [l/omega])
-              (l/simp [works])
-              (l/rw [ends])
+             [(l/simp [works])
               (l/exact [(piece n) (not-more n)])]
              [(l/have ends (= (l/nat (+' (l/int at) (min (l/int n) (l/int (:amount (disk/next-fate (l/deref-in w disk/disk)))))))
                               (+ at (min n (:amount (disk/next-fate (l/deref-in w disk/disk))))))
                 :by [l/omega])
               (l/simp [works])
-              (l/rw [ends])
+              (l/rw [(l/position-from-0 _ (by l/omega)) ends])
               (l/exact [(piece _) (by (l/have at-most := (not-more (min n (:amount (disk/next-fate (l/deref-in w disk/disk)))))) l/omega)])])]})
 
 (l/defthm only-true-parts-are-sent
@@ -304,7 +302,7 @@
   Otherwise it is empty."
   [[w :world] [engine Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]] [of :string] [id :i64] [at :nat]]
   (l/given [right (flushing/right? w engine written saved)
-            some [(not= (l/result w (copy/part-of! engine of id at)) "") "node returned a non-empty file chunk"]]
+            some [(not= (l/result w (copy/part-of! engine of id at)) "") "for a file that is gone the node sends an empty part, which says nothing"]]
     (l/exists [data [:vec :char]]
       (and (has-a-file-with? w engine of id data)
            (= (vec (l/result w (copy/part-of! engine of id at)))
@@ -390,8 +388,8 @@
 
 (l/deflemma when-it-tells-its-files
   [[v :world] [w :world] [e Engine] [least :i64] [reply Reply] [copy Copy] [next Copy]]
-  (l/given [says [(= (l/some-val reply) (l/result v (copy/answer! e {:say :files? :least least}))) "(l/some-val reply) equals (l/result v (copy/answer! e {:say :files? :least least}))"]
-            is [(= (l/some-val next) (l/result w (copy/with-reply! copy reply))) "(l/some-val next) equals (l/result w (copy/with-reply! copy reply))"]]
+  (l/given [says [(= (l/some-val reply) (l/result v (copy/answer! e {:say :files? :least least}))) "only a reply that a node really sent says what its files are"]
+            is [(= (l/some-val next) (l/result w (copy/with-reply! copy reply))) "a reply that doesn't fit is ignored, and leaves no copy to speak of"]]
     (and (<= (l/int (:least copy)) (l/int (:flushed (l/deref-in v (:state e)))))
          (= next (with-those-files copy e (l/deref-in v (:state e))))
          (= (l/after w (copy/with-reply! copy reply)) w)))
@@ -407,7 +405,7 @@
 
 (l/deflemma when-it-sends-a-part
   [[v :world] [w :world] [e Engine] [of :string] [id :i64] [at :i64] [reply Reply] [copy Copy]]
-  (l/given [says [(= (l/some-val reply) (l/result v (copy/answer! e {:say :part? :of of :id id :at at}))) "(l/some-val reply) equals (l/result v (copy/answer! e {:say :part? :of of :id id :a..."]]
+  (l/given [says [(= (l/some-val reply) (l/result v (copy/answer! e {:say :part? :of of :id id :at at}))) "only a reply that a node really sent has the bytes of its file"]]
     (l/exists [bytes :string]
       (and (= bytes (l/result v (copy/part-of! e of id at)))
            (= reply {:say :part :of of :incarnation (:engine/incarnation e) :id id :at at :bytes bytes}))))
@@ -418,7 +416,7 @@
 (l/deflemma nothing-to-ask
   "When there is no question, the files were told, and no part is lacking."
   [[copy Copy]]
-  (l/given [none [(= (copy/question copy) nil) "(copy/question copy) is absent"]]
+  (l/given [none [(= (copy/question copy) nil) "a copy that still has a question isn't done"]]
     (and (not= (:told copy) nil) (= (copy/next-part copy) nil)))
   {:proof [(l/if [untold (= (:told copy) nil)]
              [(l/simp [copy/question untold] :at none)]
@@ -460,7 +458,7 @@
           (= data text))))
 
 (l/deflemma a-text-that-is-not-empty [[text :string]]
-  (l/given [some [(not= text "") "text is distinct from \"\""]]
+  (l/given [some [(not= text "") "the empty text has length 0"]]
     (< 0 (count text)))
   {:proof [(l/if [none (= (count text) 0)]
              [(l/simp :at none) (l/exact (lean/absurd none some))]
@@ -468,7 +466,7 @@
 
 (l/deflemma a-lacking-part-is-behind-what-is-here
   [[have [:map :i64 :i64]] [id Int] [at Int] [size Int] [part NextPart]]
-  (l/given [is [(= (copy/lacking have id at size) (l/some-val part)) "(copy/lacking have id at size) resolves to part"]]
+  (l/given [is [(= (copy/lacking have id at size) (l/some-val part)) "a file that is complete has no next part"]]
     (= (get have (:id part) 0) (:at part)))
   {:proof [(l/if [more (< (get have id 0) (+' at size))]
              [(l/simp [copy/lacking more] :at is)
@@ -477,7 +475,7 @@
 
 (l/deflemma the-next-part-is-behind-what-is-here
   [[have [:map :i64 :i64]] [entries [:vec :any]] [part NextPart]]
-  (l/given [is [(= (copy/first-lacking have entries) (l/some-val part)) "(copy/first-lacking have entries) resolves to part"]]
+  (l/given [is [(= (copy/first-lacking have entries) (l/some-val part)) "when all files are complete there is no next part"]]
     (= (get have (:id part) 0) (:at part)))
   {:proof [(l/simp [copy/first-lacking] :at is)
            (l/obtain [entry _ its] := (List/the-first-comes-from-one-of-them is))
@@ -487,8 +485,8 @@
   "Only the part that is lacking next is written, whatever answers come, and however late, and
   only from the incarnation of the directory that the rest is from."
   [[w :world] [copy Copy] [of :string] [incarnation [:maybe :string]] [id :i64] [at :i64] [bytes :string] [next Copy]]
-  (l/given [is [(= (l/some-val next) (l/result w (copy/with-part! copy of incarnation id at bytes))) "with-part! accepted the reply and returned next copy state"]
-            back [(l/returns? w (copy/with-part! copy of incarnation id at bytes)) "applying the part reply succeeded without disk I/O fault"]]
+  (l/given [is [(= (l/some-val next) (l/result w (copy/with-part! copy of incarnation id at bytes))) "an answer that doesn't fit is ignored, and leaves no copy to speak of"]
+            back [(l/returns? w (copy/with-part! copy of incarnation id at bytes)) "when the disk fails, there is no copy to go on with"]]
     (or (and (= next (assoc copy :told nil))
              (= (l/after w (copy/with-part! copy of incarnation id at bytes)) w))
         (and (= (:of copy) of)
@@ -602,10 +600,10 @@
   (l/given [is-right (is-right-until? worlds engines now)
             same (files-never-change-until? worlds engines now)
             empty (empty-directory? (l/deref-in (places 0) disk/disk) to)
-            its-dir [(= (:to (copies 0)) to) "(copies 0).to equals to"]
-            nothing [(empty? (:have (copies 0))) "condition (empty? (:have (copies 0))) holds"]
-            untold [(= (:told (copies 0)) nil) "(copies 0).told is absent"]
-            on [(l/forall [j :nat] (l/=> (< j n) (copies-on? worlds engines now (places j) (places (+ j 1)) (copies j) (copies (+ j 1))))) "universally quantified invariant holds for all j"]]
+            its-dir [(= (:to (copies 0)) to) "the copy writes where it was told to, and only that directory is known to be empty"]
+            nothing [(empty? (:have (copies 0))) "a copy that thinks it has bytes of a file never asks for them"]
+            untold [(= (:told (copies 0)) nil) "a list of files that the copy has from the start comes from no node that is known"]
+            on [(l/forall [j :nat] (l/=> (< j n) (copies-on? worlds engines now (places j) (places (+ j 1)) (copies j) (copies (+ j 1))))) "a copy that changes in any other way could have anything"]]
     (l/exists [text [:fn :i64 [:vec :char]]]
       (and (right-so-far? (l/deref-in (places n) disk/disk) (copies n) text)
            (comes-from? worlds engines now (copies n) text)
@@ -650,17 +648,17 @@
   [[worlds [:fn :nat :world]] [engines [:fn :nat [:maybe Engine]]] [now :nat] [copy Copy] [text [:fn :i64 [:vec :char]]]
    [t :nat] [e Engine] [written [:fn :i64 [:vec [:vec Row]]]] [saved [:vec State]]]
   (l/given [same (files-never-change-until? worlds engines now)
-            before [(<= t now) "t is at most now"]
-            runs [(= (engines t) (l/some-val e)) "(engines t) resolves to e"]
+            before [(<= t now) "nothing is known yet of what the node does later"]
+            runs [(= (engines t) (l/some-val e)) "a node that is down tells nothing"]
             engine-ok (flushing/right? (worlds t) e written saved)
             source (its-source? copy e)
             says (tells-of? copy (l/deref-in (worlds t) (:state e)))
-            none [(= (copy/next-part copy) nil) "(copy/next-part copy) is absent"]
+            none [(= (copy/next-part copy) nil) "a part that is lacking isn't here"]
             each [(l/forall [id :i64]
                    (l/=> (not= (get (:have copy) id 0) 0)
                          (l/exists [s :nat other Engine]
                            (and (<= s now) (= (engines s) (l/some-val other)) (= (:engine/incarnation other) (:incarnation copy))
-                                (has-a-file-with? (worlds s) other (:of copy) id (text id)))))) "universally quantified invariant holds for all id"]]
+                                (has-a-file-with? (worlds s) other (:of copy) id (text id)))))) "bytes from anywhere else say nothing of the files of this node"]]
     (good-files? (l/deref-in (worlds t) (:state e)) written text))
   {:proof [(l/obtain [its-dir its-inc] := source)
            (l/obtain [_ _ _ _ _ _ on-disk numbers _] := engine-ok)
@@ -806,7 +804,7 @@
   [[w :world] [copy Copy] [of :string] [incarnation [:maybe :string]] [id :i64] [at :i64] [bytes :string]]
   (l/given [wrong [(or (not= (:of copy) of)
                        (not= (copy/next-part copy) (l/some-val {:id id :at at})))
-                   "part reply comes from another directory or does not match next-part"]]
+                   "the part that is lacking next is written"]]
     (and (= (l/result w (copy/with-reply! copy {:say :part :of of :incarnation incarnation :id id :at at :bytes bytes})) nil)
          (= (l/after w (copy/with-reply! copy {:say :part :of of :incarnation incarnation :id id :at at :bytes bytes})) w)))
   {:effects #{:throw :uncaught :try}
@@ -820,8 +818,8 @@
   "When `new-dir!` returns, the destination directory it creates uses `(next-dir-number n) = (inc n)`
   — strictly above the node's active directory number, never overwriting live rows."
   [[w :world] [d DbDiskHandle] [dir :string] [n :i64]]
-  (l/given [cur [(= (l/result w (copy/number! d dir)) n) "current active directory number on disk is n"]
-            back [(l/returns? w (copy/new-dir! d dir)) "creating the new scratch directory succeeded without I/O fault"]]
+  (l/given [cur [(= (l/result w (copy/number! d dir)) n) "the new number is counted from the one that the directory has now"]
+            back [(l/returns? w (copy/new-dir! d dir)) "when the disk fails, there is no new directory"]]
     (and (= (copy/next-dir-number n) (inc n))
          (= (l/result w (copy/new-dir! d dir))
             (copy/rows-dir dir (inc n)))))
@@ -849,8 +847,8 @@
   (l/given [right (right-so-far? (l/deref-in w disk/disk) copy text)
             says (tells-of? copy state)
             good (good-files? state written text)
-            done [(= (copy/question copy) nil) "no further files or parts remain to ask the source node for"]
-            back [(l/returns? w (copy/copy-all! copy ask!)) "copy-all! completed and persisted the manifest without I/O fault"]]
+            done [(= (copy/question copy) nil) "as long as there is a question, more files come"]
+            back [(l/returns? w (copy/copy-all! copy ask!)) "when the disk fails, the directory isn't ready yet"]]
     (and (opening/left-behind? (l/deref-in (l/after w (copy/copy-all! copy ask!)) disk/disk) (:to copy) written [state])
          (= (l/result w (copy/copy-all! copy ask!)) copy)))
   {:effects #{:throw :uncaught :try}
@@ -891,10 +889,10 @@
   whose byte length equals `(+ at size)`, `copy/lacking` returns `nil` (zero bytes transferred);
   when partial (`n < at + size`), `copy/lacking` resumes from byte `n`."
   [[id :i64] [at :i64] [size :i64] [n :i64]]
-  (l/given [nonneg-at [(<= 0 at) "SST index offset at is non-negative"]
-            nonneg-size [(<= 0 size) "SST index block byte size is non-negative"]
-            fits-sum [(<= (+ at size) 9223372036854775807) "total SST file length (+ at size) fits in signed 64-bit integer"]
-            nonneg-n [(<= 0 n) "already-present file byte count n is non-negative"]]
+  (l/given [nonneg-at [(<= 0 at) "a file whose index begins before its start can't be"]
+            nonneg-size [(<= 0 size) "the length is where the index begins and its size, and a negative size would make the file end before that"]
+            fits-sum [(<= (+ at size) 9223372036854775807) "a length past 64 bits wraps around, and a short file would look complete"]
+            nonneg-n [(<= 0 n) "the copy goes on from byte `n`, and there is none before byte 0"]]
     (and (= (copy/lacking {id (+' at size)} id at size) nil)
          (l/=> (< n (+' at size))
                (= (copy/lacking {id n} id at size) (l/some-val {:id id :at n})))))
@@ -938,7 +936,7 @@
    [saved-inc [:maybe :string]] [inc [:maybe :string]]]
   (l/given [mismatch [(or (= saved-of nil) (= of nil) (not= saved-of of)
                           (= saved-inc nil) (= inc nil) (not= saved-inc inc))
-                      "saved backup source directory or unique incarnation token is absent or differs from live source"]]
+                      "files from the same source are kept and not sent again"]]
     (= (l/result w (backup/existing-run-bytes d dir runs saved-of of saved-inc inc)) {}))
   {:effects #{:throw :uncaught :try}
    :proof [(l/have hfalse (= (backup/same-source? saved-of of saved-inc inc) false)
@@ -982,11 +980,11 @@
   `(saved-source-val of inc)` and both disk reads succeed, `backup/read-saved-source` returns
   `(saved-source-val of inc)` cleanly."
   [[w :world] [dh DbDiskHandle] [dir :string] [of :string] [inc :string] [raw :string]]
-  (l/given [has [(= (disk/contents (:files (l/deref-in w disk/disk)) (backup/source-path dir)) (l/some-val (vec raw))) "(disk/contents (:files (l/deref-in w disk/disk)) (backup/... resolves to (vec raw)"]
-            ok1 [(= (:works (disk/next-fate (l/deref-in w disk/disk))) true) "(disk/next-fate (l/deref-in w disk/disk)).works holds"]
-            ok2 [(= (:works (disk/next-fate (disk/later (l/deref-in w disk/disk)))) true) "(disk/next-fate (disk/later (l/deref-in w disk/disk))).works holds"]
-            hpos [(< 0 (count raw)) "length of raw is strictly positive"]
-            hdec [(= (bin/decode-frame-checked raw) {:ok true :val (saved-source-val of inc)}) "(bin/decode-frame-checked raw) equals {:ok true :val (saved-source-val of inc)}"]]
+  (l/given [has [(= (disk/contents (:files (l/deref-in w disk/disk)) (backup/source-path dir)) (l/some-val (vec raw))) "a note with other bytes says something else"]
+            ok1 [(= (:works (disk/next-fate (l/deref-in w disk/disk))) true) "the first read can fail, and then nothing is known"]
+            ok2 [(= (:works (disk/next-fate (disk/later (l/deref-in w disk/disk)))) true) "the second read can fail, and then nothing is known"]
+            hpos [(< 0 (count raw)) "an empty file counts as no note at all"]
+            hdec [(= (bin/decode-frame-checked raw) {:ok true :val (saved-source-val of inc)}) "a note that can't be read counts as no note at all"]]
     (and (l/returns? w (backup/read-saved-source dh dir))
          (= (l/result w (backup/read-saved-source dh dir)) (saved-source-val of inc))))
   {:effects #{:throw :uncaught :try}
@@ -1009,11 +1007,11 @@
             its-dir (disk/in-dir? (durable/parent-dir (backup/source-path dir)) (l/deref-in w disk/disk))
             saved (bytes/saved? (saved-source-val of inc))
             written [(l/returns? w (backup/write-saved-source! dh dir (l/some-val of) (l/some-val inc)))
-                     "writing backup.source completed without disk I/O fault"]
+                     "when the disk fails, the old note can still be there"]
             read-ok1 [(= (:works (disk/next-fate (l/deref-in (l/after w (backup/write-saved-source! dh dir (l/some-val of) (l/some-val inc))) disk/disk))) true)
-                      "disk fate for file-exists? check succeeds"]
+                      "the first read can fail, and then nothing is known"]
             read-ok2 [(= (:works (disk/next-fate (disk/later (l/deref-in (l/after w (backup/write-saved-source! dh dir (l/some-val of) (l/some-val inc))) disk/disk)))) true)
-                      "disk fate for read-file succeeds"]]
+                      "the second read can fail, and then nothing is known"]]
     (l/let [w1 (l/after w (backup/write-saved-source! dh dir (l/some-val of) (l/some-val inc)))]
       (and (l/returns? w1 (backup/read-saved-source dh dir))
            (= (l/result w1 (backup/read-saved-source dh dir)) (saved-source-val of inc)))))
@@ -1097,7 +1095,7 @@
 
 (l/deflemma a-name-that-is-gone-is-gone-for-good
   [[d Disk] [name :string]]
-  (l/given [gone [(= (List/lookup name (disk/names (:files d))) l/none-val) "no file has the name now"]]
+  (l/given [gone [(= (List/lookup name (disk/names (:files d))) l/none-val) "a name that is still there has its file after a power loss too"]]
     (disk/here? d name [l/none-val]))
   {:proof [(l/intro dir in-dirs)
            (l/have is := (Iff/mp List/mem-singleton in-dirs))
@@ -1110,7 +1108,7 @@
   that nobody writes files from elsewhere beside a note that speaks for others."
   [[w :world] [dh DbDiskHandle] [dir :string]]
   (l/given [its-own (disk/in-dir? dir (l/deref-in w disk/disk))
-            back [(l/returns? w (backup/forget-source! dh dir)) "it says that it is done"]]
+            back [(l/returns? w (backup/forget-source! dh dir)) "when a file can't be deleted, it throws, and the note is still there"]]
     (l/exists [e Disk]
       (and (= (l/after w (backup/forget-source! dh dir)) (l/reset-in w disk/disk e))
            (disk/on-disk? e (backup/source-path dir) [l/none-val])
@@ -1146,7 +1144,7 @@
   "Before files come into a directory, its note is read. Unless it names the same incarnation of
   the same directory, `forget-source!` has to be done with it first."
   [[w :world] [dh DbDiskHandle] [dir :string] [of [:maybe :string]] [inc [:maybe :string]]]
-  (l/given [read [(l/returns? w (backup/read-saved-source dh dir)) "the note can be read, or there is none"]]
+  (l/given [read [(l/returns? w (backup/read-saved-source dh dir)) "when the note can't be read, it throws, and nothing was decided"]]
     (l/let [note (l/result w (backup/read-saved-source dh dir))
             then (l/after w (backup/read-saved-source dh dir))]
       (if (backup/same-source? (:of note) of (:incarnation note) inc)

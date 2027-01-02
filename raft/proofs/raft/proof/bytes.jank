@@ -7,12 +7,13 @@
             [raft.bin :as bin]
             [lean.and :as And]
             [lean.char :as Char]
-            [lean.core :as lean]
+            [lean.core :as lean :refer [absurd]]
             [lean.eq :as Eq]
             [lean.iff :as Iff]
             [lean.int :as Int]
             [lean.list :as List]
             [lean.nat :as Nat]
+            [lean.or :as Or]
             [lean.string :as String]
             [lean.uint32 :as UInt32]))
 
@@ -97,11 +98,16 @@
 (l/defstruct-model Decoded [[:ok :bool] [:val :any]])
 
 (l/defschema raft.bin/magic [] :i64)
-(l/defschema raft.bin/version [] :i64)
+(l/defschema raft.bin/version [[body :string]] :nat)
 (l/defschema raft.bin/max-levels [] :nat)
 (l/defschema raft.bin/byte-at [[raw :string] [i :i64]] :i64)
 (l/defschema raft.bin/slice [[raw :string] [off :i64] [n :i64]] :string)
 (l/defschema raft.bin/crc32 [[raw :string] [off :i64] [n :i64]] :i64)
+(l/defschema raft.bin/checksum [[raw :string] [off :i64] [n :i64]] :i64)
+(l/defschema raft.bin/zero-until? [[raw :string] [from :i64] [to :i64]] :bool)
+(l/defrecursion-fuel raft.bin/zero-until? (inc (count raw)))
+(l/defschema raft.bin/empty-stretch? [[raw :string] [off :i64]] :bool)
+(l/defrecursion-fuel raft.bin/empty-stretch? (inc (count raw)))
 (l/defschema raft.bin/byte-str [[b :i64]] :string)
 (l/defschema raft.bin/pack-u32 [[b0 :i64] [b1 :i64] [b2 :i64] [b3 :i64]] :i64)
 (l/defschema raft.bin/u32-b0 [[v :i64]] :i64)
@@ -172,13 +178,14 @@
 (l/defschema raft.bin/decode-from [[raw :string] [off :i64] [end :i64]] Decoded)
 (l/defschema raft.bin/decode-frame-checked [[raw :string]] Decoded)
 (l/defschema raft.bin/decode-frame [[raw :string]] :any)
+(l/defschema raft.bin/may-say? [[raw :string] [token [:maybe :string]]] :bool)
+(l/defschema raft.bin/decode-frame-from [[raw :string] [token [:maybe :string]]] :any)
 (l/defstruct-model Scanned [[:records [:vec :any]] [:end :i64] [:torn? :bool]])
 (l/defschema raft.bin/frame-from? [[raw :string] [off :i64]] :bool)
 (l/defrecursion-fuel raft.bin/frame-from? (inc (count raw)))
-(l/defschema raft.bin/zero-until? [[raw :string] [from :i64] [to :i64]] :bool)
-(l/defrecursion-fuel raft.bin/zero-until? (inc (count raw)))
 (l/defschema raft.bin/unwritten-sector? [[raw :string] [off :i64] [end :i64]] :bool)
 (l/defrecursion-fuel raft.bin/unwritten-sector? (inc (count raw)))
+(l/defschema raft.bin/unwritten-head? [[raw :string] [off :i64]] :bool)
 (l/defschema raft.bin/torn? [[raw :string] [off :i64]] :bool)
 (l/defschema raft.bin/scan-from [[raw :string] [off :i64] [records [:vec :any]]] Scanned)
 (l/defrecursion-fuel raft.bin/scan-from (inc (count raw)))
@@ -255,7 +262,7 @@
   "Byte `i` of what is at `p`."
   [[raw :string] [p :nat] [s :string] [i :nat]]
   (l/given [here (at? raw p s)
-            inside [(< i (count s)) "i is strictly less than length of s"]]
+            inside [(< i (count s)) "past the end of `s` comes something else"]]
     (= (bin/byte-at raw (+ p i)) (int (nth (vec s) i))))
   {:proof [(l/have fits := (And/left here))
            (l/have both := (at-as-lists raw p s here))
@@ -317,8 +324,9 @@
   {:proof [(l/obtain [b0 b1 b2 b3] := (the-pieces-of-a-u32 n fits))
            (l/simp :only [bin/u32-bytes b0 b1 b2 b3])
            (l/simp [four-bytes byte-str l/jank-mod Int/floor-mod-is-mod])
-           (l/congr 2)
-           l/omega]})
+           (l/refine [?_ ?_ ?_ ?_])
+           (l/all-goals (l/congr 1))
+           (l/all-goals l/omega)]})
 
 (l/deflemma a-u32-takes-4
   [[n :nat]]
@@ -431,7 +439,7 @@
 
 (l/deflemma what-holds-of-each-pair
   [[m [:map :any :any]] [ok [:fn :any :bool]]]
-  (l/given [each [(l/forall [k :any x :any] (l/=> (l/in? [k x] m) (and (= (ok k) true) (= (ok x) true)))) "universally quantified invariant holds for all k"]]
+  (l/given [each [(l/forall [k :any x :any] (l/=> (l/in? [k x] m) (and (= (ok k) true) (= (ok x) true)))) "a map is written as its keys and values, one after the other, and one bad value is enough"]]
     (l/forall [v :in (map-items m)] (= (ok v) true)))
   {:proof [(l/rw [the-items-of-a-map])
            (l/intro v v-in)
@@ -458,7 +466,7 @@
 
 (l/deflemma a-map-is-written
   [[m [:map :any :any]] [levels :nat]]
-  (l/given [itself [(= (into {} m) m) "(into {} m) equals m"]]
+  (l/given [itself [(= (into {} m) m) "jank takes a map for what is left once each key is there only once"]]
     (= (bin/value-bytes m (inc levels))
        (str (bin/items-bytes 7 (count (map-items m))) (bytes-of-all (map-items m) levels))))
   {:proof [(l/obtain [long same] := (a-maps-values-in-turn m levels))
@@ -519,7 +527,7 @@
            (l/have ends-in (not (< (- (l/int (count raw)) (l/int p)) (l/int (count s)))) :by [l/omega])
            (l/simp :only [from-0 some-long starts-in ends-in lean/ite-false])
            (l/have to (= (Int/toNat (+ (l/int p) (l/int (count s)))) (+ p (count s))) :by [l/omega])
-           (l/rw [to Int/nat-as-int-and-back])
+           (l/rw [l/position-of-a-count l/position-of-a-sum])
            (l/exact is-s)]})
 
 (l/deflemma text-is-read-back
@@ -568,7 +576,7 @@
 
 (l/deflemma encodable-needs-a-level
   [[v :any] [levels :nat]]
-  (l/given [ok [(bin/encodable? v levels) "condition (bin/encodable? v levels) holds"]]
+  (l/given [ok [(bin/encodable? v levels) "with no levels left nothing can be written"]]
     (l/exists [k :nat] (= levels (inc k))))
   {:proof [(l/cases levels
              0       [(l/rw [(l/unfold-eq bin/encodable? v 0)] :at ok)
@@ -590,7 +598,7 @@
 
 (l/deflemma as-many-bytes-as-values
   [[vs [:vec :any]] [levels :nat]]
-  (l/given [each [(l/forall [v :in vs] (bin/encodable? v levels)) "every v in vs satisfies (bin/encodable? v levels)"]]
+  (l/given [each [(l/forall [v :in vs] (bin/encodable? v levels)) "a value that can't be written has no bytes"]]
     (<= (count vs) (count (bytes-of-all vs levels))))
   {:proof [(l/induction vs :ih ih
              []         l/simp
@@ -606,7 +614,7 @@
   (l/given [one [(l/forall [v :in vs]
                   (l/forall [p :nat]
                     (l/implies (at? raw p (bin/value-bytes v levels))
-                               (= (read-one p) {:val v :end (+ p (count (bin/value-bytes v levels)))})))) "every v in vs satisfies (l/forall [p :nat] (l/implies (at? raw p (bin/value-bytes..."]
+                               (= (read-one p) {:val v :end (+ p (count (bin/value-bytes v levels)))})))) "each value has to be read back by itself, or those behind it are looked for at the wrong place"]
             here (at? raw p (bytes-of-all vs levels))]
     (= (bin/read-many read-one (count vs) before p)
        {:vals (into before vs) :end (+ p (count (bytes-of-all vs levels)))}))
@@ -628,7 +636,7 @@
 
 (l/deflemma a-new-key-goes-at-the-end
   [[before [:map :any :any]] [k :any] [x :any]]
-  (l/given [new [(lacks? before k) "map before does not already contain key k"]]
+  (l/given [new [(lacks? before k) "a key that is there keeps its place, and only its value changes"]]
     (= (assoc before k x) (concat before [[k x]])))
   {:proof [(l/induction before :ih ih
              []         l/rfl
@@ -641,8 +649,8 @@
 
 (l/deflemma each-key-stays
   [[m [:map :any :any]] [before [:map :any :any]]]
-  (l/given [once [(no-key-twice? m) "condition (no-key-twice? m) holds"]
-            new [(l/forall [pair :in m] (lacks? before (first pair))) "every pair in m satisfies (lacks? before (first pair))"]]
+  (l/given [once [(no-key-twice? m) "a key that is there twice is kept only once"]
+            new [(l/forall [pair :in m] (lacks? before (first pair))) "a key that is there keeps its place, and only its value changes"]]
     (= (into before m) (concat before m)))
   {:proof [(l/induction m :generalizing [before] :ih ih
              []         [(l/simp [into])]
@@ -661,7 +669,7 @@
 
 (l/deflemma a-map-is-itself
   [[m [:map :any :any]]]
-  (l/given [once [(no-key-twice? m) "condition (no-key-twice? m) holds"]]
+  (l/given [once [(no-key-twice? m) "a key that is there twice is kept only once"]]
     (= (into {} m) m))
   {:proof [(l/rw [(each-key-stays m [] once (by (l/simp [lacks?])))])
            l/simp]})
@@ -669,8 +677,8 @@
 (l/deflemma a-map-comes-back
   "From its keys and values in turn, as long as none of its keys is there twice."
   [[m [:map :any :any]] [before [:map :any :any]]]
-  (l/given [once [(no-key-twice? m) "condition (no-key-twice? m) holds"]
-            new [(l/forall [pair :in m] (lacks? before (first pair))) "every pair in m satisfies (lacks? before (first pair))"]]
+  (l/given [once [(no-key-twice? m) "a key that is there twice is kept only once"]
+            new [(l/forall [pair :in m] (lacks? before (first pair))) "a key that is there keeps its place, and only its value changes"]]
     (= (bin/items-map before (map-items m)) (concat before m)))
   {:proof [(l/rw [the-items-of-a-map])
            (l/induction m :generalizing [before] :ih ih
@@ -694,13 +702,13 @@
 (l/deflemma items-are-read-back
   [[raw :string] [p :nat] [levels :nat] [t :nat] [vs [:vec :any]]]
   (l/given [small (fits-i32-len? raw)
-            kind [(or (= t 6) (= t 7)) "at least one case holds: (= t 6) or (= t 7)"]
-            each [(l/forall [v :in vs] (bin/encodable? v levels)) "every v in vs satisfies (bin/encodable? v levels)"]
+            kind [(or (= t 6) (= t 7)) "6 stands for a vector and 7 for a map, and other numbers are other kinds"]
+            each [(l/forall [v :in vs] (bin/encodable? v levels)) "a value that can't be written has no bytes"]
             one [(l/forall [v :in vs]
                   (l/forall [q :nat]
                     (l/implies (at? raw q (bin/value-bytes v levels))
                                (= (bin/read-value raw q levels)
-                                  {:val v :end (+ q (count (bin/value-bytes v levels)))})))) "every v in vs satisfies (l/forall [q :nat] (l/implies (at? raw q (bin/value-bytes..."]
+                                  {:val v :end (+ q (count (bin/value-bytes v levels)))})))) "each value has to be read back by itself, or those behind it are looked for at the wrong place"]
             here (at? raw p (str (bin/items-bytes t (count vs)) (bytes-of-all vs levels)))]
     (and (l/implies (= t 6)
                     (= (bin/read-value raw p (inc levels))
@@ -754,7 +762,7 @@
   "Where the bytes of a value are, `read-value` gives that value, and the position after it."
   [[raw :string] [v :any] [levels :nat] [p :nat]]
   (l/given [small (fits-i32-len? raw)
-            encodable [(bin/encodable? v levels) "value is within raft.bin's encodable type and nesting depth"]
+            encodable [(bin/encodable? v levels) "raft.bin can write only some kinds of values, and only 33 levels deep"]
             real (real-value? v levels)
             here (at? raw p (bin/value-bytes v levels))]
     (= (bin/read-value raw p levels)
@@ -862,7 +870,7 @@
 
 (l/deflemma a-crc-bit-keeps-32-bits
   [[crc :i64]]
-  (l/given [fits [(<= 0 crc 4294967295) "crc lies in [0, 4294967295]"]]
+  (l/given [fits [(<= 0 crc 4294967295) "a step only shifts and mixes the bits that are there, so higher ones would stay"]]
     (<= 0 (crc-bit crc) 4294967295))
   {:proof [(l/have half (<= 0 (quot crc 2) 4294967295)
              :by [(l/simp :only [quot (Int/quot-of-nonnegative (And/left fits))]) l/omega])
@@ -873,7 +881,7 @@
 
 (l/deflemma a-crc-byte-keeps-32-bits
   [[crc :i64] [c :char]]
-  (l/given [fits [(<= 0 crc 4294967295) "crc lies in [0, 4294967295]"]]
+  (l/given [fits [(<= 0 crc 4294967295) "a step only shifts and mixes the bits that are there, so higher ones would stay"]]
     (<= 0 (crc-byte crc c) 4294967295))
   {:proof [(l/have code (<= (int c) 4294967295)
              :by [(l/have below (< (Char/toNat c) 4294967296) :by [(l/exact (UInt32/toNat-lt _))])
@@ -915,14 +923,37 @@
            (l/simp :only [crc-of])
            (l/exact (l/xor-u32 _ _ (by l/omega) (by l/omega) (And/left all) (And/right all)))]})
 
-(l/deflemma the-crc-of-what-is-there
+(defn sum-of
+  "The checksum of `bytes`: their CRC-32, made odd."
+  [bytes]
+  (let [crc (crc-of bytes)]
+    (if (= 0 (mod crc 2)) (inc crc) crc)))
+(l/defschema sum-of [[bytes :string]] :i64)
+
+(l/deflemma a-sum-has-32-bits
+  [[bytes :string]]
+  (<= 0 (sum-of bytes) 4294967295)
+  {:proof [(l/have crc := (a-crc-has-32-bits bytes))
+           (l/simp [sum-of mod Int/fmod-eq-emod])
+           l/split
+           (l/all-goals l/omega)]})
+
+(l/deflemma a-sum-is-odd
+  [[bytes :string]]
+  (= (mod (sum-of bytes) 2) 1)
+  {:proof [(l/have crc := (a-crc-has-32-bits bytes))
+           (l/simp [sum-of mod Int/fmod-eq-emod])
+           l/split
+           (l/all-goals l/omega)]})
+
+(l/deflemma the-sum-of-what-is-there
   [[raw :string] [p :nat] [s :string]]
   (l/given [small (fits-i32-len? raw)
             here (at? raw p s)]
-    (= (bin/crc32 raw p (count s)) (crc-of s)))
+    (= (bin/checksum raw p (count s)) (sum-of s)))
   {:proof [(l/have it := (a-slice-is-read-back raw p s small here))
            (l/simp :only [bin/slice] :at it)
-           (l/simp :only [bin/crc32 crc32-slice it])]})
+           (l/simp :only [bin/checksum sum-of bin/crc32 crc32-slice it])]})
 
 (l/deflemma all-is-there
   [[s :string]]
@@ -932,38 +963,45 @@
            (l/simp [subs])
            (l/rw [(<- String/length-toList) List/take-length])]})
 
-(l/deflemma the-crc-of-all
+(l/deflemma the-sum-of-all
   [[s :string]]
   (l/given [small (fits-i32-len? s)]
-    (= (bin/crc32 s 0 (count s)) (crc-of s)))
-  {:proof [(l/exact (the-crc-of-what-is-there s 0 s small (all-is-there s)))]})
+    (= (bin/checksum s 0 (count s)) (sum-of s)))
+  {:proof [(l/exact (the-sum-of-what-is-there s 0 s small (all-is-there s)))]})
 
-(defn head [n]
-  (str (bin/u32-bytes (bin/magic)) (bin/byte-str (bin/version)) (bin/u32-bytes n)))
-(l/defschema head [[n :i64]] :string)
+(defn head
+  "How a frame begins: what it has before the checksum of its head."
+  [v n]
+  (str (bin/u32-bytes (bin/magic)) (bin/byte-str v) (bin/u32-bytes n)))
+(l/defschema head [[v :i64] [n :i64]] :string)
+
+(l/deflemma a-version-is-4-or-5
+  [[body :string]]
+  (or (= (bin/version body) 4) (= (bin/version body) 5))
+  {:proof [(l/simp [bin/version])]})
 
 (l/deflemma a-head-takes-9
-  [[n :nat]]
+  [[v :nat] [n :nat]]
   (l/given [fits (fits-u32? n)]
-    (= (count (head n)) 9))
+    (= (count (head v n)) 9))
   {:proof [(l/have magic-4 := (a-u32-takes-4 1380009556 (by l/omega)))
-           (l/have version-1 := (a-byte-takes-1 3))
+           (l/have version-1 := (a-byte-takes-1 v))
            (l/have n-4 := (a-u32-takes-4 n fits))
-           (l/simp :only [head bin/magic bin/version String/length-append])
+           (l/simp :only [head bin/magic String/length-append])
            (l/simp :at [magic-4 version-1 n-4])
            (l/simp [magic-4 version-1 n-4])]})
 
 (l/deflemma a-frame-is
   [[body :string]]
-  (l/given [fits [(<= (count body) 2147483630) "length of body is at most 2147483630"]]
+  (l/given [fits [(<= (count body) 2147483630) "the length of a frame is written in 4 bytes and read as a 32-bit number, and `encode-frame` refuses a longer one"]]
     (= (bin/frame body)
-       (str (head (count body))
-            (bin/u32-bytes (crc-of (head (count body))))
+       (str (head (bin/version body) (count body))
+            (bin/u32-bytes (sum-of (head (bin/version body) (count body))))
             body
-            (bin/u32-bytes (crc-of body)))))
-  {:proof [(l/have nine := (a-head-takes-9 (count body) (by l/omega)))
-           (l/have of-head := (the-crc-of-all (head (count body)) (by l/omega)))
-           (l/have of-body := (the-crc-of-all body (by l/omega)))
+            (bin/u32-bytes (sum-of body)))))
+  {:proof [(l/have nine := (a-head-takes-9 (bin/version body) (count body) (by l/omega)))
+           (l/have of-head := (the-sum-of-all (head (bin/version body) (count body)) (by l/omega)))
+           (l/have of-body := (the-sum-of-all body (by l/omega)))
            (l/rw [nine] :at of-head)
            (l/simp [head] :at of-head)
            (l/simp [bin/frame head of-head of-body])]})
@@ -971,8 +1009,8 @@
 (l/deflemma positions-in-a-head
   "They are small enough to be added up as jank does it."
   [[p :nat] [total :nat]]
-  (l/given [small [(< total 2147483648) "total fits within signed 32-bit bounds"]
-            inside [(<= (+ p 13) total) "p + 13 is at most total"]]
+  (l/given [small [(< total 2147483648) "jank adds 64-bit numbers, and near their end the sum would wrap around"]
+            inside [(<= (+ p 13) total) "a place past the end of the file can be any number"]]
     (and (= (l/jank-add (l/int p) 4) (+ (l/int p) 4))
          (= (l/jank-add (l/int p) 5) (+ (l/int p) 5))
          (= (l/jank-add (l/int p) 9) (+ (l/int p) 9))
@@ -986,16 +1024,18 @@
            (l/all-goals l/omega)]})
 
 (l/deflemma a-head-is-read-back
-  [[raw :string] [p :nat] [n :nat]]
+  [[raw :string] [p :nat] [v :nat] [n :nat]]
   (l/given [small (fits-i32-len? raw)
-            fits [(<= n 2147483630) "n is at most 2147483630"]
-            here (at? raw p (str (head n) (bin/u32-bytes (crc-of (head n)))))]
+            known [(or (= v 4) (= v 5)) "a frame of another version is refused"]
+            fits [(<= n 2147483630) "the length of a frame is written in 4 bytes and read as a 32-bit number, and `encode-frame` refuses a longer one"]
+            here (at? raw p (str (head v n) (bin/u32-bytes (sum-of (head v n)))))]
     (and (= (bin/head-ok? raw p) true)
          (= (bin/u32-at raw (+ (l/int p) 5)) (l/int n))
-         (= (bin/frame-size raw p) (+ 17 (l/int n)))))
+         (= (bin/frame-size raw p) (+ 17 (l/int n)))
+         (= (bin/byte-at raw (+ (l/int p) 4)) (l/int v))))
   {:proof [(l/have n-small (<= n 4294967295) :by [l/omega])
-           (l/have nine := (a-head-takes-9 n n-small))
-           (l/have in-32 := (a-crc-has-32-bits (head n)))
+           (l/have nine := (a-head-takes-9 v n n-small))
+           (l/have in-32 := (a-sum-has-32-bits (head v n)))
            (l/obtain [c is-c] := (Int/nonnegative-is-a-nat (And/left in-32)))
            (l/have c-small (<= c 4294967295) :by [l/omega])
            (l/rw [is-c] :at here)
@@ -1005,30 +1045,31 @@
            (l/obtain [to-4 to-5 to-9 to-13 left at-5 room] := (positions-in-a-head p (count raw) small (by l/omega)))
            (l/have size := (l/add-of-fits 17 (l/int n) (by l/omega)))
            (l/obtain [at-head at-9] := (at-one-after-the-other raw p _ _ here))
-           (l/have head-crc := (the-crc-of-what-is-there raw p _ small at-head))
+           (l/have head-crc := (the-sum-of-what-is-there raw p _ small at-head))
            (l/rw [nine] :at [at-9 head-crc])
            (l/have read-c := (a-u32-is-read-back raw _ c small c-small at-9))
            (l/have fits-int (<= (l/int n) 2147483630) :by [l/omega])
-           (l/simp :only [head bin/magic bin/version String/append-assoc Int/nat-sum-as-int Int/nat-literal-as-int]
+           (l/simp :only [head bin/magic String/append-assoc Int/nat-sum-as-int Int/nat-literal-as-int]
                    :at [at-head head-crc read-c is-c])
            (l/obtain [at-magic at-4] := (at-one-after-the-other raw p _ _ at-head))
            (l/have read-magic := (a-u32-is-read-back raw p 1380009556 small (by l/omega) at-magic))
            (l/have magic-4 := (a-u32-takes-4 1380009556 (by l/omega)))
            (l/simp :only [Int/nat-literal-as-int] :at [read-magic magic-4])
            (l/rw [magic-4] :at at-4)
-           (l/obtain [read-version at-n] := (the-kind-and-the-rest raw (+ p 4) 3 _ (by l/omega) at-4))
+           (l/obtain [read-version at-n] := (the-kind-and-the-rest raw (+ p 4) v _ (by l/omega) at-4))
            (l/have read-n := (a-u32-is-read-back raw _ n small n-small at-n))
            (l/simp :only [Int/nat-sum-as-int Int/nat-literal-as-int] :at [read-version read-n])
            (l/rw [at-5] :at read-n)
-           (l/refine [?_ read-n ?_])
-           [(l/simp [bin/head-ok? bin/magic bin/version bin/max-bytes to-4 to-5 to-9 left room fits-int
-                     read-magic read-version read-n read-c head-crc is-c])]
+           (l/have known-i (and (<= 4 (l/int v)) (<= (l/int v) 5)) :by [l/omega])
+           (l/refine [?_ read-n ?_ read-version])
+           [(l/simp [bin/head-ok? bin/magic bin/max-bytes to-4 to-5 to-9 left room fits-int
+                     read-magic read-version known-i read-n read-c head-crc is-c])]
            [(l/simp [bin/frame-size to-5 read-n size])]]})
 
 (l/deflemma positions-in-a-frame
   [[p :nat] [n :nat] [total :nat]]
-  (l/given [small [(< total 2147483648) "total fits within signed 32-bit bounds"]
-            inside [(<= (+ p (+ 17 n)) total) "p + 17 + n is at most total"]]
+  (l/given [small [(< total 2147483648) "jank adds 64-bit numbers, and near their end the sum would wrap around"]
+            inside [(<= (+ p (+ 17 n)) total) "a place past the end of the file can be any number"]]
     (and (= (l/jank-add (l/int p) 5) (+ (l/int p) 5))
          (= (l/jank-add (l/int p) 13) (+ (l/int p) 13))
          (= (l/jank-add (+ (l/int p) 13) (l/int n)) (+ (+ (l/int p) 13) (l/int n)))
@@ -1042,12 +1083,12 @@
 
 (l/deflemma count-of-a-frame
   [[body :string]]
-  (l/given [fits [(<= (count body) 2147483630) "length of body is at most 2147483630"]]
+  (l/given [fits [(<= (count body) 2147483630) "the length of a frame is written in 4 bytes and read as a 32-bit number, and `encode-frame` refuses a longer one"]]
     (= (count (bin/frame body)) (+ 17 (count body))))
   {:proof [(l/have n-small (<= (count body) 4294967295) :by [l/omega])
-           (l/have nine := (a-head-takes-9 (count body) n-small))
-           (l/have in-32-1 := (a-crc-has-32-bits (head (count body))))
-           (l/have in-32-2 := (a-crc-has-32-bits body))
+           (l/have nine := (a-head-takes-9 (bin/version body) (count body) n-small))
+           (l/have in-32-1 := (a-sum-has-32-bits (head (bin/version body) (count body))))
+           (l/have in-32-2 := (a-sum-has-32-bits body))
            (l/obtain [c1 is-c1] := (Int/nonnegative-is-a-nat (And/left in-32-1)))
            (l/obtain [c2 is-c2] := (Int/nonnegative-is-a-nat (And/left in-32-2)))
            (l/have c1-4 := (a-u32-takes-4 c1 (by l/omega)))
@@ -1059,16 +1100,16 @@
 (l/deflemma a-frame-is-read-back
   [[raw :string] [p :nat] [body :string]]
   (l/given [small (fits-i32-len? raw)
-            fits [(<= (count body) 2147483630) "length of body is at most 2147483630"]
+            fits [(<= (count body) 2147483630) "the length of a frame is written in 4 bytes and read as a 32-bit number, and `encode-frame` refuses a longer one"]
             here (at? raw p (bin/frame body))]
     (and (= (bin/frame-end raw p) (+ p (count (bin/frame body))))
          (at? raw (+ p 13) body)
          (= (count (bin/frame body)) (+ 17 (count body)))))
   {:proof [(l/have n-small (<= (count body) 4294967295) :by [l/omega])
-           (l/have nine := (a-head-takes-9 (count body) n-small))
+           (l/have nine := (a-head-takes-9 (bin/version body) (count body) n-small))
            (l/have is := (a-frame-is body fits))
-           (l/have in-32-1 := (a-crc-has-32-bits (head (count body))))
-           (l/have in-32-2 := (a-crc-has-32-bits body))
+           (l/have in-32-1 := (a-sum-has-32-bits (head (bin/version body) (count body))))
+           (l/have in-32-2 := (a-sum-has-32-bits body))
            (l/obtain [c1 is-c1] := (Int/nonnegative-is-a-nat (And/left in-32-1)))
            (l/obtain [c2 is-c2] := (Int/nonnegative-is-a-nat (And/left in-32-2)))
            (l/have small-1 (<= c1 4294967295) :by [l/omega])
@@ -1081,12 +1122,12 @@
            (l/obtain [to-5 to-13 to-crc to-end left room] := (positions-in-a-frame p (count body) (count raw) small end))
            (l/rw [is String/append-assoc] :at here)
            (l/obtain [at-head at-13] := (at-one-after-the-other raw p _ _ here))
-           (l/obtain [head-fine read-n size] := (a-head-is-read-back raw p (count body) small fits at-head))
-           (l/have thirteen (= (count (str (head (count body)) (bin/u32-bytes (crc-of (head (count body)))))) 13)
+           (l/obtain [head-fine read-n size _] := (a-head-is-read-back raw p _ (count body) small (a-version-is-4-or-5 body) fits at-head))
+           (l/have thirteen (= (count (str (head (bin/version body) (count body)) (bin/u32-bytes (sum-of (head (bin/version body) (count body)))))) 13)
              :by [(l/rw [is-c1]) (l/simp :only [String/length-append nine c1-4])])
            (l/rw [thirteen] :at at-13)
            (l/obtain [at-body at-c2] := (at-one-after-the-other raw (+ p 13) _ _ at-13))
-           (l/have body-crc := (the-crc-of-what-is-there raw _ _ small at-body))
+           (l/have body-crc := (the-sum-of-what-is-there raw _ _ small at-body))
            (l/rw [is-c2] :at at-c2)
            (l/have read-c2 := (a-u32-is-read-back raw _ c2 small small-2 at-c2))
            (l/simp :only [Int/nat-sum-as-int Int/nat-literal-as-int] :at [body-crc read-c2])
@@ -1098,9 +1139,9 @@
   "Wherever it is in a file or a stream."
   [[raw :string] [p :nat] [v :any]]
   (l/given [small (fits-i32-len? raw)
-            encodable [(bin/encodable? v (bin/max-levels)) "value is within raft.bin's encodable type and nesting depth"]
+            encodable [(bin/encodable? v (bin/max-levels)) "raft.bin can write only some kinds of values, and only 33 levels deep"]
             real (real-value? v (bin/max-levels))
-            fits [(<= (count (bin/body-bytes v)) 2147483630) "body length fits inside raft.bin's 2^31 - 18 max frame body size"]
+            fits [(<= (count (bin/body-bytes v)) 2147483630) "the length of a frame is written in 4 bytes and read as a 32-bit number, and `encode-frame` refuses a longer one"]
             here (at? raw p (bin/frame (bin/body-bytes v)))]
     (and (= (bin/frame-end raw p) (+ p (count (bin/frame (bin/body-bytes v)))))
          (= (bin/decode-from raw p (+ p (count (bin/frame (bin/body-bytes v)))))
@@ -1124,7 +1165,7 @@
   every value that it takes."
   [[v :any]]
   (l/given [real (real-value? v (bin/max-levels))
-            taken [(l/exception-is-ok (bin/encode-frame v)) "encode-frame succeeded without throwing on an oversized or unencodable value"]]
+            taken [(l/exception-is-ok (bin/encode-frame v)) "a value that raft.bin can't write gives an error, and no frame"]]
     (= (bin/decode-frame-checked (l/exception-value (bin/encode-frame v) ""))
        {:ok true :val v}))
   {:effects #{:throw :uncaught}
@@ -1141,6 +1182,94 @@
                  (l/simp :at size)
                  l/omega])]
              [(l/simp [bin/encode-frame encodable] :at taken)])]})
+
+;; ---------------------------------------------------------------------------
+;; Who has the token
+;; ---------------------------------------------------------------------------
+
+(l/defprop has-inside?
+  "Whether the bytes `s` are somewhere in `raw`."
+  [[raw :string] [s :string]]
+  (l/exists [before :string after :string] (= raw (str before s after))))
+
+(l/deflemma inside-what-is-inside
+  [[raw :string] [part :string] [s :string]]
+  (l/given [outer (has-inside? raw part)
+            inner (has-inside? part s)]
+    (has-inside? raw s))
+  {:proof [(l/obtain [a b is] := outer)
+           (l/obtain [c d is-too] := inner)
+           (l/refine [(str a c) (str d b) (by (l/simp [is is-too String/append-assoc]))])]})
+
+(l/deflemma a-value-is-inside-those-in-turn
+  [[vs [:vec :any]] [v :any] [levels :nat]]
+  (l/given [in [(l/in? v vs) "the bytes of another value need not be there"]]
+    (has-inside? (bytes-of-all vs levels) (bin/value-bytes v levels)))
+  {:proof [(l/induction vs :ih ih
+             []         [(l/simp :at in)]
+             [x & more] [(l/simp :at in)
+                         (l/rcases in [is later])
+                         [(l/refine ["" (bytes-of-all more levels) (by (l/simp [is values-are-written-in-turn]))])]
+                         [(l/obtain [a b is] := (ih later))
+                          (l/refine [(str (bin/value-bytes x levels) a) b
+                                     (by (l/simp [values-are-written-in-turn is String/append-assoc]))])]])]})
+
+(l/deflemma a-text-is-inside-its-bytes
+  [[s :string] [levels :nat]]
+  (has-inside? (bin/value-bytes s (inc levels)) s)
+  {:proof [(l/refine [(str (bin/byte-str 5) (bin/u32-bytes (count s))) ""
+                      (by (l/simp [a-string-is-written bin/text-bytes String/append-assoc]))])]})
+
+(l/deflemma its-value-is-in-a-map
+  [[m [:map :any :any]] [k :any] [v :any]]
+  (l/given [in [(l/in? [k v] m) "a map says nothing of an entry that it doesn't have"]]
+    (l/in? v (map-items m)))
+  {:proof [(l/rw [the-items-of-a-map])
+           (l/simp)
+           (l/exact [k v in (by l/simp)])]})
+
+(l/defthm who-has-the-token-is-heard
+  "A message that says the token, as any of its values, is read as it was sent: to look for the
+  bytes of the token before a frame is decoded keeps nobody out who has it."
+  [[m [:map :any :any]] [k :any] [v :any] [token :string]]
+  (l/given [real (real-value? m (bin/max-levels))
+            taken [(l/exception-is-ok (bin/encode-frame m)) "a message that raft.bin can't write gives an error, and is never sent"]
+            says [(l/in? [k v] m) "a message with no value like this may not have the token anywhere"]
+            it [(= v token) "a message with another token is dropped"]]
+    (= (bin/decode-frame-from (l/exception-value (bin/encode-frame m) "") (l/some-val token)) m))
+  {:effects #{:throw :uncaught}
+   :proof [(l/have read := (what-is-encoded-is-decoded m real taken))
+           (l/have in-the-frame (has-inside? (l/exception-value (bin/encode-frame m) "") (bin/body-bytes m))
+             :by [(l/if [encodable (= (bin/encodable? m (bin/max-levels)) true)]
+                    [(l/if [long (< 2147483630 (l/int (count (bin/body-bytes m))))]
+                       [(l/simp [bin/encode-frame encodable bin/max-bytes long] :at taken)]
+                       [(l/refine [(str (bin/u32-bytes (bin/magic)) (bin/byte-str (bin/version (bin/body-bytes m)))
+                                        (bin/u32-bytes (count (bin/body-bytes m)))
+                                        (bin/u32-bytes (bin/checksum (str (bin/u32-bytes (bin/magic)) (bin/byte-str (bin/version (bin/body-bytes m)))
+                                                                          (bin/u32-bytes (count (bin/body-bytes m)))) 0 9)))
+                                   (bin/u32-bytes (bin/checksum (bin/body-bytes m) 0 (count (bin/body-bytes m))))
+                                   ?_])
+                        (l/simp [bin/encode-frame encodable bin/max-bytes long bin/frame String/append-assoc])])]
+                    [(l/simp [bin/encode-frame encodable] :at taken)])])
+           (l/have in-the-body (has-inside? (bin/body-bytes m) token)
+             :by [(l/have once (= (no-key-twice? m) true) :by [(l/simp [real-value? bin/max-levels real?] :at real) (l/exact (And/left real))])
+                  (l/have all (has-inside? (bin/body-bytes m) (bytes-of-all (map-items m) 32))
+                    :by [(l/refine [(bin/items-bytes 7 (count (map-items m))) "" ?_])
+                         (l/simp [bin/body-bytes bin/max-levels (a-map-is-written m 32 (a-map-is-itself m once))])])
+                  (l/have one := (a-value-is-inside-those-in-turn (map-items m) v 32 (its-value-is-in-a-map m k v says)))
+                  (l/rw [it] :at one)
+                  (l/exact (inside-what-is-inside _ _ _ all (inside-what-is-inside _ _ _ one (a-text-is-inside-its-bytes token 31))))])
+           (l/obtain [before after is] := (inside-what-is-inside _ _ _ in-the-frame in-the-body))
+           (l/have there := (l/includes-what-is-between before token after))
+           (l/simp [is] :at [read :goal])
+           (l/simp :at there)
+           (l/simp [bin/decode-frame-from bin/may-say? bin/decode-frame there read])]})
+
+(l/defmutant who-has-the-token-is-not-heard
+  "A node hears nobody who says the token, as if all were strangers."
+  bin/may-say?
+  {(str/includes? raw token) false}
+  {:noticed-by [who-has-the-token-is-heard]})
 
 ;; ---------------------------------------------------------------------------
 ;; A file of frames
@@ -1160,7 +1289,7 @@
 (l/deflemma every-record-is-read
   [[vs [:vec :any]] [raw :string] [p :nat] [before [:vec :any]] [depth :nat]]
   (l/given [small (fits-i32-len? raw)
-            each [(l/forall [v :in vs] (saved? v)) "every v in vs satisfies (saved? v)"]
+            each [(l/forall [v :in vs] (saved? v)) "a value that raft.bin can't write never gets in the file"]
             here (at? raw p (frames vs))]
     (= (l/to-depth (+ depth (count vs)) (bin/scan-from raw p before))
        (l/to-depth depth (bin/scan-from raw (+ p (count (frames vs))) (into before vs)))))
@@ -1183,7 +1312,7 @@
 
 (l/deflemma frames-take-more-bytes-than-records
   [[vs [:vec :any]]]
-  (l/given [each [(l/forall [v :in vs] (saved? v)) "every v in vs satisfies (saved? v)"]]
+  (l/given [each [(l/forall [v :in vs] (saved? v)) "a value that raft.bin can't write never gets in the file"]]
     (<= (count vs) (count (frames vs))))
   {:proof [(l/induction vs :ih ih
              []         l/simp
@@ -1191,7 +1320,7 @@
                            :by [(l/simp [frames])])
                          (l/obtain [_ _ fits] := (each v (by l/simp)))
                          (l/have is := (a-frame-is (bin/body-bytes v) fits))
-                         (l/have nine := (a-head-takes-9 (count (bin/body-bytes v)) (by l/omega)))
+                         (l/have nine := (a-head-takes-9 (bin/version (bin/body-bytes v)) (count (bin/body-bytes v)) (by l/omega)))
                          (l/have others := (ih (fn [x in] (each x (by (l/simp [in]))))))
                          (l/rw [all])
                          (l/simp :only [is nine String/length-append List/length-cons])
@@ -1201,8 +1330,8 @@
   "Where the first bytes of `a` and `b` are, and those are all of `a`'s, `a` is."
   [[raw :string] [p :nat] [cut :string] [a :string] [b :string]]
   (l/given [here (at? raw p cut)
-            part [(= cut (subs (str a b) 0 (count cut))) "cut equals (subs (str a b) 0 (count cut))"]
-            enough [(<= (count a) (count cut)) "length of a is at most length of cut"]]
+            part [(= cut (subs (str a b) 0 (count cut))) "other bytes say nothing of `a`"]
+            enough [(<= (count a) (count cut)) "when the cut is inside of `a`, the rest of it is missing"]]
     (at? raw p a))
   {:proof [(l/have there := (at-as-lists raw p cut here))
            (l/have fits := (And/left here))
@@ -1224,11 +1353,11 @@
   known which of the two it was."
   [[raw :string] [p :nat] [cut :string] [v :any]]
   (l/given [small (fits-i32-len? raw)
-            fits [(<= (count (bin/body-bytes v)) 2147483630) "length of (bin/body-bytes v) is at most 2147483630"]
-            ends [(= (+ p (count cut)) (count raw)) "p + length of cut equals length of raw"]
+            fits [(<= (count (bin/body-bytes v)) 2147483630) "the length of a frame is written in 4 bytes and read as a 32-bit number, and `encode-frame` refuses a longer one"]
+            ends [(= (+ p (count cut)) (count raw)) "bytes behind the cut could complete the frame"]
             here (at? raw p cut)
-            part [(= cut (subs (bin/frame (bin/body-bytes v)) 0 (count cut))) "cut equals (subs (bin/frame (bin/body-bytes v)) 0 (count cut))"]
-            not-all [(< (count cut) (count (bin/frame (bin/body-bytes v)))) "length of cut is strictly less than length of (bin/frame (bin/body-bytes v))"]]
+            part [(= cut (subs (bin/frame (bin/body-bytes v)) 0 (count cut))) "bytes that are no start of a frame are damage, and not a cut"]
+            not-all [(< (count cut) (count (bin/frame (bin/body-bytes v)))) "a frame that is all there is read"]]
     (and (= (bin/frame-end raw p) -1)
          (l/iff (bin/torn? raw p) (< 0 (count cut)))))
   {:proof [(l/have left := (l/sub-of-fits (l/int (count raw)) (l/int p) (by l/omega)))
@@ -1240,15 +1369,15 @@
               (l/simp [bin/frame-end bin/head-ok? bin/torn? left not-13 less-13 Nat/pos-iff-ne-zero])]
              [(l/have n-small (<= (count (bin/body-bytes v)) 4294967295) :by [l/omega])
               (l/have is := (a-frame-is (bin/body-bytes v) fits))
-              (l/have nine := (a-head-takes-9 (count (bin/body-bytes v)) n-small))
-              (l/have in-32 := (a-crc-has-32-bits (head (count (bin/body-bytes v)))))
+              (l/have nine := (a-head-takes-9 (bin/version (bin/body-bytes v)) (count (bin/body-bytes v)) n-small))
+              (l/have in-32 := (a-sum-has-32-bits (head (bin/version (bin/body-bytes v)) (count (bin/body-bytes v)))))
               (l/obtain [c is-c] := (Int/nonnegative-is-a-nat (And/left in-32)))
               (l/have c-4 := (a-u32-takes-4 c (by l/omega)))
               (l/have long := (count-of-a-frame (bin/body-bytes v) fits))
               (l/rw [is String/append-assoc] :at part)
               (l/have at-head := (a-start-is-there raw p cut _ _ here part
                                    (by (l/rw [is-c]) (l/simp :only [String/length-append nine c-4]) l/omega)))
-              (l/obtain [head-fine read-n size] := (a-head-is-read-back raw p _ small fits at-head))
+              (l/obtain [head-fine read-n size _] := (a-head-is-read-back raw p _ _ small (a-version-is-4-or-5 _) fits at-head))
               (l/have some-left (not (= (l/int (count cut)) 0)) :by [l/omega])
               (l/have not-less (not (< (l/int (count cut)) 13)) :by [l/omega])
               (l/have too-long (not (<= (+ 17 (l/int (count (bin/body-bytes v)))) (l/int (count cut)))) :by [l/omega])
@@ -1269,9 +1398,9 @@
   "Up to a frame that isn't there."
   [[raw :string] [records [:vec :any]]]
   (l/given [small (fits-i32-len? raw)
-            each [(l/forall [v :in records] (saved? v)) "every v in records satisfies (saved? v)"]
+            each [(l/forall [v :in records] (saved? v)) "a value that raft.bin can't write never gets in the file"]
             there (at? raw 0 (frames records))
-            no-more [(= (bin/frame-end raw (count (frames records))) -1) "(bin/frame-end raw (count (frames records))) equals -1"]]
+            no-more [(= (bin/frame-end raw (count (frames records))) -1) "with one more frame there, reading goes on"]]
     (= (bin/scan raw)
        {:records records :end (count (frames records)) :torn? (bin/torn? raw (count (frames records)))}))
   {:proof [(l/have fits := (And/left there))
@@ -1299,10 +1428,10 @@
   where they end and whether there is a rest to remove."
   [[records [:vec :any]] [last-one :any] [cut :string]]
   (l/given [each (all-saved? records)
-            fits [(<= (count (bin/body-bytes last-one)) 2147483630) "the interrupted trailing record fits inside the max frame body size"]
-            part [(= cut (subs (bin/frame (bin/body-bytes last-one)) 0 (count cut))) "cut is an arbitrary prefix of the trailing frame written before crash"]
-            not-all [(< (count cut) (count (bin/frame (bin/body-bytes last-one)))) "the trailing frame was strictly incomplete (or empty) when the crash occurred"]
-            small [(< (+ (count (frames records)) (count cut)) 2147483648) "total on-disk log file length fits in signed 32-bit offset arithmetic"]]
+            fits [(<= (count (bin/body-bytes last-one)) 2147483630) "the length of a frame is written in 4 bytes and read as a 32-bit number, and `encode-frame` refuses a longer one"]
+            part [(= cut (subs (bin/frame (bin/body-bytes last-one)) 0 (count cut))) "a crash leaves a start of what was written, and other bytes are damage"]
+            not-all [(< (count cut) (count (bin/frame (bin/body-bytes last-one)))) "a frame that is all there is read as one record more"]
+            small [(< (+ (count (frames records)) (count cut)) 2147483648) "jank adds 64-bit numbers, and the proof keeps all places in a file far below their end"]]
     (and (= (:records (bin/scan (str (frames records) cut))) records)
          (= (:end (bin/scan (str (frames records) cut))) (count (frames records)))
          (l/iff (:torn? (bin/scan (str (frames records) cut))) (< 0 (count cut)))))
@@ -1327,16 +1456,353 @@
            (l/rw [(a-file-is-read _ records small each (all-is-there _) (And/left end))])
            (l/simp [(And/right end)])]})
 
-(l/defthm head-ok-rejects-unknown-frame-version
-  "Any wire/storage frame whose version byte at `off + 4` is not `(bin/version)` (= 3)
-  is strictly rejected by `bin/head-ok?`."
+;; ---------------------------------------------------------------------------
+;; What was written whole is not taken for what a crash cut short
+;; ---------------------------------------------------------------------------
+
+(l/defprop empty-between?
+  "Whether all bytes of `raw` from `a` on and before `b` are 0, as on a part of a disk that was
+  never written."
+  [[raw :string] [a :nat] [b :nat]]
+  (l/forall [i :nat] (l/=> (<= a i) (< i b) (= (bin/byte-at raw i) 0))))
+
+(l/deflemma zeros-are-seen
+  [[raw :string] [from :nat] [to :nat] [depth :nat]]
+  (l/given [some [(< 0 depth) "with no steps nothing was looked at"]
+            enough [(< to (+ from depth)) "each step goes at least one byte on, and with too few steps the last ones aren't looked at"]]
+    (l/iff (= (l/to-depth depth (bin/zero-until? raw from to)) true)
+           (empty-between? raw from to)))
+  {:proof [(l/induction depth :generalizing [from] :ih ih
+             0       [l/omega]
+             (inc n) [(l/if [over (<= to from)]
+                        [(l/have over-i (<= (l/int to) (l/int from)) :by [l/omega])
+                         (l/simp [bin/zero-until? over-i])
+                         (l/intro i after before)
+                         l/omega]
+                        [(l/have next := (ih (+ from 1) (by l/omega) (by l/omega)))
+                         (l/simp :only [Int/nat-sum-as-int Int/nat-literal-as-int] :at next)
+                         (l/have more (not (<= (l/int to) (l/int from))) :by [l/omega])
+                         (l/if [zero (= (bin/byte-at raw from) 0)]
+                           [(l/simp [bin/zero-until? more zero])
+                            (l/rw [next])
+                            (l/refine [?_ ?_])
+                            [(l/intro yes i after before)
+                             (l/if [here (= i from)]
+                               [(l/rw [here]) (l/exact zero)]
+                               [(l/exact (yes i (by l/omega) before))])]
+                            [(l/intro all i after before)
+                             (l/exact (all i (by l/omega) before))]]
+                           [(l/have other (not (= 0 (bin/byte-at raw from))) :by [(l/intro is) (l/exact (zero (Eq/symm is)))])
+                            (l/simp [bin/zero-until? more other])
+                            (l/intro all)
+                            (l/exact (zero (all from (by l/omega) (by l/omega))))])])])]})
+
+(l/deflemma zeros-are-seen-here
+  [[raw :string] [from :nat] [to :nat]]
+  (l/given [inside [(<= to (count raw)) "past the end of the file there are no bytes to look at"]]
+    (l/iff (= (bin/zero-until? raw from to) true)
+           (empty-between? raw from to)))
+  {:proof [(l/exact (zeros-are-seen raw from to (inc (count raw)) (by l/omega) (by l/omega)))]})
+
+(l/deflemma an-empty-sector-is-somewhere
+  [[raw :string] [off :nat] [end :nat] [depth :nat]]
+  (l/given [some [(< 0 depth) "with no steps nothing was looked at"]
+            enough [(< end (+ off depth)) "each step goes at least one byte on, and with too few steps the last ones aren't looked at"]
+            long [(<= end (count raw)) "past the end of the file there are no bytes to look at"]
+            found [(= (l/to-depth depth (bin/unwritten-sector? raw off end)) true) "most files have no empty sector"]]
+    (l/exists [a :nat b :nat]
+      (and (<= off a) (< a b) (= b (min end (+ a (- 512 (mod a 512)))))
+           (or (= a off) (l/exists [m :nat] (= a (* 512 m))))
+           (empty-between? raw a b))))
+  {:proof [(l/induction depth :generalizing [off] :ih ih
+             0       [l/omega]
+             (inc n) [(l/if [over (<= end off)]
+                        [(l/have over-i (<= (l/int end) (l/int off)) :by [l/omega])
+                         (l/simp [bin/unwritten-sector? over-i] :at found)]
+                        [(l/have more (not (<= (l/int end) (l/int off))) :by [l/omega])
+                         (l/have a-stop (l/exists [stop :nat] (= stop (min end (+ off (- 512 (mod off 512)))))) :by [(l/exact [_ l/rfl])])
+                         (l/obtain [stop is-stop] := a-stop)
+                         (l/have to (= (min (l/int end) (+ (l/int off) (- 512 (mod (l/int off) 512)))) (l/int stop)) :by [l/omega])
+                         (l/simp [bin/unwritten-sector? l/jank-mod Int/floor-mod-is-mod more to] :at found)
+                         (l/rcases found [zeros others])
+                         [(l/have below (< off stop) :by [l/omega])
+                          (l/have inside (<= stop (count raw)) :by [l/omega])
+                          (l/have empty := ((Iff/mp (zeros-are-seen-here raw off stop inside)) zeros))
+                          (l/exact [off stop (Nat/le-refl off) below is-stop (Or/inl l/rfl) empty])]
+                         [(l/have below (< off stop) :by [l/omega])
+                          (l/have some-n (< 0 n) :by [l/omega])
+                          (l/have enough-n (< end (+ stop n)) :by [l/omega])
+                          (l/obtain [a b after some is starts empty] := (ih stop some-n enough-n others))
+                          (l/have still (<= off a) :by [l/omega])
+                          (l/refine [a b still some is (Or/inr ?_) empty])
+                          (l/rcases starts [at-stop [m at-m]])
+                          [(l/exact [(+ (quot off 512) 1) (by l/omega)])]
+                          [(l/exact [m at-m])]]])])]})
+
+(l/deflemma no-stretch-is-empty
+  [[body :string] [off :nat] [depth :nat] [k :nat]]
+  (l/given [small (fits-i32-len? body)
+            enough [(< (count body) (+ off depth)) "each step goes at least one byte on, and with too few steps the last ones aren't looked at"]
+            none [(= (l/to-depth depth (bin/empty-stretch? body off)) false) "a body with 128 zeros in a row has such a piece, and is marked with a 5"]
+            inside [(<= (+ off (+ (* 128 k) 128)) (count body)) "the last bytes are fewer than 128, and nobody looks at them"]]
+    (not (empty-between? body (+ off (* 128 k)) (+ off (+ (* 128 k) 128)))))
+  {:proof [(l/induction depth :generalizing [off k] :ih ih
+             0       [l/omega]
+             (inc n) [(l/have room := (l/sub-of-fits (l/int (count body)) (l/int off) (by l/omega)))
+                      (l/have next := (l/add-of-fits (l/int off) 128 (by l/omega)))
+                      (l/have some (not (< (- (l/int (count body)) (l/int off)) 128)) :by [l/omega])
+                      (l/have a-stop (l/exists [stop :nat] (= stop (+ off 128))) :by [(l/exact [_ l/rfl])])
+                      (l/obtain [stop is-stop] := a-stop)
+                      (l/have next-nat (= (+ (l/int off) 128) (l/int stop)) :by [l/omega])
+                      (l/simp [bin/empty-stretch? room next some next-nat] :at none)
+                      (l/obtain [zeros others] := none)
+                      (l/cases k
+                        0 [(l/intro empty)
+                           (l/have seen := ((Iff/mpr (zeros-are-seen-here body off stop (by l/omega)))
+                                            (fn [i after before] (empty i (by l/omega) (by l/omega)))))
+                           (l/rw [zeros] :at seen)
+                           (l/simp :at seen)]
+                        (inc j) [(l/have it := (ih stop j (by l/omega) others (by l/omega)))
+                                 (l/have begins (= (+ off (* 128 (+ j 1))) (+ stop (* 128 j))) :by [l/omega])
+                                 (l/have stops (= (+ off (+ (* 128 (+ j 1)) 128)) (+ stop (+ (* 128 j) 128))) :by [l/omega])
+                                 (l/rw [begins stops])
+                                 (l/exact it)])])]})
+
+(l/deflemma a-byte-of-what-is-there
+  [[raw :string] [q :nat] [s :string] [i :nat] [j :nat]]
+  (l/given [here (at? raw q s)
+            inside [(< i (count s)) "past the end of `s` comes something else"]
+            place [(= j (+ q i)) "the same byte has another number in the file than in the frame"]]
+    (= (bin/byte-at s i) (bin/byte-at raw j)))
+  {:proof [(l/have one := (the-byte-at s 0 s i (all-is-there s) inside))
+           (l/have other := (the-byte-at raw q s i here inside))
+           (l/rw [place])
+           (l/simp :at [one other])
+           (l/rw [one])
+           (l/simp [other])]})
+
+(l/deflemma the-last-byte-of-an-odd-number
+  [[raw :string] [q :nat] [c :nat] [i :nat]]
+  (l/given [small (fits-u32? c)
+            odd [(= (mod c 2) 1) "the last byte of an even number can be 0"]
+            here (at? raw q (bin/u32-bytes c))
+            place [(= i (+ q 3)) "the other three bytes can be 0"]]
+    (not= (bin/byte-at raw i) 0))
+  {:proof [(l/have long := (a-u32-takes-4 c small))
+           (l/have b3 := (the-byte-at raw q (bin/u32-bytes c) 3 here (by l/omega)))
+           (l/simp :only [(the-bytes-of-a-u32 c small) List/nth-zero List/nth-in-rest Int/nat-literal-as-int] :at b3)
+           (l/have c3 := (every-code-is-a-char (mod c 256) (by l/omega)))
+           (l/rw [place])
+           (l/simp :only [Int/nat-sum-as-int Int/nat-literal-as-int])
+           (l/intro none)
+           l/omega]})
+
+(l/deflemma the-last-byte-of-a-sum
+  [[raw :string] [q :nat] [s :string] [i :nat]]
+  (l/given [here (at? raw q (bin/u32-bytes (sum-of s)))
+            place [(= i (+ q 3)) "the other three bytes can be 0"]]
+    (not= (bin/byte-at raw i) 0))
+  {:proof [(l/have in-32 := (a-sum-has-32-bits s))
+           (l/have odd := (a-sum-is-odd s))
+           (l/obtain [c is-c] := (Int/nonnegative-is-a-nat (And/left in-32)))
+           (l/rw [is-c] :at [here odd in-32])
+           (l/exact (the-last-byte-of-an-odd-number raw q c i (by l/omega) (by l/omega) here place))]})
+
+(l/deflemma a-heads-own-bytes
+  "The first byte of a frame is that of its magic, and the last one of its head is odd."
+  [[raw :string] [p :nat] [v :nat] [n :nat] [i :nat]]
+  (l/given [fits [(<= n 2147483630) "the length of a frame is written in 4 bytes and read as a 32-bit number, and `encode-frame` refuses a longer one"]
+            here (at? raw p (str (head v n) (bin/u32-bytes (sum-of (head v n)))))
+            place [(= i (+ p 12)) "the bytes in between can be 0"]]
+    (and (not= (bin/byte-at raw p) 0) (not= (bin/byte-at raw i) 0)))
+  {:proof [(l/have nine := (a-head-takes-9 v n (by l/omega)))
+           (l/obtain [at-head at-sum] := (at-one-after-the-other raw p _ _ here))
+           (l/rw [nine] :at at-sum)
+           (l/have last := (the-last-byte-of-a-sum raw (+ p 9) (head v n) i at-sum (by l/omega)))
+           (l/simp :only [head bin/magic String/append-assoc] :at at-head)
+           (l/obtain [at-magic _] := (at-one-after-the-other raw p _ _ at-head))
+           (l/have four := (a-u32-takes-4 1380009556 (by l/omega)))
+           (l/have b0 := (the-byte-at raw p (bin/u32-bytes (l/int (l/nat 1380009556))) 0 at-magic (by l/omega)))
+           (l/simp :only [(the-bytes-of-a-u32 1380009556 (by l/omega)) List/nth-zero] :at b0)
+           (l/have c0 := (every-code-is-a-char (quot 1380009556 16777216) (by l/omega)))
+           (l/refine [?_ last])
+           (l/intro none)
+           (l/simp :at b0)
+           l/omega]})
+
+(l/defprop piece-of-a-sector?
+  "Whether the bytes from `a` on and before `b` are all that a sector of a disk (512 bytes) has
+  of what is from `off` on and before `end`."
+  [[off :nat] [end :nat] [a :nat] [b :nat]]
+  (and (<= off a) (< a b) (= b (min end (+ a (- 512 (mod a 512)))))
+       (or (= a off) (l/exists [m :nat] (= a (* 512 m))))))
+
+(l/deflemma no-sector-of-a-head-is-empty
+  [[raw :string] [p :nat] [v :nat] [n :nat] [end :nat] [a :nat] [b :nat]]
+  (l/given [fits [(<= n 2147483630) "the length of a frame is written in 4 bytes and read as a 32-bit number, and `encode-frame` refuses a longer one"]
+            here (at? raw p (str (head v n) (bin/u32-bytes (sum-of (head v n)))))
+            more [(<= (+ p 13) end) "a head that is cut off can lack the bytes that are never 0"]
+            piece (piece-of-a-sector? p end a b)
+            first [(<= a (+ p 12)) "a sector behind the head has only bytes of the body, and those can be 0"]]
+    (not (empty-between? raw a b)))
+  {:proof [(l/intro empty)
+           (l/obtain [not-0 not-12] := (a-heads-own-bytes raw p v n (+ p 12) fits here l/rfl))
+           (l/obtain [after some is starts] := piece)
+           (l/rcases starts [at-p [m at-m]])
+           [(l/exact (not-0 (empty p (by l/omega) (by l/omega))))]
+           [(l/if [same (= a p)]
+              [(l/exact (not-0 (empty p (by l/omega) (by l/omega))))]
+              [(l/have it := (empty (+ p 12) (by l/omega) (by l/omega)))
+               (l/exact (not-12 it))])]]})
+
+(l/deflemma no-sector-of-a-frame-is-empty
+  "Of a frame that isn't marked (5), every sector has a byte that isn't 0."
+  [[raw :string] [p :nat] [body :string] [a :nat] [b :nat]]
+  (l/given [fits [(<= (count body) 2147483630) "the length of a frame is written in 4 bytes and read as a 32-bit number, and `encode-frame` refuses a longer one"]
+            here (at? raw p (bin/frame body))
+            plain [(= (bin/version body) 4) "a body with many zeros in a row can have a whole sector of them"]
+            piece (piece-of-a-sector? p (+ p (+ 17 (count body))) a b)]
+    (not (empty-between? raw a b)))
+  {:proof [(l/have nine := (a-head-takes-9 (bin/version body) (count body) (by l/omega)))
+           (l/have is := (a-frame-is body fits))
+           (l/rw [is String/append-assoc] :at here)
+           (l/obtain [at-head at-13] := (at-one-after-the-other raw p _ _ here))
+           (l/if [early (<= a (+ p 12))]
+             [(l/exact (no-sector-of-a-head-is-empty raw p _ _ _ a b fits at-head (by l/omega) piece early))]
+             [(l/have in-32 := (a-sum-has-32-bits (head (bin/version body) (count body))))
+              (l/obtain [c is-c] := (Int/nonnegative-is-a-nat (And/left in-32)))
+              (l/have c-4 := (a-u32-takes-4 c (by l/omega)))
+              (l/have thirteen (= (count (str (head (bin/version body) (count body)) (bin/u32-bytes (sum-of (head (bin/version body) (count body)))))) 13)
+                :by [(l/rw [is-c]) (l/simp :only [String/length-append nine c-4])])
+              (l/rw [thirteen] :at at-13)
+              (l/obtain [at-body at-sum] := (at-one-after-the-other raw (+ p 13) _ _ at-13))
+              (l/have last := (the-last-byte-of-a-sum raw _ body (+ p (+ 16 (count body))) at-sum (by l/omega)))
+              (l/obtain [after some is-b starts] := piece)
+              (l/intro empty)
+              (l/rcases starts [at-p [m at-m]])
+              [l/omega]
+              [(l/if [to-the-end (= b (+ p (+ 17 (count body))))]
+                 [(l/exact (last (empty (+ p (+ 16 (count body))) (by l/omega) (by l/omega))))]
+                 [(l/have none (= (bin/empty-stretch? body 0) false)
+                    :by [(l/simp [bin/version] :at plain) (l/exact plain)])
+                  (l/have a-k (l/exists [k :nat] (= k (quot (- (+ a 127) (+ p 13)) 128))) :by [(l/exact [_ l/rfl])])
+                  (l/obtain [k is-k] := a-k)
+                  (l/have full := (no-stretch-is-empty body 0 (inc (count body)) k (by l/omega) (by l/omega) none (by l/omega)))
+                  (l/apply full)
+                  (l/intro i after-i before-i)
+                  (l/rw [(a-byte-of-what-is-there raw (+ p 13) body i (+ (+ p 13) i) at-body (by l/omega) l/rfl)])
+                  (l/exact (empty (+ (+ p 13) i) (by l/omega) (by l/omega)))])]])]})
+
+(l/deflemma an-empty-sector-at-the-head
+  [[raw :string] [p :nat]]
+  (l/given [inside [(<= (+ p 13) (count raw)) "a head that is cut off is known to be torn already"]
+            found [(= (bin/unwritten-head? raw p) true) "most heads have no empty sector"]]
+    (l/exists [a :nat b :nat]
+      (and (piece-of-a-sector? p (count raw) a b) (<= a (+ p 12)) (empty-between? raw a b))))
+  {:proof [(l/have a-next (l/exists [next :nat] (= next (+ p (- 512 (mod p 512))))) :by [(l/exact [_ l/rfl])])
+           (l/obtain [next is-next] := a-next)
+           (l/have a-stop (l/exists [stop :nat] (= stop (min (count raw) next))) :by [(l/exact [_ l/rfl])])
+           (l/obtain [stop is-stop] := a-stop)
+           (l/have an-end (l/exists [end :nat] (= end (min (count raw) (+ next 512)))) :by [(l/exact [_ l/rfl])])
+           (l/obtain [end is-end] := an-end)
+           (l/have next-i (= (+ (l/int p) (- 512 (mod (l/int p) 512))) (l/int next)) :by [l/omega])
+           (l/have stop-i (= (min (l/int (count raw)) (l/int next)) (l/int stop)) :by [l/omega])
+           (l/have end-i (= (min (l/int (count raw)) (+ (l/int next) 512)) (l/int end)) :by [l/omega])
+           (l/simp [bin/unwritten-head? l/jank-mod Int/floor-mod-is-mod next-i stop-i end-i] :at found)
+           (l/if [here (= (bin/zero-until? raw p stop) true)]
+             [(l/exact [p stop [(Nat/le-refl p) (by l/omega) (by l/omega) (Or/inl l/rfl)] (by l/omega)
+                        ((Iff/mp (zeros-are-seen-here raw p stop (by l/omega))) here)])]
+             [(l/simp [here] :at found)
+              (l/obtain [near there] := found)
+              (l/have m-512 (= next (* 512 (+ (quot p 512) 1))) :by [l/omega])
+              (l/exact [next end [(by l/omega) (by l/omega) (by l/omega) (Or/inr [_ m-512])] (by l/omega)
+                        ((Iff/mp (zeros-are-seen-here raw next end (by l/omega))) there)])])]})
+
+(l/defthm what-was-written-whole-is-not-taken-for-torn
+  "The last record of a file is dropped when a crash cut it short: nobody was told of it. One that
+  was written whole, and that others may count on, is dropped only if a whole piece of a disk's
+  sector is zeros now that wasn't, as when the disk lost that write. Whatever else happened to its
+  bytes is seen as damage, and the node doesn't start with less than it said it had: it doesn't
+  forget a vote or an entry."
+  [[was :string] [raw :string] [p :nat] [body :string]]
+  (l/given [small (fits-i32-len? was)
+            fits [(<= (count body) 2147483630) "the length of a frame is written in 4 bytes and read as a 32-bit number, and `encode-frame` refuses a longer one"]
+            written [(at? was p (bin/frame body)) "a record that was never whole may be dropped"]
+            last-one [(= (count was) (+ p (count (bin/frame body)))) "only the last record of a file is ever taken for torn"]
+            same-size [(= (count raw) (count was)) "a file that got shorter did lose bytes, and not in a whole sector"]
+            noticed [(l/=> (= (bin/head-ok? raw p) true)
+                           (at? raw p (str (head (bin/version body) (count body))
+                                           (bin/u32-bytes (sum-of (head (bin/version body) (count body)))))))
+                     "the head says how long the record is, and a wrong length that fits its checksum would go unseen"]
+            torn [(= (bin/torn? raw p) true) "a record that isn't taken for torn is kept, or reported as damage"]]
+    (l/exists [a :nat b :nat]
+      (and (piece-of-a-sector? p (count raw) a b)
+           (empty-between? raw a b)
+           (not (empty-between? was a b)))))
+  {:proof [(l/have long := (count-of-a-frame body fits))
+           (l/have small-raw (fits-i32-len? raw) :by [l/omega])
+           (l/have left := (l/sub-of-fits (l/int (count raw)) (l/int p) (by l/omega)))
+           (l/have as-much (= (- (l/int (count raw)) (l/int p)) (+ 17 (l/int (count body)))) :by [l/omega])
+           (l/have some-left (not (= (+ 17 (l/int (count body))) 0)) :by [l/omega])
+           (l/have not-less (not (< (+ 17 (l/int (count body))) 13)) :by [l/omega])
+           (l/have end-is (= (count raw) (+ p (+ 17 (count body)))) :by [l/omega])
+           (l/have is := (a-frame-is body fits))
+           (l/if [head-fine (= (bin/head-ok? raw p) true)]
+             [(l/obtain [_ read-n size version-is] := (a-head-is-read-back raw p _ _ small-raw (a-version-is-4-or-5 body) fits (noticed head-fine)))
+              (l/have not-short (not (< (+ 17 (l/int (count body))) (+ 17 (l/int (count body))))) :by [l/omega])
+              (l/have at-4 := (l/add-of-fits (l/int p) 4 (by l/omega)))
+              (l/simp [bin/torn? left as-much some-left not-less head-fine size not-short at-4 version-is] :at torn)
+              (l/obtain [not-5 found] := torn)
+              (l/have plain (= (bin/version body) 4) :by [(l/rcases (a-version-is-4-or-5 body) [is-4 is-5])
+                                                          [(l/exact is-4)]
+                                                          [l/exfalso (l/simp [is-5] :at not-5)]])
+              (l/obtain [a b after some is-b starts empty] := (an-empty-sector-is-somewhere raw p (count raw) (inc (count raw)) (by l/omega) (by l/omega) (by l/omega) found))
+              (l/have piece (piece-of-a-sector? p (count raw) a b) := [after some is-b starts])
+              (l/refine [a b piece empty ?_])
+              (l/rw [end-is] :at piece)
+              (l/exact (no-sector-of-a-frame-is-empty was p body a b fits written plain piece))]
+             [(l/simp [bin/torn? left as-much some-left not-less head-fine] :at torn)
+              (l/obtain [a b piece near empty] := (an-empty-sector-at-the-head raw p (by l/omega) (And/left torn)))
+              (l/refine [a b piece empty ?_])
+              (l/rw [is String/append-assoc] :at written)
+              (l/obtain [at-head _] := (at-one-after-the-other was p _ _ written))
+              (l/exact (no-sector-of-a-head-is-empty was p _ _ _ a b fits at-head (by l/omega) piece near))])]})
+
+(l/defmutant a-damaged-record-with-zeros-is-dropped
+  "What it did before: a record with a stretch of zeros in it, and one other byte damaged, was
+  taken for torn. A node that had voted in the term 7 started in the term 0."
+  bin/torn?
+  {(not= 5 (byte-at raw (+ off 4))) true}
+  {:noticed-by [what-was-written-whole-is-not-taken-for-torn]})
+
+(l/defmutant a-few-zeros-are-an-empty-sector
+  "A head of which only the 13 bytes are zeros, and not their sector, is taken for torn."
+  bin/unwritten-head?
+  {(min (count raw) next) (min (count raw) (+' off 13))}
+  {:noticed-by [what-was-written-whole-is-not-taken-for-torn]})
+
+(l/defmutant a-checksum-can-end-with-0
+  "Where a sector begins right before the last byte of a frame, and that is 0, the sector looks as
+  if it was never written."
+  bin/checksum
+  {(inc crc) crc}
+  {:noticed-by [what-was-written-whole-is-not-taken-for-torn]})
+
+(l/defmutant stretches-of-zeros-are-not-marked
+  "All frames say that nothing in them looks as if it was never written."
+  bin/version
+  {(if (empty-stretch? body 0) 5 4) 4}
+  {:noticed-by [what-was-written-whole-is-not-taken-for-torn]})
+
+(l/defthm a-frame-of-another-version-is-refused
+  "What a later or an earlier version wrote is not read as if it were of this one."
   [[raw :string] [off :i64]]
-  (l/given [bad-ver [(not= (bin/byte-at raw (+ off 4)) (bin/version)) "frame header carries an unknown protocol version byte"]]
+  (l/given [other [(not (<= 4 (bin/byte-at raw (+ off 4)) 5)) "4 and 5 are the versions that this raft.bin writes"]]
     (= (bin/head-ok? raw off) false))
-  {:proof [(l/simp [bin/head-ok? bad-ver])]})
+  {:proof [(l/simp [bin/head-ok?]) l/grind]})
 
 (l/defmutant head-ok-ignores-frame-version
   "Ignoring the frame version byte lets incompatible protocol frames be decoded as valid."
   bin/head-ok?
-  {(= (byte-at raw (+ off 4)) (version)) true}
-  {:noticed-by [head-ok-rejects-unknown-frame-version]})
+  {(<= 4 (byte-at raw (+ off 4)) 5) true}
+  {:noticed-by [a-frame-of-another-version-is-refused]})

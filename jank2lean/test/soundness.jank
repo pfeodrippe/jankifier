@@ -3,7 +3,8 @@
   beside them that must be. First of loops and recursion that need more steps
   than their model counts, then of calls that throw."
   (:require [jank2lean :as l]
-            [lean.core :refer [Int]]))
+            [lean.core :refer [Int]]
+            [of-characters]))
 
 ;; ---- more steps than the model counts --------------------------------------
 
@@ -339,12 +340,12 @@
 (l/defschema lead! [[p Peer]] :i32)
 
 (l/defthm a-follower-leads-nothing [[w :world] [p Peer]]
-  (l/given [_ [(= (:role p) :follower) "exercises the non-leader branch"]]
+  (l/given [_ [(= (:role p) :follower) "a leader does change the count"]]
     (= (l/deref-in (l/after w (lead! p)) leads) (l/deref-in w leads)))
   {:proof [(l/simp-all lead!)]})
 
 (l/defthm a-leader-leads [[w :world] [p Peer]]
-  (l/given [_ [(= (:role p) :leader) "exercises the leader branch"]]
+  (l/given [_ [(= (:role p) :leader) "a follower changes nothing"]]
     (= (l/deref-in (l/after w (lead! p)) leads) 1))
   {:proof [(l/simp-all lead!)]})
 
@@ -442,7 +443,7 @@
 
 (l/defthm the-smaller-of-an-i64-and-an-i32
   [[most :i64]]
-  (l/given [more [(<= 7 most) "cap is at least the stored value 7 so min returns 7"]]
+  (l/given [more [(<= 7 most) "with a lower cap the cap is the smaller one"]]
     (= (at-most {1 7} 1 most) 7))
   {:proof [(l/simp [at-most get]) l/omega]})
 
@@ -539,7 +540,7 @@
 (l/defrecursion-fuel take-all! (inc (deref left)))
 
 (l/defthm it-takes-all-that-is-left [[w :world]]
-  (l/given [three [(= (l/deref-in w left) 3) "there are three"]]
+  (l/given [three [(= (l/deref-in w left) 3) "the result is what was taken"]]
     (= (l/result w (take-all!)) 7))
   {:proof [(l/simp [take-all! three])]})
 
@@ -553,7 +554,7 @@
 (l/defthm one-step-too-few-proves-nothing
   "It returns 7, and the bound is one call too small for that."
   [[w :world]]
-  (l/given [three [(= (l/deref-in w left) 3) "there are three"]]
+  (l/given [three [(= (l/deref-in w left) 3) "the result is what was taken"]]
     (= (l/result w (take-most!)) 7))
   {:expect :error :proof [(l/simp [take-most! three])]})
 
@@ -614,6 +615,40 @@
   (= (shorter? xs n) (< (count xs) n))
   {:proof [(l/simp [shorter?]) l/omega]})
 
+;; ---- a difference with a name, passed on as a number from 0 on ----------------------
+(defn adds-for
+  "`x` and one more for each of `fuel`. What is left of the fuel has a name."
+  [fuel x]
+  (if (= fuel 0)
+    x
+    (let [less (- fuel 1)]
+      (adds-for less (+ x 1)))))
+(l/defschema adds-for [[fuel :nat] [x :nat]] :nat)
+
+(l/defthm adds-one-for-each [[fuel :nat] [x :nat]] (= (adds-for fuel x) (+ fuel x))
+  {:proof [(l/induction fuel :generalizing [x] :ih ih
+             0 (l/simp [adds-for])
+             (inc k) [(l/rw [adds-for]) (l/simp [ih]) l/omega])]})
+(l/defmutant adds-for-adds-nothing "a step gives x on as it is" adds-for
+  {(+ x 1) x} {:noticed-by [adds-one-for-each]})
+
+(defn takes-away
+  "7 once `a` less the `b`s is below 0. The difference is asked about too, so it is jank's: -2 of
+  1 and 3, not 0."
+  [fuel a b]
+  (if (= fuel 0)
+    a
+    (let [left (- a b)]
+      (if (< left 0)
+        7
+        (takes-away (- fuel 1) left b)))))
+(l/defschema takes-away [[fuel :nat] [a :nat] [b :nat]] :nat)
+
+(l/defthm a-named-difference-asked-about-is-below-0 [] (= (takes-away 1 1 3) 7)
+  {:proof [(l/simp [takes-away])]})
+(l/defthm a-named-difference-goes-on [] (= (takes-away 2 5 2) 1)
+  {:proof [(l/simp [takes-away])]})
+
 ;; ---- numbers in atoms -----------------------------------------------------------
 
 (def tally (atom 0))
@@ -625,13 +660,13 @@
 (l/defthm a-sum-in-an-atom-wraps-as-any-other
   "jank's + wraps at 32 bits when both numbers fit there."
   [[w :world]]
-  (l/given [h [(= (l/deref-in w tally) 2147483647) "the last number of 32 bits"]]
+  (l/given [h [(= (l/deref-in w tally) 2147483647) "only one more than the largest number of 32 bits wraps around"]]
     (= (l/deref-in (l/after w (count-up! 1)) tally) -2147483648))
   {:proof [(l/simp [count-up! h]) (l/first-of l/decide [(l/simp [l/jank-add l/jank-wrap32])])]})
 
 (l/defthm one-in-an-atom-goes-on
   [[w :world]]
-  (l/given [h [(= (l/deref-in w tally) 2147483647) "the last number of 32 bits"]]
+  (l/given [h [(= (l/deref-in w tally) 2147483647) "only one more than the largest number of 32 bits wraps around"]]
     (= (l/deref-in (l/after w (count-up! 1)) tally) 2147483648))
   {:expect :error :proof [(l/simp [count-up! h]) (l/first-of l/decide [(l/simp [l/jank-add l/jank-wrap32])])]})
 
@@ -661,3 +696,154 @@
        (not (l/returns? w (note-it! -1))))
   {:effects #{:throw :uncaught}
    :proof [(l/simp [note-it!])]})
+
+;; ---- what a call does to the world ------------------------------------------------
+;; l/after, l/result and l/returns? are of a call of a function that the model knows. Of anything
+;; else it was said that the world stays as it is, also of swap! itself.
+
+(l/defthm a-reset-does-something [[w :world]]
+  (= (l/after w (reset! noted 5)) w)
+  {:effects #{:throw :uncaught} :expect :soundness :proof [(l/simp)]})
+
+(l/defthm a-reset-in-a-macro-does-something [[w :world]]
+  (= (l/after w (when true (reset! noted 5))) w)
+  {:effects #{:throw :uncaught} :expect :soundness :proof [(l/simp)]})
+
+(l/defthm a-reset-for-each-does-something [[w :world] [xs [:vec :i32]]]
+  (= (l/after w (mapv (fn [x] (reset! noted x)) xs)) w)
+  {:effects #{:throw :uncaught} :expect :soundness :proof [(l/simp)]})
+
+(l/defthm a-swap-may-throw [[w :world]]
+  (l/returns? w (swap! noted (fn [x] (throw (ex-info "no" {})))))
+  {:effects #{:throw :uncaught} :expect :soundness :proof [(l/simp)]})
+
+(defn one-more [x] (+' x 1))
+(l/defschema one-more [[x :i64]] :i64)
+
+(l/defthm what-touches-no-atom-leaves-the-world [[w :world]]
+  (and (= (l/after w (one-more 5)) w) (l/returns? w (one-more 5)))
+  {:proof [(l/simp)]})
+
+;; ---- a key that the type of a map doesn't have -------------------------------------
+
+(l/defstruct-model Said [[:fine :bool] [:why :keyword]])
+
+(defn with-a-hint
+  "A map that says more than its type tells of."
+  [why]
+  (let [said {:fine false :why why}]
+    (assoc said :hint 7)))
+(l/defschema with-a-hint [[why :keyword]] :any)
+
+(l/defthm the-key-more-is-there [[why :keyword]]
+  (and (= (:hint (with-a-hint why)) 7) (= (:why (with-a-hint why)) why))
+  {:proof [(l/simp [with-a-hint l/get-assoc l/get-def])]})
+
+(l/defthm the-key-more-is-not-left-out [[why :keyword]]
+  (= (:hint (with-a-hint why)) nil)
+  {:expect :error :proof [(l/simp [with-a-hint l/get-assoc l/get-def])]})
+
+;; ---- a when whose call gives what nobody uses ---------------------------------------
+
+(defn notes-small! [x]
+  (when-not (> x 10) (note-it! x))
+  x)
+(l/defschema notes-small! [[x :i32]] :i32)
+
+(l/defthm only-small-ones-are-noted [[w :world]]
+  (and (= (l/deref-in (l/after w (notes-small! 3)) noted) 3)
+       (= (l/result w (notes-small! 3)) 3)
+       (= (l/after w (notes-small! 11)) w)
+       (not (l/returns? w (notes-small! -1))))
+  {:effects #{:throw :uncaught}
+   :proof [(l/simp [notes-small! note-it!])]})
+
+;; ---- numbers that a type doesn't hold ----------------------------------------------
+;; jank keeps them, so nothing is known of what the model has for them.
+
+(defn in-32-bits [n] n)
+(l/defschema in-32-bits [[n :i32]] :i32)
+
+(defn a-count-in-32-bits [n] (in-32-bits n))
+(l/defschema a-count-in-32-bits [[n :nat]] :i32)
+
+(l/defthm a-count-that-fits-stays [] (= (a-count-in-32-bits 2147483647) 2147483647)
+  {:proof [(l/simp [a-count-in-32-bits in-32-bits])]})
+
+(l/defthm a-count-past-32-bits-is-not-below-0 [] (< (a-count-in-32-bits 2147483648) 0)
+  {:expect :error :proof [(l/first-of [l/decide-kernel] [(l/simp [a-count-in-32-bits in-32-bits])])]})
+
+(l/defthm a-count-past-32-bits-is-no-other [] (= (a-count-in-32-bits 4294967296) 0)
+  {:expect :error :proof [(l/first-of [l/decide-kernel] [(l/simp [a-count-in-32-bits in-32-bits])])]})
+
+;; ---- a position below 0 -------------------------------------------------------------
+;; (nth [7] -1 5) is 5, (nth [7] -1) throws, and (subs "a" -1) too: none gives the first one.
+
+(defn there [xs at] (nth xs at 5))
+(l/defschema there [[xs [:vec :i32]] [at :i64]] :i32)
+
+(l/defthm what-is-there-is-found [] (and (= (there [7] 0) 7) (= (there [7] 1) 5))
+  {:proof [(l/simp [there])]})
+
+(l/defthm below-0-there-is-not-the-first-one [] (= (there [7] -1) 7)
+  {:expect :error :proof [(l/first-of [l/decide-kernel] [(l/simp [there])])]})
+
+(defn from-there [s at] (subs s at))
+(l/defschema from-there [[s :string] [at :i64]] :string)
+
+(l/defthm a-text-from-below-0-is-not-all-of-it [] (= (from-there "ab" -1) "ab")
+  {:expect :error :proof [(l/first-of [l/decide-kernel] [(l/simp [from-there])])]})
+
+;; ---- a float is never equal to a whole number -----------------------------------------
+
+(defn one? [x] (= x 1))
+(l/defschema one? [[x :f64]] :bool)
+
+(l/defthm a-float-is-no-whole-number [] (one? 1.0)
+  {:expect :soundness :proof [l/decide-kernel]})
+
+(defn of-one [x] (get {1 :one} x :none))
+(l/defschema of-one [[x :f64]] :keyword)
+
+(l/defthm nor-is-it-the-key-of-one [] (= (of-one 1.0) :one)
+  {:expect :soundness :proof [l/decide-kernel]})
+
+;; ---- a text is bytes, and not its characters --------------------------------------------
+
+(l/defschema of-characters/letters [[s :string]] [:vec :char])
+(l/defschema of-characters/letter [[s :string] [at :i64]] [:maybe :char])
+
+(l/defthm the-letters-are-not-the-bytes [[s :string]] (= (count (of-characters/letters s)) (count s))
+  {:expect :soundness :proof [(l/simp [of-characters/letters])]})
+
+(l/defthm nor-is-one-of-them [] (= (of-characters/letter "a" 0) (of-characters/letter "ab" 0))
+  {:expect :soundness :proof [(l/simp [of-characters/letter])]})
+
+;; ---- a typed vector where one of any values is wanted ---------------------------------------
+
+(defn how-many-of-any [xs] (count (filter nil? xs)))
+(l/defschema how-many-of-any [[xs [:vec :any]]] :nat)
+
+(defn how-many-of-these [xs] (how-many-of-any xs))
+(l/defschema how-many-of-these [[xs [:vec :i64]]] :nat)
+
+(l/defthm no-number-is-nil [] (= (how-many-of-these [1 0 -1]) 0)
+  {:proof [(l/simp [how-many-of-these how-many-of-any])]})
+
+(defn one-more-of-them [x more] (how-many-of-any (cons x more)))
+(l/defschema one-more-of-them [[x :any] [more [:vec :any]]] :nat)
+
+(l/defthm a-nil-more-counts [[more [:vec :any]]]
+  (= (one-more-of-them nil more) (inc (how-many-of-any more)))
+  {:proof [(l/simp [one-more-of-them how-many-of-any])]})
+
+;; ---- an if that may be nil in one branch -------------------------------------------------------
+
+(defn found-or-7 [m k] (if (pos? k) (get m k) 7))
+(l/defschema found-or-7 [[m [:map :i64 :i64]] [k :i64]] [:maybe :i64])
+
+(l/defthm what-is-not-there-is-nil [] (and (nil? (found-or-7 {1 2} 3)) (= (found-or-7 {1 2} 1) (l/some-val 2)) (= (found-or-7 {} 0) (l/some-val 7)))
+  {:proof [l/decide-kernel]})
+
+(l/defthm and-it-is-not-7 [] (= (found-or-7 {1 2} 3) (l/some-val 7))
+  {:expect :error :proof [l/decide-kernel]})

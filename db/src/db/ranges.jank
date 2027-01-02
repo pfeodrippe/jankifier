@@ -23,6 +23,13 @@
   [key]
   {:key (str key " ") :version 0 :value ""})
 
+(defn blocks-of-range
+  "The numbers of the blocks that may have rows of the range, by the index of their file."
+  [index from end]
+  (let [first (rows/first-from index (before-all from))
+        last (if (nil? end) (count index) (rows/first-from index (before-all end)))]
+    (range first (if (< last (count index)) (inc last) last))))
+
 (defn rows-of-blocks!
   "`found`, and behind it the rows of the blocks of `run` that have these numbers."
   [engine run found numbers]
@@ -82,6 +89,34 @@
         {:found (rows/visible [] near nil version)
          :next (when-not (= (:next part) end) (:next part))})))
 
+(defn all-in-runs!
+  "`rows` and what the files `runs` have of the range, in order. There are others with them, which
+  are in the same blocks."
+  [engine from end rows runs]
+  (reduce (fn [rows run]
+            (rows/merged rows (rows-of-blocks! engine run [] (blocks-of-range (:index run) from end))))
+          rows
+          runs))
+
+(defn all-rows!
+  "All rows of the range that are in memory and in the files, and some others, in order."
+  [engine from end]
+  (let [state (deref (:state engine))]
+    (all-in-runs! engine from end (engine/recent-rows (:recent state) from end) (:runs state))))
+
+(defn scan-whole!
+  "All keys of a range that have a value at `version`, as `scan!` has them in parts. This reads
+  all of it at once: it is for a range that has little in it."
+  [engine from end version]
+  (cond
+    (< version (engine/oldest engine))
+      (throw (ex-info "db: this version can't be read any more" {:version version :oldest (engine/oldest engine)}))
+    (not (engine/before-key? from end))
+      {:found [] :next nil}
+    :else
+      {:found (rows/visible [] (filterv (fn [row] (in-range? (:key row) from end)) (all-rows! engine from end)) nil version)
+       :next nil}))
+
 (defn shape-scan-page
   "Apply `:limit`, `:reverse?`, and `:keys-only?` to a sorted `[[key value] ...]` scan vector
   `entries`, returning `{:found [...] :next <continuation-cursor-key or nil>}`:
@@ -107,17 +142,6 @@
               clipped)
      :next next-key}))
 
-(defn scan-all!
-  "Collect all visible `[[key value] ...]` entries in `[from, end)` at `version`."
-  [engine from end version]
-  (loop [cur from
-         acc []]
-    (let [part (scan! engine cur end version)
-          acc (into acc (:found part))]
-      (if (nil? (:next part))
-        acc
-        (recur (:next part) acc)))))
-
 ;; ---------------------------------------------------------------------------
 ;; What was written since
 ;; ---------------------------------------------------------------------------
@@ -133,13 +157,6 @@
   (reduce (fn [changed n] (or changed (written-since? (engine/block! engine run n) from end version)))
           changed
           numbers))
-
-(defn blocks-of-range
-  "The numbers of the blocks that may have rows of the range, by the index of their file."
-  [index from end]
-  (let [first (rows/first-from index (before-all from))
-        last (if (nil? end) (count index) (rows/first-from index (before-all end)))]
-    (range first (if (< last (count index)) (inc last) last))))
 
 (defn changed-in-run!
   "Whether `run` has a row of the range that is newer than `version`."

@@ -12,15 +12,17 @@
   Keys and values can be any bytes. An answer has a string for those that are UTF-8, and
   {\"hex\":\"00ff\"} for others (json-str).
 
+  When the nodes have a token (DB_TOKEN), whoever asks for data has to send it, as
+  `Authorization: Bearer <token>`. The first three say how the node is, and need none.
+
   100% non-blocking on the node's single-threaded event loop: writes queue onto
   `(:new (:requests node))` and respond as soon as Raft commits & applies them."
   (:require [clojure.string :as str]
+            [jankifier.math :as math]
             [db.engine :as engine]
             [db.lease :as lease]
-            [db.ranges :as ranges]
             [db.requests :as requests]
             [db.txn :as txn]
-            [db.watch :as watch]
             [raft.bin :as bin]
             [raft.guests :as guests]
             [raft.http-obs :as http-obs]
@@ -162,19 +164,20 @@ extern \"C\" long raft_tcp_raw_recv_status();")
       {:path target :query ""}
       {:path (subs target 0 idx) :query (subs target (inc idx))})))
 
+(defn with-parameter
+  "`params` and the one that `pair` says: `key=value`, or only a key."
+  [params pair]
+  (let [eq (str/index-of pair "=")]
+    (if (nil? eq)
+      (assoc params (percent-decode pair) "")
+      (assoc params (percent-decode (subs pair 0 eq)) (percent-decode (subs pair (inc eq)))))))
+
 (defn parse-query
   "Parse `\"k1=v1&k2=v2\"` into a percent-decoded string map."
   [q]
   (if (empty? q)
     {}
-    (reduce (fn [m pair]
-              (let [eq (str/index-of pair "=")]
-                (if (nil? eq)
-                  (assoc m (percent-decode pair) "")
-                  (assoc m (percent-decode (subs pair 0 eq))
-                         (percent-decode (subs pair (inc eq)))))))
-            {}
-            (str/split q #"&"))))
+    (reduce with-parameter {} (str/split q #"&"))))
 
 (defn max-http-body-bytes
   "Maximum HTTP request body size accepted by the KV gateway (900 KiB, within `txn/max-size`)."
@@ -388,6 +391,31 @@ extern \"C\" long raft_tcp_raw_recv_status();")
     (and (= method "GET") (= path "/watch")) :watch
     :else :not-found))
 
+(defn header-value
+  "The value of the header `hname` (in lower case) in the lines of a request, or nil when there
+  is none or more than one."
+  [hname lines]
+  (let [values (reduce (fn [found line]
+                         (let [colon (index-of-byte-at line 58 0)]
+                           (if (and (some? colon) (= (ascii-lower (ascii-trim (subs line 0 colon))) hname))
+                             (conj found (ascii-trim (subs line (+' colon 1))))
+                             found)))
+                       []
+                       lines)]
+    (when (= 1 (count values))
+      (first values))))
+
+(defn route
+  "What is done for a request: its `kv-route-kind`, or :unauthorized when it is about data, the
+  nodes have a `token`, and `authorization` doesn't say it."
+  [token method path authorization]
+  (let [kind (kv-route-kind method path)]
+    (cond
+      (or (= kind :obs) (= kind :not-found)) kind
+      (nil? token) kind
+      (= authorization (str "Bearer " token)) kind
+      :else :unauthorized)))
+
 (defn json-response [status reason body]
   (http-obs/format-http-response status reason "application/json" (str body "\n")))
 
@@ -475,46 +503,60 @@ extern \"C\" long raft_tcp_raw_recv_status();")
   [boot-id]
   (str "http-" boot-id "-"))
 
+(defn one-write
+  "The transaction of `client` that writes `value` at `key`; \"\" deletes what is there."
+  [client seen key value]
+  {:client client
+   :request 1
+   :seen seen
+   :until math/i64-max
+   :keys []
+   :ranges []
+   :writes {key (if (= value "") "" (lease/escape-plain value))}})
+
+(defn leader-json
+  "Where the leader is, for the answer of a node that isn't it."
+  [leader]
+  (if (some? leader)
+    (str ",\"leader\":" (json-str (str (nth leader 0) ":" (nth leader 1))))
+    ""))
+
+(defn write-response
+  "The HTTP answer to a write: `reply` is what `db.requests` says of it."
+  [{:keys [ok error committed version leader]}]
+  (if ok
+    (json-response 200 "OK" (str "{\"ok\":true,\"committed\":" (if committed "true" "false") ",\"version\":" version "}"))
+    (case error
+      :not-leader (json-response 503 "Service Unavailable"
+                                 (str "{\"ok\":false,\"error\":\"not-leader\"" (leader-json leader) "}"))
+      :disk-full (json-response 507 "Insufficient Storage" "{\"ok\":false,\"error\":\"disk-full\"}")
+      :too-large (json-response 413 "Payload Too Large" "{\"ok\":false,\"error\":\"too-large\"}")
+      :overloaded (json-response 503 "Service Unavailable" "{\"ok\":false,\"error\":\"overloaded\"}")
+      (json-response 400 "Bad Request" "{\"ok\":false,\"error\":\"bad-request\"}"))))
+
+(defn new-client!
+  "The name of the client for one HTTP write at the node `server`: no other write has it, nor has
+  one from before the node's last start."
+  [http-srv server]
+  (str (http-boot-prefix (:http-boot http-srv)) (:id server) "-" (swap! (:http-seq http-srv) inc)))
+
 (defn start-http-write!
-  "Queue a Raft-replicated single-key write/delete from HTTP client `cfd`.
-  Returns an immediate error HTTP response if rejected, or `nil` when queued async."
+  "Ask for a write of one key for the HTTP client `cfd`, as any client does
+  (db.requests/commit!). The HTTP answer if there is one already, or nil when `cfd` has to wait
+  for it (answer-http-writes!)."
   [node http-srv cfd key value]
-  (cond
-    (or (nil? key) (empty? key))
+  (if (empty? (or key ""))
     (json-response 400 "Bad Request" "{\"ok\":false,\"error\":\"missing-key\"}")
-
-    (not (requests/leader? node))
-    (let [nl (requests/not-leader node)
-          ldr (:leader nl)]
-      (json-response 503 "Service Unavailable"
-                     (str "{\"ok\":false,\"error\":\"not-leader\""
-                          (when (some? ldr)
-                            (str ",\"leader\":" (json-str (str (nth ldr 0) ":" (nth ldr 1)))))
-                          "}")))
-
-    (requests/disk-full? node)
-    (json-response 507 "Insufficient Storage" "{\"ok\":false,\"error\":\"disk-full\"}")
-
-    (requests/crowded? node)
-    (json-response 503 "Service Unavailable" "{\"ok\":false,\"error\":\"overloaded\"}")
-
-    :else
-    (let [eng (deref (:engine node))
-          seq-num (swap! (:http-seq http-srv) inc)
-          cname (str (http-boot-prefix (:http-boot http-srv)) (:id (:server node)) "-" seq-num)
-          stored-val (if (= value "") "" (lease/escape-plain value))
-          txn-map {:client cname
-                   :request 1
-                   :seen (engine/applied eng)
-                   :keys []
-                   :ranges []
-                   :writes {key stored-val}}
-          ;; Queue into db.requests' batching pipeline with fd=-1 (HTTP tracks reply in :http-waits)
-          _ (swap! (:new (:requests node)) conj {:fd -1 :txn txn-map})
-          deadline (+' ((:clock (:server node))) (requests/patience))]
-      (swap! (:http-waits http-srv) conj
-             {:cfd cfd :client cname :request 1 :deadline deadline})
-      nil)))
+    (let [server (:server node)
+          client (new-client! http-srv server)
+          txn (one-write client (engine/applied (deref (:engine node))) key value)]
+      ;; (-1: nobody is at the other end of db.requests' own connections.)
+      (if-let [reply (requests/commit! node -1 txn)]
+        (write-response reply)
+        (do
+          (swap! (:http-waits http-srv) conj
+                 {:cfd cfd :client client :request 1 :deadline (+' ((:clock server)) (requests/patience))})
+          nil)))))
 
 (defn start-http-kv-server!
   "Start the combined HTTP observability + JSON KV server on `port`."
@@ -525,9 +567,12 @@ extern \"C\" long raft_tcp_raw_recv_status();")
          :http-bufs (atom {})
          :http-waits (atom [])))
 
-(defn send-http-close! [cfd resp]
+(defn send-http-close!
+  "Send `resp`, or that it has no room on the link, and close the link."
+  [cfd resp]
   (guests/known! cfd)
-  (tcp/post-bytes! cfd resp)
+  (when (neg? (tcp/post-bytes! cfd resp))
+    (tcp/post-bytes! cfd (json-response 500 "Internal Server Error" "{\"ok\":false,\"error\":\"reply-too-large\"}")))
   (tcp/close-when-sent! cfd)
   nil)
 
@@ -544,12 +589,7 @@ extern \"C\" long raft_tcp_raw_recv_status();")
                                   (cond
                                     (some? ans)
                                     (do
-                                      (send-http-close!
-                                        (:cfd w)
-                                        (json-response 200 "OK"
-                                                       (str "{\"ok\":true,\"committed\":"
-                                                            (if (:committed ans) "true" "false")
-                                                            ",\"version\":" (:version ans) "}")))
+                                      (send-http-close! (:cfd w) (write-response ans))
                                       acc)
 
                                     (>= now (:deadline w))
@@ -589,7 +629,8 @@ extern \"C\" long raft_tcp_raw_recv_status();")
         req (http-obs/parse-http-request-line head)
         pq (split-path-query (:path req))
         params (parse-query (:query pq))
-        kind (kv-route-kind (:method req) (:path pq))]
+        kind (route (:token node) (:method req) (:path pq)
+                    (header-value "authorization" (vec (rest (str/split head #"\r\n")))))]
     (case kind
       :obs
       (send-http-close! cfd (http-obs/render-http-response-with head srv extra-metrics))
@@ -605,6 +646,8 @@ extern \"C\" long raft_tcp_raw_recv_status();")
       :kv-delete
       (when-let [err-resp (start-http-write! node http-srv cfd (get params "key") "")]
         (send-http-close! cfd err-resp))
+      :unauthorized
+      (send-http-close! cfd (json-response 401 "Unauthorized" "{\"ok\":false,\"error\":\"unauthorized\"}"))
       (send-http-close! cfd (json-response 404 "Not Found" "{\"ok\":false,\"error\":\"not-found\"}"))))
   nil)
 

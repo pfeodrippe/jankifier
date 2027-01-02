@@ -1,0 +1,141 @@
+(ns db.doors-test
+  "What a node says to those who come to its two doors, the port for clients and HTTP, over real
+  sockets: with the token of the database, with another one, and with none."
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [db.node :as node]
+            [db.nodes-test :as nodes]
+            [db.requests :as requests]
+            [raft.bin :as bin]
+            [raft.links :as links]
+            [raft.tcp :as tcp]))
+
+(defn started!
+  "A node, alone and leading, that has `opts`. Its HTTP port is the last one of its place."
+  [opts]
+  (let [place (nodes/new-place)
+        http-port (+' (:port place) 9)
+        one (nodes/start! place 1 [1] [1] (assoc opts :http-port http-port))]
+    (is (nodes/turns! [one] 500 (fn [] (requests/leader? one))))
+    {:node one :http http-port :door (nth (nodes/address place 1) 2)}))
+
+;; How long to wait for what has to come, in ms: a disk that is busy can take seconds for one write.
+(def patience 30000)
+
+(defn answer!
+  "What the node says to `request`, or nil when it says nothing."
+  [{:keys [node door]} request]
+  (let [l (links/certificates! nil)
+        fd (links/dial! l "127.0.0.1" door)
+        end (+' (tcp/now-ms) patience)]
+    (links/post! l fd (bin/encode-frame request))
+    (loop []
+      (let [frame (links/next-frame! l fd)]
+        (cond
+          (seq frame) (do (links/close! l fd) (bin/decode-frame frame))
+          (> (tcp/now-ms) end) (links/close! l fd)
+          :else (do
+                  (node/step! node)
+                  (node/wait! node 1)
+                  (recur)))))))
+
+(defn page!
+  "All that the node says over HTTP to `request`, until it hangs up."
+  [{:keys [node http]} request]
+  (let [fd (tcp/connect! "127.0.0.1" http)
+        end (+' (tcp/now-ms) patience)]
+    (tcp/send-all-bounded! fd request)
+    (loop [got ""]
+      (let [chunk (cpp/raft_tcp_raw_recv fd)]
+        (cond
+          (seq chunk) (recur (str got chunk))
+          (or (neg? (cpp/raft_tcp_raw_recv_status)) (> (tcp/now-ms) end)) (do (tcp/close! fd) got)
+          :else (do
+                  (node/step! node)
+                  (node/wait! node 1)
+                  (recur got)))))))
+
+(defn http
+  "An HTTP request with the lines `headers` and `body`."
+  [line headers body]
+  (str line " HTTP/1.1\r\nHost: x\r\n"
+       (str/join (map (fn [header] (str header "\r\n")) headers))
+       "Content-Length: " (count body) "\r\n\r\n" body))
+
+(defn says? [page status]
+  (str/starts-with? page (str "HTTP/1.1 " status " ")))
+
+(def secret "the token of the database")
+
+(defn put-with [client token]
+  {:ask :commit :token token
+   :txn {:client client :request 1 :seen 0 :until 9223372036854775807 :keys [] :ranges [] :writes {"a" "1"}}})
+
+(deftest only-who-says-the-token-is-heard
+  (let [{:keys [node] :as one} (started! {:token secret})]
+    (testing "on the port for clients"
+      (is (= {:ok false :error :bad-request} (answer! one {:ask :status})))
+      (is (= {:ok false :error :bad-request} (answer! one {:ask :status :token "another"})))
+      (is (= {:ok false :error :bad-request} (answer! one {:ask :status :token nil})))
+      (is (= {:ok false :error :bad-request} (answer! one (assoc (put-with "says it elsewhere" nil) :also secret))))
+      (is (= {:ok false :error :bad-request} (answer! one [secret])))
+      (is (= [true :leader] ((juxt :ok :role) (answer! one {:ask :status :token secret})))))
+    (testing "what nobody with the token asked for isn't done"
+      (is (nil? (nodes/value-in node "a")))
+      (answer! one (put-with "c" secret))
+      (is (nodes/turns! [node] 500 (fn [] (= "1" (nodes/value-in node "a"))))))
+    (testing "over HTTP"
+      (let [token (str "Authorization: Bearer " secret)]
+        (is (says? (page! one (http "GET /healthz" [] "")) 200))
+        (doseq [headers [[] ["Authorization: Bearer another"] ["Authorization: Bearer"] [(str "X: " secret)] [token token]]
+                line ["GET /kv?key=a" "POST /kv?key=a" "DELETE /kv?key=a" "GET /scan" "GET /watch"]]
+          (is (says? (page! one (http line headers "2")) 401) (pr-str [line headers])))
+        (is (= "1" (nodes/value-in node "a")))
+        (is (str/includes? (page! one (http "GET /kv?key=a" [token] "")) "\"value\":\"1\""))
+        (is (says? (page! one (http "POST /kv?key=a" [token] "2")) 200))
+        (is (str/includes? (page! one (http "GET /kv?key=a" [(str "authorization:  Bearer " secret " ")] "")) "\"value\":\"2\""))
+        (is (says? (page! one (http "DELETE /kv?key=a" [token] "")) 200))
+        (is (says? (page! one (http "GET /kv?key=a" [token] "")) 404))))
+    (node/stop! node)))
+
+(deftest without-a-token-everybody-is-heard
+  (let [{:keys [node] :as one} (started! {})]
+    (is (:ok (answer! one {:ask :status})))
+    (is (:ok (answer! one {:ask :status :token "one that nobody needs"})))
+    (is (says? (page! one (http "POST /kv?key=a" [] "1")) 200))
+    (is (str/includes? (page! one (http "GET /kv?key=a" [] "")) "\"value\":\"1\""))
+    (node/stop! node)))
+
+(deftest what-is-no-request-stops-nobody
+  (let [{:keys [node] :as one} (started! {})]
+    (doseq [request [nil 7 "text" [] {} {:ask nil} {:ask :nothing} {:ask "read"}
+                     {:ask :read} {:ask :read :version "1" :key "a"} {:ask :read :version 0 :key 1}
+                     {:ask :scan :version 0 :from nil} {:ask :scan :version 0 :from "" :end 1}
+                     {:ask :scan :version 0 :from "" :limit "1"} {:ask :scan :version 0 :from "" :limit 0}
+                     {:ask :watch} {:ask :watch :from-version -1} {:ask :watch :from-version 0 :prefix :a}
+                     {:ask :watch :from-version 0 :limit [1]}
+                     {:ask :commit} {:ask :commit :txn []} {:ask :commit :txn {:client "c"}}
+                     {:ask :copy} {:ask :copy :question {:part "a"}}
+                     {:ask :add-node} {:ask :add-node :id 0} {:ask :remove-node :id "1"}
+                     {:ask :remove-node :id 4294967297}]]
+      (is (= {:ok false :error :bad-request} (answer! one request)) (pr-str request)))
+    (is (:ok (answer! one {:ask :status})))
+    (node/stop! node)))
+
+(deftest pages-over-http
+  (let [{:keys [node] :as one} (started! {})
+        value (str/join (repeat 90000 "v"))]
+    (doseq [i (range 30)]
+      (is (says? (page! one (http (str "POST /kv?key=k" (+ 10 i)) [] value)) 200)))
+    (testing "a page has no more than it is asked for, and says where the next one begins"
+      (let [page (page! one (http "GET /scan?from=k10&limit=2" [] ""))]
+        (is (says? page 200))
+        (is (str/includes? page "\"k11\""))
+        (is (not (str/includes? page "[\"k12\"")))
+        (is (not (str/includes? page "\"next\":null")))))
+    (testing "what has no room on the link is said to have none, and the node goes on"
+      (let [page (page! one (http "GET /scan" [] ""))]
+        (is (or (says? page 200) (says? page 500)))))
+    (is (says? (page! one (http "GET /scan?limit=0" [] "")) 400))
+    (is (says? (page! one (http "GET /watch?from_version=-1" [] "")) 400))
+    (node/stop! node)))
