@@ -1,0 +1,667 @@
+(ns jank2lean.prover
+  "Model-agnostic, 100% in-process Lean 4.38 best-first tactic prover for `jank2lean`.
+
+  Uses the exact same in-process Lean 4 host (`jank2lean.host` / `JankHost.lean`)
+  as `check!`, `goals`, and `explain` — ZERO external Lean subprocesses, ZERO pipes,
+  ZERO duplicate `JankPrelude` builds, and ZERO LLM/HTTP dependencies.
+
+  Accepts any pluggable proposer handle `p` (`{:propose fn :repair fn}`) as the
+  first argument, or omit `p` for pure deterministic search:
+
+    (prover/prove! my.ns/my-thm)
+    (prover/prove! p my.ns/my-thm)
+    (prover/prove! p my.ns/my-thm {:max-expansions 30 :branch-k 8})
+
+    ;; Example with `llm.prover`:
+    (def p (llm.prover/setup!))
+    (prover/prove! p my.ns/my-thm)
+    (llm.prover/close! p)"
+  (:require [clojure.string :as string]
+            [jank2lean.host :as host]
+            [jank2lean.prelude :as prelude]))
+
+(cpp/raw "
+#include <chrono>
+#include <cstdio>
+
+namespace jank2lean::prover_time {
+inline void flush_stdout() { std::fflush(stdout); }
+inline double now_ms() {
+  return std::chrono::duration<double, std::milli>(
+    std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+}
+")
+
+(defn now-ms [] (cpp/jank2lean.prover_time.now_ms))
+(defn flush! [] (cpp/jank2lean.prover_time.flush_stdout))
+
+(defn build-host-request
+  "Wraps a `JankModel`/`JankCheck` Lean source string into the exact request
+  wire format expected by `jank2lean.host` (`JankHost.lean`), sharing the
+  in-process `JankPrelude` and `JankModel` block caches."
+  [lean-src]
+  (let [s (str lean-src)
+        clean (if (string/starts-with? s "import JankPrelude\n")
+                (subs s (count "import JankPrelude\n"))
+                s)]
+    (str "\n0\n"
+         (if (string/starts-with? clean "-- jank-shared\n")
+           clean
+           (str prelude/shared-prelude-block clean)))))
+
+(defn load-goal!
+  "Loads a theorem prefix (ending at `:= by`) + `sorry` + closing `end <ns>`
+  into the in-process Lean host. Returns `{:ok bool :state 0 :solved bool :goals [...]}`."
+  [prefix end-line]
+  (let [req (build-host-request (str prefix "\n  sorry\n" end-line "\n"))]
+    (read-string (str (host/tactic-load req)))))
+
+(defn step!
+  "Applies one Lean 4 tactic string to the first open goal of `state-id` in-process."
+  [state-id tactic]
+  (read-string (str (host/tactic-step state-id (str tactic)))))
+
+(defn clear!
+  "Releases cached interactive tactic states in the in-process Lean host."
+  []
+  (host/tactic-clear!))
+
+(defn verify-in-process!
+  "Verifies a complete reconstructed proof in-process through `jank2lean.host/elab`
+  (full Lean 4 kernel + standard-axiom soundness audit, zero `sorry`)."
+  [prefix body end-line]
+  (let [req (build-host-request (str prefix body "\n" end-line "\n"))
+        res (read-string (str (host/elab req)))
+        ok? (= :ok (:status res))]
+    {:ok ok?
+     :axioms (:axioms res)
+     :diagnostics (:diagnostics res)
+     :body body}))
+
+;; ============================================================================
+;; Causal compact context selector (matches TraceTactics dataset builder)
+;; ============================================================================
+
+(defn normalize-ws [s]
+  (string/trim (string/replace (str s) #"\s+" " ")))
+
+(defn extract-idents [s]
+  (set (re-seq #"[A-Za-z_][A-Za-z0-9_.']*" (str s))))
+
+(defn parse-declarations [prefix-src]
+  (let [src (if (string/starts-with? prefix-src "import JankPrelude\n")
+              (subs prefix-src (count "import JankPrelude\n"))
+              prefix-src)
+        lines (vec (string/split-lines src))
+        n (count lines)]
+    (loop [i 0 decls []]
+      (if (>= i n)
+        decls
+        (let [ln (nth lines i)
+              top? (and (pos? (count ln)) (not (re-find #"^\s" ln)))]
+          (cond
+            (not top?) (recur (inc i) decls)
+
+            (re-find #"^theorem\s+([A-Za-z0-9_.']+)\s*:" ln)
+            (let [[_ tname] (re-find #"^theorem\s+([A-Za-z0-9_.']+)\s*:" ln)
+                  [j sig-lines] (loop [j (inc i) acc [(string/trim ln)]]
+                                  (let [joined (string/join " " acc)]
+                                    (if (or (>= j n) (>= j (+ i 12))
+                                            (string/includes? joined ":= by")
+                                            (string/includes? joined ":="))
+                                      [j acc]
+                                      (recur (inc j) (conj acc (string/trim (nth lines j)))))))
+                  full-sig (string/join " " sig-lines)
+                  stmt-m (re-find #"theorem\s+[A-Za-z0-9_.']+\s*:(.*?)(?::=\s*by|:=|$)" full-sig)
+                  stmt-norm (if stmt-m (normalize-ws (second stmt-m)) "")
+                  new-decls (if (and (or (string/starts-with? tname "jank_lemma_")
+                                         (string/ends-with? tname "_unfold"))
+                                     (not (string/ends-with? tname "_ite")))
+                              (let [c0 (str "theorem " tname " : " stmt-norm)
+                                    c (if (> (count c0) 640) (str (subs c0 0 637) "...") c0)]
+                                (conj decls {:idx (count decls) :kind :lemma :name tname :txt c :idents (extract-idents c)}))
+                              decls)]
+              (recur j new-decls))
+
+            (re-find #"^(structure|inductive)\s+([A-Za-z0-9_.']+)" ln)
+            (let [[_ kind name] (re-find #"^(structure|inductive)\s+([A-Za-z0-9_.']+)" ln)
+                  [j blines] (loop [j (inc i) acc [(string/trim ln)]]
+                               (if (and (< j n)
+                                        (let [l (nth lines j)]
+                                          (or (string/starts-with? l "  ")
+                                              (string/starts-with? l "\t")
+                                              (string/starts-with? (string/trim l) "|"))))
+                                 (let [st (string/trim (nth lines j))]
+                                   (recur (inc j) (if (and (seq st) (not (string/starts-with? st "deriving")))
+                                                    (conj acc st)
+                                                    acc)))
+                                 [j acc]))
+                  c0 (string/join " ; " blines)
+                  c (if (> (count c0) 300) (str (subs c0 0 297) "...") c0)]
+              (recur j (conj decls {:idx (count decls) :kind (keyword kind) :name name :txt c :idents (extract-idents c)})))
+
+            (re-find #"^(?:partial\s+|noncomputable\s+)?(def|abbrev)\s+([A-Za-z0-9_.']+)" ln)
+            (let [[_ kind name] (re-find #"^(?:partial\s+|noncomputable\s+)?(def|abbrev)\s+([A-Za-z0-9_.']+)" ln)
+                  [j blines] (loop [j (inc i) acc [(string/trim ln)]]
+                               (if (and (< j n)
+                                        (let [l (nth lines j)]
+                                          (or (string/starts-with? l "  ")
+                                              (string/starts-with? l "\t"))))
+                                 (let [st (string/trim (nth lines j))]
+                                   (recur (inc j) (if (seq st) (conj acc st) acc)))
+                                 [j acc]))
+                  c0 (string/join " " blines)
+                  c (if (> (count c0) 320) (str (subs c0 0 317) "...") c0)]
+              (recur j (conj decls {:idx (count decls) :kind (keyword kind) :name name :txt c :idents (extract-idents c)})))
+
+            :else (recur (inc i) decls)))))))
+
+(defn- set-intersection-count [a b]
+  (reduce (fn [acc x] (if (contains? b x) (inc acc) acc)) 0 a))
+
+(defn top-relevant-lemmas [decls goal-str k]
+  (let [goal-idents (extract-idents goal-str)
+        lemmas (filter #(= (:kind %) :lemma) decls)
+        scored (mapv (fn [d]
+                       [(- (set-intersection-count (:idents d) goal-idents)) (- (:idx d)) d])
+                     lemmas)]
+    (mapv #(nth % 2) (take k (sort scored)))))
+
+(defn select-context [decls goal-str char-budget]
+  (if (empty? decls)
+    "(none)"
+    (let [goal-idents (extract-idents goal-str)
+          hop1-idents (reduce (fn [acc d]
+                                (if (contains? goal-idents (:name d))
+                                  (into acc (:idents d))
+                                  acc))
+                              goal-idents
+                              decls)
+          lem-budget (quot (* char-budget 55) 100)
+          def-budget (- char-budget lem-budget)
+          pick-items (fn [items budget]
+                       (let [scored (mapv (fn [d]
+                                            (let [sc (+ (cond
+                                                          (contains? goal-idents (:name d)) 20
+                                                          (contains? hop1-idents (:name d)) 8
+                                                          :else 0)
+                                                        (min 12 (set-intersection-count (:idents d) goal-idents))
+                                                        (if (= (:kind d) :lemma)
+                                                          (min 8 (set-intersection-count (:idents d) hop1-idents))
+                                                          0))]
+                                              [(- sc) (- (:idx d)) (:idx d) (:txt d)]))
+                                          items)
+                             ordered (sort scored)]
+                         (loop [xs ordered used 0 acc []]
+                           (if (empty? xs)
+                             acc
+                             (let [[neg-sc _ idx txt] (first xs)
+                                   sc (- neg-sc)]
+                               (cond
+                                 (and (<= sc 0) (> used (quot budget 2)))
+                                 (recur (rest xs) used acc)
+                                 (> (+ used (count txt) 1) budget)
+                                 (if (seq acc)
+                                   (recur (rest xs) used acc)
+                                   (recur (rest xs) budget (conj acc [idx (subs txt 0 budget)])))
+                                 :else
+                                 (recur (rest xs) (+ used (count txt) 1) (conj acc [idx txt]))))))))
+          lem-chosen (pick-items (filter #(= (:kind %) :lemma) decls) lem-budget)
+          def-chosen (pick-items (remove #(= (:kind %) :lemma) decls) def-budget)
+          final-lines (map second (sort-by first (into def-chosen lem-chosen)))]
+      (if (seq final-lines)
+        (string/join "\n" final-lines)
+        "(none)"))))
+
+;; ============================================================================
+;; Proof reconstruction, hygiene, core closers & structural Lean 4 rules
+;; ============================================================================
+
+(defn- render-branch [path idx indent]
+  (let [pad (apply str (repeat indent " "))]
+    (loop [i idx lines []]
+      (if (>= i (count path))
+        [i lines]
+        (let [{:keys [tactic spawned]} (nth path i)
+              lines1 (conj lines (str pad tactic))]
+          (cond
+            (= spawned 0) [(inc i) lines1]
+            (= spawned 1) (recur (inc i) lines1)
+            :else
+            (loop [b 0 cur (inc i) acc lines1]
+              (if (>= b spawned)
+                [cur acc]
+                (let [[next-i sub-lines] (render-branch path cur (+ indent 2))
+                      first-sub (first sub-lines)
+                      rest-sub (rest sub-lines)
+                      bullet-first (if first-sub
+                                     (str pad "· " (string/triml first-sub))
+                                     (str pad "· rfl"))]
+                  (recur (inc b) next-i (into (conj acc bullet-first) rest-sub)))))))))))
+
+(defn reconstruct-proof [path]
+  (let [[_ lines] (render-branch path 0 2)]
+    (string/join "\n" lines)))
+
+(defn normalize-tactic [tac]
+  (let [t (string/trim (first (string/split-lines (or tac ""))))
+        t1 (if (and (string/starts-with? t "have ")
+                    (string/includes? t ":")
+                    (not (string/includes? t ":=")))
+             (str "(" t " := ?_; rotate_left)")
+             t)]
+    ;; Lean 4's single-tactic parser rejects top-level `;` unless grouped in `(...)`.
+    (if (and (string/includes? t1 ";")
+             (not (and (string/starts-with? t1 "(") (string/ends-with? t1 ")"))))
+      (str "(" t1 ")")
+      t1)))
+
+(defn unfold-targets [tac]
+  (when (string/starts-with? tac "unfold ")
+    (let [body (subs tac 7)
+          before-at (first (string/split body #"\s+at\s+" 2))]
+      (set (remove string/blank? (string/split (string/trim before-at) #"\s+"))))))
+
+(defn structural-candidates [decls goal-str]
+  (let [parts (string/split goal-str #"⊢" 2)
+        hyps-str (if (= (count parts) 2) (first parts) "")
+        concl (string/trim (or (second parts) goal-str))
+        hyp-entries (->> (string/split-lines hyps-str)
+                         (keep (fn [ln]
+                                 (when-let [m (re-find #"^([A-Za-z_][A-Za-z0-9_'\s]*?)\s*:\s*(.+)$" (string/trim ln))]
+                                   (let [names (remove string/blank? (string/split (string/trim (nth m 1)) #"\s+"))
+                                         ty (string/trim (nth m 2))]
+                                     (mapv (fn [nm] [nm ty]) names)))))
+                         (apply concat)
+                         vec)
+        list-vars (mapv first (filter (fn [[_ ty]] (string/starts-with? ty "List ")) hyp-entries))
+        data-vars (mapv first (filter (fn [[_ ty]]
+                                        (and (not (string/includes? ty "→"))
+                                             (not (string/includes? ty "∀"))
+                                             (not (string/includes? ty "="))
+                                             (not (string/includes? ty "≠"))
+                                             (not (string/includes? ty "≤"))
+                                             (not (string/includes? ty "<"))
+                                             (not (string/includes? ty "∈"))
+                                             (not (string/includes? ty "∨"))
+                                             (not (string/includes? ty "∧"))
+                                             (not (string/includes? ty "Nodup"))
+                                             (not (string/includes? ty "Prop"))
+                                             (not (string/starts-with? ty "List "))))
+                                      hyp-entries))
+        or-hyps  (mapv first (filter (fn [[_ ty]] (and (string/includes? ty " ∨ ") (not (string/includes? ty "∀")) (not (string/includes? ty "→")))) hyp-entries))
+        and-hyps (mapv first (filter (fn [[_ ty]] (and (string/includes? ty " ∧ ") (not (string/includes? ty "∀")) (not (string/includes? ty "→")))) hyp-entries))
+        fold-like? (or (string/includes? goal-str "List.foldl")
+                       (string/includes? goal-str "List.foldr")
+                       (string/includes? goal-str "List.filter")
+                       (string/includes? goal-str "List.map")
+                       (string/includes? goal-str "jank_get")
+                       (string/includes? goal-str "jank_assoc"))
+        already-ind? (or (string/includes? goal-str "_ih") (string/includes? goal-str "case cons"))
+        cands (atom [])]
+    (when (string/includes? goal-str "jank_assoc")
+      (swap! cands conj {:tactic "simp [jank_lookup_assoc, jank_get_assoc]" :avg-lp -0.15})
+      (swap! cands conj {:tactic "simp_all [jank_lookup_assoc, jank_get_assoc]" :avg-lp -0.20})
+      (when-let [m (re-find #"jank_get\s+\(jank_assoc\s+[^\s)]+\s+([A-Za-z_][A-Za-z0-9_']*)\s+[^)]+\)\s+([A-Za-z_][A-Za-z0-9_']*)" goal-str)]
+        (let [k1 (nth m 1) k2 (nth m 2)]
+          (when (not= k1 k2)
+            (swap! cands conj {:tactic (str "by_cases h_eq : (" k2 " = " k1 ")") :avg-lp -0.20})))))
+    (doseq [lem (top-relevant-lemmas decls goal-str 3)]
+      (let [ln (:name lem)]
+        (swap! cands conj {:tactic (str "rw [" ln "]") :avg-lp -0.20})
+        (swap! cands conj {:tactic (str "simp [" ln "]") :avg-lp -0.25})
+        (swap! cands conj {:tactic (str "apply " ln) :avg-lp -0.35})))
+    (when (and fold-like? (not already-ind?) (seq list-vars))
+      (doseq [lv (take 1 list-vars)]
+        (swap! cands conj {:tactic (str "induction " lv) :avg-lp -0.20})
+        (doseq [dv (take 2 data-vars)]
+          (swap! cands conj {:tactic (str "induction " lv " generalizing " dv) :avg-lp -0.10}))))
+    (when (string/starts-with? concl "let ")
+      (swap! cands conj {:tactic "dsimp only" :avg-lp -0.45}))
+    (when (or (string/includes? concl "if ") (string/includes? concl "match "))
+      (swap! cands conj {:tactic "split" :avg-lp -0.35}))
+    (when (or (and (string/includes? concl " ∧ ") (not (string/includes? concl " ∨ ")))
+              (string/includes? concl " ↔ "))
+      (swap! cands conj {:tactic "constructor" :avg-lp -0.35}))
+    (when (or (string/starts-with? concl "∃") (string/starts-with? concl "¬"))
+      (swap! cands conj {:tactic "(apply Classical.byContradiction; intro h_contra)" :avg-lp -0.45}))
+    (when (string/includes? concl " ∨ ")
+      (swap! cands conj {:tactic "left" :avg-lp -0.55})
+      (swap! cands conj {:tactic "right" :avg-lp -0.55}))
+    (doseq [oh (take 2 or-hyps)]
+      (swap! cands conj {:tactic (str "rcases " oh " with h_l | h_r") :avg-lp -0.30}))
+    (doseq [ah (take 2 and-hyps)]
+      (swap! cands conj {:tactic (str "rcases " ah " with ⟨h_l, h_r⟩") :avg-lp -0.30}))
+    @cands))
+
+(def core-closers
+  ["rfl" "simp" "simp_all" "jank_omega" "omega" "grind" "assumption" "contradiction" "decide" "trivial"])
+
+(defn- normalize-hygiene! [node]
+  (let [n1 (loop [cur node steps 0]
+             (if (or (empty? (:goals cur)) (>= steps 20))
+               cur
+               (let [g0 (first (:goals cur))
+                     concl (string/trim (or (second (string/split g0 #"⊢" 2)) ""))]
+                 (if (and (not (string/starts-with? concl "let "))
+                          (or (string/starts-with? concl "∀")
+                              (and (string/includes? concl "→")
+                                   (not (string/starts-with? concl "∃")))))
+                   (let [res (step! (:state cur) "intro")]
+                     (if (and (:ok res) (not= (:goals res) (:goals cur)))
+                       (recur (assoc cur
+                                     :state (:state res)
+                                     :goals (:goals res)
+                                     :path (conj (:path cur) {:tactic "intro" :spawned 1}))
+                              (inc steps))
+                       cur))
+                   cur))))]
+    (if (and (seq (:goals n1)) (string/includes? (first (:goals n1)) "✝"))
+      (let [res (step! (:state n1) "expose_names")]
+        (if (:ok res)
+          (assoc n1
+                 :state (:state res)
+                 :goals (:goals res)
+                 :path (conj (:path n1) {:tactic "expose_names" :spawned 1}))
+          n1))
+      n1)))
+
+(defn- try-core-closers! [node]
+  (loop [cur (normalize-hygiene! node)]
+    (if (empty? (:goals cur))
+      cur
+      (let [ng (count (:goals cur))
+            closed (some (fn [tac]
+                           (let [res (step! (:state cur) tac)]
+                             (when (and (:ok res) (< (count (:goals res)) ng))
+                               (let [spawned (+ (- (count (:goals res)) ng) 1)]
+                                 (assoc cur
+                                        :state (:state res)
+                                        :goals (:goals res)
+                                        :path (conj (:path cur) {:tactic tac :spawned spawned}))))))
+                         core-closers)]
+        (if closed
+          (recur (normalize-hygiene! closed))
+          cur)))))
+
+(defn- node-score [node]
+  (let [d (max 1.0 (double (:depth node)))
+        avg-lp (/ (double (:cum-lp node)) d)]
+    (- avg-lp
+       (* 0.08 (double (:depth node)))
+       (* 0.20 (double (count (:goals node)))))))
+
+(defn- goals-key [goals]
+  (string/join "\n===G===\n" goals))
+
+(defn- filter-candidates [raw-cands unfolded-set]
+  (loop [xs raw-cands seen #{} acc [] unfold-cnt 0]
+    (if (empty? xs)
+      acc
+      (let [{:keys [tactic avg-lp]} (first xs)
+            tac (normalize-tactic tactic)
+            alias-loop? (and (boolean (re-find #"^have\s+[A-Za-z0-9_']+\s*:=\s*[A-Za-z0-9_']+$" tac))
+                             (not (string/includes? tac "jank_lemma_")))
+            ut (unfold-targets tac)
+            repeat-unfold? (and ut (some #(contains? unfolded-set %) ut))
+            too-many-unfolds? (and ut (>= unfold-cnt 2))
+            ok? (and (seq tac)
+                     (not alias-loop?)
+                     (not repeat-unfold?)
+                     (not too-many-unfolds?)
+                     (not (string/includes? tac "sorry"))
+                     (not (string/includes? tac "admit"))
+                     (not (contains? seen tac)))]
+        (recur (rest xs)
+               (if ok? (conj seen tac) seen)
+               (if ok? (conj acc {:tactic tac :avg-lp (double (or avg-lp -0.5))}) acc)
+               (if (and ok? ut) (inc unfold-cnt) unfold-cnt))))))
+
+(defn split-lean-source
+  "Splits a `jank2lean` Lean 4 source string into `{:prefix :end-line}`
+  with the existing proof body after `theorem jank_proved ... := by` stripped."
+  [lean-src]
+  (let [s (str lean-src)
+        after-shared (if (string/includes? s "-- jank-check\n")
+                       (second (string/split s #"-- jank-check\n" 2))
+                       s)
+        clean (if (string/starts-with? (string/triml after-shared) "import JankPrelude\n")
+                (subs (string/triml after-shared) (count "import JankPrelude\n"))
+                after-shared)
+        m-ns (re-find #"namespace\s+(JankCheck\d*)" clean)
+        ns-name (or (second m-ns) "JankCheck")
+        idx-thm (string/last-index-of clean "theorem jank_proved")]
+    (when-not idx-thm
+      (throw (ex-info "jank2lean.prover/split-lean-source: no `theorem jank_proved` found" {})))
+    (let [before-thm (subs clean 0 idx-thm)
+          from-thm (subs clean idx-thm)
+          parts (string/split from-thm #":= by" 2)]
+      (when-not (= 2 (count parts))
+        (throw (ex-info "jank2lean.prover/split-lean-source: no `:= by` found in `theorem jank_proved`" {})))
+      {:prefix (str before-thm (first parts) ":= by\n")
+       :end-line (str "end " ns-name)})))
+
+(defn- resolve-proposer [p]
+  (cond
+    (nil? p) {:propose nil :repair nil}
+    (fn? p) {:propose p :repair nil}
+    (map? p) {:propose (:propose p) :repair (:repair p)}
+    :else (throw (ex-info "jank2lean.prover: proposer must be nil, a fn, or {:propose fn :repair fn}"
+                          {:proposer p}))))
+
+(defn- apply-named-intros! [node intro-names]
+  (if (or (empty? intro-names) (empty? (:goals node)))
+    node
+    (let [tac (str "intro " (string/join " " intro-names))
+          res (step! (:state node) tac)]
+      (if (:ok res)
+        (assoc node
+               :state (:state res)
+               :goals (:goals res)
+               :path (conj (:path node) {:tactic tac :spawned 1}))
+        ;; Fallback: introduce names one by one so partial matches still keep real names
+        (reduce (fn [cur nm]
+                  (if (empty? (:goals cur))
+                    cur
+                    (let [t1 (str "intro " nm)
+                          r1 (step! (:state cur) t1)]
+                      (if (:ok r1)
+                        (assoc cur
+                               :state (:state r1)
+                               :goals (:goals r1)
+                               :path (conj (:path cur) {:tactic t1 :spawned 1}))
+                        cur))))
+                node
+                intro-names)))))
+
+(defn prove-source!
+  "Runs in-process best-first Lean 4 tactic search directly on a Lean source string
+  (with `JankModel` + `namespace JankCheck... theorem jank_proved ... := by`).
+
+  Arities:
+    (prove-source! lean-src)
+    (prove-source! p lean-src)
+    (prove-source! p lean-src opts)"
+  ([lean-src] (prove-source! nil lean-src {}))
+  ([p lean-src] (prove-source! p lean-src {}))
+  ([p lean-src {:keys [name max-expansions branch-k context-chars intro-names verbose out-path]
+                :or {max-expansions 45 branch-k 8 context-chars 4200 verbose true}}]
+   (let [{:keys [propose repair]} (resolve-proposer p)
+         t0 (now-ms)
+         {:keys [prefix end-line]} (split-lean-source lean-src)
+         decls (parse-declarations prefix)
+         init (load-goal! prefix end-line)]
+     (when verbose
+       (println (str "\n========================================================"))
+       (println (str "PROVE: " (or name "theorem") " | decls=" (count decls) " | max_exp=" max-expansions " | K=" branch-k))
+       (flush!))
+     (try
+       (if-not (:ok init)
+         {:name name :solved false :err (:err init) :sec (/ (- (now-ms) t0) 1000.0) :expansions 0}
+         (let [named-init (apply-named-intros! {:state (:state init) :goals (:goals init) :depth 0 :cum-lp 0.0 :path [] :unfolded #{}}
+                                               intro-names)
+               root (try-core-closers! named-init)]
+           (if (empty? (:goals root))
+             (let [body (reconstruct-proof (:path root))
+                   chk (verify-in-process! prefix body end-line)
+                   dt (/ (- (now-ms) t0) 1000.0)]
+               (when (and out-path (:ok chk))
+                 (spit out-path (str prefix body "\n" end-line "\n")))
+               (when verbose
+                 (println (str "RESULT " name ": SOLVED (core closer, 0 exp) in " dt "s | verified=" (:ok chk) " | axioms=" (:axioms chk)))
+                 (flush!))
+               {:name name :solved (:ok chk) :proof body :axioms (:axioms chk) :expansions 0 :sec dt})
+             (loop [open [root]
+                    visited {(goals-key (:goals root)) (node-score root)}
+                    exp 0
+                    repl-steps 0]
+               (cond
+                 (or (empty? open) (>= exp max-expansions))
+                 (let [dt (/ (- (now-ms) t0) 1000.0)]
+                   (when verbose
+                     (println (str "RESULT " name ": FAILED after " exp " expansions (" repl-steps " Lean steps) in " dt "s"))
+                     (flush!))
+                   {:name name :solved false :sec dt :expansions exp :steps repl-steps})
+
+                 :else
+                 (let [best-idx (loop [i 1 bi 0 bs (node-score (nth open 0))]
+                                  (if (>= i (count open))
+                                    bi
+                                    (let [sc (node-score (nth open i))]
+                                      (if (> sc bs) (recur (inc i) i sc) (recur (inc i) bi bs)))))
+                       cur (nth open best-idx)
+                       rest-open (into (subvec open 0 best-idx) (subvec open (inc best-idx)))
+                       g0 (first (:goals cur))
+                       ctx-str (select-context decls g0 context-chars)
+                       unfolded (or (:unfolded cur) #{})
+                       prop-cands (if propose
+                                    (filter-candidates
+                                     (propose {:decls decls :context ctx-str :goal g0 :unfolded unfolded :k branch-k :expansion exp})
+                                     unfolded)
+                                    [])
+                       seen-prop (set (map :tactic prop-cands))
+                       cands (into prop-cands (remove #(contains? seen-prop (:tactic %)) (structural-candidates decls g0)))
+                       ng-before (count (:goals cur))]
+                   (when (and verbose (or (< exp 4) (= 0 (mod exp 10))))
+                     (println (str "  [exp " exp "] open=" (count open) " ng=" ng-before " depth=" (:depth cur)
+                                   " cands=" (count cands) " top=" (pr-str (:tactic (first cands)))))
+                     (flush!))
+                   (let [[solved-node new-open new-visited nsteps added-cnt failed-list]
+                         (loop [cs cands op rest-open vis visited steps 0 added 0 fails []]
+                           (if (or (empty? cs) (>= added 6))
+                             [nil op vis steps added fails]
+                             (let [{:keys [tactic avg-lp]} (first cs)
+                                   res (step! (:state cur) tactic)]
+                               (if-not (:ok res)
+                                 (recur (rest cs) op vis (inc steps) added (conj fails [tactic (:err res)]))
+                                 (let [new-goals (:goals res)
+                                       g0-new (first new-goals)
+                                       blowup? (and g0-new (> (count g0-new) (+ (count g0) 2500)))]
+                                   (if (or (= new-goals (:goals cur)) blowup?)
+                                     (recur (rest cs) op vis (inc steps) added fails)
+                                     (let [spawned (+ (- (count new-goals) ng-before) 1)
+                                           ut (unfold-targets tactic)
+                                           child (try-core-closers!
+                                                  {:state (:state res)
+                                                   :goals new-goals
+                                                   :depth (inc (:depth cur))
+                                                   :cum-lp (+ (:cum-lp cur) avg-lp)
+                                                   :path (conj (:path cur) {:tactic tactic :spawned spawned})
+                                                   :unfolded (if ut (into unfolded ut) unfolded)})]
+                                       (if (empty? (:goals child))
+                                         [child op vis (inc steps) (inc added) fails]
+                                         (let [gk (goals-key (:goals child))
+                                               sc (node-score child)
+                                               prev (get vis gk)]
+                                           (if (or (nil? prev) (> sc prev))
+                                             (recur (rest cs) (conj op child) (assoc vis gk sc) (inc steps) (inc added) fails)
+                                             (recur (rest cs) op vis (inc steps) added fails)))))))))))
+                         [solved-node new-open new-visited nsteps]
+                         (if (or solved-node (not repair) (>= added-cnt 5) (empty? failed-list))
+                           [solved-node new-open new-visited nsteps]
+                           (let [fixable (take (if (= added-cnt 0) 4 2)
+                                               (filter (fn [[_ e]] (seq e)) failed-list))]
+                             (loop [fs fixable op new-open vis new-visited st nsteps ridx 0]
+                               (if (empty? fs)
+                                 [nil op vis st]
+                                 (let [[bt be] (first fs)
+                                       rep (repair {:decls decls :context ctx-str :goal g0 :tactic bt :error be :seed (+ 7001 (* exp 97) ridx)})]
+                                   (if-not rep
+                                     (recur (rest fs) op vis st (inc ridx))
+                                     (let [tac (normalize-tactic (:tactic rep))
+                                           avg-lp (double (or (:avg-lp rep) -0.5))
+                                           res (step! (:state cur) tac)]
+                                       (if (and (:ok res) (not= (:goals res) (:goals cur)))
+                                         (let [new-goals (:goals res)
+                                               spawned (+ (- (count new-goals) ng-before) 1)
+                                               ut (unfold-targets tac)
+                                               child (try-core-closers!
+                                                      {:state (:state res)
+                                                       :goals new-goals
+                                                       :depth (inc (:depth cur))
+                                                       :cum-lp (+ (:cum-lp cur) avg-lp)
+                                                       :path (conj (:path cur) {:tactic tac :spawned spawned})
+                                                       :unfolded (if ut (into unfolded ut) unfolded)})]
+                                           (if (empty? (:goals child))
+                                             [child op vis (inc st)]
+                                             (let [gk (goals-key (:goals child))
+                                                   sc (node-score child)
+                                                   prev (get vis gk)]
+                                               (if (or (nil? prev) (> sc prev))
+                                                 (recur (rest fs) (conj op child) (assoc vis gk sc) (inc st) (inc ridx))
+                                                 (recur (rest fs) op vis (inc st) (inc ridx))))))
+                                         (recur (rest fs) op vis (inc st) (inc ridx))))))))))]
+                     (if solved-node
+                       (let [body (reconstruct-proof (:path solved-node))
+                             chk (verify-in-process! prefix body end-line)
+                             dt (/ (- (now-ms) t0) 1000.0)]
+                         (if (:ok chk)
+                           (do
+                             (when out-path (spit out-path (str prefix body "\n" end-line "\n")))
+                             (when verbose
+                               (println (str "RESULT " name ": SOLVED in " dt "s | exp=" (inc exp) " | steps=" (+ repl-steps nsteps) " | axioms=" (:axioms chk)))
+                               (println "--- VERIFIED PURE-JANK2LEAN PROOF ---")
+                               (println body)
+                               (flush!))
+                             {:name name :solved true :proof body :axioms (:axioms chk) :expansions (inc exp) :steps (+ repl-steps nsteps) :sec dt})
+                           (recur new-open new-visited (inc exp) (+ repl-steps nsteps))))
+                       (recur new-open new-visited (inc exp) (+ repl-steps nsteps))))))))))
+       (finally
+         (clear!))))))
+
+(defn- extract-intro-names [thm]
+  (when (map? thm)
+    (let [p (:proof thm)
+          lead (when (and (seq? p) (= :tactics (first p)))
+                 (first (filter (fn [s] (and (seq? s) (= :intro (first s)))) (take 3 (rest p)))))]
+      (when lead
+        (require 'jank2lean.lean-core)
+        (let [lean-ident-fn @(resolve 'jank2lean.lean-core/lean-ident)]
+          (mapv (fn [x]
+                  (let [sym (if (vector? x) (first x) x)]
+                    (lean-ident-fn (name sym))))
+                (rest lead)))))))
+
+(defn prove!
+  "Proves a live `defthm` or `deflemma` map `thm` completely in-process via
+  `jank2lean`'s embedded Lean 4 host (no subprocesses, no temp files).
+
+  Arities:
+    (prove! thm)              ; deterministic core-closer + structural search
+    (prove! p thm)            ; with proposer handle `p` (a fn, `{:propose ... :repair ...}`, or nil)
+    (prove! p thm opts)       ; with trailing search options `{:max-expansions 45 :branch-k 8 :verbose true}`"
+  ([thm] (prove! nil thm {}))
+  ([p thm] (prove! p thm {}))
+  ([p thm opts]
+   (require 'jank2lean.runtime)
+   (let [lean-of-fn @(resolve 'jank2lean.runtime/lean-of)
+         lean-src (lean-of-fn thm)
+         _ (when-not (seq lean-src)
+             (throw (ex-info "jank2lean.prover/prove!: could not obtain Lean source via runtime/lean-of"
+                             {:thm (if (map? thm) (:name thm) thm)})))
+         thm-name (if (map? thm) (str (:name thm)) (str thm))
+         inames (or (:intro-names opts) (extract-intro-names thm))]
+     (prove-source! p lean-src (assoc opts
+                                      :name (or (:name opts) thm-name)
+                                      :intro-names inames)))))

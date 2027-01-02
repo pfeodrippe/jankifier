@@ -105,6 +105,9 @@ extern "C" lean_object *initialize_JankHost(uint8_t builtin);
 extern "C" lean_object *jank2lean_init(lean_object *sysroot);
 extern "C" lean_object *jank2lean_elab(lean_object *request);
 extern "C" lean_object *jank2lean_steps(lean_object *request);
+extern "C" lean_object *jank2lean_tactic_load(lean_object *request);
+extern "C" lean_object *jank2lean_tactic_step(uint64_t state_id, lean_object *tactic);
+extern "C" lean_object *jank2lean_tactic_clear();
 extern "C" lean_object *jank2lean_cache_stats();
 extern "C" lean_object *jank2lean_error_string(lean_object *error);
 extern "C" lean_object *
@@ -2900,6 +2903,37 @@ namespace lean_kernel {
       }));
     } catch(std::exception const &) {
       return jstr("[]");
+    }
+  }
+
+  jank::runtime::object_ref tactic_load(jank::runtime::object_ref code) {
+    try {
+      auto const request{ to_std(code) };
+      return jstr(on_lean_thread([&] {
+        return io_string(jank2lean_tactic_load(lean_mk_string(request.c_str())));
+      }));
+    } catch(std::exception const &e) {
+      return jstr(std::string("{:ok false :err \"") + e.what() + "\"}");
+    }
+  }
+
+  jank::runtime::object_ref tactic_step(int64_t state_id, jank::runtime::object_ref tactic) {
+    try {
+      auto const tac{ to_std(tactic) };
+      auto const sid{ static_cast<uint64_t>(state_id < 0 ? 0 : state_id) };
+      return jstr(on_lean_thread([&] {
+        return io_string(jank2lean_tactic_step(sid, lean_mk_string(tac.c_str())));
+      }));
+    } catch(std::exception const &e) {
+      return jstr(std::string("{:ok false :err \"") + e.what() + "\"}");
+    }
+  }
+
+  jank::runtime::object_ref tactic_clear() {
+    try {
+      return jstr(on_lean_thread([] { return io_string(jank2lean_tactic_clear()); }));
+    } catch(std::exception const &) {
+      return jstr("ok");
     }
   }
 

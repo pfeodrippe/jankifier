@@ -1,0 +1,307 @@
+(ns prove-iterate
+  (:require [llm.core :as llm]
+            [qwen3.core :as qwen3]
+            [clojure.string :as string]))
+
+(cpp/raw "
+#include <array>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+
+static void pi_flush() { std::fflush(stdout); }
+
+static double pi_now_ms() {
+  return std::chrono::duration<double, std::milli>(
+    std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+static std::string pi_getenv(std::string const &name, std::string const &fallback) {
+  const char *v = std::getenv(name.c_str());
+  return (v && *v) ? std::string(v) : fallback;
+}
+
+static std::string pi_verify_lean(std::string const &lean_path, std::string const &path) {
+  std::string cmd = \"LEAN_PATH='\" + lean_path + \"' lean +leanprover/lean4:v4.38.0-rc2 '\" + path + \"' 2>&1\";
+  FILE *fp = popen(cmd.c_str(), \"r\");
+  if (!fp) return \"FAIL\\npopen failed\";
+  std::string out;
+  std::array<char, 512> buf{};
+  while (size_t n = fread(buf.data(), 1, buf.size(), fp)) out.append(buf.data(), n);
+  int rc = pclose(fp);
+  if (rc == 0) return \"OK\\n\" + out;
+  return \"FAIL\\n\" + out;
+}
+")
+
+(defn now-ms [] (cpp/pi_now_ms))
+
+(defn verify-lean [lean-path path]
+  (let [res (str (cpp/pi_verify_lean (str lean-path) (str path)))
+        rc-ok (string/starts-with? res "OK\n")
+        out (if rc-ok (subs res 3) (subs res 5))]
+    (cond
+      (not rc-ok) {:ok false :output out}
+      (or (string/includes? out "sorryAx") (string/includes? out "uses `sorry`"))
+      {:ok false :output "ERROR: Proof used sorry/sorryAx"}
+      :else {:ok true :output out})))
+
+;; Strip proof bodies of already-proved `jank_lemma_*` & `@[simp] theorem *_ite` inside the PROMPT ONLY
+;; so large files (like 14 KB Raft consensus proofs) stay compact (~1.5k tokens) while preserving
+;; every `structure`, `def`, and `jank_lemma_*` signature 100% verbatim!
+(defn compact-prefix-for-prompt [prefix]
+  (let [lines (vec (string/split-lines prefix))
+        n (count lines)]
+    (loop [i 0 out []]
+      (if (>= i n)
+        (string/join "\n" out)
+        (let [ln (nth lines i)]
+          (cond
+            ;; Skip verbose auto-generated `@[simp] theorem *_ite` proof blocks
+            (and (string/starts-with? ln "@[simp]")
+                 (< (inc i) n)
+                 (string/includes? (nth lines (inc i)) "_ite :"))
+            (let [j (loop [k (+ i 2)]
+                      (if (and (< k n) (or (string/blank? (nth lines k))
+                                           (re-find #"^\s" (nth lines k))))
+                        (recur (inc k))
+                        k))]
+              (recur j out))
+
+            ;; Keep `theorem jank_lemma_* : <sig> := by` signature, replace its proof body with `  sorry` (already proved!)
+            (and (string/starts-with? ln "theorem jank_lemma_")
+                 (not (string/includes? ln "jank_proved")))
+            (let [[j sig-lines] (loop [k i acc []]
+                                  (if (< k n)
+                                    (let [l (nth lines k)
+                                          acc' (conj acc l)]
+                                      (if (string/includes? l ":= by")
+                                        [(inc k) acc']
+                                        (recur (inc k) acc')))
+                                    [k acc]))
+                  ;; Skip indented proof body
+                  k-end (loop [k j]
+                          (if (and (< k n) (or (string/blank? (nth lines k))
+                                               (re-find #"^\s" (nth lines k))))
+                            (recur (inc k))
+                            k))]
+              (recur k-end (into (into out sig-lines) ["  sorry -- (already proved)"])))
+
+            :else
+            (recur (inc i) (conj out ln))))))))
+
+(defn extract-proof-body [text]
+  (let [after-think (if (string/includes? text "</think>")
+                      (second (string/split text #"</think>" 2))
+                      text)
+        code (if (string/includes? after-think "```")
+               (let [parts (string/split after-think #"```(?:lean4?|tactics)?\n")]
+                 (if (> (count parts) 1)
+                   (first (string/split (last parts) #"```"))
+                   after-think))
+               after-think)
+        from-thm (if (string/includes? code "theorem jank_proved")
+                   (last (string/split code #"theorem\s+jank_proved"))
+                   code)
+        body (if (string/includes? from-thm ":= by")
+               (second (string/split from-thm #":= by[ \t]*\n?" 2))
+               from-thm)
+        lines (->> (string/split-lines (or body ""))
+                   (take-while #(and (not (string/starts-with? (string/trim %) "end JankCheck"))
+                                     (not (string/starts-with? (string/trim %) "#print")))))]
+    ;; Ensure every non-blank line is indented by at least 2 spaces inside `theorem jank_proved := by`
+    (let [non-blank (remove string/blank? lines)
+          min-ind (if (seq non-blank)
+                    (apply min (map #(count (re-find #"^ *" %)) non-blank))
+                    0)
+          fixed (if (< min-ind 2)
+                  (map #(if (string/blank? %) "" (str "  " %)) lines)
+                  lines)]
+      (string/join "\n" fixed))))
+
+(defn format-lean-errors [raw-err pref-lines]
+  ;; Translate absolute file line numbers into proof-body line numbers and cap length cleanly
+  (let [lines (string/split-lines (or raw-err ""))
+        rel-lines (mapv (fn [ln]
+                          (if-let [m (re-find #":(\d+):(\d+):(.*)$" ln)]
+                            (let [abs-l (parse-long (nth m 1))
+                                  rel-l (- abs-l pref-lines)]
+                              (str "line " rel-l ":" (nth m 2) ":" (nth m 3)))
+                            ln))
+                        lines)
+        joined (string/join "\n" (take 35 rel-lines))]
+    (if (> (count joined) 1600)
+      (str (subs joined 0 1600) "\n... (truncated)")
+      joined)))
+
+(defn number-proof-lines [body]
+  (->> (string/split-lines body)
+       (map-indexed (fn [idx ln] (str (inc idx) ": " ln)))
+       (string/join "\n")))
+
+(defn verify-with-trim [lean-path prefix suffix body path]
+  (spit path (str prefix body "\n" suffix))
+  (let [chk (verify-lean lean-path path)]
+    (if (:ok chk)
+      (assoc chk :body body)
+      ;; Sound post-check: drop dead lines after `No goals to be solved`
+      (if-let [m (re-find #":(\d+):\d+: error: No goals to be solved" (:output chk))]
+        (let [err-line (parse-long (second m))
+              pref-lines (count (string/split-lines prefix))
+              keep-n (max 1 (- err-line pref-lines 1))
+              trimmed (string/join "\n" (take keep-n (string/split-lines body)))]
+          (spit path (str prefix trimmed "\n" suffix))
+          (assoc (verify-lean lean-path path) :body trimmed))
+        (assoc chk :body body)))))
+
+(defn initial-user-prompt [goal-file]
+  (str "Prove the Lean 4 theorem `jank_proved` below.\n"
+       "STRICT ENVIRONMENT RULES (Lean 4.38 core + `JankPrelude`, NO Mathlib):\n"
+       "- Do NOT import Mathlib or use Mathlib identifiers (`Finset`, `linarith`, `nlinarith`, `aesop`, `omega` works on Nat/Int, `jank_omega` is a JankPrelude omega/linear-arithmetic closer, `grind` is core Lean 4.38 SMT closer, `ℕ`/`ℤ` are NOT imported — use `Nat`/`Int`).\n"
+       "- Core Lean 4.38 tactics available: `intro`, `simp`, `simp only`, `simp_all`, `rw`, `dsimp`, `unfold`, `omega`, `jank_omega`, `grind`, `decide`, `rfl`, `exact`, `apply`, `refine`, `constructor`, `left`, `right`, `split`, `by_cases`, `induction ... generalizing ... with | nil => ... | cons y ys ih => ...`, `cases ... with`, `obtain`, `rcases`, `have h : T := by ...`.\n"
+       "- Environment: Pure Lean 4.38 standard library (`Init`, `Std`) + `JankPrelude` (`jank_omega`, `ite_eq_left`, `ite_eq_right`, `jank_get`, `jank_assoc`), plus any `jank_lemma_*` already declared in `JankModel` above.\n"
+       "- Output ONLY the complete proof of `theorem jank_proved ... := by ...` inside a single ```lean4 code block with ZERO `sorry`.\n\n"
+       "```lean4\n" goal-file "```"))
+
+(defn repair-user-prompt [body err-str]
+  (str "Lean 4.38 compiler errors on your proof above (line numbers refer to the proof body):\n```\n" err-str "\n```\n"
+       (when (or (string/includes? err-str "unknown tactic")
+                 (string/includes? err-str "Finset")
+                 (string/includes? err-str "ℕ")
+                 (string/includes? err-str "linarith"))
+         "Reminder: Mathlib is NOT imported here (`aesop`, `linarith`, `Finset`, `ℕ` do not exist). Use ONLY pure Lean 4.38 core + `JankPrelude` (`simp`, `rw`, `grind`, `omega`, `jank_omega`, `List`, `Nat`, `Int`).\n")
+       "Fix every error (NO Mathlib, NO `sorry`) and output the COMPLETE corrected `theorem jank_proved ... := by ...` inside a single ```lean4 code block."))
+
+(defn generate-with-budget!
+  "Generates up to `think-budget` tokens. If the model hasn't closed `</think>` yet,
+  forces `\\n</think>\\n\\n```lean4\\n` (s1 budget forcing) and generates up to
+  `code-budget` additional tokens so every turn emits a real Lean 4 proof!"
+  [m s-chat think-budget code-budget opts]
+  (let [out1 (llm/generate! s-chat think-budget opts)
+        txt1 (llm/detokenize m out1)]
+    (if (string/includes? txt1 "</think>")
+      [txt1 (count out1)]
+      (let [force-str "\n</think>\n\n```lean4\n"
+            force-ids (llm/tokenize m force-str)
+            _ (llm/eval! s-chat force-ids)
+            out2 (llm/generate! s-chat code-budget (assoc opts :temperature (min 0.4 (:temperature opts 0.5)) :seed (+ (:seed opts 1) 50000)))
+            txt2 (llm/detokenize m out2)]
+        [(str txt1 force-str txt2) (+ (count out1) (count out2))]))))
+
+(defn solve-theorem-iterative! [m s-base s-chat lean-path prefix-path suffix-path out-path opts]
+  (let [{:keys [name max-attempts max-repairs think-budget code-budget]} opts
+        t0 (now-ms)
+        prefix (slurp prefix-path)
+        suffix (slurp suffix-path)
+        pref-lines (count (string/split-lines prefix))
+        end-line (first (remove string/blank? (string/split-lines suffix)))
+        compact-pref (compact-prefix-for-prompt prefix)
+        goal-file (str compact-pref "\n  sorry\n" end-line "\n")
+        user-msg (initial-user-prompt goal-file)
+        prompt (qwen3/chat-prompt nil user-msg true)
+        ids (llm/tokenize m prompt)
+        _ (llm/reset! s-base)
+        t-pf0 (now-ms)
+        _ (llm/eval! s-base ids)
+        pf-s (/ (- (now-ms) t-pf0) 1000.0)]
+    (println (str "\n========================================================"))
+    (println (str "ITERATIVE PROVE: " name " | prompt=" (count ids) " tok (prefill " (/ (count ids) (max pf-s 0.0001)) " tok/s) | attempts=" max-attempts " x repairs=" max-repairs))
+    (cpp/pi_flush)
+    (loop [attempt 1 tot-toks 0]
+      (if (> attempt max-attempts)
+        (let [dt (/ (- (now-ms) t0) 1000.0)]
+          (println (str "RESULT " name ": FAILED after " max-attempts " attempts (" tot-toks " tok) in " dt "s"))
+          (cpp/pi_flush)
+          {:name name :solved false :sec dt :toks tot-toks})
+        (let [[solved-res att-toks]
+              (loop [turn 1 acc-toks 0 history []]
+                (if (> turn (inc max-repairs))
+                  [nil acc-toks]
+                  ;; Start from prefilled `s-base` KV cache, then replay the FULL CUMULATIVE history
+                  ;; of ALL previous `(proof_k, Lean_errors_k)` turns (only stripping stale `<think>`
+                  ;; scratchpads so the model remembers EVERY prior mistake without blowing context)!
+                  (let [_ (llm/copy! s-chat s-base)
+                        _ (when (seq history)
+                            (let [hist-chat (apply str
+                                                   (map (fn [[b e]]
+                                                          (str "<think>\n</think>\n\n```lean4\n" b "\n```<|im_end|>\n"
+                                                               "<|im_start|>user\n" (repair-user-prompt b e) "<|im_end|>\n"
+                                                               "<|im_start|>assistant\n"))
+                                                        history))
+                                  hist-ids (llm/tokenize m hist-chat)]
+                              (llm/eval! s-chat hist-ids)))
+                        temp (cond (and (= attempt 1) (= turn 1)) 0.6
+                                   (= turn 1) 0.75
+                                   :else 0.5)
+                        t-g0 (now-ms)
+                        [text ntok] (generate-with-budget!
+                                     m s-chat think-budget code-budget
+                                     {:temperature temp :top-p 0.95 :seed (+ 131 (* attempt 7919) (* turn 313))})
+                        dt-g (/ (- (now-ms) t-g0) 1000.0)
+                        body (extract-proof-body text)
+                        cand-path (str out-path ".a" attempt "_t" turn ".lean")
+                        chk (if (string/blank? body)
+                              {:ok false :output "ERROR: No Lean 4 code block extracted" :body ""}
+                              (verify-with-trim lean-path prefix suffix body cand-path))
+                        err-short (first (string/split-lines (or (:output chk) "")))]
+                    (println (str "  [att " attempt " turn " turn "] " ntok " tok in " dt-g "s (" (/ ntok (max dt-g 0.0001)) " tok/s, ctx=" (llm/position s-chat) ") => ok=" (:ok chk)
+                                  (when-not (:ok chk) (str " | " (subs err-short 0 (min 120 (count err-short)))))))
+                    (cpp/pi_flush)
+                    (if (:ok chk)
+                      (do
+                        (spit out-path (str prefix (:body chk) "\n" suffix))
+                        [chk (+ acc-toks ntok)])
+                      (recur (inc turn) (+ acc-toks ntok)
+                             (conj history [(:body chk) (format-lean-errors (:output chk) pref-lines)]))))))]
+          (if solved-res
+            (let [dt (/ (- (now-ms) t0) 1000.0)
+                  ax (last (filter #(string/includes? % "depends on axioms") (string/split-lines (:output solved-res))))]
+              (println (str "RESULT " name ": SOLVED (attempt " attempt ") in " dt "s | tok=" (+ tot-toks att-toks) " | " (or ax "no axioms")))
+              (println "--- VERIFIED PURE-JANK2LEAN PROOF ---")
+              (println (:body solved-res))
+              (cpp/pi_flush)
+              {:name name :solved true :attempt attempt :sec dt :toks (+ tot-toks att-toks) :axioms ax :body (:body solved-res)})
+            (recur (inc attempt) (+ tot-toks att-toks))))))))
+
+(let [model-path   (cpp/pi_getenv "PROVER_MODEL" "/Users/pfeodrippe/dev/jankifier/qwen3/models/goedel-prover-v2-8b-q4.qwen3")
+      lean-path    (cpp/pi_getenv "PROVER_LEAN_PATH" "/tmp/raft_bench")
+      bench-dir    (cpp/pi_getenv "PROVER_BENCH_DIR" "/tmp/raft_bench/stripped")
+      out-dir      (cpp/pi_getenv "PROVER_OUT_DIR" "/tmp/raft_bench")
+      max-attempts (parse-long (cpp/pi_getenv "PROVER_ATTEMPTS" "2"))
+      max-repairs  (parse-long (cpp/pi_getenv "PROVER_REPAIRS" "4"))
+      think-budget (parse-long (cpp/pi_getenv "PROVER_THINK_BUDGET" "2200"))
+      code-budget  (parse-long (cpp/pi_getenv "PROVER_CODE_BUDGET" "700"))
+      only-list    (cpp/pi_getenv "PROVER_THEOREMS" "")
+      theorems     (if (seq only-list)
+                     (string/split only-list #",")
+                     ["1_easy_figure8.lean"
+                      "2_medium_uncommitted.lean"
+                      "3_hard_found_result.lean"
+                      "4_vhard_quorum.lean"
+                      "5_vhard_ooo_rpc.lean"])
+      _ (println (str "Opening reasoning model: " model-path))
+      _ (cpp/pi_flush)
+      m (llm/open model-path)
+      s-base (llm/session m 12288)
+      s-chat (llm/session m 12288)
+      _ (qwen3/draft-model! s-chat 6)
+      results (mapv (fn [name]
+                      (solve-theorem-iterative!
+                       m s-base s-chat lean-path
+                       (str bench-dir "/" name ".prefix")
+                       (str bench-dir "/" name ".suffix")
+                       (str out-dir "/iter_" name)
+                       {:name name :max-attempts max-attempts :max-repairs max-repairs
+                        :think-budget think-budget :code-budget code-budget}))
+                    theorems)]
+  (println "\n==================== ITERATIVE <think> + LEAN-ERROR FEEDBACK SCOREBOARD ====================")
+  (doseq [r results]
+    (println (str "  " (:name r) " => "
+                  (if (:solved r) (str "SOLVED (att=" (:attempt r) ") " (or (:axioms r) "")) "FAILED")
+                  " | " (:sec r) "s | tok=" (:toks r))))
+  (println (str "SCORE: " (count (filter :solved results)) " / " (count results)))
+  (cpp/pi_flush)
+  (llm/free! s-chat)
+  (llm/free! s-base)
+  (llm/close! m))

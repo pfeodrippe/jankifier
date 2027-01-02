@@ -1,0 +1,202 @@
+(ns llm.prover
+  "Model-agnostic `llm.core` proposer adapter for `jank2lean.prover`.
+
+  Works with ANY `llm.core` backend (`qwen3`, `glimmer`, `inkling`, etc.).
+
+  Quickstart from any REPL:
+
+    (require '[jank2lean.prover :as prover]
+             '[llm.prover :as lp])
+
+    ;; Open a local .qwen3 / .glim / .ink model (or auto-download the default from HF):
+    (def p (lp/setup!))
+    ;; or: (def p (lp/setup! \"/path/to/model.qwen3\"))
+
+    ;; Prove any live `defthm` or `deflemma`:
+    (prover/prove! p my.ns/my-thm)
+    ;; or with search options:
+    (prover/prove! p my.ns/my-thm {:max-expansions 30 :branch-k 8})
+
+    ;; Clean up when done:
+    (lp/close! p)"
+  (:require [clojure.string :as string]
+            [llm.core :as llm]))
+
+(cpp/raw "
+#include <cstdlib>
+#include <string>
+#include <unistd.h>
+
+namespace jankifier::llm_prover_native {
+inline int64_t file_exists(std::string const &p) {
+  return (access(p.c_str(), F_OK) == 0) ? 1 : 0;
+}
+inline int64_t run_cmd(std::string const &cmd) {
+  return (std::system(cmd.c_str()) == 0) ? 0 : 1;
+}
+}
+")
+
+(def default-hf-repo "pfeodrippe/goedel-prover-v2-8b-jank2lean")
+(def default-hf-file "goedel-prover-v2-8b-jank2lean-q4.qwen3")
+
+(defn- file-exists? [p]
+  (= 1 (cpp/jankifier.llm_prover_native.file_exists (str p))))
+
+(defn build-step-prompt
+  "Formats a compact `(defs/lemmas, goal ⊢)` step prompt in Qwen3/ChatML format."
+  [context goal]
+  (str "<|im_start|>user\n"
+       "Given the available jank2lean defs/lemmas and the current Lean 4 goal state, "
+       "output the exact next single Lean 4 tactic (core Lean 4 + JankPrelude, NO Mathlib, NO sorry).\n\n"
+       "Available defs/lemmas:\n```lean4\n" context "\n```\n\n"
+       "Current Lean 4 goal:\n```\n" goal "\n```\n\n"
+       "Next tactic:<|im_end|>\n"
+       "<|im_start|>assistant\n<think>\n</think>\n"))
+
+(defn- repeating-tail?
+  "Detects degenerate repetition loops (e.g. `a, b, a, b, a, b`) in token vector `out`."
+  [out]
+  (let [n (count out)]
+    (or (and (>= n 4)
+             (= (nth out (- n 1)) (nth out (- n 2)) (nth out (- n 3)) (nth out (- n 4))))
+        (and (>= n 6)
+             (= (subvec out (- n 2) n) (subvec out (- n 4) (- n 2)))
+             (= (subvec out (- n 2) n) (subvec out (- n 6) (- n 4))))
+        (some (fn [p]
+                (and (>= n (* 2 p))
+                     (= (subvec out (- n p) n) (subvec out (- n (* 2 p)) (- n p)))))
+              [3 4 5 6]))))
+
+(defn- generate-tactic-with-lp! [m s-try max-toks opts nl-id]
+  (let [stop-set #{151643 151645}]
+    (loop [out [] lp-sum 0.0 i 0]
+      (if (>= i max-toks)
+        [(string/trim (llm/detokenize m out))
+         (if (pos? (count out)) (/ lp-sum (double (count out))) -10.0)]
+        (let [id (llm/sample s-try (assoc opts :seed (+ (:seed opts 1) i)))
+              lp (double (llm/logprob s-try id))]
+          (cond
+            (contains? stop-set id)
+            [(string/trim (llm/detokenize m out))
+             (if (pos? (count out)) (/ lp-sum (double (count out))) -10.0)]
+            (and (= id nl-id) (pos? (count out)))
+            [(string/trim (llm/detokenize m out))
+             (/ lp-sum (double (count out)))]
+            :else
+            (let [out2 (conj out id)]
+              (if (repeating-tail? out2)
+                ["" -10.0]
+                (do
+                  (llm/eval! s-try [id])
+                  (recur out2 (+ lp-sum lp) (inc i)))))))))))
+
+(defn download!
+  "Downloads the published jank2lean prover weights from Hugging Face into `dest-dir`
+  (default `qwen3/models`) using `uvx --from huggingface_hub hf download`. Returns the local path."
+  ([] (download! default-hf-repo default-hf-file "qwen3/models"))
+  ([dest-dir] (download! default-hf-repo default-hf-file dest-dir))
+  ([repo-id filename dest-dir]
+   (let [out-path (str dest-dir "/" filename)]
+     (when-not (file-exists? out-path)
+       (cpp/jankifier.llm_prover_native.run_cmd (str "mkdir -p '" dest-dir "'"))
+       (println (str "Downloading " repo-id "/" filename " -> " out-path " ..."))
+       (let [rc (cpp/jankifier.llm_prover_native.run_cmd
+                 (str "uvx --from huggingface_hub hf download '" repo-id "' '" filename
+                      "' --local-dir '" dest-dir "'"))]
+         (when-not (= 0 rc)
+           (throw (ex-info "llm.prover/download!: hf download failed"
+                           {:repo-id repo-id :filename filename :dest-dir dest-dir})))))
+     out-path)))
+
+(defn default-model-path
+  "Finds an already-downloaded jank2lean prover `.qwen3` file, or downloads it from Hugging Face."
+  []
+  (or (first (filter file-exists?
+                     ["qwen3/models/goedel-prover-v2-8b-tactic-v3-q4.qwen3"
+                      "../qwen3/models/goedel-prover-v2-8b-tactic-v3-q4.qwen3"
+                      "models/goedel-prover-v2-8b-tactic-v3-q4.qwen3"
+                      "qwen3/models/goedel-prover-v2-8b-jank2lean-q4.qwen3"
+                      "qwen3/models/goedel-prover-v2-8b-tactic-v2-q4.qwen3"
+                      "../qwen3/models/goedel-prover-v2-8b-jank2lean-q4.qwen3"
+                      "../qwen3/models/goedel-prover-v2-8b-tactic-v2-q4.qwen3"
+                      "models/goedel-prover-v2-8b-jank2lean-q4.qwen3"
+                      "models/goedel-prover-v2-8b-tactic-v2-q4.qwen3"]))
+      (download!)))
+
+(defn proposer
+  "Wraps an already-open `llm.core` model handle `m` into a `{:propose :repair :model :sessions}`
+  options map ready to pass directly to `jank2lean.prover/prove!` or `prove-file!`.
+
+  Optional `opts`:
+    :context-size  KV cache length (default 8192)
+    :max-tactic-tokens  max tokens per proposed tactic (default 80)
+    :owns-model?   whether `close!` should also call `llm/close!` on `m` (default false)"
+  ([m] (proposer m {}))
+  ([m {:keys [context-size max-tactic-tokens owns-model?]
+       :or {context-size 8192 max-tactic-tokens 80 owns-model? false}}]
+   (let [s-goal (llm/session m context-size)
+         s-try  (llm/session m context-size)
+         nl-id  (llm/token-id m "\n")
+         max-prompt-toks (- context-size 512)]
+     {:model m
+      :sessions [s-goal s-try]
+      :owns-model? owns-model?
+      :propose
+      (fn [{:keys [context goal k expansion]}]
+        (let [goal-safe (if (> (count goal) 5000) (str (subs goal 0 5000) "\n... (truncated)") goal)
+              ids (llm/tokenize m (build-step-prompt context goal-safe))
+              ids (if (> (count ids) max-prompt-toks) (subvec (vec ids) 0 max-prompt-toks) ids)
+              temps [0.0 0.35 0.50 0.65 0.80 0.90 1.00 1.10 0.45 0.75 0.95 1.15]
+              max-tries (+ k 4)]
+          (llm/reset! s-goal)
+          (llm/eval! s-goal ids)
+          (loop [i 0 seen #{} acc []]
+            (if (or (>= i max-tries) (>= (count acc) k))
+              acc
+              (let [_ (llm/copy! s-try s-goal)
+                    temp (nth temps (min i (dec (count temps))))
+                    [tac avg-lp] (generate-tactic-with-lp!
+                                  m s-try max-tactic-tokens
+                                  {:temperature temp :top-p 0.95 :seed (+ 101 (* expansion 997) (* i 53))}
+                                  nl-id)]
+                (if (and (seq tac) (not (contains? seen tac)))
+                  (recur (inc i) (conj seen tac) (conj acc {:tactic tac :avg-lp avg-lp}))
+                  (recur (inc i) seen acc)))))))
+      :repair
+      (fn [{:keys [tactic error seed]}]
+        (let [short-err (string/join "\n" (take 3 (string/split-lines (or error ""))))
+              short-err (if (> (count short-err) 260) (subs short-err 0 260) short-err)
+              rep-suffix (str tactic "<|im_end|>\n"
+                              "<|im_start|>user\nThat tactic failed in Lean 4.38 with:\n" short-err
+                              "\nFix the tactic using exact variable and hypothesis names from the goal above (single Lean 4 tactic, NO sorry):<|im_end|>\n"
+                              "<|im_start|>assistant\n<think>\n</think>\n")
+              _ (llm/copy! s-try s-goal)
+              _ (llm/eval! s-try (llm/tokenize m rep-suffix))
+              [tac avg-lp] (generate-tactic-with-lp!
+                            m s-try max-tactic-tokens
+                            {:temperature 0.35 :top-p 0.95 :seed seed}
+                            nl-id)]
+          (when (and (seq tac) (not= tac tactic))
+            {:tactic tac :avg-lp avg-lp})))})))
+
+(defn setup!
+  "One-call REPL setup: opens `model-path` via `llm.core/open` (or auto-locates /
+  downloads `pfeodrippe/goedel-prover-v2-8b-jank2lean` if omitted) and returns a
+  proposer handle `p` to pass to `(jank2lean.prover/prove! p my-thm)`.
+
+  Call `(llm.prover/close! p)` when finished to free KV caches and model weights."
+  ([] (setup! (default-model-path) {}))
+  ([model-path] (setup! model-path {}))
+  ([model-path opts]
+   (let [m (llm/open (str model-path))]
+     (proposer m (assoc opts :owns-model? true)))))
+
+(defn close!
+  "Frees KV cache sessions created by `setup!` / `proposer` (and closes the model if owned)."
+  [p]
+  (doseq [s (:sessions p)]
+    (when s (llm/free! s)))
+  (when (and (:owns-model? p) (:model p))
+    (llm/close! (:model p)))
+  nil)

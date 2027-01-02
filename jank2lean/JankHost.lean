@@ -862,6 +862,164 @@ unsafe def jankStepsHost (request : String) : IO String := do
       steps := steps ++ (← stepsIn input.fileMap start tree)
     return "[" ++ String.intercalate "\n" (steps.toList.map stepToEdn) ++ "]"
 
+/-! ## Interactive in-process tactic stepping (for `jank2lean.prover`)
+
+Reuses `envBeforeCheck` (so `JankPrelude` and `JankModel` blocks are already
+cached in memory) and keeps open tactic states inside `tacticStates`, returning
+EDN directly to jank — zero external Lean processes or pipes. -/
+
+structure TacticSessionState where
+  env           : Environment
+  mctx          : MetavarContext
+  goals         : List MVarId
+  ngen          : NameGenerator := {}
+  currNamespace : Name := .anonymous
+  openDecls     : List OpenDecl := []
+
+initialize tacticStates : IO.Ref (Array TacticSessionState) ← IO.mkRef #[]
+
+private def ppTacticGoals (st : TacticSessionState) : IO (List String) := do
+  let coreCtx : Core.Context := {
+    fileName := "<tactic>",
+    fileMap := FileMap.ofString "",
+    currNamespace := st.currNamespace,
+    openDecls := st.openDecls
+  }
+  let coreState : Core.State := { env := st.env, ngen := st.ngen }
+  let metaCtx : Meta.Context := {}
+  let metaState : Meta.State := { mctx := st.mctx }
+  let ((res, _), _) ← ((do
+    let mut out : List String := []
+    for g in st.goals do
+      try
+        let fmt ← Meta.ppGoal g
+        out := out ++ [toString fmt]
+      catch _ =>
+        out := out ++ ["(unprintable goal)"]
+    return out
+  ).run metaCtx metaState).toIO coreCtx coreState
+  return res
+
+private def tacticEdnOk (stateId : Nat) (solved : Bool) (goals : List String) : String :=
+  let gs := "[" ++ String.intercalate " " (goals.map fun s => "\"" ++ escapeEdnString s ++ "\"") ++ "]"
+  "{:ok true :state " ++ toString stateId ++ " :solved " ++ (if solved then "true" else "false")
+    ++ " :goals " ++ gs ++ "}"
+
+private def tacticEdnErr (msg : String) : String :=
+  "{:ok false :err \"" ++ escapeEdnString msg ++ "\"}"
+
+private partial def visitLastTacticGoal (ctx? : Option ContextInfo) (t : InfoTree)
+    (ref : IO.Ref (Option TacticSessionState)) : IO Unit := do
+  match t with
+  | .context p t' => visitLastTacticGoal (p.mergeIntoOuter? ctx?) t' ref
+  | .node info children =>
+    match info, ctx? with
+    | .ofTacticInfo ti, some ctx =>
+      if !ti.goalsBefore.isEmpty then
+        ref.set (some {
+          env := ctx.env,
+          mctx := ti.mctxBefore,
+          goals := ti.goalsBefore,
+          currNamespace := ctx.currNamespace,
+          openDecls := ctx.openDecls
+        })
+    | _, _ => pure ()
+    for c in children do
+      visitLastTacticGoal ctx? c ref
+  | .hole _ => pure ()
+
+/-- Loads a `jankElabHost`-format request whose final `check` block ends with
+`sorry` (or has its proof replaced by `sorry`), captures the initial goal state
+as state 0 in `tacticStates`, and returns EDN `{:ok true :state 0 :solved false :goals [...]}`. -/
+unsafe def jankTacticLoadHost (request : String) : IO String := do
+  let some (imports, _, rawSource) := parseRequest request
+    | return tacticEdnErr "invalid tactic load request"
+  let (sharedOpt, checkSource) :=
+    match splitShared rawSource with
+    | some (s, c) => (some s, c)
+    | none => (none, rawSource)
+  let blocks := splitBlocks checkSource
+  let some (_, check) := blocks.back? | return tacticEdnErr "empty check"
+  match ← envBeforeCheck imports sharedOpt blocks.pop with
+  | .error resp => return tacticEdnErr resp
+  | .ok (env, _) =>
+    let input := Parser.mkInputContext check "<jank-tactic>"
+    let state : Command.State := {
+      (Command.mkState env {} (Elab.async.set {} false)) with
+      maxRecDepth := 10000,
+      infoState := { enabled := true }
+    }
+    let done ← IO.processCommands input {} state
+    let ref ← IO.mkRef (none : Option TacticSessionState)
+    for tree in done.commandState.infoState.trees do
+      visitLastTacticGoal none tree ref
+    match ← ref.get with
+    | none =>
+      let mut errs := ""
+      for m in done.commandState.messages.toList do
+        if m.severity == .error then
+          errs := errs ++ (← m.toString) ++ " "
+      return tacticEdnErr (if errs.isEmpty then "no initial goal found" else errs.trimAscii.toString)
+    | some st0 =>
+      let st := { st0 with ngen := done.commandState.ngen }
+      tacticStates.set #[st]
+      let gs ← ppTacticGoals st
+      return tacticEdnOk 0 st.goals.isEmpty gs
+
+/-- Applies one Lean 4 tactic string to the first open goal of `stateId` inside
+`tacticStates`, rejecting `sorry`/`admit` and any elaboration error. -/
+unsafe def jankTacticStepHost (stateId : Nat) (tacStr : String) : IO String := do
+  let states ← tacticStates.get
+  let some st := states[stateId]? | return tacticEdnErr s!"invalid state id {stateId}"
+  match st.goals with
+  | [] => return tacticEdnErr "no open goals"
+  | g0 :: rest =>
+    let tTrim := tacStr.trimAscii.toString
+    if tTrim.isEmpty then return tacticEdnErr "empty tactic"
+    if tTrim == "sorry" || tTrim == "admit" || hasSubstr tTrim "sorry" || hasSubstr tTrim "admit" then
+      return tacticEdnErr "sorry/admit is forbidden"
+    match Parser.runParserCategory st.env `tactic tacStr "<tactic>" with
+    | .error err => return tacticEdnErr s!"parse error: {err}"
+    | .ok stx =>
+      let coreCtx : Core.Context := {
+        fileName := "<tactic>",
+        fileMap := FileMap.ofString tacStr,
+        maxHeartbeats := 400000,
+        currNamespace := st.currNamespace,
+        openDecls := st.openDecls,
+        options := Options.empty
+          |>.setBool `linter.unusedVariables false
+          |>.setBool `linter.unusedSimpArgs false
+      }
+      let coreState : Core.State := { env := st.env, ngen := st.ngen }
+      let metaCtx : Meta.Context := {}
+      let metaState : Meta.State := { mctx := st.mctx }
+      try
+        let ((newGoals, newMeta), newCore) ← ((do
+          let termCtx : Term.Context := { declName? := some `jank_proved }
+          let (gs, _) ← (Elab.Tactic.run g0 (Elab.Tactic.evalTactic stx)).run termCtx {}
+          return gs
+        ).run metaCtx metaState).toIO coreCtx coreState
+        if newCore.messages.hasErrors then
+          let mut errs := ""
+          for m in newCore.messages.toList do
+            if m.severity == .error then
+              errs := errs ++ (← m.toString) ++ " "
+          return tacticEdnErr errs.trimAscii.toString
+        let st' : TacticSessionState := {
+          env := newCore.env,
+          mctx := newMeta.mctx,
+          goals := newGoals ++ rest,
+          ngen := newCore.ngen,
+          currNamespace := st.currNamespace,
+          openDecls := st.openDecls
+        }
+        let newId ← tacticStates.modifyGet fun arr => (arr.size, arr.push st')
+        let gs ← ppTacticGoals st'
+        return tacticEdnOk newId st'.goals.isEmpty gs
+      catch e =>
+        return tacticEdnErr (toString e)
+
 /-! ## Entry points for the jank bridge
 
 `JankHost.lean` is compiled to native code and linked into the bridge library
@@ -881,6 +1039,18 @@ unsafe def jankBridgeElab (request : String) : IO String := jankElabHost request
 
 @[export jank2lean_steps]
 unsafe def jankBridgeSteps (request : String) : IO String := jankStepsHost request
+
+@[export jank2lean_tactic_load]
+unsafe def jankBridgeTacticLoad (request : String) : IO String := jankTacticLoadHost request
+
+@[export jank2lean_tactic_step]
+unsafe def jankBridgeTacticStep (stateId : UInt64) (tactic : String) : IO String :=
+  jankTacticStepHost stateId.toNat tactic
+
+@[export jank2lean_tactic_clear]
+def jankBridgeTacticClear : IO String := do
+  tacticStates.set #[]
+  return "ok"
 
 /-- This process's on-disk cache use, as `hits=N misses=N`. -/
 @[export jank2lean_cache_stats]

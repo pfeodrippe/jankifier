@@ -1,0 +1,210 @@
+(ns qwen3.core
+  "In-process Qwen3 (Goedel-Prover-V2-8B, Qwen3-0.6B drafter, Qwen3-4B/8B/32B)
+  on Apple Silicon Metal from jank: zero-copy Q4_64 weights, exact lossless
+  speculative decoding (>= 100 tok/s on M3 Max), per-layer tracing, steering,
+  and ablations. Fully compatible with `llm.core`."
+  (:refer-clojure :exclude [reset!])
+  (:require [clojure.string :as string]))
+
+(cpp/raw "#include <qwen3/jank.hpp>")
+
+;; Model
+
+(defn convert!
+  "Converts a Hugging Face Qwen3 BF16 safetensors directory into a single
+  16 KiB-aligned QWEN3Q4 file (affine Q4 group-64)."
+  [source out]
+  (cpp/qwen3.jank_layer.convert (str source) (str out)))
+
+(defn open
+  "Opens a .qwen3 model file (zero-copy mmap onto Apple Silicon Metal GPU)."
+  [path]
+  (cpp/qwen3.jank_layer.open_model (str path)))
+
+(defn close! [m] (cpp/qwen3.jank_layer.close_model m))
+(defn model-ptr [m] (cpp/box (cpp/qwen3.jank_layer.model_of m)))
+(defn model? [x] (cpp/qwen3.jank_layer.is_model x))
+(defn path [m] (cpp/qwen3.jank_layer.model_path m))
+(defn config [m] (cpp/qwen3.jank_layer.config_of m))
+(defn plan [m] (cpp/qwen3.jank_layer.plan_of m))
+(defn tensors [m] (cpp/qwen3.jank_layer.tensors_of m))
+(defn tensor [m name] (cpp/qwen3.jank_layer.tensor_info m (str name)))
+
+(defn tensor-values
+  ([m name n] (tensor-values m name 0 n))
+  ([m name start n] (cpp/qwen3.jank_layer.tensor_values m (str name) start n)))
+
+(defn layer [m index] (cpp/qwen3.jank_layer.layer_info m index))
+(defn options [m] (cpp/qwen3.jank_layer.options_of m))
+(defn set-option! [m k v] (cpp/qwen3.jank_layer.set_option m k v))
+
+;; Tokenizer
+
+(defn tokenize
+  ([m text] (tokenize m text true))
+  ([m text special] (cpp/qwen3.jank_layer.tokenize_str m (str text) (boolean special))))
+
+(defn detokenize [m ids] (cpp/qwen3.jank_layer.detokenize_ids m (vec ids)))
+(defn token-id [m piece] (cpp/qwen3.jank_layer.token_id_of m (str piece)))
+(defn pieces [m ids] (cpp/qwen3.jank_layer.pieces_of m (vec ids)))
+
+;; Sessions
+
+(defn session
+  ([m] (session m 8192))
+  ([m context] (cpp/qwen3.jank_layer.make_session m context)))
+
+(defn free! [s] (cpp/qwen3.jank_layer.free_sess s))
+(defn session-ptr [s] (cpp/box (cpp/qwen3.jank_layer.session_of s)))
+
+(defonce ^:private used (atom nil))
+
+(defn- used! [s]
+  (clojure.core/reset! used [s (cpp/qwen3.jank_layer.thread_token)]))
+
+(defn used-session! []
+  (let [[s thread] @used]
+    (when (and s (= thread (cpp/qwen3.jank_layer.thread_token)))
+      (clojure.core/reset! used nil)
+      s)))
+
+(defn session? [x] (cpp/qwen3.jank_layer.is_session x))
+(defn info [s] (cpp/qwen3.jank_layer.session_info s))
+(defn spec-stats [s] (cpp/qwen3.jank_layer.spec_stats_of s))
+(defn tail [s n] (cpp/qwen3.jank_layer.tail_str s n))
+
+(defn eval! [s ids-or-text]
+  (used! s)
+  (if (string? ids-or-text)
+    (cpp/qwen3.jank_layer.eval_text s ids-or-text)
+    (cpp/qwen3.jank_layer.eval_ids s (vec ids-or-text))))
+
+(defn reset! [s] (used! s) (cpp/qwen3.jank_layer.reset_sess s))
+(defn copy! [dst src] (used! dst) (cpp/qwen3.jank_layer.copy_sess dst src))
+(defn truncate! [s pos] (used! s) (cpp/qwen3.jank_layer.truncate_sess s pos))
+(defn position [s] (cpp/qwen3.jank_layer.position_of s))
+(defn tokens [s] (cpp/qwen3.jank_layer.tokens_of s))
+(defn logits [s] (cpp/qwen3.jank_layer.logits_of s))
+
+(defn top
+  ([s] (top s 10))
+  ([s n] (cpp/qwen3.jank_layer.top_k s n)))
+
+(defn logprob [s id] (cpp/qwen3.jank_layer.logprob_of s id))
+
+(defn sample
+  ([s] (sample s {}))
+  ([s {:keys [temperature top-p top-k seed] :or {temperature 0.0 top-p 1.0 top-k 0 seed 1}}]
+   (cpp/qwen3.jank_layer.sample_next s (double temperature) (double top-p) top-k seed)))
+
+;; Speculative decoding
+
+(defn attach-draft!
+  "Attaches a small draft model (e.g. Qwen3-0.6B) to session `s` for exact lossless
+  speculative decoding with `depth` draft tokens per target verify step (default 5)."
+  ([s draft-model] (attach-draft! s draft-model 5))
+  ([s draft-model depth]
+   (used! s)
+   (cpp/qwen3.jank_layer.attach_draft_model s draft-model depth)))
+
+(defn draft-model!
+  "Sets the speculative draft depth on `s` (0 disables, 1..7 enables)."
+  [s depth]
+  (used! s)
+  (cpp/qwen3.jank_layer.set_draft s depth))
+
+(defn speculate!
+  "Performs one exact speculative decoding step (returning 1..limit accepted token ids)."
+  ([s] (speculate! s {}))
+  ([s {:keys [temperature top-p top-k seed limit]
+       :or {temperature 0.0 top-p 1.0 top-k 0 seed 1 limit 6}}]
+   (used! s)
+   (cpp/qwen3.jank_layer.speculate_step s (double temperature) (double top-p) top-k seed limit)))
+
+;; Tracing, steering, ablations, verification
+
+(defn trace! [s on?] (cpp/qwen3.jank_layer.set_trace s (boolean on?)))
+(defn traces [s] (cpp/qwen3.jank_layer.trace_names s))
+(defn trace [s name] (cpp/qwen3.jank_layer.trace_value s (str name)))
+
+(defn steer!
+  ([s path] (steer! s path {}))
+  ([s path opts]
+   (cpp/qwen3.jank_layer.steer_sess s (str path) (double (get opts :attn 0.0)) (double (get opts :ffn 0.0)) (= (:mode opts) :add))))
+
+(defn add-steering!
+  ([s path] (add-steering! s path {}))
+  ([s path opts]
+   (cpp/qwen3.jank_layer.add_steering_sess s (str path) (double (get opts :attn 0.0)) (double (get opts :ffn 0.0)) (= (:mode opts) :add))))
+
+(defn scale-steering! [s factor] (cpp/qwen3.jank_layer.scale_steer s (double factor)))
+(defn set-steering-scales! [s opts]
+  (cpp/qwen3.jank_layer.set_steer_scales s (vec (get opts :attn [])) (vec (get opts :ffn []))))
+(defn clear-steering! [s] (cpp/qwen3.jank_layer.clear_steer s))
+(defn steering [s] (cpp/qwen3.jank_layer.steering_info s))
+
+(def ^:private ablation-bits {:attention 1 :attn 1 :feed-forward 2 :ffn 2})
+(def ^:private ablation-names {:attention 1 :feed-forward 2})
+
+(defn ablate! [m layer parts]
+  (cpp/qwen3.jank_layer.set_ablation_fn m layer (reduce + 0 (map ablation-bits parts))))
+
+(defn ablations [m]
+  (mapv (fn [bits] (set (keep (fn [[k b]] (when (pos? (bit-and bits b)) k)) ablation-names)))
+        (cpp/qwen3.jank_layer.ablations_of m)))
+
+(defn check-gpu [s ids-or-text]
+  (used! s)
+  (let [ids (if (string? ids-or-text)
+              (cpp/qwen3.jank_layer.tokenize_for s ids-or-text)
+              ids-or-text)]
+    (cpp/qwen3.jank_layer.check_gpu_run s (vec ids))))
+
+;; Generation & Qwen3 ChatML framing
+
+(defn generate!
+  "Samples up to `n` tokens, evaluating each. Automatically uses exact speculative
+  decoding whenever a draft model or n-gram draft depth (> 0) is active on `s`
+  (or when :speculate true is passed). Stops at <|endoftext|> (151643) or <|im_end|> (151645)."
+  ([s n] (generate! s n {}))
+  ([s n {:keys [temperature top-p top-k seed stop-tokens on-token speculate]
+         :or {temperature 0.0 top-p 1.0 top-k 0 seed 1 stop-tokens #{151643 151645}}}]
+   (let [si (info s)
+         use-spec? (if (some? speculate) speculate (or (boolean (:draft-attached si))
+                                                       (pos? (or (:draft-depth si) 0))))]
+     (if use-spec?
+       (loop [out [] step-seed seed]
+         (if (>= (count out) n)
+           out
+           (let [ids (speculate! s {:temperature temperature :top-p top-p :top-k top-k
+                                    :seed step-seed :limit (- n (count out))})
+                 stop-at (first (keep-indexed (fn [i id] (when (contains? stop-tokens id) i)) ids))]
+             (if stop-at
+               (let [kept (subvec ids 0 stop-at)]
+                 (doseq [id kept] (when on-token (on-token id)))
+                 (into out kept))
+               (do
+                 (doseq [id ids] (when on-token (on-token id)))
+                 (recur (into out ids) (+ step-seed (count ids))))))))
+       (loop [out [] i 0]
+         (if (>= i n)
+           out
+           (let [id (sample s {:temperature temperature :top-p top-p :top-k top-k :seed (+ seed i)})]
+             (if (contains? stop-tokens id)
+               out
+               (do
+                 (eval! s [id])
+                 (when on-token (on-token id))
+                 (recur (conj out id) (inc i)))))))))))
+
+(defn chat-prompt
+  "Formats a Qwen3 / Goedel-Prover-V2 / Kimina-Prover ChatML prompt matching
+  Qwen3's official tokenizer_config.json template."
+  ([user-text] (chat-prompt nil user-text true))
+  ([system-text user-text] (chat-prompt system-text user-text true))
+  ([system-text user-text thinking?]
+   (str (when (and system-text (seq system-text))
+          (str "<|im_start|>system\n" system-text "<|im_end|>\n"))
+        "<|im_start|>user\n" user-text "<|im_end|>\n"
+        "<|im_start|>assistant\n"
+        (when-not thinking? "<think>\n\n</think>\n\n"))))

@@ -63,6 +63,10 @@ namespace lean_kernel {
   /* The goals before and after each step of the proof in `code`, a request that
    * elab takes, as EDN. */
   jank::runtime::object_ref steps(jank::runtime::object_ref code);
+  /* In-process interactive tactic stepping on the same Lean host (`JankHost.lean`). */
+  jank::runtime::object_ref tactic_load(jank::runtime::object_ref code);
+  jank::runtime::object_ref tactic_step(int64_t state_id, jank::runtime::object_ref tactic);
+  jank::runtime::object_ref tactic_clear();
   /* This process's on-disk check cache use: "hits=N misses=N". */
   jank::runtime::object_ref cache_stats();
 
