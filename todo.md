@@ -35,7 +35,7 @@
       - [x] consistency model
       - [x] if we add a bug to the code, will then the refinement break and we can trust it and we can even have mutation testing for it?
     - [ ] check it myself
-      - [ ] <<<<<< IMPORTANT >>>>>>: etcd issue
+      - [-] <<<<<< IMPORTANT >>>>>>: etcd issue
       - [ ] simple ones
         - [x] setup a project
         - [ ] proving real code with lean2jank using harness viz + proof viz
@@ -95,6 +95,11 @@
   - [ ] proofs writer
   - [ ] code writer
 - [ ] datomic-like db (?)
+- [ ] proofs for cljn
+  - [ ] ->ir
+  - [ ] ->llvm
+  - [ ] clang repl (?) (too many bugs though here?)
+- [ ] clojure-proof-suite (like clojure-test-suite, but for proofs)
 
 ## Game
 
